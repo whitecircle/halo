@@ -54,7 +54,7 @@ def _script_teacher_load_capturing(
     model_config = types.SimpleNamespace(trust_remote_code=trust_remote_code)
     training_config = types.SimpleNamespace(bf16=bf16, fp16=fp16)
     with stub_frozen_loader() as caps:
-        teacher = distill_script._load_distill_teacher(
+        teacher = distill_script.load_distill_teacher(
             args=args,
             model_config=model_config,
             training_config=training_config,
@@ -164,12 +164,12 @@ def _main_requests(
         "init_training_script": MagicMock(return_value=runtime),
         "load_script_datasets": MagicMock(return_value=(None, False)),
         "resolve_vlm_run": MagicMock(return_value=False),
-        "_load_teacher_metadata": MagicMock(return_value=(tokenizer, teacher_config)),
+        "load_teacher_metadata": MagicMock(return_value=(tokenizer, teacher_config)),
         "load_policy_model": fake_policy_load,
         "apply_max_length": MagicMock(return_value=tokenizer),
         "configure_adapter_training": MagicMock(return_value=None),
         "resolve_shared_vocab_width": MagicMock(),
-        "_load_distill_teacher": fake_teacher_load,
+        "load_distill_teacher": fake_teacher_load,
     }
     with contextlib.ExitStack() as stack:
         for name, stub in stubs.items():

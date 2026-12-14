@@ -417,9 +417,8 @@ def _run_teacher_script(
         "install_resolved_tokenizer": lambda processing_class, tokenizer: tokenizer,
         "apply_text_path_padding_side": lambda *a, **k: None,
         "configure_adapter_training": lambda *a, **k: None,
-        "AutoTokenizer": types.SimpleNamespace(from_pretrained=lambda *a, **k: teacher_tokenizer),
-        "AutoConfig": types.SimpleNamespace(from_pretrained=lambda *a, **k: student.config),
-        "_load_distill_teacher": mock.Mock(side_effect=_TeacherWeightsLoaded),
+        "load_teacher_metadata": lambda **k: (teacher_tokenizer, student.config),
+        "load_distill_teacher": mock.Mock(side_effect=_TeacherWeightsLoaded),
         **extra_stubs,
     }
     config = tmp_path / "config.yaml"
@@ -458,7 +457,7 @@ def test_the_text_collator_keeps_the_real_eos_label_when_pad_is_eos():
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     tokenizer.pad_token = tokenizer.eos_token
     args = types.SimpleNamespace(train_on_completions_only=False, assistant_message_template=None)
-    collator = teacher_distill_script._text_distill_collator(args, tokenizer, None, None)
+    collator = teacher_distill_script.build_text_distill_collator(args, tokenizer, None, None)
     rows = [{"input_ids": [11, 12, 13, tokenizer.eos_token_id]}, {"input_ids": [21, tokenizer.eos_token_id]}]
     labels = collator(rows)["labels"]
     assert labels[:, -1].tolist() == [tokenizer.eos_token_id, LABEL_IGNORE_INDEX]
@@ -566,7 +565,7 @@ def test_an_aligned_group_run_refuses_what_has_no_byte_offsets_before_the_teache
             tmp_path,
             TOKENS,
             f"distill_loss: uld\n{extra_yaml}",
-            AutoTokenizer=types.SimpleNamespace(from_pretrained=fetch),
+            load_teacher_metadata=fetch,
             **stubs,
         )
     fetch.assert_not_called()
@@ -592,9 +591,9 @@ def test_the_script_maps_rows_with_the_teacher_tokenizer_and_wraps_the_collator_
             tokenizer=qwen,
             teacher_tokenizer=teacher_tokenizer,
             rows=_REAL_ROWS,
-            _load_distill_teacher=lambda **kwargs: nn.Linear(1, 1),
-            _teacher_takes_image_class=lambda *a, **k: False,
-            _text_distill_collator=lambda *a, **k: mock.Mock(),
+            load_distill_teacher=lambda **kwargs: nn.Linear(1, 1),
+            resolve_teacher_image_class=lambda *a, **k: False,
+            build_text_distill_collator=lambda *a, **k: mock.Mock(),
             prepare_chat_text_split=split,
             log_model_info=lambda *a, **k: None,
             log_script_dataset_examples=lambda *a, **k: None,

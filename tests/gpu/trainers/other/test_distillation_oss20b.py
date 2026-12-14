@@ -115,7 +115,7 @@ def sink_carrying_attention(kind: str) -> str:
 
 def load_teacher(config: TeacherDistillationConfig, attn_implementation: str, local_rank: int):
     """The script's frozen-teacher load, on the student's request and sinks policy, unsharded."""
-    return teacher_distill._load_distill_teacher(
+    return teacher_distill.load_distill_teacher(
         args=SimpleNamespace(teacher_model=MODEL_NAME, teacher_model_revision=None, reset_sinks=RESET_SINKS),
         model_config=SimpleNamespace(trust_remote_code=True),
         training_config=config,
