@@ -15,7 +15,6 @@ Under ``lowp_precision: bf16`` the pass only scores. ``calibration_baseline`` na
 and adds the loss increase against it, which is how an export's cost is read: score the source in bf16, write the
 export's weights with ``quantize_to_lowp.py --dequantized``, and score those in bf16 against the first pass."""
 
-import logging
 from dataclasses import dataclass, field
 
 from transformers import IntervalStrategy
@@ -28,8 +27,6 @@ from halo.configs.sft import SFTScriptArguments
 from halo.entrypoints.lowp_calibration import reject_unsupported_calibration, run_lowp_calibration, scored_labels
 from halo.entrypoints.script import parse_script_args, with_distributed_teardown
 from scripts.training.sft import build_trainer
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -46,7 +43,7 @@ class CalibrationArguments(ValidatedConfig):
         default=None,
         metadata={
             "help": "Directory of an earlier pass over the same rows; the loss increase against it is logged and "
-            "recorded. Refused when its rows differ."
+            "recorded. Refused when its rows, its label settings or its per_device_eval_batch_size differ."
         },
     )
 
@@ -59,7 +56,7 @@ def main():
     calibration, args, sft_config, model_config, dist_args = parse_script_args(
         CalibrationArguments, SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
-    reject_unsupported_calibration(args, sft_config, model_config, dist_args)
+    reject_unsupported_calibration(args, sft_config, model_config, dist_args, rows=calibration.calibration_rows)
     # The pass is one evaluation: the collator and the row rules size for an eval batch only on a run that evaluates,
     # and no tracker run opens for it.
     sft_config.eval_strategy = IntervalStrategy.EPOCH

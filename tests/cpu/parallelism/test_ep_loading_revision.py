@@ -170,12 +170,15 @@ def test_load_ep_tp_model_threads_revision():
 
     def fake_load_ep_model(source, pc, model_class, from_pretrained_kwargs, **kwargs):
         seen["load"] = (source, from_pretrained_kwargs.get("revision"))
-        return nn.Linear(2, 2)
+        model = nn.Linear(2, 2)
+        model._device_mesh = None
+        return model
 
     pc = _ep_pc(ep_size=2, tp_size=2, data_parallel_size=1)
     with (
         patch(f"{_TP_LOADING}.load_ep_model", fake_load_ep_model),
         patch(f"{_TP_LOADING}._apply_attention_only_tp"),
+        patch(f"{_TP_LOADING}.install_moe_input_agreement"),
     ):
         load_ep_tp_model(_SOURCE, pc, None, _KWARGS, preserve_checkpoint_precision=False)
 

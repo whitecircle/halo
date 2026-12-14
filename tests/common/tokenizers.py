@@ -1,7 +1,7 @@
 """Tokenizer, processor and config loading from the local HF cache, for CPU tests needing a real one. With
-``local_files_only``, an ``OSError``, or a tokenizer's ``ValueError`` on a snapshot holding no tokenizer file, means not
-cached and every other failure propagates. A miss skips, except under ``HALO_TEST_REQUIRE_HUB_CACHE``, where a miss on
-a seedable repo fails. Gated repos and local paths still skip."""
+``local_files_only``, an ``OSError``, or a tokenizer's ``ValueError`` where the cache holds no tokenizer file for it,
+means not cached and every other failure propagates. A miss skips, except under ``HALO_TEST_REQUIRE_HUB_CACHE``, where
+a miss on a seedable repo fails. Gated repos and local paths still skip."""
 
 from collections.abc import Sequence
 from pathlib import Path
@@ -47,17 +47,20 @@ def skip_uncached(reference: str, what: str, revision: str | None = None, missin
     pytest.skip(f"{what} {reference} is not {where}{lacking}")
 
 
-def _missing_tokenizer_files(reference: str, revision: str | None) -> tuple[str, ...]:
-    """The tokenizer files the cached snapshot of ``reference`` was fetched without: all of them where it holds the model
-    config and none of them, else none."""
+def _missing_tokenizer_files(reference: str, revision: str | None, subfolder: str | None) -> tuple[str, ...]:
+    """The tokenizer files the cache holds none of for ``reference``, or none where it holds one. At the root that is a
+    snapshot fetched with the model config alone. Under ``subfolder`` it is also a repo not cached at all: the empty
+    config a subfolder load passes has transformers build the tokenizer from no file, not look for the config."""
     if not is_hub_repo(reference):
         return ()
-    cached = {
-        name
-        for name in ("config.json", *_TOKENIZER_FILES)
-        if isinstance(try_to_load_from_cache(reference, name, revision=revision), str)
-    }
-    return _TOKENIZER_FILES if cached == {"config.json"} else ()
+
+    def cached(name: str) -> bool:
+        return isinstance(try_to_load_from_cache(reference, name, revision=revision), str)
+
+    files = tuple(name if subfolder is None else f"{subfolder}/{name}" for name in _TOKENIZER_FILES)
+    if any(cached(name) for name in files) or (subfolder is None and not cached("config.json")):
+        return ()
+    return files
 
 
 def try_cached_tokenizer(name: str, **kwargs):
@@ -65,7 +68,8 @@ def try_cached_tokenizer(name: str, **kwargs):
     try:
         return AutoTokenizer.from_pretrained(name, local_files_only=True, **kwargs)
     except (OSError, ValueError) as failure:
-        if isinstance(failure, ValueError) and not _missing_tokenizer_files(name, kwargs.get("revision")):
+        missing = _missing_tokenizer_files(name, kwargs.get("revision"), kwargs.get("subfolder"))
+        if isinstance(failure, ValueError) and not missing:
             raise
         fail_if_cache_required(name, "tokenizer", kwargs.get("revision"))
         return None
@@ -75,7 +79,7 @@ def load_cached_tokenizer(name: str, **kwargs):
     tokenizer = try_cached_tokenizer(name, **kwargs)
     if tokenizer is None:
         revision = kwargs.get("revision")
-        skip_uncached(name, "tokenizer", revision, _missing_tokenizer_files(name, revision))
+        skip_uncached(name, "tokenizer", revision, _missing_tokenizer_files(name, revision, kwargs.get("subfolder")))
     return tokenizer
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """The Hub seed and its cache-miss policy: ``HALO_TEST_REQUIRE_HUB_CACHE`` turns a miss on any repo the seed could
-hold into a failure, so a new repo cannot pass an offline run as a skip. Gated repos and local paths still skip, and a
-snapshot fetched without its tokenizer files is a miss."""
+hold into a failure, so a new repo cannot pass an offline run as a skip. Gated repos and local paths still skip. A
+snapshot fetched without its tokenizer files is a miss, as is an uncached repo read through a tokenizer subfolder."""
 
 import json
 
@@ -9,6 +9,7 @@ import huggingface_hub.constants
 import pytest
 import yaml
 
+from halo.model_loading.tokenizer_setup import resolve_tokenizer_subfolder_kwargs
 from tests.common.hub_seed import GATED_REPOS, example_repos, is_hub_repo, roster_repos, seed_repos
 from tests.common.models import GEMMA3_4B_IT, GEMMA4_26B_A4B, GPT_OSS_20B_PATCHED, PINNED_REVISIONS, QWEN3_0_6B
 from tests.common.repo import REPO_ROOT
@@ -83,6 +84,7 @@ def _cache_holding(monkeypatch, cache, files: dict[str, dict]) -> None:
     (root / "refs").mkdir()
     (root / "refs" / "main").write_text("0" * 40)
     for name, content in files.items():
+        (snapshot / name).parent.mkdir(exist_ok=True)
         (snapshot / name).write_text(json.dumps(content))
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(cache))
     monkeypatch.delenv(REQUIRE_HUB_CACHE, raising=False)
@@ -103,6 +105,21 @@ def test_a_tokenizer_failing_to_build_from_its_own_files_raises(monkeypatch, tmp
     )
     with pytest.raises(ValueError, match="backend tokenizer"):
         try_cached_tokenizer(_UNSEEDED)
+
+
+def test_a_subfolder_tokenizer_of_an_uncached_repo_skips_naming_its_files(monkeypatch, tmp_path):
+    """The subfolder keywords carry an empty config, so transformers builds the tokenizer from no file and raises
+    ValueError where an uncached repo otherwise raises OSError."""
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.delenv(REQUIRE_HUB_CACHE, raising=False)
+    with pytest.raises(pytest.skip.Exception, match="holds no compat/tokenizer_config.json or compat/tokenizer.json"):
+        load_cached_tokenizer(_UNSEEDED, **resolve_tokenizer_subfolder_kwargs("compat"))
+
+
+def test_a_subfolder_tokenizer_failing_to_build_from_its_own_files_raises(monkeypatch, tmp_path):
+    _cache_holding(monkeypatch, tmp_path, {"compat/tokenizer_config.json": {"tokenizer_class": "NoSuchTokenizerFast"}})
+    with pytest.raises(ValueError, match="backend tokenizer"):
+        try_cached_tokenizer(_UNSEEDED, **resolve_tokenizer_subfolder_kwargs("compat"))
 
 
 @pytest.mark.parametrize(

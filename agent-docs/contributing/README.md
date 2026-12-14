@@ -223,6 +223,14 @@ are enforced by `tests/cpu/conventions/`.
 - A gloo group a test destroys is freed in the test's own process. `tests/cpu/conftest.py` collects garbage
   after any test that leaves more gloo work-loop threads than it started with: a forked `datasets` map worker that
   freed such a group would hang in its destructor.
+- Each gloo group of a `run_gloo_ranks` rank runs its works on one thread, where torch's default runs two. In
+  torch 2.11 both workers write the group's last-op name with no lock
+  ([pytorch/pytorch#179848](https://github.com/pytorch/pytorch/issues/179848)), and two functional all-gathers
+  (`DTensor.full_tensor`) that end together free its buffer twice, so a rank aborts on a malloc check or faults
+  later in an unrelated free. A gloo group the test process builds itself keeps torch's two.
+- A test leaves its worker no child subreaper. A CPU launch of the reference driver makes its process one for
+  good, so `tests/cpu/benchmarks/conftest.py` puts the flag back after each test there: a bubblewrap run keeps a
+  flag its process already holds, and a later sandbox test in that worker would find it set.
 - An oracle a test loads itself is finalized as production loads are. `finalize_loaded_model` runs once its
   weights sit on their device: transformers 5 leaves a remote-code family's rotary table as uninitialized memory,
   and a bare oracle reads that noise as the parallel run's error. `tests/cpu/model_loading/test_load_finalization.py`

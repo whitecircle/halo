@@ -20,6 +20,7 @@ import aiohttp
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from halo.env import env_pinned
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import CONTEXT_OVERFLOW_KEY
 from halo.environments.episodes.reasoning_effort import EpisodeEffort, bind_episode_effort
@@ -54,6 +55,7 @@ _SANDBOX_ENV_NAMES = (
 # Ray's plasma socket lives under the temp dir and AF_UNIX paths cap at ~107 bytes: a deep TMPDIR crashes ray.init.
 _MAX_RAY_TEMP_DIR_LEN = 40
 _RAY_LINK_PARENT = "/tmp"
+_RAY_FIRST_DRIVER_PRESTART = "RAY_prestart_worker_first_driver"
 
 
 class RolloutHTTPError(RuntimeError):
@@ -208,6 +210,19 @@ def ray_init_kwargs(**overrides) -> dict:
     if temp_dir is not None:
         kwargs["_temp_dir"] = temp_dir
     return kwargs
+
+
+def ensure_ray_initialized(address: str | None = None) -> None:
+    """Join Ray at ``address``, else at ``RAY_ADDRESS`` or a ``ray start`` instance on this host, else start a local
+    instance; a no-op once Ray is initialized. An instance started here prestarts no idle workers unless
+    ``RAY_prestart_worker_first_driver`` is exported: Ray's default starts one per CPU it counts, about 50 threads each,
+    which on a many-core host can exhaust a container's thread limit."""
+    if ray.is_initialized():
+        return
+    # Through the environment: a joining ray.init refuses `_system_config`, and a raylet copies the environment of the
+    # call that starts it.
+    with env_pinned(_RAY_FIRST_DRIVER_PRESTART, os.environ.get(_RAY_FIRST_DRIVER_PRESTART, "0")):
+        ray.init(**ray_init_kwargs(address=address))
 
 
 # Stateless between episodes; a permanent gap in the round-robin would mask every episode routed to the dead actor.
@@ -485,9 +500,8 @@ class RolloutManager:
     async def start(self):
         if self._started:
             return
-        if not ray.is_initialized():
-            # Local-mode fallback for direct library use; entry scripts have already initialized Ray with ray_address.
-            ray.init(**ray_init_kwargs())
+        # Local-mode fallback for direct library use; entry scripts have already initialized Ray with ray_address.
+        ensure_ray_initialized()
         # Prefer this node, or a shared cluster scatters this rank's actors. `soft` alone pins an actor to a live
         # but saturated node indefinitely; `_spill_on_unavailable` makes the affinity a preference.
         strategy = NodeAffinitySchedulingStrategy(

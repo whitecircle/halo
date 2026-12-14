@@ -9,8 +9,8 @@ from contextlib import contextmanager
 import torch
 from transformers import DistributedConfig, PreTrainedModel
 
-from halo.distributed.expert_parallel.parallelize import apply_ep_layers
-from halo.distributed.mesh import build_dp_tp_mesh, tp_submesh
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers, install_moe_input_agreement
+from halo.distributed.mesh import build_dp_tp_mesh, tp_group, tp_submesh
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.tensor_parallel.hf_plan import finish_hf_tp_load, toolkit_tp_plan
 from halo.distributed.tensor_parallel.parallelize_attention import apply_tp_to_attention_only
@@ -211,6 +211,7 @@ def load_tp_moe_model(
         model = apply_ep_layers(model, ep_config)
         if is_global_main_process():
             logger.info("Swapped the grouped-GEMM EP layers into the MoE blocks")
+    install_moe_input_agreement(model, tp_group(model._device_mesh))
 
     if is_global_main_process():
         logger.info(f"Model loaded with TP on MoE (tp={tp_size}, dp={dp_size})")
@@ -236,6 +237,7 @@ def load_ep_tp_model(
         source, pc, model_class, from_pretrained_kwargs, preserve_checkpoint_precision=preserve_checkpoint_precision
     )
     _apply_attention_only_tp(model, rank, pc.tp_size, pc.data_parallel_size)
+    install_moe_input_agreement(model, tp_group(model._device_mesh))
     if is_global_main_process():
         logger.info(f"Model loaded with EP+TP (tp={pc.tp_size}, ep={pc.ep_size}, dp={pc.data_parallel_size})")
     return model

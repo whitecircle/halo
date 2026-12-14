@@ -10,7 +10,12 @@ from trl.trainer.utils import pad
 
 from halo.data.chat_render import lacks_emitted_bos
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
-from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, run_vlm_processor
+from halo.data.vlm_render import (
+    SEQUENCE_ALIGNED_VISION_KEYS,
+    UNIQUE_IMAGES_KEY,
+    process_unique_images,
+    run_vlm_processor,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -104,9 +109,12 @@ class OfflineGRPODataCollatorWithPadding:
 class OfflineGRPOVLMDataCollatorWithPadding(OfflineGRPODataCollatorWithPadding):
     """An image run's rows, their prompts expanded again by the processor beside their pixels. The ids must match the
     ones the tokenize map stored, which its length budget and reference identity were read off. The processor's tensors
-    go under :data:`VISION_INPUTS_KEY`, the per-token ones left-padded with the prompt and zero over the completion."""
+    go under :data:`VISION_INPUTS_KEY`, the per-token ones left-padded with the prompt and zero over the completion.
+    With ``encode_unique_images``, a batch whose rows repeat an image list also holds each list processed once, under
+    :data:`UNIQUE_IMAGES_KEY`."""
 
     processor: ProcessorMixin = field(kw_only=True)
+    encode_unique_images: bool = field(default=False, kw_only=True)
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         tokenizer = self.processor.tokenizer
@@ -146,6 +154,15 @@ class OfflineGRPOVLMDataCollatorWithPadding(OfflineGRPODataCollatorWithPadding):
         }
         for key, values in aligned.items():
             vision_inputs[key] = F.pad(pad(values, padding_value=0, padding_side="left"), (0, completion_width))
+        if self.encode_unique_images:
+            unique = process_unique_images(
+                self.processor,
+                [example[PROMPT_TEXT_COLUMN] for example in features],
+                [example.get(images) or [] for example in features],
+                [example[IMAGE_DIGEST_COLUMN] for example in features],
+            )
+            if unique is not None:
+                vision_inputs[UNIQUE_IMAGES_KEY] = unique
         output[VISION_INPUTS_KEY] = vision_inputs
         return output
 

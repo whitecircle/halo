@@ -315,12 +315,9 @@ class _EventPacer(_EventPacerState):
                 _log_throttle_wait(wait, events, first_blocked=first_blocked)
                 await asyncio.sleep(wait)
 
-    def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
+    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
         """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count."""
         return self.record(*_extract_observation(batch, rate_limited=rate_limited, ok_count=ok_count))
-
-    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
-        return self.observe(batch, rate_limited=rate_limited, ok_count=ok_count)
 
 
 # Zero CPUs keeps the pacer off the environment actor pool's slots; single-threaded sync calls keep state atomic, and
@@ -328,11 +325,9 @@ class _EventPacer(_EventPacerState):
 _RemoteEventPacer = ray.remote(num_cpus=0, max_restarts=0)(_EventPacerState)
 
 
-def _get_or_create_ray_pacer(name: str, namespace: str) -> Any:
-    try:
-        return ray.get_actor(name, namespace=namespace)
-    except ValueError:
-        return _RemoteEventPacer.options(name=name, namespace=namespace, get_if_exists=True).remote()
+def _pacer_actor(name: str, namespace: str) -> Any:
+    """The named pacer actor of ``namespace``, started by the first caller: Ray hands every later one the same actor."""
+    return _RemoteEventPacer.options(name=name, namespace=namespace, get_if_exists=True).remote()
 
 
 class _RayEventPacer:
@@ -341,7 +336,7 @@ class _RayEventPacer:
     def __init__(self, name: str, namespace: str) -> None:
         self._name = name
         self._namespace = namespace
-        self._actor = _get_or_create_ray_pacer(name, namespace)
+        self._actor = _pacer_actor(name, namespace)
 
     async def acquire(self, remaining: int) -> int:
         while True:
@@ -364,7 +359,7 @@ class _RayEventPacer:
                 with contextlib.suppress(Exception):
                     ray.kill(self._actor, no_restart=True)
                 await asyncio.sleep(_PACER_JITTER_RANGE_S[0] * (attempt + 1))
-                self._actor = _get_or_create_ray_pacer(self._name, self._namespace)
+                self._actor = _pacer_actor(self._name, self._namespace)
         return await getattr(self._actor, method).remote(*args)
 
 

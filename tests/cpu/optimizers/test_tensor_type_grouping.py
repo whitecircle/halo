@@ -81,6 +81,23 @@ def test_groups_split_by_tensor_type_and_dtype(mesh):
     assert sorted(g["weight_decay"] for g in groups) == [0.0, 0.1, 0.1]
 
 
+def test_native_tp_lora_selects_separate_tensor_type_groups(mesh):
+    model = _model(mesh)
+    args = TrainingArguments(output_dir="unused", optim="adamw_torch_fused", report_to="none")
+    optimizer = build_optimizer(
+        model,
+        args,
+        DECAYED,
+        bf16_optimizer=False,
+        config=SimpleNamespace(fp32_non_ep_params=False),
+        has_ep_layers=False,
+        mixed_tp_lora=True,
+        get_optimizer_cls_and_kwargs=Trainer.get_optimizer_cls_and_kwargs,
+    )
+    assert optimizer is not None
+    assert all(len({isinstance(param, DTensor) for param in group["params"]}) == 1 for group in optimizer.param_groups)
+
+
 @pytest.mark.parametrize(("optim", "fused"), [("adamw_torch_fused", True), ("adamw_torch", False)])
 def test_every_group_is_fused_exactly_when_the_args_ask(mesh, optim, fused):
     groups = _build(_model(mesh), optim).param_groups

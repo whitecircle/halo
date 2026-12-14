@@ -100,6 +100,8 @@ def test_directory_changes_name_every_added_changed_or_missing_file_and_link(tmp
     (site / "kept.py").write_text("")
     (site / "linked").symlink_to(other)
     (other / "behind_the_link.py").write_text("")
+    # An old stamp: a rewrite of the same size inside one filesystem timestamp tick would keep the stat.
+    os.utime(site / "package" / "__init__.py", (1, 1))
     recorded = provenance.directory_stats([site])
     assert sorted(recorded) == sorted(str(site / name) for name in ("package/__init__.py", "kept.py", "linked"))
     assert provenance.directory_changes(recorded, [site]) == []
@@ -147,6 +149,7 @@ def test_every_other_file_a_launch_adds_or_changes_is_a_change(tmp_path):
     site = tmp_path / "site"
     site.mkdir()
     (site / "module.py").write_text("x = 1\n")
+    os.utime(site / "module.py", (1, 1))  # a same-size rewrite inside one timestamp tick would keep the stat
     recorded = provenance.directory_stats([site])
     (site / "zz.pth").write_text("import module\n")
     (site / "module.py").write_text("x = 2\n")

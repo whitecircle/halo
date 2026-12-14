@@ -17,7 +17,7 @@ from safetensors.torch import load_file
 
 from halo.checkpoint.atomic import save_safetensors_file, staged_file
 from halo.checkpoint.format import SAFETENSORS_METADATA
-from halo.kernels.lowp.calibration import stored_input_global_scale
+from halo.kernels.lowp.calibration import measured_groups, stored_input_global_scale
 from halo.models.moe.family_specs import experts_container_attrs, per_expert_layouts
 
 CALIBRATION_MANIFEST_FILE = "lowp_calibration.json"
@@ -55,7 +55,9 @@ class CalibrationSite:
     tokens: torch.Tensor
 
     def describe(self) -> dict:
-        return {"kind": self.kind, "groups": self.amax.numel(), "unreached": int((self.tokens == 0).sum())}
+        """``unreached`` counts the groups that take the site's largest scale: no row, or only zero inputs."""
+        unreached = int((~measured_groups(self.amax, self.tokens)).sum())
+        return {"kind": self.kind, "groups": self.amax.numel(), "unreached": unreached}
 
 
 def calibration_tensors(sites: list[CalibrationSite]) -> dict[str, torch.Tensor]:
@@ -91,7 +93,7 @@ def write_calibration(
     if tensors is not None:
         with staged_file(output_dir, CALIBRATION_STATISTICS_FILE) as staged:
             save_safetensors_file(
-                tensors, str(staged), metadata={**SAFETENSORS_METADATA, _GENERATION_METADATA_KEY: generation}
+                tensors, staged, metadata={**SAFETENSORS_METADATA, _GENERATION_METADATA_KEY: generation}
             )
     with staged_file(output_dir, CALIBRATION_MANIFEST_FILE) as staged, open(staged, "w") as f:
         json.dump(record, f, indent=2)

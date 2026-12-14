@@ -38,6 +38,14 @@ def cached_source(source: str) -> str | None:
         return None
 
 
+def is_ultrachat_cached() -> bool:
+    try:
+        snapshot_download(ULTRACHAT_DATASET, repo_type="dataset", local_files_only=True)
+    except LocalEntryNotFoundError:
+        return False
+    return True
+
+
 def ultrachat_conversations(split: str) -> Dataset:
     """A split's rows, from the local Hub cache. Raises where the dataset is not cached."""
     root = snapshot_download(ULTRACHAT_DATASET, repo_type="dataset", local_files_only=True)
