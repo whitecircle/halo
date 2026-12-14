@@ -290,6 +290,7 @@ def test_an_export_at_the_recorded_scope_names_it_and_the_backend(tmp_path):
         manifest = json.load(handle)
     assert manifest["scope"]["apply_dense_mlp"] is False
     assert manifest["scope"]["backend"] == "simulated" and manifest["scope"]["activation_precision"] == "match"
+    assert manifest["scope"]["moe_backend"] == "deepep"
     assert not any(".mlp.gate_proj" in name for name in manifest["quantized_weights"]), "dense MLPs stay bf16"
     assert any(".experts." in name for name in manifest["quantized_weights"])
 
@@ -298,7 +299,20 @@ def test_a_source_without_a_record_exports_at_the_flags_given(tmp_path):
     source = _write(tmp_path / "src", _weights())
     quantize_checkpoint(source, str(tmp_path / "out"), "mxfp4", export_format="block_scaled", apply_dense_mlp=False)
     with open(tmp_path / "out" / "quantization_config.json") as handle:
-        assert json.load(handle)["scope"]["backend"] is None
+        scope = json.load(handle)["scope"]
+    assert scope["backend"] is None and scope["moe_backend"] is None
+
+
+@pytest.mark.parametrize("moe_backend", ["deepep", "mok"])
+def test_a_native_export_names_whose_kernel_cast_the_activations(tmp_path, moe_backend):
+    """Under native ``match`` the activations took the kernel's own cast, DeepGEMM's fp8 1x128 or MoK's MXFP8 1x32, and
+    ``backend: native`` alone does not say which."""
+    source = _write(tmp_path / "src", _weights())
+    write_lowp_record(_pc(LowpSpec(precision="mxfp8", backend="native", apply_dense_mlp=False), moe_backend), source)
+    quantize_checkpoint(source, str(tmp_path / "out"), "mxfp8", export_format="block_scaled", apply_dense_mlp=False)
+    with open(tmp_path / "out" / "quantization_config.json") as handle:
+        scope = json.load(handle)["scope"]
+    assert (scope["backend"], scope["moe_backend"]) == ("native", moe_backend)
 
 
 def test_a_malformed_record_stops_the_export_before_any_write(tmp_path):

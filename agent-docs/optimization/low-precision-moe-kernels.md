@@ -156,8 +156,11 @@ native kernels. A resume under other values is refused before the model loads
 restores the checkpoint, since the resume would go on training a different function under the restored optimizer
 state. A change of `moe_backend` is refused only between two native runs, as a simulated run computes the same function
 on either. A checkpoint without the file (a bf16 run, or one
-saved before the record existed) resumes as it is. `quantize_to_lowp.py` copies the record into its manifest's
-`scope` as `activation_precision`.
+saved before the record existed) resumes as it is. `quantize_to_lowp.py` refuses an export whose scope flags
+disagree with the record, and copies its `activation_precision`, `backend` and `moe_backend` into the manifest's `scope`
+([QAT → low-precision inference](#qat--low-precision-inference)). A model merge, an adapter merge
+(`merge_peft_adapters.py`) and a vocabulary patch drop the record with the resume state, as their output is not the
+weights it describes.
 
 ## DeepGEMM: the native fp8/fp4 path
 
@@ -269,8 +272,10 @@ config fields verbatim, at the config's defaults; the bools take the `--no-` for
 window is refused, as training refuses it. A run that trained in low precision saved its precision, scope and backend
 in `lowp_training.json` beside its weights, and an export whose four flags disagree with it is refused before any
 write, since it would quantize other layers than training did. A checkpoint without the record (a bf16 run, or one
-from before it) is exported at the flags as given. The manifest's `scope` carries the record's
-`activation_precision` and `backend`.
+from before it) is exported at the flags as given, and so is the output of a merge or a vocabulary patch, which drops
+the record. The manifest's `scope` carries the record's `activation_precision`, `backend` and `moe_backend`, the last
+naming whose kernel cast the activations under native `match` (DeepGEMM's fp8 1×128 under `deepep`, MoK's MXFP8 1×32
+under `mok`).
 
 Pass the run's precision flags too: `--bf16`, or `--no-bf16` for a run that computed in fp32;
 `--fp16` is refused, as training refuses `fp16: true` under a low `lowp_precision`. With neither, the export reads
@@ -322,7 +327,7 @@ The export writes these per quantized weight `<name>`:
 - `<name>.weight_packed` (`float8_e4m3fn` for mxfp8, `uint8` with two `e2m1` nibbles per byte for fp4), `<name>.weight_scale` (one per block), `<name>.weight_shape` (the original shape, since packed fp4 data halves the contraction axis).
 - `<name>.weight_global_scale`, for nvfp4 only, follows compressed-tensors' convention: shape `[1]`, `E4M3_MAX × E2M1_MAX / amax` (rounded to a power of two), and an element is `code × weight_scale / weight_global_scale`. A loader that drops it reads the tensor rescaled by up to `E4M3_MAX × E2M1_MAX`. An all-zero weight stores `1.0`, compressed-tensors' own value for it, never the `+inf` its amax implies, which vLLM's max over a fused layer's partitions would spread to every partition; a nonzero weight too small for the scale's fp32 range is refused.
 - The contraction axis is per weight, from `quantization_config.json`'s `weight_axes` map, since fused 3-D experts differ by family: gpt-oss contracts on axis 1, the rest on the last. The manifest's single `contraction_axis` is only the fallback for names absent from that map.
-- `quantization_config.json` also carries a `scope` block recording what this export reproduced: `apply_dense_mlp`, `apply_moe_experts`, `keep_first_blocks`, `keep_last_blocks` (the flags, minus the `lowp_` prefix) plus the resolved `kept_blocks` indices and `activation_precision`, the run's `lowp_activation_precision` read from its `lowp_training.json` (`null` without one), beside `compute_dtype` and `merged_adapter`. Under `block_scaled` the whole manifest is also stamped into the output `config.json` under `quantization_config`. Under compressed-tensors `config.json` carries compressed-tensors' own config instead, and the manifest is only in the sidecar.
+- `quantization_config.json` also carries a `scope` block recording what this export reproduced: `apply_dense_mlp`, `apply_moe_experts`, `keep_first_blocks`, `keep_last_blocks` (the flags, minus the `lowp_` prefix) plus the resolved `kept_blocks` indices, and from the run's `lowp_training.json` (each `null` without one) `activation_precision`, `backend` and `moe_backend`, its `lowp_activation_precision`, `lowp_backend` and `moe_backend`, beside `compute_dtype` and `merged_adapter`. Under `block_scaled` the whole manifest is also stamped into the output `config.json` under `quantization_config`. Under compressed-tensors `config.json` carries compressed-tensors' own config instead, and the manifest is only in the sidecar.
 
 The dequantized weight is the simulated QAT forward's weight bit for bit; `halo.kernels.lowp.quantization.dequantize` is the reference reader (its nvfp4 `global_scale` is the reciprocal of the stored one). The CPU tier decodes the export with readers written from the format definitions instead, on every family of the tiny roster and each scope, and holds it to the converted model: the tensors the export quantizes are exactly those its conversion quantizes, and each decodes to that quantization (`tests/cpu/checkpoint/test_lowp_export_roster.py`). Serving engines do not load this manifest as-is.
 

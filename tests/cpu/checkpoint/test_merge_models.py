@@ -22,6 +22,7 @@ from transformers.trainer import SCHEDULER_NAME, TRAINER_STATE_NAME
 from halo.checkpoint.format import (
     ADAPTER_CONFIG_FILE,
     ADAPTER_SAFETENSORS_FILE,
+    LOWP_TRAINING_FILE,
     REFERENCE_LOGPS_FILE,
     RESUME_ADAPTER_DIR,
     RESUME_ADAPTER_MARKER_FILE,
@@ -284,6 +285,7 @@ def test_end_to_end_linear_merge_qwen3_5():
             ROUTER_BALANCING_BIASES_FILE,
             REFERENCE_LOGPS_FILE,
             prefetch_pending_filename(0, 1),
+            LOWP_TRAINING_FILE,
         )
         for sidecar in sidecars:
             (a / sidecar).write_bytes(b"x")

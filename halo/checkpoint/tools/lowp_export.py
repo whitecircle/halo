@@ -29,7 +29,7 @@ from halo.checkpoint.format import (
     TRAINING_ARGS_FILE,
 )
 from halo.checkpoint.hub_layout import CheckpointNamespace
-from halo.checkpoint.lowp_record import recorded_lowp
+from halo.checkpoint.lowp_record import MOE_BACKEND_KEY, recorded_lowp
 from halo.checkpoint.reading import (
     SAFETENSORS_FLOAT_DTYPES,
     SAFETENSORS_FLOAT_TORCH_DTYPES,
@@ -948,8 +948,9 @@ def quantize_checkpoint(
     """Write ``input_dir`` to ``output_dir`` with every weight the run's lowp scope quantized block-scaled to ``fmt``,
     from the ``compute_dtype`` copy the QAT forward quantized, and the rest copied unchanged. ``compute_dtype`` ``None``
     reads the run's from its ``training_args.bin``, else takes bf16 for a selection stored no wider. Raises before
-    ``output_dir`` exists on a quantized source, a scope training refuses, a config that does not build, an fp32
-    selection whose compute dtype nothing gives, and any weight the export cannot quantize as the forward did.
+    ``output_dir`` exists on a quantized source, a scope training refuses, a scope off the source's
+    ``lowp_training.json``, a config that does not build, an fp32 selection whose compute dtype nothing gives, and any
+    weight the export cannot quantize as the forward did.
     ``dequantized`` writes a plain checkpoint instead: every weight the export would block-scale, read back from its
     quantized form under its own name and stored dtype, beside the source's config. It holds the weights
     ``export_format`` serves, the merged layers' shared nvfp4 scales included, so a bf16 forward over it is the export
@@ -1069,10 +1070,12 @@ def quantize_checkpoint(
         "keep_last_blocks": keep_last_blocks,
         "kept_blocks": sorted(kept_blocks),
     }
-    # The record's numerics beside the restated scope: the activation operand, and the backend whose kernel casts it
-    # under native (DeepGEMM's fp8 1x128 or MoK's MXFP8). None where the source holds no record.
+    # The record's numerics beside the restated scope: the activation operand, the lowp backend, and the expert backend,
+    # which under native names whose kernel cast the activations (deepep: DeepGEMM's fp8 1x128, mok: MoK's MXFP8 1x32).
+    # None where the source holds no record.
     scope["activation_precision"] = activation_precision
     scope["backend"] = None if record is None else record["lowp_backend"]
+    scope[MOE_BACKEND_KEY] = None if record is None else record[MOE_BACKEND_KEY]
     block = FORMAT_BLOCK_SIZE[fmt]
     if dequantized:
         # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config. A manifest an

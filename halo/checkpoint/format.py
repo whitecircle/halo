@@ -95,12 +95,15 @@ CHECKPOINT_COMPLETION_MARKERS = (
     OPTIMIZER_META_FILE,
     RESUME_ADAPTER_MARKER_FILE,
 )
-# Resume state the aux copy drops by name when it drops the resume sidecars.
+# Resume state the aux copy drops by name when it drops the resume sidecars, for an artifact that is a new base (a
+# merge, an adapter merge, a vocabulary patch). The low-precision record goes with it: it describes the run that trained
+# the source's weights, which a merge's output is not, and its scope would stop that output's export.
 UNSUFFIXED_RESUME_ENTRIES = (
     TRAINER_STATE_FILE,
     RESUME_ADAPTER_DIR,
     RESUME_ADAPTER_MARKER_FILE,
     MOE_EXPERT_TOKEN_COUNTS_FILE,
+    LOWP_TRAINING_FILE,
 )
 
 # Never carried over by the aux copy: a stray weight file would shadow the fresh safetensors.
