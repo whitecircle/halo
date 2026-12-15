@@ -6,6 +6,8 @@ the codes were not rounded from included."""
 
 import json
 import os
+import re
+import shutil
 import sys
 from types import SimpleNamespace
 from unittest import mock
@@ -27,6 +29,7 @@ from halo.checkpoint.tools.lowp_gptq import GPTQ_DIRECTORY, read_gptq_weights
 from halo.entrypoints.lowp_gptq import GptqSettings, _Group, _Output, _Roster, round_and_write
 from halo.kernels.lowp.gptq import GPTQ_FORMATS, HessianAccumulator
 from halo.kernels.lowp.quantization import dequantize
+from tests.common.mtp_heads import write_checkpoint_with_tail
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import TINY_MOE_FAMILIES, build_tiny_family_checkpoint
 
@@ -267,6 +270,61 @@ def test_a_module_the_flags_keep_in_high_precision_is_left_as_it_was(tmp_path):
     assert rounding["rounded_modules"] == len(_modules()) - 1 and rounding["round_to_nearest_modules"] == 0
 
 
+def _gptq_directory(tmp_path, groups: list, fmt: str, model: str) -> str:
+    """A calibration directory a GPTQ pass over ``groups`` writes, one rank."""
+    directory = str(tmp_path / "gptq")
+    gptq = round_and_write(_Roster(groups=groups), GptqSettings(fmt), torch.bfloat16, directory, _GENERATION)
+    manifest = {
+        "lowp_precision": "bf16",
+        "format": None,
+        "scope": _SCOPE,
+        "model": model,
+        "rows": {"split": "train", "count": 8, "seed": 0, "tokens": 70, "max_length": 64, "fingerprint": "ab" * 32},
+        "layout": {"mode": "standard", "world_size": 1, "per_device_eval_batch_size": 1},
+        "eval_loss": 1.25,
+        "gptq": gptq,
+    }
+    write_calibration(directory, manifest, None, generation=_GENERATION)
+    return directory
+
+
+def test_a_stored_mtp_head_keeps_round_to_nearest(tmp_path):
+    """No pass runs a stored MTP head, so a Qwen3.5 release's head has no codes. The export rounds it to nearest and
+    counts it, and every trunk module still comes from the codes: a diagonal pass exports the round-to-nearest export
+    bit for bit."""
+    src = tmp_path / "src"
+    write_checkpoint_with_tail("qwen3_5", src, per_expert=False)
+    ckpt = load_file(str(src / "model.safetensors"))
+    view = lowp_export._resolve_model_view(str(src), trust_remote_code=False)
+    projections = [key for key in ckpt if re.search(r"\.mlp\.(gate|up|down)_proj\.weight$", key)]
+    head = [key for key in projections if key in view.mtp_tail]
+    trunk = sorted({key.rpartition(".")[0].rpartition(".")[0] for key in projections if key not in view.mtp_tail})
+    assert head and trunk, "premise: a stored head beside the trunk's MLPs"
+    groups = []
+    for mlp in trunk:
+        live = view.live_names[f"{mlp}.gate_proj.weight"][0].removesuffix(".gate_proj.weight")
+        gate, up, down = (ckpt[f"{mlp}.{proj}.weight"] for proj in ("gate_proj", "up_proj", "down_proj"))
+        width = gate.shape[0]
+        outputs = (_Output(f"{live}.gate_proj", slice(0, width)), _Output(f"{live}.up_proj", slice(width, 2 * width)))
+        groups.append(
+            _group(DENSE_SITE, outputs, (width, width), torch.cat([gate, up])[None], correlated=False, tokens=[500])
+        )
+        down_out = (_Output(f"{live}.down_proj", slice(0, down.shape[0])),)
+        groups.append(_group(DENSE_SITE, down_out, (down.shape[0],), down[None], correlated=False, tokens=[500]))
+    directory = _gptq_directory(tmp_path, groups, "nvfp4", "qwen3_5")
+    nearest, rounded = tmp_path / "rtn", tmp_path / "gptq_out"
+    quantize_checkpoint(str(src), str(nearest), "nvfp4", export_format=COMPRESSED_TENSORS)
+    quantize_checkpoint(
+        str(src), str(rounded), "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=directory
+    )
+    want, got = ({k: v for f in d.glob("*.safetensors") for k, v in load_file(f).items()} for d in (nearest, rounded))
+    assert set(got) == set(want)
+    assert all(torch.equal(got[key].view(torch.uint8), want[key].view(torch.uint8)) for key in want)
+    provenance = _manifest(rounded)["rounding"]
+    assert provenance["mtp_head_modules"] == len(head) == provenance["round_to_nearest_modules"]
+    assert provenance["rounded_modules"] == 3 * len(trunk)
+
+
 def test_a_starved_expert_the_flags_keep_in_high_precision_is_not_rounded_to_nearest(tmp_path):
     """Block 1's expert 1 received too few tokens, and ``--exclude`` keeps it in bf16: it is written as it was, so the
     record counts no module rounded to nearest."""
@@ -442,27 +500,33 @@ def test_nvfp4_in_halos_own_layout_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("fmt", "export_format", "projections", "refused"),
+    ("fmt", "export_format", "projections", "left_out", "refused"),
     [
-        ("nvfp4", BLOCK_SCALED, ("gate_proj", "up_proj", "down_proj"), True),
-        ("nvfp4", BLOCK_SCALED, ("up_proj", "down_proj"), False),
-        ("nvfp4", BLOCK_SCALED, ("gate_proj", "down_proj"), False),
-        ("nvfp4", COMPRESSED_TENSORS, ("gate_proj", "up_proj", "down_proj"), False),
-        ("mxfp4", BLOCK_SCALED, ("gate_proj", "up_proj", "down_proj"), False),
+        ("nvfp4", BLOCK_SCALED, ("gate_proj", "up_proj", "down_proj"), (), True),
+        ("nvfp4", BLOCK_SCALED, ("up_proj", "down_proj"), (), False),
+        # The pass rounded the gate beside its up, which --exclude keeps in bf16: the gate's codes still sit under the
+        # pair's scale.
+        ("nvfp4", BLOCK_SCALED, ("gate_proj", "down_proj"), ("up_proj",), True),
+        ("nvfp4", BLOCK_SCALED, ("gate_proj", "down_proj"), (), False),
+        ("nvfp4", COMPRESSED_TENSORS, ("gate_proj", "up_proj", "down_proj"), (), False),
+        ("mxfp4", BLOCK_SCALED, ("gate_proj", "up_proj", "down_proj"), (), False),
     ],
-    ids=["gated-own-layout", "gateless-own-layout", "gate-without-up", "compressed-tensors", "mxfp4"],
+    ids=["gated-own-layout", "gateless-own-layout", "up-left-out", "gate-alone", "compressed-tensors", "mxfp4"],
 )
-def test_only_a_gate_and_up_pair_keeps_nvfp4_gptq_out_of_halos_own_layout(fmt, export_format, projections, refused):
+def test_only_a_gate_and_up_pair_keeps_nvfp4_gptq_out_of_halos_own_layout(
+    fmt, export_format, projections, left_out, refused
+):
     """A gateless family (Nemotron-H's experts and shared experts hold up and down only) shares no global scale, so
     its codes export in Halo's own layout as the round-to-nearest export does."""
-    modules = [
-        f"m.layers.{block}.mlp.experts.{e}.{proj}" for block in range(2) for e in range(2) for proj in projections
-    ]
+
+    def modules(projs):
+        return [f"m.layers.{block}.mlp.experts.{e}.{proj}" for block in range(2) for e in range(2) for proj in projs]
+
     if refused:
         with pytest.raises(ValueError, match="rounds an nvfp4 gate and up"):
-            lowp_export._reject_unshared_pair_scales(fmt, export_format, modules)
+            lowp_export._reject_unshared_pair_scales(fmt, export_format, modules(projections), modules(left_out))
     else:
-        lowp_export._reject_unshared_pair_scales(fmt, export_format, modules)
+        lowp_export._reject_unshared_pair_scales(fmt, export_format, modules(projections), modules(left_out))
 
 
 def test_the_shared_scale_pre_pass_rounds_nothing_gptq_covers(tmp_path, monkeypatch):
@@ -578,6 +642,16 @@ def test_a_missing_rank_file_is_refused(tmp_path):
     for name in os.listdir(os.path.join(gptq, GPTQ_DIRECTORY)):
         os.remove(os.path.join(gptq, GPTQ_DIRECTORY, name))
     _refused(tmp_path, "is missing lowp_gptq/rank-00000-of-00001.safetensors", gptq=gptq)
+
+
+def test_an_expert_in_two_rank_files_is_refused(tmp_path):
+    """Two ranks that both wrote one expert's codes (an expert on several ranks) leave the export no single rounding."""
+    gptq = _gptq(tmp_path, _weights(), "nvfp4")
+    relative = "lowp_gptq/rank-00000-of-00001.safetensors"
+    copy = "lowp_gptq/copy-of-rank-00000.safetensors"
+    shutil.copyfile(os.path.join(gptq, relative), os.path.join(gptq, copy))
+    _edit_manifest(gptq, lambda m: m["gptq"]["files"].append(copy))
+    _refused(tmp_path, r"holds 'model\.layers\.0\.mlp\.[a-z_]+' expert 0 in two rank files", gptq=gptq)
 
 
 @pytest.mark.parametrize(

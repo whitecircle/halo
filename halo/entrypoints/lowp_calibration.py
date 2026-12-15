@@ -322,8 +322,8 @@ def run_lowp_calibration(
     """COLLECTIVE: score ``rows`` rows of ``trainer``'s train split through its evaluation loop, under the forward its
     ``lowp`` declares, and write the calibration directory from rank 0; returns the manifest. Under ``fp4`` every
     quantized module's input is observed as the simulated forward receives it, ahead of its fake-quant, and the
-    statistics are written beside the loss. Under ``bf16`` nothing is quantized or observed and the pass only scores,
-    the reference a ``baseline_dir`` of a later pass names, which must agree on the rows, on ``labels``
+    statistics are written beside the loss. Under ``bf16`` nothing is quantized or observed and the pass scores, the
+    reference a ``baseline_dir`` of a later pass names, which must agree on the rows, on ``labels``
     (:func:`scored_labels`) and on ``per_device_eval_batch_size``. ``gptq``, under ``bf16`` only
     (:func:`~halo.entrypoints.lowp_gptq.reject_unsupported_gptq` refuses the rest before the load), also takes each
     in-scope weight's Hessian from that forward and writes GPTQ's codes for it, each rank its own

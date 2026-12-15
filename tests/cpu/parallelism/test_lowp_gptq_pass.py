@@ -4,6 +4,7 @@ over stubbed groups, their grouped GEMM a per-group matmul so the grouped path r
 stub trainer and is read back as an export reads it."""
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +41,8 @@ from halo.entrypoints.lowp_gptq import (
 )
 from halo.kernels.lowp.gptq import HessianAccumulator, gptq_round
 from halo.kernels.lowp.spec import LowpSpec
+from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.models.moe.family_specs import MOE_FAMILY_SPECS
 from scripts.after_training import calibrate_lowp
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.gloo import run_gloo_ranks
@@ -167,6 +170,38 @@ def test_the_roster_follows_the_scope(lowp, kinds):
 def test_a_family_whose_experts_have_no_per_expert_sites_is_refused():
     with pytest.raises(ValueError, match="no export spells per expert"):
         gptq_roster(_Holder(_layer("gpt_oss")), BF16)
+
+
+# Families whose checkpoints store experts only as fused banks, which unfuse_moe_experts.py cannot split.
+_FUSED_ONLY = [
+    spec
+    for spec in MOE_FAMILY_SPECS
+    if spec.expert_layout.kind is not ExpertLayoutKind.SEPARATE_MLP and spec.expert_layout.per_expert_keys is None
+]
+
+
+@pytest.mark.parametrize("spec", _FUSED_ONLY, ids=lambda spec: spec.model_types[0])
+def test_a_family_stored_only_as_fused_banks_is_refused_before_the_forward(spec, monkeypatch):
+    """Muse Spark computes its experts through gate_up_proj and down_proj, sites the roster takes, but no export reads
+    codes for its fused checkpoint. Each such family's spec stands in for the layer's own."""
+    layer = _layer()
+    monkeypatch.setattr(layer, "FAMILY", spec)
+    with pytest.raises(ValueError, match=rf"{re.escape(spec.model_types[0])}.*only as fused banks"):
+        gptq_roster(_Holder(layer), BF16)
+
+
+def test_the_fused_only_families_are_the_ones_the_docs_name():
+    assert {spec.model_types[0] for spec in _FUSED_ONLY} == {
+        "gemma4",
+        "gpt_oss",
+        "inkling_text",
+        "inkling2",
+        "inkling2_loop",
+        "mistral4",
+        "muse_spark",
+        "step3p7",
+        "zaya",
+    }
 
 
 @pytest.mark.parametrize("family", SITES)

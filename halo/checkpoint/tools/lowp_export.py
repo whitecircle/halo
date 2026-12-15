@@ -9,7 +9,7 @@ import logging
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 from operator import itemgetter
@@ -1007,15 +1007,18 @@ def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None, ex
         raise ValueError(f"--rounding gptq rounds {', '.join(GPTQ_FORMATS)}; {fmt} rounds to nearest.")
 
 
-def _reject_unshared_pair_scales(fmt: str, export_format: ExportFormat, modules: list[str]) -> None:
-    """Refuse nvfp4 GPTQ codes outside compressed-tensors where the export selects a gate and up pair: the pass rounds
-    a pair under the larger of their global scales, as compressed-tensors writes a merged layer, and Halo's own layout
-    gives each its own. A gateless family (up and down only) shares no scale and exports in either layout. Headers
-    only, ahead of the codes."""
+def _reject_unshared_pair_scales(
+    fmt: str, export_format: ExportFormat, modules: list[str], left_out: Sequence[str] = ()
+) -> None:
+    """Refuse nvfp4 GPTQ codes outside compressed-tensors where the scope covers a gate and up pair, whether the
+    export selects both or ``--include`` / ``--exclude`` leave one out: the pass rounds a pair under the larger of
+    their global scales, as compressed-tensors writes a merged layer, and Halo's own layout gives each its own. A
+    gateless family (up and down only) shares no scale, and exports its codes in Halo's own layout (compressed-tensors
+    refuses its experts). Headers only, ahead of the codes."""
     if fmt != "nvfp4" or export_format == COMPRESSED_TENSORS:
         return
     halves: dict[str, list[str]] = {}
-    for module in modules:
+    for module in [*modules, *left_out]:
         if (key := _merged_layer_key(f"{module}.weight")) is not None:
             halves.setdefault(key, []).append(module)
     pair = next((sorted(found) for found in halves.values() if len(found) > 1), None)
@@ -1231,19 +1234,28 @@ def quantize_checkpoint(
         plan = replace(plan, input_global_scales=scales)
     if gptq_dir is not None:
         rounded_modules = engine_modules if export_format == COMPRESSED_TENSORS else _selected_matrices(plan)
-        _reject_unshared_pair_scales(fmt, export_format, rounded_modules)
-        plan = replace(
-            plan,
-            gptq=read_gptq_weights(
-                gptq_dir,
-                rounded_modules,
-                fmt=fmt,
-                scope=restated_scope,
-                compute_dtype=plan.compute_dtype,
-                loaded_names=_loaded_module_names(plan, [*rounded_modules, *left_out]),
-                left_out=left_out,
-            ),
+        _reject_unshared_pair_scales(fmt, export_format, rounded_modules, left_out)
+        # No pass builds a stored MTP head's forward (an fp4 run builds none, a bf16 one never runs stored weights),
+        # so the head keeps round-to-nearest and is counted with the starved experts.
+        head = [module for module in rounded_modules if f"{module}.weight" in view.mtp_tail]
+        trunk = [module for module in rounded_modules if module not in head]
+        gptq = read_gptq_weights(
+            gptq_dir,
+            trunk,
+            fmt=fmt,
+            scope=restated_scope,
+            compute_dtype=plan.compute_dtype,
+            loaded_names=_loaded_module_names(plan, [*trunk, *left_out]),
+            left_out=left_out,
         )
+        if head:
+            gptq.provenance["round_to_nearest_modules"] += len(head)
+            gptq.provenance["mtp_head_modules"] = len(head)
+            logger.info(
+                f"--rounding gptq: the stored MTP head's {len(head)} module(s) (e.g. {head[0]!r}) keep round-to-nearest, "
+                f"as no calibration pass runs the head."
+            )
+        plan = replace(plan, gptq=gptq)
     # After the header-only refusals, since it reads the merged partitions' data.
     plan = replace(plan, merged_global_scales=_merged_global_scales(plan))
     if plan.gptq is not None:

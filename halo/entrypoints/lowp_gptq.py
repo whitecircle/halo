@@ -39,7 +39,8 @@ from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE
 from halo.kernels.lowp.spec import MLP_PROJECTIONS, LowpSpec, is_dense_mlp_projection, kept_block_indices
 from halo.models.introspection.module_tree import decoder_layer_index, text_backbone_prefix
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.moe.family_specs import shared_expert_attrs
+from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.models.moe.family_specs import per_expert_hub_model_types, shared_expert_attrs
 from halo.runtime.collectives import collective_device
 from halo.runtime.consensus import rank_max
 from halo.runtime.dtensor import to_local
@@ -266,6 +267,7 @@ def gptq_roster(model: nn.Module, lowp: LowpSpec) -> _Roster:
             if lowp.apply_moe_experts:
                 roster.layers[name] = module
                 roster.groups.extend(_expert_groups(name, module, expert_projection_attrs(module)))
+                _reject_fused_only_family(name, module)
             continue
         if not lowp.apply_dense_mlp:
             continue
@@ -279,6 +281,21 @@ def gptq_roster(model: nn.Module, lowp: LowpSpec) -> _Roster:
                 roster.linears[f"{name}.{proj}"] = getattr(module, proj)
             roster.groups.extend(_dense_groups(name, module))
     return roster
+
+
+def _reject_fused_only_family(name: str, layer: EPMoELayerBase) -> None:
+    """Refuse an EP layer whose family's checkpoints store their experts only as fused banks: both export layouts
+    read GPTQ codes one expert's rows at a time, and ``unfuse_moe_experts.py`` has no per-expert spelling to split
+    this family into, so no export could take the codes. Before the forward."""
+    layout = layer.FAMILY.expert_layout
+    if layout.kind is ExpertLayoutKind.SEPARATE_MLP or layout.per_expert_keys is not None:
+        return
+    raise ValueError(
+        f"{name!r} is a {'/'.join(layer.FAMILY.model_types)} layer, whose checkpoints store their experts only as fused "
+        f"banks. --rounding gptq exports one expert's rows at a time, and unfuse_moe_experts.py converts only "
+        f"{', '.join(per_expert_hub_model_types())}, so no export could read these codes. Round this family's experts "
+        f"to nearest (no calibration_gptq_format)."
+    )
 
 
 def _reject_unroundable(roster: _Roster, settings: GptqSettings) -> None:
