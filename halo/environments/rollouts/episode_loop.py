@@ -57,6 +57,11 @@ class RolloutResult:
     generation_tokens: int = 0
     requests_expired_in_sync: int = 0
     """Request deadlines that expired on a request in flight across a weight-sync pause, pause credited."""
+    dispatch_weight_version: int = 0
+    """The trainer's weight pushes before the episode took its slot: the policy its first turn sampled from."""
+    return_weight_version: int = 0
+    """The pushes before the manager received it: more than ``dispatch_weight_version`` when a push landed mid-episode,
+    so later tokens came from newer weights than the KV or the turns before them."""
     metrics: dict[str, float] = field(default_factory=dict)
 
     @property

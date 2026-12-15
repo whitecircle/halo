@@ -461,6 +461,8 @@ class RolloutManager:
         # Credited back to in-flight deadlines. Actors in their own processes read a Ray copy fed alongside.
         self._pause_clock = EnginePauseClock()
         self._actor_pause_clock = None
+        # Weight pushes since launch, the version each episode is tagged with; the trainer thread writes it.
+        self._weight_version = 0
 
         logger.info(
             f"RolloutManager: {self.num_workers} workers, "
@@ -475,10 +477,18 @@ class RolloutManager:
 
     def end_engine_pause(self, seconds: float) -> None:
         """Credit the ``seconds`` the forwarding rank measured, not this rank's estimate: the pause is the servers',
-        timed where the push ran."""
+        timed where the push ran. Positive ``seconds`` is a push that moved weights (the forwarding rank sends 0 for a
+        sync that pushed nothing), which advances :attr:`weight_version`."""
         self._pause_clock.end(seconds)
         if self._actor_pause_clock is not None:
             self._actor_pause_clock.end.remote(seconds)
+        if seconds > 0:
+            self._weight_version += 1
+
+    @property
+    def weight_version(self) -> int:
+        """Weight pushes since launch."""
+        return self._weight_version
 
     @property
     def paused_seconds(self) -> float:
@@ -619,15 +629,23 @@ class RolloutManager:
         sem = asyncio.Semaphore(self.max_concurrent)
         results: list[RolloutResult | None] = [None] * len(prompts)
         errors: list[Exception | None] = [None] * len(prompts)
+        versions: list[tuple[int, int]] = [(0, 0)] * len(prompts)
 
         async def _run(idx: int, prompt: str, ctx: dict | None):
             async with sem:
+                # Tagged once the episode holds its slot: an episode queued behind the cap has not sampled yet.
+                dispatched = self._weight_version
                 try:
                     with self._episode_config() as (config, adapter):
                         results[idx] = await self._play_leased(prompt, ctx, config, adapter)
                 except Exception as e:
                     self._log_failure(idx, e)
                     errors[idx] = e
+                # An adapter episode leases one version for its whole length, so no push reaches its turns.
+                versions[idx] = (
+                    dispatched,
+                    dispatched if self._adapter_versions is not None else self._weight_version,
+                )
 
         # Paired before the first task starts, so a length mismatch submits no episode.
         episodes = list(zip(prompts, contexts, strict=True))
@@ -636,12 +654,15 @@ class RolloutManager:
 
         # Typed, never ``str(e)``: the deadline's bare ``TimeoutError`` stringifies to "", and an empty
         # ``error`` is a VALID zero-reward group member to ``rollout_valid_mask``.
-        return [
+        delivered = [
             result
             if result is not None
             else RolloutResult.errored(prompt, describe_exception(error) if error is not None else "Unknown error")
             for prompt, result, error in zip(prompts, results, errors, strict=True)
         ]
+        for result, (dispatched, returned) in zip(delivered, versions, strict=True):
+            result.dispatch_weight_version, result.return_weight_version = dispatched, returned
+        return delivered
 
     def _log_failure(self, idx: int, error: Exception) -> None:
         if isinstance(error, TimeoutError):

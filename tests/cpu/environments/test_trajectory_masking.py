@@ -222,6 +222,8 @@ def test_episode_generation_tokens_mean_max_p90():
         SimpleNamespace(
             latency=0.0,
             requests_expired_in_sync=0,
+            dispatch_weight_version=0,
+            return_weight_version=0,
             generation_tokens=v,
             episode_length=1,
             terminated_naturally=True,
@@ -235,6 +237,7 @@ def test_episode_generation_tokens_mean_max_p90():
     host = object.__new__(DistributedAsyncEnvironmentalGRPOTrainer)
     host.async_config = SimpleNamespace(truncation_alarm_rate=None, episode_error_rate_limit=None)
     host._metrics = {"train": defaultdict(list)}
+    host._weight_version = 0
     host._log_rollout_metrics(results, "train", [[] for _ in vals])
     m = host._metrics["train"]
     assert m["episode/generation_tokens"] == [55.0]  # mean, not the max/last
