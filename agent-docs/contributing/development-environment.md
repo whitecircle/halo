@@ -17,9 +17,10 @@ In-image is canonical for running; the other two only add IDE intelligence.
 uv sync                # creates .venv/ from uv.lock; installs halo editable
 ```
 
-Python is pinned to 3.12 (`requires-python = ">=3.12,<3.13"`), the image's interpreter. `uv sync`
-resolves `torch 2.11.0+cu130`, `transformers`, `trl`, `accelerate`, `peft`, `datasets`, `ray`, and
-`halo` editable, enough for Pylance across the tree.
+Python is pinned to 3.12 (`requires-python = ">=3.12,<3.13"`), the image's interpreter. uv must be
+0.13 or newer (`required-version` in `[tool.uv]`): an older uv refuses every project command here,
+`uv sync` and `uv lock` included. `uv sync` resolves `torch 2.11.0+cu130`, `transformers`, `trl`,
+`accelerate`, `peft`, `datasets`, `ray`, and `halo` editable, enough for Pylance across the tree.
 
 It does not resolve `flash_attn`, `deep_ep` or `deep_gemm`, which the `Dockerfile` installs outside
 `[project.dependencies]`. Blackwell takes FA2 from the NGC base and FA4 from a prebuilt wheel, Hopper
