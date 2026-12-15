@@ -149,6 +149,14 @@ too, because TP siblings inject duplicate blocks into TRL's world-order reward g
 per-rank groups regroup correctly. Pre-sharded datasets consume per DP rank, so the rate is one
 rank's.
 
+A round spans `steps_per_generation × num_iterations` consecutive batches, and TRL picks each micro-step's slice of it
+by a counter no checkpoint holds. A resume skips the batches of the steps already trained: `(global_step mod
+optimizer steps per epoch) × gradient_accumulation_steps` of the resumed epoch. `GenerationRoundMixin` starts the
+counter at that count, so a save inside a round resumes at the same micro-step of it. The round itself is not saved:
+its remaining micro-steps train on the round the resume generates first, and every later round starts on the batch an
+uninterrupted run starts it on. Under `ignore_data_skip` nothing is skipped and the counter starts at 0, a round's
+start.
+
 **Offline GRPO** uses `MultiGroupSampler` (`halo/trainers/grpo/offline/group_sampler.py`). Advantages are
 pre-computed per example at tokenization time (`compute_group_advantages` normalizes a group's
 rewards via `advantage_method`), so the sampler does not pack a group into

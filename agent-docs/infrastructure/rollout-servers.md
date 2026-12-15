@@ -687,6 +687,7 @@ server that does not answer is logged as unread.
 | `VLLM_ENFORCE_STRICT_TOOL_CALLING` on, with a tool-bearing environment | A grammar the trainer's log-probs never see |
 | No tool parser, with a tool-bearing environment (`/server_info` on SGLang, the `400` a tool-bearing request gets on vLLM) | Calls stay text, and every episode scores alike with no error |
 | `routing_replay: rollout` with no `--enable-return-routed-experts`, or with `--enable-torch-compile` | No rows, or corrupt ones |
+| `routing_replay: rollout` on an SGLang server under attention DP (`attn_dp_size` above 1) with a `--moe-a2a-backend` other than `none`, `deepep` or `deepep_v2`; a reply that names no backend passes | That backend routes each attention-DP rank's own tokens, captured from row 0, and 0.5.22 reads a rank's routes at its offset in the batch gathered across ranks: every rank above 0 returns other tokens' routes |
 | A server on more than one rank (tensor, pipeline or data parallel), for a tower it serves only inside its composite | Every push spelled as the composite has gone to a server of one rank, so nothing shows the names reach each rank's slice or copy of the model |
 | An SGLang server launched with `--max-queued-requests` or `--disaggregation-mode` | A push pauses by re-queuing every running request, which a full queue aborts with a `503`; a disaggregated prefill server keeps its chunked request through the pause, and the cache flush after the update fails |
 | No reasoning parser, with `reasoning_price`, `reasoning_floor`, `carry_reasoning` or a vLLM reasoning cap | A cap answers `400` on every rollout, the price charges nothing, the floor scores maximal under-use |
@@ -1064,7 +1065,8 @@ SGLANG_MODEL=Qwen/Qwen3-0.6B SGLANG_MODEL_DIR=/path/to/checkpoints docker compos
 - **Plain data-parallel replicas (`--dp-size > 1`) take no update**: the engine asserts `dp_size == 1`
   on the update routes and the client refuses at group formation (replicas restart `tp_rank` at 0 and
   collide on `rank_offset + tp_rank`). Attention DP (`--attn-dp-size N`) is accepted; the client reads
-  the layout off `/server_info`.
+  the layout off `/server_info`. Under R3 it needs an all-to-all backend whose routes read back right
+  ([Startup preflight](#startup-preflight)); the compose file sets none.
 - **`isr_engine_reference`** re-scores through `/generate` with `logprob_start_len`.
 
 ### Tool parsers on SGLang

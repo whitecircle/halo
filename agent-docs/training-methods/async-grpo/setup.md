@@ -167,7 +167,10 @@ The same file carries the run's halting counters, so a resume at another world s
 
 - A save on a generation boundary (every save by default, since `steps_per_generation` equals the accumulation
   steps) resumes onto the batches an uninterrupted run trains. A save inside a round that feeds several optimizer
-  steps trains that round twice.
+  steps resumes at the same micro-step of it, on the round the resume collects first: without prefetch a new rollout
+  of the same prompts, under prefetch the oldest resubmitted round ([Data loading](../../parallelism/data-loading.md#per-trainer-sampling)).
+  Under prefetch the resume also submits the batch it starts on, whose prompts the newest resubmitted round already
+  holds, so those prompts train twice.
 - A resume under a smaller `prefetch_depth` resubmits the oldest rounds that depth holds and warns; the newer ones
   are not trained. Under a larger one it opens with cold rounds until the pipeline is full.
 - No file for this world size, or one drawn under another group size, round size or DP slice, resumes with cold

@@ -131,10 +131,9 @@ requires every configured master to be restored. See
 A quantized base keeps packed bnb `Params4bit` storage, including floating `bnb_4bit_quant_storage`;
 it is never a parameter master. Any other quantized checkpoint is decoded to bf16 or refused before a weight is read:
 gpt-oss's MXFP4 and Inkling-2-Mini's ModelOpt experts decode, and every scheme without a route is refused with its
-remedy. Fine-grained FP8 under `"dequantize": true` is the one route the guard does not fully check. It loads once its
-block grid tiles every fp8 tensor, but an fp8 weight transformers does not pair with its scale, such as a fused expert
-bank, loads unscaled with no error, so load such a release's BF16 sibling
-([Checkpoints → Quantized checkpoints](../reference/checkpoints.md#quantized-checkpoints)).
+remedy. Fine-grained FP8 under `"dequantize": true` decodes once every fp8 tensor is a matrix beside a scale transformers
+pairs with it, on a block grid that tiles it; a release that stores fp8 expert banks is refused and loads from its BF16
+sibling ([Checkpoints → Quantized checkpoints](../reference/checkpoints.md#quantized-checkpoints)).
 Under `frozen_quantized_experts` the lazy EP loader keeps a release's NVFP4/MXFP8 experts packed as frozen buffers,
 which no cast reaches ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)). Three loads skip the
 cast: the conversion tools, which keep the original pins; the deduplication embeddings tool, which
