@@ -365,6 +365,9 @@ def test_missing_docker_socket_inside_wsl_hints_at_docker_desktop(
         pytest.param(ContainerEngine.AUTO, {}, id="auto"),
         pytest.param(ContainerEngine.DOCKER, {"DOCKER_HOST": "tcp://127.0.0.1:2375"}, id="docker-tcp"),
         pytest.param(ContainerEngine.PODMAN, {"CONTAINER_HOST": "tcp://127.0.0.1:8080"}, id="podman-tcp"),
+        pytest.param(
+            ContainerEngine.AUTO, {"DOCKER_HOST": "npipe:////./pipe/dockerDesktopLinuxEngine"}, id="auto-npipe"
+        ),
     ],
 )
 def test_native_windows_is_refused_under_every_engine(
