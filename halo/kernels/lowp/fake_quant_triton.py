@@ -65,7 +65,7 @@ def _load_blocks(x_ptr, n_blocks, BPP: tl.constexpr, BLOCK: tl.constexpr):
 
 @triton.jit
 def _e8m0_exponent(x, FMAX: tl.constexpr, TINY: tl.constexpr):
-    """Per-block shared exponent, as the eager ``_e8m0_scale``: ``ceil(log2(max(amax, TINY) / FMAX))`` clamped to
+    """Per-block shared exponent, as the eager ``e8m0_scale``: ``ceil(log2(max(amax, TINY) / FMAX))`` clamped to
     e8m0's [-127, 127]. Torch on CUDA divides by a Python scalar as a multiply by its fp32 reciprocal, which can land
     one ulp from a true division and move the exponent, so the kernel does the same."""
     amax = tl.max(tl.abs(x), axis=1)

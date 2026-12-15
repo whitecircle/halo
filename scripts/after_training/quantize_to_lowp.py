@@ -16,13 +16,16 @@ which serving engines do not load as-is. Each quantized ``<name>.weight`` is sto
 The weights the export quantizes are those the training conversion converts in the model the checkpoint's config
 builds; all else is copied unchanged. The ``lowp_*`` scope knobs the run trained with must be passed back in, as the
 checkpoint does not carry them, and so must its precision flags, unless the checkpoint's ``training_args.bin`` records
-them."""
+them. ``--calibration`` adds each nvfp4 module's static ``<name>.input_global_scale`` from a
+``calibrate_lowp.py`` directory, for an engine's W4A4. ``--rounding gptq`` writes mxfp4 or nvfp4 weights from the
+codes a ``calibrate_lowp.py`` pass with ``calibration_gptq_format`` rounded (``--gptq_calibration``), in place of
+round-to-nearest: lower output error than round-to-nearest, but no longer the QAT forward's weights."""
 
 import argparse
 from typing import get_args
 
 from halo.checkpoint.tools.compressed_tensors_layout import DEFAULT_EXPORT_FORMAT, ExportFormat
-from halo.checkpoint.tools.lowp_export import DEFAULT_EXCLUDE, DEFAULT_INCLUDE, quantize_checkpoint
+from halo.checkpoint.tools.lowp_export import DEFAULT_EXCLUDE, DEFAULT_INCLUDE, ROUNDINGS, quantize_checkpoint
 from halo.kernels.lowp.quantization import QUANTIZERS
 from halo.kernels.lowp.spec import LowpSpec
 from halo.log import configure_cli_logging
@@ -95,6 +98,26 @@ def parse_args():
         "calibrate_lowp.py scores against the source.",
     )
     p.add_argument(
+        "--calibration",
+        default=None,
+        help="A directory scripts/after_training/calibrate_lowp.py wrote: an nvfp4 compressed-tensors export then "
+        "writes each quantized module's static input_global_scale and declares its activations quantized (W4A4). "
+        "A pass over another scope or module set is refused before any write.",
+    )
+    p.add_argument(
+        "--rounding",
+        choices=list(ROUNDINGS),
+        default="rtn",
+        help="How each weight's codes are chosen: rtn, round-to-nearest as the QAT forward quantized; gptq, the codes "
+        "the --gptq_calibration pass rounded (mxfp4 and nvfp4 only; default: %(default)s).",
+    )
+    p.add_argument(
+        "--gptq_calibration",
+        default=None,
+        help="With --rounding gptq: a directory scripts/after_training/calibrate_lowp.py wrote with "
+        "calibration_gptq_format. A pass over another format, scope or checkpoint is refused before any write.",
+    )
+    p.add_argument(
         "--verify",
         action="store_true",
         help="Report the max round-trip dequant relerr, and fail when it exceeds the format's own error.",
@@ -124,6 +147,9 @@ def main() -> None:
         verify=a.verify,
         export_format=a.export_format,
         dequantized=a.dequantized,
+        calibration_dir=a.calibration,
+        rounding=a.rounding,
+        gptq_dir=a.gptq_calibration,
     )
 
 
