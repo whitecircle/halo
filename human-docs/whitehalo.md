@@ -13,6 +13,11 @@ ulimits, the scratch mounts and `.env`. Docker can be the local or rootless
 socket, Docker Desktop, the active Docker context or a remote `DOCKER_HOST`.
 Podman can be rootless or rootful, through its socket or the daemonless CLI.
 
+On Windows, `whitehalo` reaches Docker only from inside a WSL 2 distro, for
+example through Docker Desktop on the WSL 2 engine with WSL integration turned
+on for that distro, or through a Docker daemon running in the distro. From
+native Windows Python, a command that needs the engine stops with exit code 2.
+
 Inside a Halo container, `whitehalo` runs `halo launch` or `halo run` directly,
 with no nested container.
 
@@ -114,10 +119,11 @@ Every value is stored in the container's configuration, where `docker inspect`
 shows it to anyone who can reach the daemon.
 
 `DOCKER_HOST` takes `unix://`, `tcp://`, `http://` and `https://`. Podman's
-`CONTAINER_HOST` takes the same schemes except `https://`. An `ssh://` host, an
-`https://` host under Podman, or a `DOCKER_CERT_PATH` that is not a directory
-fails the first command that needs the engine with exit code 2. `probe-server`,
-`version`, `schema` and all commands inside a Halo container never read them.
+`CONTAINER_HOST` takes the same schemes except `https://`. An `ssh://` or
+`npipe://` host, an `https://` host under Podman, or a `DOCKER_CERT_PATH` that
+is not a directory fails the first command that needs the engine with exit
+code 2. `probe-server`, `version`, `schema` and all commands inside a Halo
+container never read them.
 
 With `--engine auto`, the default, whitehalo takes `DOCKER_HOST` or the active
 Docker context first, then a Docker socket that accepts a connection. Podman

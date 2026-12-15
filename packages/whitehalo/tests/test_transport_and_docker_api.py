@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import socket
 import socketserver
 import struct
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -49,6 +51,7 @@ _LOG_LINE_2 = b"warning: low lr\n"
 _FRAMED_LOGS = (
     struct.pack(">BxxxI", 1, len(_LOG_LINE_1)) + _LOG_LINE_1 + struct.pack(">BxxxI", 2, len(_LOG_LINE_2)) + _LOG_LINE_2
 )
+_WSL2_KERNEL_RELEASE = "6.18.33.2-microsoft-standard-WSL2"
 
 
 class _DaemonHandler(BaseHTTPRequestHandler):
@@ -319,6 +322,61 @@ def test_missing_unix_socket_raises_docker_not_running(tmp_path: Path) -> None:
             transport.request("GET", "/_ping")
 
 
+@pytest.mark.parametrize(
+    ("kernel_release", "socket_state", "engine", "expects_wsl_hint"),
+    [
+        pytest.param(_WSL2_KERNEL_RELEASE, "missing", ResolvedContainerEngine.DOCKER, True, id="wsl2-docker-missing"),
+        pytest.param(
+            "4.4.0-19041-Microsoft", "missing", ResolvedContainerEngine.DOCKER, True, id="wsl1-docker-missing"
+        ),
+        pytest.param(_WSL2_KERNEL_RELEASE, "stale", ResolvedContainerEngine.DOCKER, False, id="wsl2-docker-stale"),
+        pytest.param(_WSL2_KERNEL_RELEASE, "elsewhere", ResolvedContainerEngine.DOCKER, False, id="wsl2-docker-other"),
+        pytest.param(_WSL2_KERNEL_RELEASE, "missing", ResolvedContainerEngine.PODMAN, False, id="wsl2-podman-missing"),
+        pytest.param("6.8.0-49-generic", "missing", ResolvedContainerEngine.DOCKER, False, id="linux-docker-missing"),
+    ],
+)
+def test_missing_docker_socket_inside_wsl_hints_at_docker_desktop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kernel_release: str,
+    socket_state: str,
+    engine: ResolvedContainerEngine,
+    expects_wsl_hint: bool,
+) -> None:
+    default_socket = tmp_path / "docker.sock"
+    monkeypatch.setattr(docker_api_mod, "DEFAULT_DOCKER_SOCKET", default_socket)
+    monkeypatch.setattr(platform, "release", lambda: kernel_release)
+    if socket_state == "stale":
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(default_socket))
+        listener.close()
+    socket_path = tmp_path / "other.sock" if socket_state == "elsewhere" else default_socket
+    with DockerEngineClient(UnixSocketEndpoint(socket_path=socket_path, engine=engine), timeout_seconds=1.0) as client:
+        with pytest.raises(DockerNotRunningError) as refused:
+            client.ping()
+    hint = refused.value.detail.hint or ""
+    assert hint.startswith("Start Docker Desktop on Windows") is expects_wsl_hint
+    assert hint.startswith("Start the Docker daemon") is not expects_wsl_hint
+
+
+@pytest.mark.parametrize(
+    ("engine", "env"),
+    [
+        pytest.param(ContainerEngine.AUTO, {}, id="auto"),
+        pytest.param(ContainerEngine.DOCKER, {"DOCKER_HOST": "tcp://127.0.0.1:2375"}, id="docker-tcp"),
+        pytest.param(ContainerEngine.PODMAN, {"CONTAINER_HOST": "tcp://127.0.0.1:8080"}, id="podman-tcp"),
+    ],
+)
+def test_native_windows_is_refused_under_every_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: ContainerEngine, env: dict[str, str]
+) -> None:
+    # A launch fails there under either engine, so even a tcp:// host is refused
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(InvalidRequestError, match="from native Windows") as refusal:
+        resolve_docker_endpoint(engine=engine, env=env, home=tmp_path)
+    assert refusal.value.detail.hint is not None and "WSL 2 engine" in refusal.value.detail.hint
+
+
 def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
     assert isinstance(resolve_docker_endpoint(""), UnixSocketEndpoint)
     assert resolve_docker_endpoint("unix:///tmp/custom.sock") == UnixSocketEndpoint(
@@ -339,6 +397,15 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
     # Unsupported schemes like ssh:// fail explicitly instead of falling back to local docker.sock
     with pytest.raises(InvalidRequestError, match="Unsupported container host URI"):
         resolve_docker_endpoint("ssh://gpu-node-1", env={})
+    # A Docker Desktop named pipe seen on a POSIX host (a Windows context inside WSL) gets the WSL remedy
+    with pytest.raises(InvalidRequestError, match="Windows named pipe") as npipe_error:
+        resolve_docker_endpoint("npipe:////./pipe/dockerDesktopLinuxEngine", env={})
+    assert npipe_error.value.detail.hint is not None and "docker context use default" in npipe_error.value.detail.hint
+    # A Podman named pipe keeps the generic message: the Docker context remedy does not apply to it
+    podman_pipe = {"CONTAINER_HOST": "npipe:////./pipe/podman-machine-default"}
+    with pytest.raises(InvalidRequestError, match="only unix://") as podman_npipe_error:
+        resolve_docker_endpoint(engine=ContainerEngine.PODMAN, env=podman_pipe)
+    assert "Windows named pipe" not in podman_npipe_error.value.detail.message
 
     # DOCKER_CERT_PATH alone does NOT flip plaintext tcp:// into HTTPS, and Unix sockets ignore missing DOCKER_CERT_PATH
     certs = tmp_path / "docker_certs"
