@@ -1,4 +1,8 @@
-"""CPU pilot: weight-edit keep/undo with live TextWorld rollouts on Qwen3 LoRA."""
+"""Weight-edit keep/undo with live TextWorld rollouts on Qwen3 LoRA.
+
+``--device cpu`` leaves the model on CPU. ``--device cuda`` requires CUDA.
+``--device auto`` uses CUDA when it is available.
+"""
 
 from __future__ import annotations
 
@@ -18,8 +22,22 @@ if str(_PERS_SRC) not in sys.path:
 from peft import LoraConfig, get_peft_model  # noqa: E402
 from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
 
+from halo.log import configure_cli_logging  # noqa: E402
 from halo.trainers.weight_edit.trainer import STATE_FILENAME, WeightEditTrainer  # noqa: E402
 from halo_pers.envs.textworld_rollout import rollout_score_closure  # noqa: E402
+
+
+def resolve_pilot_device(requested: str, *, cuda_available: bool) -> str:
+    """``auto`` picks cuda when ``cuda_available``, else cpu. ``cuda`` raises when it is not."""
+    if requested == "auto":
+        return "cuda" if cuda_available else "cpu"
+    if requested == "cuda" and not cuda_available:
+        raise RuntimeError(
+            "run_textworld_rollout_pilot --device cuda needs a CUDA device, and torch.cuda.is_available() is false."
+        )
+    if requested not in ("cpu", "cuda"):
+        raise ValueError(f"--device must be auto, cpu, or cuda, got {requested!r}.")
+    return requested
 
 
 def parse_args():
@@ -27,6 +45,7 @@ def parse_args():
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--revision", default="main")
     parser.add_argument("--dtype", default="float32", choices=("float32", "bfloat16", "float16"))
+    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--sigma", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=0)
@@ -38,11 +57,13 @@ def parse_args():
 
 
 def main() -> int:
+    configure_cli_logging()
     args = parse_args()
     episode_seeds = [int(part) for part in args.episode_seeds.split(",") if part.strip()]
     import torch  # noqa: PLC0415
 
     dtype = getattr(torch, args.dtype)
+    device_name = resolve_pilot_device(args.device, cuda_available=torch.cuda.is_available())
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision, trust_remote_code=True)
     base = AutoModelForCausalLM.from_pretrained(
         args.model,
@@ -59,7 +80,7 @@ def main() -> int:
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
         ),
     )
-    device = torch.device("cpu")
+    device = torch.device(device_name)
     lora.to(device)
     lora.eval()
 
@@ -98,6 +119,9 @@ def main() -> int:
         "state": state,
         "episode_seeds": episode_seeds,
         "rollout_seed_base": args.rollout_seed_base,
+        "device": str(device),
+        "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        "dtype": args.dtype,
     }
     sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     return 0
