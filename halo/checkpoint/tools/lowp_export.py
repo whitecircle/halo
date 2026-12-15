@@ -957,19 +957,43 @@ def _reject_uncalibratable_export(fmt: str, export_format: ExportFormat, dequant
         )
 
 
+# A stored head's modules under an ``mtp`` module (Qwen3.5, Qwen3-Next), and its decoder index where it is stored as
+# decoder layers past the trunk (GLM-4 MoE Lite).
+_MTP_MODULE = re.compile(r"(?:^|\.)mtp\.")
+_DECODER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
 def _reject_uncalibrated_mtp_head(modules: list[str], mtp_tail: frozenset[str], calibration_dir: str) -> None:
     """Refuse a calibrated export that quantizes a stored MTP head, ahead of reading the calibration directory: no pass
-    observes the head, so it has no input scale to write."""
+    observes the head, so it has no input scale to write. The way out depends on where the head is stored."""
     head = sorted(module for module in modules if f"{module}.weight" in mtp_tail)
-    if head:
-        raise ValueError(
-            f"The export would quantize the stored MTP head ({len(head)} module(s), e.g. {head[0]!r}), and no "
-            f"calibration pass observes it: an fp4 run builds no head (mtp_loss_weight needs lowp_precision: bf16), "
-            f"and a forward without one never runs its stored weights, so {calibration_dir} holds no input scale for "
-            f"it. --exclude cannot leave the head out either, since the compressed-tensors targets that name the "
-            f"trunk's projections match the head's too. Export without --calibration: the weight-only export "
-            f"quantizes the head with the trunk."
+    if not head:
+        return
+    layers = sorted(
+        {
+            int(match[1])
+            for module in head
+            if not _MTP_MODULE.search(module) and (match := _DECODER_INDEX.search(module))
+        }
+    )
+    if layers:
+        patterns = "|".join(f"layers\\.{layer}\\." for layer in layers)
+        remedy = (
+            f"It is stored as decoder layer(s) {layers} past the trunk, which --exclude can leave in bf16 beside a "
+            f"calibrated trunk (add {patterns} to the default exclude). Or export without --calibration: the "
+            f"weight-only export quantizes the head with the trunk."
         )
+    else:
+        remedy = (
+            "--exclude cannot leave a head under mtp.* out, since the compressed-tensors targets that name the trunk's "
+            "projections match its modules too. Export without --calibration: the weight-only export quantizes the "
+            "head with the trunk."
+        )
+    raise ValueError(
+        f"The export would quantize the stored MTP head ({len(head)} module(s), e.g. {head[0]!r}), and no calibration "
+        f"pass observes it: an fp4 run builds no head (mtp_loss_weight needs lowp_precision: bf16), and a forward "
+        f"without one never runs its stored weights, so {calibration_dir} holds no input scale for it. {remedy}"
+    )
 
 
 def quantize_checkpoint(
