@@ -274,6 +274,24 @@ def test_a_cached_hub_snapshot_is_judged_at_the_revision_the_load_asks_for(bf16_
         )
 
 
+def test_a_cached_hub_snapshot_is_read_for_the_fp8_scales(bf16_checkpoint, tmp_path, monkeypatch):
+    """A load by Hub id reads the scales of this host's cached snapshot, as it reads the block grid there."""
+    source, _ = bf16_checkpoint
+    path = requantize_checkpoint(
+        source, str(tmp_path / "fp8"), {**FINEGRAINED_FP8_CONFIG, "dequantize": True}, finegrained_fp8
+    )
+    unpaired = "model.layers.0.mlp.down_proj.weight"
+    weights = os.path.join(path, "model.safetensors")
+    tensors = load_file(weights)
+    del tensors[f"{unpaired}_scale_inv"]
+    save_file(tensors, weights, metadata={"format": "pt"})
+    cache = str(tmp_path / "hub")
+    _cached_hub_snapshots(cache, "org/fp8", {"c" * 40: path})
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", cache)
+    with pytest.raises(ValueError, match=rf"{unpaired}: an fp8 tensor with no scale"):
+        reject_undecodable_quantization("org/fp8")
+
+
 def test_the_config_a_load_passes_decides_the_claim(bf16_checkpoint, tmp_path):
     """The caller's config is what transformers loads under, so its dequantize=True opens the fp8 route even where
     config.json does not ask for it."""
@@ -390,7 +408,10 @@ def test_the_declared_block_size_sets_the_grid_the_check_reads(tmp_path):
     """96 is one block of the 128 default and one and a half of the 64 the checkpoint declares."""
     path = _raw_checkpoint(
         tmp_path / "fp8",
-        {"model.layers.0.mlp.down_proj.weight": ("F8_E4M3", [64, 96])},
+        {
+            "model.layers.0.mlp.down_proj.weight": ("F8_E4M3", [64, 96]),
+            "model.layers.0.mlp.down_proj.weight_scale_inv": ("BF16", [1, 2]),
+        },
         {**FINEGRAINED_FP8_CONFIG, "weight_block_size": [64, 64], "dequantize": True},
     )
     with pytest.raises(ValueError, match="dimension 96 is neither one block nor a multiple of the 64-wide fp8 block"):
