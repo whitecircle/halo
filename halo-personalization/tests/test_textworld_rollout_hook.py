@@ -19,6 +19,7 @@ for path in (_REPO, _SRC):
 pytest.importorskip("textworld")
 
 from halo_pers.envs.textworld_two_room import QUEST_COMMANDS, run_episode  # noqa: E402
+from halo_pers.scripts.run_textworld_rollout_pilot import resolve_pilot_device  # noqa: E402
 
 from halo.trainers.weight_edit.trainer import WeightEditTrainer  # noqa: E402
 from tests.cpu.trainers.test_weight_edit_trainer import _block_stock_train, _snapshot, _unchanged  # noqa: E402
@@ -37,6 +38,15 @@ def _tiny_lora():
         AutoModelForCausalLM.from_config(config),
         LoraConfig(target_modules=["q_proj", "v_proj"], r=4, lora_dropout=0.0),
     )
+
+
+def test_pilot_device_follows_cuda_availability():
+    assert resolve_pilot_device("auto", cuda_available=False) == "cpu"
+    assert resolve_pilot_device("auto", cuda_available=True) == "cuda"
+    assert resolve_pilot_device("cpu", cuda_available=True) == "cpu"
+    assert resolve_pilot_device("cuda", cuda_available=True) == "cuda"
+    with pytest.raises(RuntimeError, match="torch.cuda.is_available"):
+        resolve_pilot_device("cuda", cuda_available=False)
 
 
 def test_walkthrough_scores_three():
