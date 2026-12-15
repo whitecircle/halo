@@ -14,9 +14,10 @@ which serving engines do not load as-is. Each quantized ``<name>.weight`` is sto
     stored value is the reciprocal of :class:`~halo.kernels.lowp.quantization.BlockScaledTensor`'s multiplier.
 
 The weights the export quantizes are those the training conversion converts in the model the checkpoint's config
-builds; all else is copied unchanged. The ``lowp_*`` scope knobs the run trained with must be passed back in, as the
-checkpoint does not carry them, and so must its precision flags, unless the checkpoint's ``training_args.bin`` records
-them."""
+builds; all else is copied unchanged. The ``lowp_*`` scope knobs the run trained with must be passed back in, and
+the export refuses them before any write where they disagree with the ``lowp_training.json`` a low-precision run saves
+beside its weights (a merge or a vocabulary patch drops that file, and its output exports at the flags given). So must
+the run's precision flags, unless the checkpoint's ``training_args.bin`` records them."""
 
 import argparse
 from typing import get_args
@@ -41,7 +42,8 @@ def parse_args():
         help="Regex narrowing the quantized set (dense MLP projections and declared expert weights).",
     )
     p.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="Regex of weight names to keep high precision.")
-    # The training run's lowp scope, which the checkpoint does not carry; same names and defaults as ParallelismConfig.
+    # The training run's lowp scope, checked against the source's lowp_training.json; same names and defaults as
+    # ParallelismConfig.
     p.add_argument(
         "--lowp_apply_dense_mlp",
         action=argparse.BooleanOptionalAction,

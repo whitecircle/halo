@@ -21,6 +21,7 @@ from huggingface_hub.errors import StrictDataclassError
 from halo.checkpoint.atomic import save_safetensors_file
 from halo.checkpoint.config_export import write_config_json
 from halo.checkpoint.format import (
+    LOWP_TRAINING_FILE,
     MERGED_ADAPTER_CONFIG_DIR,
     RESUME_ADAPTER_DIR,
     SAFETENSORS_METADATA,
@@ -28,6 +29,7 @@ from halo.checkpoint.format import (
     TRAINING_ARGS_FILE,
 )
 from halo.checkpoint.hub_layout import CheckpointNamespace
+from halo.checkpoint.lowp_record import MOE_BACKEND_KEY, recorded_lowp
 from halo.checkpoint.reading import (
     SAFETENSORS_FLOAT_DTYPES,
     SAFETENSORS_FLOAT_TORCH_DTYPES,
@@ -851,6 +853,14 @@ def _write_manifest(
         "halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale is the reciprocal of the stored "
         "weight_global_scale."
     )
+    activation_precision = scope["activation_precision"]
+    if activation_precision is None:
+        note += (
+            " The source records no lowp_activation_precision (it predates the record, or did not train in low "
+            "precision), so which activation operand the weights were trained against is unknown."
+        )
+    else:
+        note += f" Its QAT forward's activation operand: lowp_activation_precision {activation_precision!r}."
     if merged_adapter:
         note += (
             " The source merged a LoRA adapter into its base: training computed Q(W)x + BAx with the adapter in bf16, "
@@ -895,6 +905,29 @@ def _write_manifest(
         write_config_json(output_dir, config)
 
 
+def _reject_scope_off_record(record: dict | None, input_dir: str, **scope: bool | int) -> None:
+    """Refuse, before any write, ``lowp_*`` scope flags other than the run recorded beside its weights: the export
+    would quantize other layers than its QAT forward did, under a manifest that says it reproduces it. A source with no
+    record (a bf16 run, or a save from before the record) takes the flags as given."""
+    if record is None:
+        return
+    off = {name: value for name, value in scope.items() if record[f"lowp_{name}"] != value}
+    if not off:
+        return
+    flags = []
+    for name in off:
+        recorded = record[f"lowp_{name}"]
+        if isinstance(recorded, bool):
+            flags.append(f"--{'' if recorded else 'no-'}lowp_{name}")
+        else:
+            flags.append(f"--lowp_{name} {recorded}")
+    given = ", ".join(f"lowp_{name}={value!r}" for name, value in off.items())
+    raise ValueError(
+        f"{input_dir} trained under the lowp_* scope its {LOWP_TRAINING_FILE} records, and this export asks for "
+        f"{given}, so it would quantize other layers than the QAT forward did. Pass {' '.join(flags)}."
+    )
+
+
 def quantize_checkpoint(
     input_dir: str,
     output_dir: str,
@@ -915,8 +948,9 @@ def quantize_checkpoint(
     """Write ``input_dir`` to ``output_dir`` with every weight the run's lowp scope quantized block-scaled to ``fmt``,
     from the ``compute_dtype`` copy the QAT forward quantized, and the rest copied unchanged. ``compute_dtype`` ``None``
     reads the run's from its ``training_args.bin``, else takes bf16 for a selection stored no wider. Raises before
-    ``output_dir`` exists on a quantized source, a scope training refuses, a config that does not build, an fp32
-    selection whose compute dtype nothing gives, and any weight the export cannot quantize as the forward did.
+    ``output_dir`` exists on a quantized source, a scope training refuses, a scope off the source's
+    ``lowp_training.json``, a config that does not build, an fp32 selection whose compute dtype nothing gives, and any
+    weight the export cannot quantize as the forward did.
     ``dequantized`` writes a plain checkpoint instead: every weight the export would block-scale, read back from its
     quantized form under its own name and stored dtype, beside the source's config. It holds the weights
     ``export_format`` serves, the merged layers' shared nvfp4 scales included, so a bf16 forward over it is the export
@@ -945,6 +979,18 @@ def quantize_checkpoint(
     # input is rejected before the output exists, which the lazy walks below would do only after.
     checkpoint_shard_files(input_dir)
     reject_quantized_source(input_dir, remedy=_QUANTIZED_SOURCE_REMEDY)
+    # Not a flag: the run wrote it beside its weights. Read before any write, so a malformed record stops the export
+    # with the output untouched; a source without one leaves the mode unknown.
+    record = recorded_lowp(input_dir)
+    _reject_scope_off_record(
+        record,
+        input_dir,
+        apply_dense_mlp=apply_dense_mlp,
+        apply_moe_experts=apply_moe_experts,
+        keep_first_blocks=keep_first_blocks,
+        keep_last_blocks=keep_last_blocks,
+    )
+    activation_precision = None if record is None else record["lowp_activation_precision"]
     view = _resolve_model_view(input_dir, trust_remote_code=trust_remote_code)
     family = view.family
     kept_blocks = _resolve_kept_blocks(input_dir, inc, exc, view.block_count, keep_first_blocks, keep_last_blocks)
@@ -1024,6 +1070,12 @@ def quantize_checkpoint(
         "keep_last_blocks": keep_last_blocks,
         "kept_blocks": sorted(kept_blocks),
     }
+    # The record's numerics beside the restated scope: the activation operand, the lowp backend, and the expert backend,
+    # which under native names whose kernel cast the activations (deepep: DeepGEMM's fp8 1x128, mok: MoK's MXFP8 1x32).
+    # None where the source holds no record.
+    scope["activation_precision"] = activation_precision
+    scope["backend"] = None if record is None else record["lowp_backend"]
+    scope[MOE_BACKEND_KEY] = None if record is None else record[MOE_BACKEND_KEY]
     block = FORMAT_BLOCK_SIZE[fmt]
     if dequantized:
         # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config. A manifest an

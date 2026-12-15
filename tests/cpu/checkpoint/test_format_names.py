@@ -41,6 +41,7 @@ GOLDEN = {
         "resume_adapter",
         "resume_adapter.json",
         "moe_expert_token_counts.json",
+        "lowp_training.json",
     ),
     "RESUME_SIDECAR_FILES": ("scheduler.pt", "router_balancing_biases.pt", "reference_logps.pt"),
     "RESUME_SIDECAR_PREFIXES": ("rng_state", "prefetch_pending"),
