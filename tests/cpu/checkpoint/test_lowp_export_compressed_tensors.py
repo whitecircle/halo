@@ -37,6 +37,7 @@ from halo.checkpoint.tools.compressed_tensors_layout import (
     ExportFormat,
     compressed_tensors_config,
 )
+from halo.checkpoint.tools.expert_unfuse import unfuse_checkpoint
 from halo.checkpoint.tools.lowp_calibration import (
     CALIBRATION_STATISTICS_FILE,
     DENSE_SITE,
@@ -881,12 +882,37 @@ def test_a_left_out_expert_beyond_the_sites_count_is_refused(tmp_path):
         calibrated_input_scales(calibration, modules, fmt="nvfp4", scope=scope, left_out=left_out)
 
 
-def test_a_stored_mtp_head_is_refused_by_name_before_the_calibration_is_read(tmp_path):
-    """No pass observes a stored MTP head: an fp4 run builds none, and a forward without one never runs it. The
-    weight-only export of the same checkpoint quantizes the head with the trunk."""
+@pytest.mark.parametrize(
+    ("family", "overrides", "head", "remedy"),
+    [
+        ("qwen3_5", None, r"mtp\.layers\.0\.", r"--exclude cannot leave a head under mtp\.\* out"),
+        # Stored as decoder layer num_hidden_layers, found only as a key past the trunk its config declares (no load
+        # ignore names it), as GLM-4.7-Flash declares num_nextn_predict_layers: 1.
+        (
+            "glm4_moe_lite",
+            {"num_nextn_predict_layers": 1},
+            r"model\.layers\.2\.",
+            r"decoder layer\(s\) \[2\] past the trunk.*layers\\\.2\\\.",
+        ),
+    ],
+    ids=["under-mtp", "decoder-layer"],
+)
+def test_a_stored_mtp_head_is_refused_by_name_before_the_calibration_is_read(
+    tmp_path, family, overrides, head, remedy
+):
+    """No pass observes a stored MTP head: an fp4 run builds none, and a forward without one never runs it. The way out
+    the refusal names depends on where the head is stored. The weight-only export of the same checkpoint quantizes the
+    head with the trunk."""
     src = tmp_path / "src"
-    write_checkpoint_with_tail("qwen3_5", src, per_expert=False)
-    with pytest.raises(ValueError, match=r"stored MTP head .*'mtp\.layers\.0\..*Export without --calibration"):
+    write_checkpoint_with_tail(family, tmp_path / "stored", per_expert=True, overrides=overrides)
+    # Engines read one Linear per expert, so the fused trunk is un-fused first. The un-fuse drops the head, which its
+    # class does not build, so the stored head is put back beside the trunk, as a release stores the two.
+    unfuse_checkpoint(str(tmp_path / "stored"), str(src))
+    stored = load_file(str(tmp_path / "stored" / "model.safetensors"))
+    (trunk_file,) = src.glob("*.safetensors")
+    trunk = load_file(str(trunk_file))
+    save_file({**{key: value for key, value in stored.items() if re.match(head, key)}, **trunk}, str(trunk_file))
+    with pytest.raises(ValueError, match=rf"stored MTP head .*'{head}.*{remedy}"):
         quantize_checkpoint(
             str(src),
             str(tmp_path / "out"),
@@ -896,8 +922,8 @@ def test_a_stored_mtp_head_is_refused_by_name_before_the_calibration_is_read(tmp
         )
     assert not (tmp_path / "out").exists()
     quantize_checkpoint(str(src), str(tmp_path / "weight-only"), "nvfp4", export_format=COMPRESSED_TENSORS)
-    saved = load_file(str(tmp_path / "weight-only" / "model.safetensors"))
-    assert any(key.startswith("mtp.layers.0.") and key.endswith(".weight_packed") for key in saved)
+    saved = {key for shard in (tmp_path / "weight-only").glob("*.safetensors") for key in load_file(shard)}
+    assert any(re.match(head, key) and key.endswith(".weight_packed") for key in saved)
 
 
 def test_the_script_passes_calibration_through(tmp_path):
