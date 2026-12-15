@@ -258,6 +258,23 @@ def test_an_aligned_expert_shard_loads_and_runs(family, intermediate, precision)
 
 
 @pytest.mark.parametrize("family", list(FAMILIES))
+def test_fp8_activations_on_an_expert_axis_128_does_not_split(family, monkeypatch):
+    """Under ETP the experts contract over 32 (hidden) and 64 (the down projection's shard), which fp4's 16-blocks and
+    mxfp4's 32-blocks divide and the fp8 cast's 1x128 blocks do not. A simulated run with fp8 activations is refused at
+    load. A native one loads, as DeepGEMM pads K to its 128 tile itself."""
+    simulated = _Model(_layer(family, ALIGNED_M, grouped=True))
+    with pytest.raises(ValueError, match=r"lowp_activation_precision='fp8' cannot run layers\.0\.mlp expert weight"):
+        apply_lowp_compute(
+            simulated, LowpSpec(precision="fp4", activation_precision="fp8"), expert_weight_cacheable=False
+        )
+    monkeypatch.setattr(deepgemm, "_deep_gemm", lambda: (SimpleNamespace(__version__="2.8.2"), object()))
+    native = _Model(_layer(family, ALIGNED_M, grouped=True))
+    lowp = LowpSpec(precision="mxfp4", backend="native", activation_precision="fp8", apply_dense_mlp=False)
+    assert apply_lowp_compute(native, lowp, expert_weight_cacheable=False)["moe_layers"] == 1
+    assert native.layers[0].mlp._lowp is lowp
+
+
+@pytest.mark.parametrize("family", list(FAMILIES))
 def test_a_loop_path_layer_is_not_checked(family, caplog):
     """The per-expert loop never quantizes."""
     model = _Model(_layer(family, MISALIGNED_M, grouped=False))

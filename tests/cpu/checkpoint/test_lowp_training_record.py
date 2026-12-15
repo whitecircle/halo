@@ -308,7 +308,7 @@ def test_a_native_export_names_whose_kernel_cast_the_activations(tmp_path, moe_b
     """Under native ``match`` the activations took the kernel's own cast, DeepGEMM's fp8 1x128 or MoK's MXFP8 1x32, and
     ``backend: native`` alone does not say which."""
     source = _write(tmp_path / "src", _weights())
-    write_lowp_record(_pc(LowpSpec(precision="mxfp8", backend="native", apply_dense_mlp=False), moe_backend), source)
+    write_lowp_record(_pc(LowpSpec(precision="fp8", backend="native", apply_dense_mlp=False), moe_backend), source)
     quantize_checkpoint(source, str(tmp_path / "out"), "mxfp8", export_format="block_scaled", apply_dense_mlp=False)
     with open(tmp_path / "out" / "quantization_config.json") as handle:
         scope = json.load(handle)["scope"]

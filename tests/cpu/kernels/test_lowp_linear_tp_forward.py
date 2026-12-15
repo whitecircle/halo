@@ -107,21 +107,34 @@ def test_apply_refuses_a_shadow_it_cannot_reinstall():
         apply_lowp_compute(model, LowpSpec(precision="fp8"), expert_weight_cacheable=True)
 
 
-@pytest.mark.parametrize("precision", sorted(LOWP_RECIPES))
-def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision):
-    """In the training (DTensor) path and the no-grad local path alike."""
+# Every precision under every activation mode it takes; fp8 activations beside fp8 weights are refused at config.
+_PRECISION_MODES = [
+    (precision, mode)
+    for precision in sorted(LOWP_RECIPES)
+    for mode in ("match", "bf16", "fp8")
+    if not (precision == "fp8" and mode == "fp8")
+]
+
+
+@pytest.mark.parametrize(("precision", "mode"), _PRECISION_MODES)
+def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision, mode):
+    """In the training (DTensor) path and the no-grad local path alike, each shard under the run's activation mode.
+    Hidden and intermediate twice ``WIDTH``, so the fp8 cast's 1x128 blocks split every projection too."""
+    width = 2 * WIDTH
+    lowp = LowpSpec(precision=precision, activation_precision=mode)
     with fake_process_group(0, 1):
-        model = _tp_model(1, WIDTH)
+        model = _tp_model(1, width, hidden=width)
         for proj in ("gate_proj", "up_proj", "down_proj"):
             module = getattr(model.layers[0].mlp, proj)
             assert "forward" in vars(module), "premise: transformers installs an instance-level forward"
             assert isinstance(module.weight, DTensor), "premise: transformers shards into DTensor params"
 
-        summary = apply_lowp_compute(model, LowpSpec(precision=precision), expert_weight_cacheable=True)
+        summary = apply_lowp_compute(model, lowp, expert_weight_cacheable=True)
         assert summary["dense_linears"] == 3
 
-        x = torch.randn(4, WIDTH)
+        x = torch.randn(4, width)
         quant_format = LOWP_RECIPES[precision].quant_format
+        activation_quant = lowp.activation_quant
         for proj in ("gate_proj", "up_proj", "down_proj"):
             module = getattr(model.layers[0].mlp, proj)
             assert isinstance(module, LowPrecisionLinear)
@@ -129,8 +142,11 @@ def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision):
             # ``to_local()`` is differentiable, so a plain clone stays attached and accumulates a second time. On a
             # 1-rank mesh the shard is the full weight.
             weight = module.weight.to_local().detach()
-            expected = lowp_linear(x, weight, quant_format=quant_format, activation_quant=quant_format)
+            expected = lowp_linear(x, weight, quant_format=quant_format, activation_quant=activation_quant)
             assert not torch.equal(expected, F.linear(x, weight)), "premise: fake-quant changes the numerics"
+            if mode != "match":
+                matched = lowp_linear(x, weight, quant_format=quant_format, activation_quant=quant_format)
+                assert not torch.equal(expected, matched), "premise: the mode changes the activation operand"
 
             out = module(x)
             assert not isinstance(out, DTensor), "the plan's transform must still unwrap the output"
@@ -140,7 +156,7 @@ def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision):
 
             module(x).sum().backward()
             reference = weight.clone().requires_grad_()
-            lowp_linear(x, reference, quant_format=quant_format, activation_quant=quant_format).sum().backward()
+            lowp_linear(x, reference, quant_format=quant_format, activation_quant=activation_quant).sum().backward()
             assert isinstance(module.weight.grad, DTensor)
             assert torch.allclose(module.weight.grad.to_local(), reference.grad)
 
