@@ -20,9 +20,13 @@ _ENV_INFOS = EnvInfos(
 )
 
 
+def _fact_keys(facts) -> set[tuple[str, tuple[str, ...]]]:
+    return {(fact.name, tuple(argument.name for argument in fact.arguments)) for fact in facts}
+
+
 def quest_score_from_facts(facts) -> int:
     """Return 0–3 from quest progress: kitchen, apple in inventory, apple eaten."""
-    names = {(fact.name, tuple(argument.name for argument in fact.arguments)) for fact in facts}
+    names = _fact_keys(facts)
     score = 0
     if ("at", ("P", "kitchen")) in names:
         score += 1
@@ -31,6 +35,16 @@ def quest_score_from_facts(facts) -> int:
     if ("eaten", ("apple",)) in names:
         score += 1
     return score
+
+
+def resolve_remaining_goal(facts) -> str:
+    """The one step still left. Empty once the apple has been eaten."""
+    names = _fact_keys(facts)
+    if ("eaten", ("apple",)) in names:
+        return ""
+    if ("in", ("apple", "I")) in names:
+        return "Eat the apple."
+    return "Take the apple and eat it."
 
 
 def normalize_command(text: str) -> str:
@@ -43,8 +57,12 @@ def normalize_command(text: str) -> str:
 
 
 def build_observation(game_state) -> str:
-    """Objective, room text, inventory, admissible commands, and a one-command reply line."""
-    parts = [game_state.objective.strip(), game_state.description.strip()]
+    """Remaining step, room text, inventory, admissible commands, and a one-command reply line.
+
+    The compiled quest paragraph is left out. The step is the apple's live fact: take it
+    while it is not carried, eat it once it is in the inventory, and no goal once it is eaten.
+    """
+    parts = [resolve_remaining_goal(game_state.facts), game_state.description.strip()]
     inventory = (game_state.inventory or "").strip()
     if inventory:
         parts.append(inventory)
