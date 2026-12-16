@@ -487,7 +487,7 @@ class RolloutManager:
 
     @property
     def weight_version(self) -> int:
-        """Weight pushes since launch."""
+        """Weight pushes since this manager started, one per train()."""
         return self._weight_version
 
     @property

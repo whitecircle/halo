@@ -5,6 +5,7 @@ the pushes the trainer reports."""
 from __future__ import annotations
 
 import asyncio
+import collections
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -29,12 +30,17 @@ def _manager(max_concurrent: int = 4) -> RolloutManager:
     return manager
 
 
-def _actor(manager: RolloutManager, durations: dict[str, float], fail: set[str] = frozenset()) -> None:
-    """An actor whose episode for each prompt takes ``durations[prompt]`` seconds, raising for those in ``fail``."""
+def _actor(manager: RolloutManager, held: set[str] = frozenset(), fail: set[str] = frozenset()):
+    """An actor whose episodes for the prompts in ``held`` run until the push lands and the rest return at once, those
+    in ``fail`` raising. Returns the push's event and each prompt's start event."""
+    pushed = asyncio.Event()
+    started = collections.defaultdict(asyncio.Event)
 
     def _remote(*, prompt, context, server_url, config):
         async def _episode():
-            await asyncio.sleep(durations[prompt])
+            started[prompt].set()
+            if prompt in held:
+                await pushed.wait()
             if prompt in fail:
                 raise RuntimeError("server gone")
             return RolloutResult(prompt=prompt, trajectory=Trajectory(done=True), terminated_naturally=True)
@@ -42,12 +48,31 @@ def _actor(manager: RolloutManager, durations: dict[str, float], fail: set[str] 
         return asyncio.ensure_future(_episode())
 
     manager._actors = [SimpleNamespace(run_episode=SimpleNamespace(remote=_remote))]
+    return pushed, started
 
 
-async def _push_after(manager: RolloutManager, delay: float) -> None:
-    await asyncio.sleep(delay)
+def _received(manager: RolloutManager, prompt: str) -> asyncio.Event:
+    """Set once the manager has the episode for ``prompt`` back. Its versions are taken before the manager next yields,
+    so a push that waits for this lands after them."""
+    event = asyncio.Event()
+    play = manager._play_leased
+
+    async def _play(episode_prompt, ctx, config, adapter):
+        result = await play(episode_prompt, ctx, config, adapter)
+        if episode_prompt == prompt:
+            event.set()
+        return result
+
+    manager._play_leased = _play
+    return event
+
+
+async def _push(manager: RolloutManager, pushed: asyncio.Event, after: asyncio.Event) -> None:
+    """One push once ``after`` is set, then the held episodes go on."""
+    await after.wait()
     manager.begin_engine_pause()
     manager.end_engine_pause(0.01)
+    pushed.set()
 
 
 def test_only_a_push_that_moved_weights_advances_the_version():
@@ -65,9 +90,13 @@ def test_only_a_push_that_moved_weights_advances_the_version():
 
 def test_a_push_mid_episode_tags_the_episode_as_crossing_it():
     async def scenario():
+        """The push lands once the short episode is back and before the long one ends."""
         manager = _manager()
-        _actor(manager, {"long": 0.3, "short": 0.05})
-        results, _ = await asyncio.gather(manager.collect_rollouts(["long", "short"]), _push_after(manager, 0.15))
+        pushed, _ = _actor(manager, held={"long"})
+        short_back = _received(manager, "short")
+        results, _ = await asyncio.gather(
+            manager.collect_rollouts(["long", "short"]), _push(manager, pushed, after=short_back)
+        )
         versions = {r.prompt: (r.dispatch_weight_version, r.return_weight_version) for r in results}
         assert versions == {"long": (0, 1), "short": (0, 0)}
 
@@ -78,8 +107,10 @@ def test_an_episode_queued_behind_the_cap_is_tagged_when_it_takes_its_slot():
     async def scenario():
         """One slot: the second episode starts after the push that lands while the first runs."""
         manager = _manager(max_concurrent=1)
-        _actor(manager, {"first": 0.3, "second": 0.05})
-        results, _ = await asyncio.gather(manager.collect_rollouts(["first", "second"]), _push_after(manager, 0.15))
+        pushed, started = _actor(manager, held={"first"})
+        results, _ = await asyncio.gather(
+            manager.collect_rollouts(["first", "second"]), _push(manager, pushed, after=started["first"])
+        )
         versions = {r.prompt: (r.dispatch_weight_version, r.return_weight_version) for r in results}
         assert versions == {"first": (0, 1), "second": (1, 1)}
 
@@ -89,8 +120,10 @@ def test_an_episode_queued_behind_the_cap_is_tagged_when_it_takes_its_slot():
 def test_an_episode_that_errors_is_tagged_too():
     async def scenario():
         manager = _manager()
-        _actor(manager, {"lost": 0.3}, fail={"lost"})
-        (result,), _ = await asyncio.gather(manager.collect_rollouts(["lost"]), _push_after(manager, 0.15))
+        pushed, started = _actor(manager, held={"lost"}, fail={"lost"})
+        (result,), _ = await asyncio.gather(
+            manager.collect_rollouts(["lost"]), _push(manager, pushed, after=started["lost"])
+        )
         assert result.error and (result.dispatch_weight_version, result.return_weight_version) == (0, 1)
 
     asyncio.run(scenario())
@@ -107,8 +140,10 @@ def test_an_adapter_episode_never_crosses_a_push():
 
         manager._adapter_versions = SimpleNamespace(lease=_lease)
         manager._adapter_model_name = lambda adapter: adapter
-        _actor(manager, {"long": 0.3})
-        (result,), _ = await asyncio.gather(manager.collect_rollouts(["long"]), _push_after(manager, 0.15))
+        pushed, started = _actor(manager, held={"long"})
+        (result,), _ = await asyncio.gather(
+            manager.collect_rollouts(["long"]), _push(manager, pushed, after=started["long"])
+        )
         assert (result.dispatch_weight_version, result.return_weight_version) == (0, 0)
         assert manager.weight_version == 1
 

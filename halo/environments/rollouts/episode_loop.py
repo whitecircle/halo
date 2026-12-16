@@ -58,10 +58,12 @@ class RolloutResult:
     requests_expired_in_sync: int = 0
     """Request deadlines that expired on a request in flight across a weight-sync pause, pause credited."""
     dispatch_weight_version: int = 0
-    """The trainer's weight pushes before the episode took its slot: the policy its first turn sampled from."""
+    """The weight pushes counted when the episode took its slot, before its reset and first request, so a push that
+    lands in between serves even its first token newer weights than this."""
     return_weight_version: int = 0
-    """The pushes before the manager received it: more than ``dispatch_weight_version`` when a push landed mid-episode,
-    so later tokens came from newer weights than the KV or the turns before them."""
+    """The pushes counted when the manager received it, or ``dispatch_weight_version`` for an adapter episode, which
+    leases one version for its whole length. Past ``dispatch_weight_version`` when a push landed between the two, which
+    can be after its last token."""
     metrics: dict[str, float] = field(default_factory=dict)
 
     @property

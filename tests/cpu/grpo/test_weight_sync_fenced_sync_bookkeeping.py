@@ -101,5 +101,20 @@ def test_cleanup_closes_the_score_only_clients_sessions():
     assert trainer._engine_rescore_clients is None
 
 
+def test_cleanup_restarts_the_count_for_the_next_runs_manager():
+    """A second train() builds a manager that counts from 0. A count carried over would add this run's pushes to every
+    staleness the next run logs."""
+    trainer = _Trainer(None, "pushed")
+    trainer._sync_weights_to_engine_fenced()
+    trainer._weight_sync_client = None
+    trainer._loop = None
+    trainer._prefetch_thread = None
+    trainer._engine_rescore_clients = None
+
+    trainer._cleanup_async_components()
+
+    assert trainer._weight_version == _manager().weight_version == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
