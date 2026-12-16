@@ -130,6 +130,8 @@ class AsyncRolloutMixin:
         self._last_sync_attempt_step = -1
         # The step whose weights the engines hold.
         self._last_pushed_step = -1
+        # Weight pushes this train() on every rank, TP/ETP followers included, as the manager counts them where it runs.
+        self._weight_version = 0
         self._rollout_start_callback = None
         self._rollout_generation_started = False
 
@@ -343,6 +345,9 @@ class AsyncRolloutMixin:
         paused_seconds = broadcast_from_rank0(time.monotonic() - started if synced else 0.0)
         if manager is not None:
             manager.end_engine_pause(paused_seconds)
+        # Rank 0's push duration, zero when it pushed nothing, so every rank counts the same pushes.
+        if paused_seconds > 0:
+            self._weight_version += 1
         guard.reject()
         return synced
 
@@ -689,6 +694,9 @@ class AsyncRolloutMixin:
         self._rollout_generation_started = False
         self._last_sync_attempt_step = -1
         self._last_pushed_step = -1
+        # The next run's manager counts its pushes from 0. A count carried over would add this run's pushes to every
+        # staleness the next run logs.
+        self._weight_version = 0
 
     def _stop_prefetch_thread(self):
         """It sees its stop event within a poll slice and cancels the rounds still collecting. A later start gets fresh

@@ -132,6 +132,12 @@ class RolloutMetricsMixin:
         metrics.mean("async/mean_rollout_latency", result.latency)
         # A count: each one threw away a turn the engine had already started.
         metrics.sum("async/requests_expired_in_sync", result.requests_expired_in_sync)
+        # Pushes between the policy an episode started under and the one about to train on it, and whether a push
+        # landed while it ran.
+        staleness = self._weight_version - result.dispatch_weight_version
+        metrics.mean("async/staleness_mean", staleness)
+        metrics.maximum("async/staleness_max", staleness)
+        metrics.mean("async/crossed_push_rate", float(result.return_weight_version > result.dispatch_weight_version))
         metrics.mean("episode/generation_tokens", result.generation_tokens)
         metrics.maximum("episode/generation_tokens_max", result.generation_tokens)
         metrics.percentile("episode/generation_tokens_p90", result.generation_tokens, 90.0)
