@@ -16,6 +16,7 @@ dependencies = [
 yaml = ["PyYAML"]
 eval = ["transformers", "peft", "accelerate", "safetensors", "huggingface_hub"]
 textworld = ["textworld"]
+lens = ["transformer-lens>=4.5.0,<4.6.0"]
 
 [project.scripts]
 halo-residual = "halo_pers.scripts.run_residual_compare:main"
