@@ -326,6 +326,13 @@ def write_payload(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n")
 
 
+def save_finished_weights(model, tokenizer, directory: Path) -> None:
+    """Write the model and tokenizer from this run so a later process can load them."""
+    directory.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(directory)
+    tokenizer.save_pretrained(directory)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("pure", "probe", "train"), required=True)
@@ -335,6 +342,7 @@ def parse_args():
     parser.add_argument("--sigma", type=float, default=PUBLISHED_SIGMA)
     parser.add_argument("--alpha", type=float, default=PUBLISHED_ALPHA)
     parser.add_argument("--output", type=Path, default=Path("/tmp/eggroll_textworld.json"))
+    parser.add_argument("--weights-dir", type=Path, default=None)
     parser.add_argument("--deadline-seconds", type=float, default=0.0)
     parser.add_argument(
         "--capture-dir",
@@ -386,6 +394,7 @@ def main() -> int:
         "eval_rollout_base": EVAL_ROLLOUT_BASE,
         "published_populations": list(PUBLISHED_POPULATIONS),
         "capture_dir": None if args.capture_dir is None else str(args.capture_dir),
+        "weights_dir": None if args.weights_dir is None else str(args.weights_dir),
         "self_check": checked,
         "matrices": matrix_report(weights),
     }
@@ -515,9 +524,20 @@ def main() -> int:
     payload["stopped"] = stopped
     payload["elapsed_seconds"] = time.perf_counter() - started
     payload["final_score"] = score
+    if args.weights_dir is not None:
+        save_finished_weights(model, tokenizer, args.weights_dir)
+        payload["weights_dir"] = str(args.weights_dir)
     write_payload(args.output, payload)
     emit(
-        json.dumps({"event": "done", "start_score": payload["start_score"], "final_score": score, "stopped": stopped})
+        json.dumps(
+            {
+                "event": "done",
+                "start_score": payload["start_score"],
+                "final_score": score,
+                "stopped": stopped,
+                "weights_dir": payload.get("weights_dir"),
+            }
+        )
     )
     return 0
 

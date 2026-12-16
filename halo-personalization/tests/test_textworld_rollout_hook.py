@@ -18,7 +18,12 @@ for path in (_REPO, _SRC):
 
 pytest.importorskip("textworld")
 
-from halo_pers.envs.textworld_two_room import QUEST_COMMANDS, run_episode  # noqa: E402
+from halo_pers.envs.textworld_two_room import (  # noqa: E402
+    QUEST_COMMANDS,
+    build_observation,
+    open_quest_env,
+    run_episode,
+)
 from halo_pers.scripts.run_textworld_rollout_pilot import resolve_pilot_device  # noqa: E402
 
 from halo.trainers.weight_edit.trainer import WeightEditTrainer  # noqa: E402
@@ -47,6 +52,31 @@ def test_pilot_device_follows_cuda_availability():
     assert resolve_pilot_device("cuda", cuda_available=True) == "cuda"
     with pytest.raises(RuntimeError, match="torch.cuda.is_available"):
         resolve_pilot_device("cuda", cuda_available=False)
+
+
+def test_kitchen_with_apple_names_the_eat():
+    env = open_quest_env()
+    try:
+        state = env.reset()
+        before = build_observation(state)
+        state, _reward, done = env.step("go north")
+        assert not done
+        state, _reward, done = env.step("take apple")
+        assert not done
+        kitchen = build_observation(state)
+        state, _reward, done = env.step("eat apple")
+        assert done
+        eaten = build_observation(state)
+    finally:
+        env.close()
+    assert "Take the apple and eat it." in before
+    assert "venture north" not in before
+    assert "Eat the apple." in kitchen
+    assert "venture north" not in kitchen
+    assert "Reply with one command." in kitchen
+    assert "Admissible commands:" in kitchen
+    assert "Take the apple and eat it." not in eaten
+    assert "Eat the apple." not in eaten
 
 
 def test_walkthrough_scores_three():
