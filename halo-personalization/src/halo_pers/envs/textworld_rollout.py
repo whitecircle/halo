@@ -6,7 +6,13 @@ from collections.abc import Sequence
 
 import torch
 
+from halo_pers.envs.decision_states import command_prompt
 from halo_pers.envs.textworld_two_room import run_episode
+
+
+def prompt_tensors(tokenizer, observation: str, device):
+    """Token ids for one command. The last position is the token that chooses the command."""
+    return tokenizer(command_prompt(tokenizer, observation), return_tensors="pt").to(device)
 
 
 def sample_command(
@@ -20,17 +26,7 @@ def sample_command(
 ) -> str:
     """One greedy-ish sample from ``observation`` as the prompt (chat template when available)."""
     device = next(model.parameters()).device
-    if getattr(tokenizer, "chat_template", None):
-        messages = [{"role": "user", "content": observation}]
-        prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
-    else:
-        prompt = observation
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    inputs = prompt_tensors(tokenizer, observation, device)
     gen_kwargs: dict = {
         "max_new_tokens": max_new_tokens,
         "do_sample": temperature > 0,
