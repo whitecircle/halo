@@ -11,6 +11,7 @@ sys.path.insert(0, str(_SRC))
 from halo_pers.eval import four_way as four_way_mod  # noqa: E402
 from halo_pers.eval.four_way import (  # noqa: E402
     four_way_verdict,
+    outcome_counts,
     preferred_by_slice,
     run_residual_candidate_four_way,
     summarize_arm,
@@ -55,6 +56,21 @@ def test_summarize_four_way_ok():
     assert report["summaries"]["candidate"]["preferred"] == 1.0
     assert "preferred_by_slice" in report
     assert "unknown" in report["preferred_by_slice"]["candidate"]
+
+
+def test_outcome_counts_are_sums():
+    rows = [
+        {"slice": "both_free", "preferred": 1},
+        {"slice": "both_free", "preferred": 0},
+        {"slice": "policy_tradeoff", "preferred": 1},
+        {"preferred": 0},
+    ]
+    counts = outcome_counts(rows)
+    assert counts["n"] == 4
+    assert counts["preferred"] == 2
+    assert counts["by_slice"]["both_free"] == {"n": 2, "preferred": 1}
+    assert counts["by_slice"]["policy_tradeoff"]["preferred"] == 1
+    assert counts["by_slice"]["unknown"]["n"] == 1
 
 
 def test_preferred_by_slice_groups():
