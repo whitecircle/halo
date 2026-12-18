@@ -17,6 +17,8 @@ import torch
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
 from transformers import (
+    AutoConfig,
+    MuseSparkForConditionalGeneration,
     Qwen3_5Config,
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
@@ -42,7 +44,11 @@ from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEME
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
+from halo.model_loading.parallel import ep as ep_lazy_loader
+from halo.model_loading.parallel.ep import load_ep_model_lazy
+from halo.model_loading.parallel.lazy_plan import lazy_load_blocker
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy, is_sink_key, neutralized_sink_value
 from halo.models.introspection.unwrapping import PEFT_BASE_MODEL_PREFIX
 from halo.models.moe.balancing import is_balancing_state_key
@@ -50,7 +56,8 @@ from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from tests.common.checkpoint_io import safetensors_state_dict, save_context
 from tests.common.inkling2 import TINY_INKLING2_TEXT, write_tiny_inkling2_release
-from tests.common.models import TINY_QWEN3_CONFIG, TINY_QWEN35_CONFIG
+from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG, TINY_QWEN3_CONFIG, TINY_QWEN35_CONFIG
+from tests.common.muse_spark_release import EXPERTS_KEY, TINY_MUSE_SPARK_PACKED_LAYERS, write_tiny_muse_spark_release
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.tiny_models import (
     TINY_MOE_FAMILIES,
@@ -616,6 +623,105 @@ def test_expert_adapters_over_the_packed_inkling2_release_are_refused_by_name(tm
     )
 
     with pytest.raises(ValueError, match="stores packed.*frozen_quantized_experts"):
+        merge_peft_adapter(str(adapter), str(out), verbose=False)
+    assert not out.exists(), "a refused merge left an output directory behind"
+
+
+# The text tower's attention: the vision tower names q/k/v_proj too, which the release does not exclude by path.
+_MUSE_SPARK_ATTENTION = r".*language_model\.layers\.\d+\.self_attn\.(q_proj|v_proj|o_proj)"
+
+
+def _muse_spark_attention_adapter(reference: Path, adapter: Path) -> None:
+    """A randomized attention adapter over the bf16 twin of the packed release; its config names the twin."""
+    model = MuseSparkForConditionalGeneration.from_pretrained(reference, dtype=torch.bfloat16)
+    peft_model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=_MUSE_SPARK_ATTENTION))
+    _randomize_lora_b(peft_model)
+    peft_model.save_pretrained(adapter)
+
+
+def _rebase_adapter(adapter: Path, base: Path, target: Path) -> Path:
+    """A copy of ``adapter`` whose config names ``base``."""
+    target.mkdir()
+    for name in os.listdir(adapter):
+        (target / name).write_bytes((adapter / name).read_bytes())
+    config = json.loads((target / "adapter_config.json").read_text())
+    (target / "adapter_config.json").write_text(json.dumps({**config, "base_model_name_or_path": str(base)}))
+    return target
+
+
+def test_an_attention_adapter_merges_into_the_packed_muse_spark_release(tmp_path, monkeypatch):
+    """The release stores attention in bf16, so its deltas fold as into the bf16 twin's, bit for bit, while the packed
+    experts, their sidecars and the release's quantization configs pass through, and the output loads as a release."""
+    release, reference = tmp_path / "release", tmp_path / "reference"
+    write_tiny_muse_spark_release(str(release), str(reference))
+    _muse_spark_attention_adapter(reference, tmp_path / "adapter")
+    over_release = _rebase_adapter(tmp_path / "adapter", release, tmp_path / "adapter_release")
+    over_twin = _rebase_adapter(tmp_path / "adapter", reference, tmp_path / "adapter_twin")
+    merged, twin_merged = tmp_path / "merged", tmp_path / "twin_merged"
+    merge_peft_adapter(str(over_release), str(merged), streaming=True, verbose=False)
+    merge_peft_adapter(str(over_twin), str(twin_merged), streaming=True, verbose=False)
+
+    got, base, twin = (safetensors_state_dict(path) for path in (merged, release, twin_merged))
+    assert set(got) == set(base)
+    packed = {key for key in base if ".experts." in key and not key.endswith("post_expert_norm.weight")}
+    for key in sorted(packed):
+        assert got[key].dtype == base[key].dtype and torch.equal(
+            got[key].view(torch.uint8), base[key].view(torch.uint8)
+        )
+    assert any(got[key].dtype == torch.uint8 for key in packed), "premise: the release packs experts"
+    moved = {key for key in got if not torch.equal(got[key], base[key])}
+    assert moved and all(re.search(r"self_attn\.(q_proj|v_proj|o_proj)\.weight$", key) for key in moved), moved
+    for key in set(got) - packed:
+        assert torch.equal(got[key], twin[key]), f"{key} differs from the merge into the bf16 twin"
+
+    config = json.loads((merged / "config.json").read_text())
+    assert config["quantization_config"]["quant_method"] == "modelopt"
+    assert (merged / "hf_quant_config.json").read_text() == (release / "hf_quant_config.json").read_text()
+    assert lazy_load_blocker(str(merged), frozen_quantized_experts=True) is None
+    monkeypatch.setattr(ep_lazy_loader, "apply_ep_layers", lambda model, *a, **k: model)
+    reloaded = load_ep_model_lazy(
+        str(merged),
+        single_process_ep_config(),
+        AutoConfig.from_pretrained(merged),
+        dtype=torch.bfloat16,
+        trust_remote_code=False,
+        model_class=MuseSparkForConditionalGeneration,
+        frozen_quantized_experts=True,
+    ).state_dict()
+    reference_experts = safetensors_state_dict(reference)
+    for layer in TINY_MUSE_SPARK_PACKED_LAYERS:
+        key = EXPERTS_KEY.format(layer=layer, proj="gate_up_proj")
+        bank = FrozenExpertBank(
+            "nvfp4", reloaded[key], reloaded[f"{key}_weight_scale"], reloaded[f"{key}_weight_scale_2"]
+        )
+        assert torch.equal(bank.dequantize_linear(), reference_experts[key]), key
+    assert all(torch.equal(reloaded[key], got[key]) for key in moved)
+
+
+def test_an_expert_adapter_over_the_packed_muse_spark_release_is_refused_naming_the_packed_tensors(tmp_path):
+    release, adapter, out = tmp_path / "release", tmp_path / "adapter", tmp_path / "out"
+    write_tiny_muse_spark_release(str(release), str(tmp_path / "reference"))
+    adapter.mkdir()
+    experts, latent, width = (
+        TINY_MUSE_SPARK_TEXT_CONFIG[field]
+        for field in ("num_local_experts", "moe_hidden_size", "moe_intermediate_size")
+    )
+    rank = 8
+    layer = f"model.language_model.layers.{min(TINY_MUSE_SPARK_PACKED_LAYERS)}.mlp.experts"
+    save_file(
+        {
+            f"{layer}.gate_up_proj.lora_A": torch.randn(experts, latent, rank),
+            f"{layer}.gate_up_proj.lora_B": torch.randn(experts, rank, 2 * width),
+        },
+        str(adapter / ADAPTER_SAFETENSORS_FILE),
+    )
+    (adapter / "adapter_config.json").write_text(
+        json.dumps(
+            {"peft_type": EXPERT_LORA_PEFT_TYPE, "base_model_name_or_path": str(release), "r": rank, "lora_alpha": 16}
+        )
+    )
+
+    with pytest.raises(ValueError, match=rf"stores packed.*{re.escape(layer)}\.gate_up_proj \(U8\)"):
         merge_peft_adapter(str(adapter), str(out), verbose=False)
     assert not out.exists(), "a refused merge left an output directory behind"
 

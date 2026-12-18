@@ -9,13 +9,13 @@ import logging
 
 import torch
 import torch.nn.functional as F
-import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 from torch import nn
 
 from halo.env import env_flag
 from halo.kernels.gated_residual import gate_mix, grouped_rms_norm, warm_gated_residual_kernels
 from halo.kernels.hyper_connection import inject_streams
 from halo.log import warn_once
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -116,10 +116,9 @@ def _build_forward(original):
     return forward
 
 
-def patch_qwen4_exp_gated_residual() -> None:
-    """Idempotent. Replace ``Qwen4ExpTextGatedResidual.forward`` with the kernel forward that falls back to upstream's;
-    a moved upstream signature raises."""
-    residual_cls = qwen4_exp_modeling.Qwen4ExpTextGatedResidual
+def patch_qwen4_exp_gated_residual(residual_cls: type[nn.Module]) -> None:
+    """Idempotent. Replace the gated residual class's ``forward`` with the kernel forward that falls back to
+    upstream's; a moved upstream signature raises."""
     if getattr(residual_cls.forward, _FORWARD_ATTR, False):
         return
     patch = "patch_qwen4_exp_gated_residual"
@@ -159,7 +158,7 @@ def gated_residual_layouts(model: nn.Module) -> set[tuple]:
             module.input_mix_weight_down.weight.shape[0],
         )
         for module in model.modules()
-        if isinstance(module, qwen4_exp_modeling.Qwen4ExpTextGatedResidual)
+        if isinstance(module, tuple(classes.gated_residual for classes in FLASH_NEXT_CLASS_SETS))
     }
 
 

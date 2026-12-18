@@ -61,20 +61,24 @@ FAMILIES = {
     ),
 }
 
-# The same towers in the composite spelling their releases ship, a PLE layer on each of Flash-Next's stages. Its two
-# experts a token are the sum below's too: the PLE gate's gradient grows as 1/sqrt|gate|, so the rounding of a third add
-# moves a near-zero gate's share of it by 10x.
+# The same towers in the composite spelling their releases ship, a PLE layer on each of Flash-Next's stages, under its
+# own spelling and Qwen4's. Its two experts a token are the sum below's too: the PLE gate's gradient grows as
+# 1/sqrt|gate|, so the rounding of a third add moves a near-zero gate's share of it by 10x.
 TEXT_ONLY_FAMILIES = {
     "qwen3_5_moe": FAMILIES["qwen3_5_moe_text"],
     "nemotron_h_omni": FAMILIES["nemotron_h"],
-    "qwen4_exp": (
-        {
-            "num_hidden_layers": 8,
-            "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2,
-            "ple_layer_ids": [2, 6],
-            "num_experts_per_tok": 2,
-        },
-        [3, 5],
+    **dict.fromkeys(
+        ("qwen4_exp", "qwen4_moe"),
+        (
+            {
+                "num_hidden_layers": 8,
+                "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2,
+                "ple_layer_ids": [2, 6],
+                "num_experts_per_tok": 2,
+                "vocab_size": ppeq.RAGGED_BATCH_VOCAB_SIZE,
+            },
+            [3, 5],
+        ),
     ),
 }
 

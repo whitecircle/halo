@@ -37,7 +37,7 @@ from halo.environments.sandbox.limits import LOCAL_FSIZE_LIMIT, TAMPERED_WORKDIR
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.remote import RemoteSandbox
 from halo.environments.sandbox.repl import format_sandbox_repl_output
-from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult
+from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult, run_reporting_faults
 from halo.environments.sandbox.workspace import Workspace, grant_owner
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from halo.environments.tasks.coding.grading import GradingSpec, grade_solution, run_solution_against_tests
@@ -49,7 +49,17 @@ from halo.rewards.scorers.base import Scorer, ScoreResult
 from halo.rewards.terms import JudgeTerm
 from halo.trainers.grpo.environmental.step_batch import rollout_valid_mask
 from halo.trainers.grpo.objective.advantages import group_relative_advantages
-from tests.common.code_contests import RecordingSandboxSession, StubSandbox
+from tests.common.code_contests import (
+    CPP_LEAVING_A_MARKER,
+    INPUT_COLLISION_REFUSAL,
+    INPUT_MADE_A_DIRECTORY,
+    READS_THEN_CHANGES_X,
+    REMOVED_INPUT_DIRECTORIES,
+    REMOVES_A,
+    REPLACED_INPUTS,
+    RecordingSandboxSession,
+    StubSandbox,
+)
 from tests.common.repo import REPO_ROOT
 
 _TOOL_ERROR_PENALTY = 0.1
@@ -529,6 +539,289 @@ def test_a_tree_nested_past_the_recursion_limit_is_graded_and_removed(backend, m
         shutil.rmtree(base, ignore_errors=True)
 
 
+_LONG_NAME = "d" * 240
+# Prints how deep the chain of _LONG_NAME reaches; on "nest", nests it 18 levels deeper by relative names, past the
+# PATH_MAX of any absolute path.
+_NEST_PAST_PATH_MAX = (
+    f"import os, sys\nname = {_LONG_NAME!r}\ndepth = 0\n"
+    "while os.path.isdir(name):\n    os.chdir(name)\n    depth += 1\n"
+    "if sys.stdin.read() == 'nest':\n    for _ in range(18):\n        os.mkdir(name)\n        os.chdir(name)\n"
+    "print(depth)\n"
+)
+
+
+@pytest.mark.parametrize("backend", ["local", "bubblewrap"])
+def test_a_tree_nested_past_path_max_breaks_no_later_turn(backend, monkeypatch):
+    """The next turn's prepare records a tree whose deepest entries no absolute path reaches, and a reset lists it:
+    an entry neither can stat is left unprepared and the reset removes it, never an error out of a later turn."""
+    base = tempfile.mkdtemp()
+    os.chmod(base, 0o711)
+    monkeypatch.setattr(tempfile, "tempdir", base)
+    try:
+        with _executor(backend).open_session() as session:
+            assert session.run(_NEST_PAST_PATH_MAX, stdin="nest").stdout == "0\n"
+            assert session.run(_NEST_PAST_PATH_MAX).stdout == "18\n"
+            session.reset_to_prepared()
+            kept = session.run(_NEST_PAST_PATH_MAX)
+            assert kept.ok, kept
+            deepest = os.path.join(session.workdir, *[_LONG_NAME] * int(kept.stdout))
+            assert os.path.isdir(deepest), "the reset removes every level no absolute path reaches"
+        assert os.listdir(base) == [], "the nested working directory is removed"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("faulted_records", "expected"),
+    [(3, ["host fault"] * 3), (1, ["host fault", "two clean\n", "three clean\n"])],
+)
+@pytest.mark.parametrize(("call", "name"), [("lstat", "earlier"), ("lstat", "."), ("scandir", ".")])
+@pytest.mark.parametrize("backend", ["local", "bubblewrap"])
+def test_a_host_fault_in_the_record_fails_the_test_as_infra(
+    backend, call, name, faulted_records, expected, monkeypatch
+):
+    """An I/O error while a prepare records its tree, on what an earlier turn left or on the working directory's own
+    entry (lstat), or listing that directory (scandir), is the host's, not a program's leftover: its test is a backend
+    error and the session keeps neither its build nor an earlier prepare's record, so no later test runs a binary the
+    reset removed (exit 127) or starts from what an earlier test left, and no reset removes what an earlier turn left."""
+    real = getattr(os, call)
+    faults_left = faulted_records
+    with _executor(backend).open_session() as session:
+        assert session.run("open('earlier', 'w').close()").ok
+        target = os.path.normpath(os.path.join(session.workdir, name))
+
+        def faulty(path, *args, **kwargs):
+            nonlocal faults_left
+            # Only the record's own call: through _prepared_entry, or os.walk's listing.
+            if faults_left and path == target and sys._getframe(1).f_code.co_name in ("_prepared_entry", "walk"):
+                faults_left -= 1
+                raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, call, faulty)
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+        kept = os.path.isfile(os.path.join(session.workdir, "earlier"))
+    outcomes = [
+        "host fault" if result.error and "Input/output error" in result.error else result.stdout for result in results
+    ]
+    assert outcomes == expected and kept, results
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("step", "code"), [("_write_sources", errno.ENOSPC), ("_compile", errno.EAGAIN)], ids=["write", "compile"]
+)
+def test_a_prepare_step_the_host_fails_keeps_what_an_earlier_turn_left(monkeypatch, step, code):
+    """A source write the host fails (a full disk) or a compile whose launch raises (a fork refused for lack of
+    processes) fails its test as a backend error and leaves the session no earlier prepare's record, so the reset after
+    it removes nothing an earlier turn left and the next test builds afresh."""
+    executor = LocalSubprocessSandbox()
+    real = getattr(executor, step)
+    failures = [OSError(code, os.strerror(code))]
+
+    def failing_once(*args):
+        if failures:
+            raise failures.pop()
+        return real(*args)
+
+    with executor.open_session() as session:
+        assert session.run("open('earlier', 'w').close()").ok
+        monkeypatch.setattr(executor, step, failing_once)
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+        kept = os.path.isfile(os.path.join(session.workdir, "earlier"))
+    outcomes = [
+        "host fault" if result.error and os.strerror(code) in result.error else result.stdout for result in results
+    ]
+    assert outcomes == ["host fault", "two clean\n", "three clean\n"] and kept, results
+
+
+def _called_under(function_name: str) -> bool:
+    """Whether a function of that name is on the caller's stack."""
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_code.co_name != function_name:
+        frame = frame.f_back
+    return frame is not None
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("faulted_writes", "expected"),
+    [(3, ["host fault"] * 3), (1, ["host fault", "two clean\n", "three clean\n"])],
+    ids=["every", "first"],
+)
+def test_a_full_disk_opening_the_source_is_a_backend_error(monkeypatch, faulted_writes, expected):
+    """ENOSPC opening the source inside the source write is the host's, not what a program left in the way: its test
+    is a backend error, never the tampered verdict, and the earlier turn's file stays."""
+    real = os.open
+    faults_left = faulted_writes
+    with LocalSubprocessSandbox().open_session() as session:
+        assert session.run("open('earlier', 'w').close()").ok
+        target = os.path.join(os.path.realpath(session.workdir), "main.cpp")
+
+        def faulty(path, *args, **kwargs):
+            nonlocal faults_left
+            if faults_left and path == target and _called_under("_write_sources"):
+                faults_left -= 1
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), path)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", faulty)
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+        kept = os.path.isfile(os.path.join(session.workdir, "earlier"))
+    outcomes = [
+        "host fault" if result.error and os.strerror(errno.ENOSPC) in result.error else result.stdout
+        for result in results
+    ]
+    assert outcomes == expected and kept, results
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+def test_a_source_write_refused_for_a_planted_link_fails_only_its_own_test():
+    """A link an earlier turn left at the source's name refuses the first test's write, as that test's runtime error;
+    the reset after it, to the earlier prepare's record, removes the link, so the next test writes, builds and runs."""
+    with LocalSubprocessSandbox().open_session() as session:
+        assert session.run("import os\nos.symlink('/nonexistent', 'main.cpp')").ok
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+    outcomes = ["tampered" if "tampered" in result.stderr else result.stdout for result in results]
+    assert outcomes == ["tampered", "two clean\n", "three clean\n"], results
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+def test_a_files_write_under_a_directory_replaced_by_a_file_fails_only_its_own_test():
+    """A file an earlier turn put where a ``files=`` directory was refuses the first test's write, as that test's
+    runtime error; the reset after it removes the file, so the next tests write, build and run."""
+    files = {"lib/data.txt": "D"}
+    results = []
+    with LocalSubprocessSandbox().open_session() as session:
+        assert session.run("import shutil\nshutil.rmtree('lib')\nopen('lib', 'w').close()", files=files).ok
+        for word in ("one", "two", "three"):
+            results.append(
+                run_reporting_faults(
+                    session.run, CPP_LEAVING_A_MARKER, stdin=word, timeout=10.0, language="cpp", files=files
+                )
+            )
+            session.reset_to_prepared()
+    outcomes = ["tampered" if "tampered" in result.stderr else result.stdout for result in results]
+    assert outcomes == ["tampered", "two clean\n", "three clean\n"], results
+
+
+def test_a_reset_after_two_runs_keeps_the_file_the_first_put_where_an_inputs_directory_was():
+    """The second run's prepare records the file the first put where a ``write_file`` input's directory was, and no
+    input beneath it. The reset keeps that file and writes no input there, which would raise: afterwards ``pkg`` is
+    that empty file, ``pkg/mod.py`` does not exist, and a batch runs every test on that tree."""
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("pkg/mod.py", "X")
+        assert session.run("import shutil\nshutil.rmtree('pkg')\nopen('pkg', 'w').close()").ok
+        assert session.run("print(1)").ok
+        session.reset_to_prepared()
+        assert [session.read_file(name) for name in ("pkg", "pkg/mod.py")] == ["", None]
+        program = "import os\nprint('pkg is a file' if os.path.isfile('pkg') else 'pkg is not a file')"
+        results = list(session.run_batch(program, ["one", "two", "three"], timeout=10.0))
+    assert [result.stdout for result in results] == ["pkg is a file\n"] * 3, results
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["two-runs-then-a-reset", "batch"])
+@pytest.mark.parametrize(("first", "turn", "second", "program"), REPLACED_INPUTS.values(), ids=REPLACED_INPUTS.keys())
+def test_a_reset_writes_the_input_a_later_write_file_replaced_an_earlier_one_with(
+    first, turn, second, program, batched
+):
+    """Of two ``write_file`` inputs that cannot both exist, the reset writes the later one, which the prepare left, and
+    an untouched one again, whatever spelling wrote them; writing the earlier one too would raise and fail every test
+    left in a batch."""
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("keep.txt", "k")
+        session.write_file(first, "1")
+        assert session.run(turn).ok
+        session.write_file(second, "2")
+        if batched:
+            results = list(session.run_batch(program, ["one", "two", "three"], timeout=10.0))
+            assert [result.stdout for result in results] == ["2 k\n"] * 3, results
+        else:
+            assert session.run(program).stdout == "2 k\n"
+            session.reset_to_prepared()
+            assert [session.read_file(name) for name in (second, first, "keep.txt")] == ["2", None, "k"]
+
+
+def test_a_reset_writes_an_input_again_where_the_run_removed_the_directory_a_turn_put_there():
+    """A turn put a directory holding ``a/c`` where the ``write_file`` input ``a`` was, and the run removed it. The
+    prepare recorded an entry at ``a`` and it went, so the reset writes the input again and nothing beneath it."""
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("a", "A")
+        assert session.run(INPUT_MADE_A_DIRECTORY).ok
+        assert session.run(REMOVES_A).ok
+        session.reset_to_prepared()
+        assert [session.read_file(name) for name in ("a", "a/c")] == ["A", None]
+
+
+def test_every_test_of_a_batch_runs_without_an_input_a_turn_removed():
+    """The batch's prepare records no ``pkg/mod.py``, which a turn removed, so no reset writes it: every test finds it
+    missing, after one that removed the directory that held it too."""
+    program = "import os, shutil\nprint(os.path.exists('pkg/mod.py'))\nshutil.rmtree('pkg', ignore_errors=True)"
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("pkg/mod.py", "X")
+        assert session.run("import os\nos.remove('pkg/mod.py')").ok
+        results = list(session.run_batch(program, ["one", "two", "three"], timeout=10.0))
+    assert [result.stdout for result in results] == ["False\n"] * 3, results
+
+
+@pytest.mark.parametrize(
+    ("name", "turn", "turn_language", "program", "language", "files", "expected"),
+    REMOVED_INPUT_DIRECTORIES.values(),
+    ids=REMOVED_INPUT_DIRECTORIES.keys(),
+)
+def test_a_prepare_writes_where_a_turn_removed_an_inputs_directory(
+    name, turn, turn_language, program, language, files, expected
+):
+    """A turn removed the directory holding a ``write_file`` input, and a second turn's prepare recorded neither. The
+    reset after it changes nothing and writes no input there, so a later prepare's ``files`` entry, source or build
+    output takes that path and the program runs."""
+    if language == "cpp" and shutil.which("g++") is None:
+        pytest.skip("g++ not installed")
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file(name, "X")
+        for _ in range(2):
+            assert session.run(turn, language=turn_language).ok
+        session.reset_to_prepared()
+        result = session.run(program, language=language, files=files)
+    assert result.stdout == expected, result
+
+
+def test_a_files_entry_where_a_reset_wrote_an_input_again_is_refused_and_the_session_goes_on():
+    """An input stays the session's across resets: once the run removed ``sol``, the reset writes the input ``sol/x``
+    again, so a later ``files`` entry at ``sol`` collides with it and the run is refused as a tampered working
+    directory, the program's verdict. The session goes on: the next run, without that entry, finds the input."""
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("sol/x", "X")
+        assert session.run("import shutil\nshutil.rmtree('sol')").ok
+        session.reset_to_prepared()
+        refused = session.run("print(open('sol').read())", files={"sol": "S"})
+        after = session.run("print(open('sol/x').read())")
+    assert (refused.returncode, refused.stderr, refused.error) == (
+        TAMPERED_WORKDIR_RETURNCODE,
+        INPUT_COLLISION_REFUSAL,
+        None,
+    ), refused
+    assert after.stdout == "X\n", after
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["a-run-then-a-reset", "batch"])
+@pytest.mark.parametrize("spelling", ["x", "./x"])
+def test_a_reset_writes_what_the_last_write_file_at_a_path_wrote(spelling, batched):
+    """Of two ``write_file`` calls at one path, the second under either spelling, the reset writes again what the
+    second wrote once the run changed it: every test of a batch, and a read after the reset, find ``2``."""
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("x", "1")
+        session.write_file(spelling, "2")
+        if batched:
+            results = list(session.run_batch(READS_THEN_CHANGES_X, ["one", "two", "three"], timeout=10.0))
+            assert [result.stdout for result in results] == ["2\n"] * 3, results
+        else:
+            assert session.run(READS_THEN_CHANGES_X).stdout == "2\n"
+            session.reset_to_prepared()
+            assert session.read_file("x") == "2"
+
+
 def test_closing_a_session_never_raises(tmp_path, monkeypatch):
     """What the removal cannot delete stays on disk; the episode's cleanup goes on."""
 
@@ -668,6 +961,318 @@ def _nested_workspace(root: pathlib.Path) -> Workspace:
     (root / "sub" / "data.txt").write_text("x")
     (root / "kept.txt").write_text("y")
     return Workspace(str(root))
+
+
+@pytest.mark.parametrize("unexamined", ["kept.txt", "sub"])
+def test_an_entry_the_record_could_not_examine_counts_as_changed(tmp_path, monkeypatch, unexamined):
+    """The reset removes it and reports a prepared entry gone, so a build it may belong to is dropped."""
+    workspace = _nested_workspace(tmp_path)
+    lstat, target = os.lstat, str(tmp_path / unexamined)
+
+    def too_long(path, *args, **kwargs):
+        if os.fspath(path) == target:
+            raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), path)
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "lstat", too_long)
+        prepared = workspace.record()
+    assert workspace.reset_to(prepared, {})
+    assert not (tmp_path / unexamined).exists()
+    assert {"kept.txt", "sub"} - {unexamined} <= set(os.listdir(tmp_path))
+    assert not workspace.reset_to(workspace.record(), {})
+
+
+@pytest.mark.parametrize("name", ["sub/data.txt", "sub/deeper/data.txt"])
+def test_a_reset_writes_again_an_input_under_a_directory_the_record_could_not_list(tmp_path, monkeypatch, name):
+    """The record holds that directory as changed and nothing beneath it, so the reset removes it and writes an input
+    there again, at any depth: afterwards the input holds what was written and ``kept.txt`` stays."""
+    workspace = _nested_workspace(tmp_path)
+    scandir, target = os.scandir, str(tmp_path / "sub")
+
+    def unlistable(path, *args, **kwargs):
+        if path == target:
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return scandir(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "scandir", unlistable)
+        prepared = workspace.record()
+    sub = [(entry.path, entry.kind, entry.inode) for entry in prepared if entry.path.split("/")[0] == "sub"]
+    assert sub == [("sub", stat.S_IFDIR, 0)]
+    assert workspace.reset_to(prepared, {name: "x"})
+    assert (tmp_path / name).read_text() == "x" and (tmp_path / "kept.txt").read_text() == "y"
+
+
+_NOT_A_DIRECTORY = {
+    "file": lambda path: path.write_text(""),
+    "dangling-link": lambda path: path.symlink_to("/nonexistent"),
+    "link-to-the-workdir": lambda path: path.symlink_to("."),
+    "fifo": os.mkfifo,
+}
+
+
+@pytest.mark.parametrize("planted", _NOT_A_DIRECTORY.values(), ids=_NOT_A_DIRECTORY.keys())
+@pytest.mark.parametrize("name", ["sub/data.txt", "sub/deeper/data.txt"])
+def test_a_reset_keeps_a_prepared_entry_that_is_not_a_directory_above_an_input(tmp_path, planted, name):
+    """A turn put another type where an input's directory was, and a later prepare recorded it with no reset between.
+    The reset keeps that entry and writes no input beneath it, which the prepare did not leave and whose write would
+    raise or remove the entry, and still writes the input the run removed: afterwards ``sub`` is the same planted
+    entry, the directory holds only ``sub`` and ``kept.txt`` with its input, and nothing is written through a link."""
+    workspace = _nested_workspace(tmp_path)
+    shutil.rmtree(tmp_path / "sub")
+    planted(tmp_path / "sub")
+    before = os.lstat(tmp_path / "sub")
+    prepared = workspace.record()
+    (tmp_path / "kept.txt").unlink()
+    assert workspace.reset_to(prepared, {name: "x", "kept.txt": "y"})
+    after = os.lstat(tmp_path / "sub")
+    assert (after.st_mode, after.st_ino, after.st_ctime_ns) == (before.st_mode, before.st_ino, before.st_ctime_ns)
+    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "sub"] and (tmp_path / "kept.txt").read_text() == "y"
+
+
+def _replaced_by_a_dangling_link(path: pathlib.Path) -> None:
+    path.unlink()
+    path.symlink_to("/nonexistent")
+
+
+@pytest.mark.parametrize("spoil", [pathlib.Path.unlink, _replaced_by_a_dangling_link], ids=["removed", "replaced"])
+def test_a_reset_writes_no_input_where_the_prepared_tree_held_a_file(tmp_path, spoil):
+    """A file a turn put where an input's directory was, which a later prepare recorded, goes once the run removed or
+    replaced it, and the input, which the prepare did not leave, stays unwritten, so a later prepare can write a file
+    there: afterwards only ``kept.txt`` is left, written again."""
+    workspace = _nested_workspace(tmp_path)
+    shutil.rmtree(tmp_path / "sub")
+    (tmp_path / "sub").write_text("")
+    prepared = workspace.record()
+    spoil(tmp_path / "sub")
+    (tmp_path / "kept.txt").unlink()
+    assert workspace.reset_to(prepared, {"sub/deeper/data.txt": "x", "kept.txt": "y"})
+    assert os.listdir(tmp_path) == ["kept.txt"] and (tmp_path / "kept.txt").read_text() == "y"
+
+
+def test_a_reset_writes_only_the_lowest_of_nested_inputs_whose_entries_went(tmp_path):
+    """Inputs at ``a``, ``a/b/c`` and ``a/b/c/d``, whose recorded entries all went, cannot all exist: the reset writes
+    ``a/b/c/d``, below a directory at each of the others, and ``ab``, which only shares a name prefix with ``a``."""
+    (tmp_path / "a" / "b" / "c").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "c" / "d").write_text("p")
+    (tmp_path / "ab").write_text("p")
+    workspace = Workspace(str(tmp_path))
+    prepared = workspace.record()
+    shutil.rmtree(tmp_path / "a")
+    (tmp_path / "ab").unlink()
+    assert workspace.reset_to(prepared, {"a": "1", "a/b/c": "2", "a/b/c/d": "3", "ab": "4"})
+    assert (tmp_path / "a" / "b" / "c" / "d").read_text() == "3" and (tmp_path / "ab").read_text() == "4"
+
+
+def _on_call(monkeypatch, call: str, path: pathlib.Path, effect) -> list[int]:
+    """``os.<call>`` on ``path``, named or through a descriptor on it, returns ``effect(made)``, ``made()`` making the
+    call. Returns the errno of each ``OSError`` the call raises there."""
+    real = getattr(os, call)
+    target = str(path)
+    raised = []
+
+    def instead(subject, *args, **kwargs):
+        def made():
+            return real(subject, *args, **kwargs)
+
+        named = os.readlink(f"/proc/self/fd/{subject}") if isinstance(subject, int) else os.fspath(subject)
+        if named != target:
+            return made()
+        try:
+            return effect(made)
+        except OSError as error:
+            raised.append(error.errno)
+            raise
+
+    monkeypatch.setattr(os, call, instead)
+    return raised
+
+
+def _raising(code: int, path: pathlib.Path):
+    """An effect that fails the call on ``path`` as the call itself would, naming it."""
+
+    def effect(made):
+        raise OSError(code, os.strerror(code), str(path))
+
+    return effect
+
+
+def _after(change, path: pathlib.Path):
+    """An effect that makes ``change(path)`` the first time, then the call."""
+    pending = [True]
+
+    def effect(made):
+        if pending:
+            pending.clear()
+            change(path)
+        return made()
+
+    return effect
+
+
+def _removed(path: pathlib.Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _parent_replaced_by_a_file(path: pathlib.Path) -> None:
+    shutil.rmtree(path.parent)
+    path.parent.write_text("")
+
+
+def _parent_replaced_by_a_link_to_itself(path: pathlib.Path) -> None:
+    shutil.rmtree(path.parent)
+    path.parent.symlink_to(path.parent.name)
+
+
+# Each errno a program can cause while the record reads its tree: the call that returns it, the entry that call is
+# made on, what the program does to the tree just before it, and what the record then holds no entry for. With no
+# change the call raises the errno in its place, as only NFS (ESTALE), a deeper tree (ENAMETOOLONG), a recorder that is
+# not root (EACCES), a race (ENODATA) or a filesystem with no per-inode attribute cap (E2BIG) makes it.
+_PROGRAM_CAUSED_FAULTS = (
+    (errno.ENOENT, "lstat", "kept.txt", _removed, ()),
+    (errno.ENOTDIR, "lstat", "sub/data.txt", _parent_replaced_by_a_file, ()),
+    (errno.ELOOP, "lstat", "sub/data.txt", _parent_replaced_by_a_link_to_itself, ()),
+    (errno.ESTALE, "lstat", "kept.txt", None, ()),
+    (errno.ENAMETOOLONG, "lstat", "kept.txt", None, ()),
+    (errno.EACCES, "open", "sub", None, ()),
+    (errno.ENODATA, "getxattr", "sub", None, ()),
+    (errno.E2BIG, "listxattr", "sub", None, ()),
+    (errno.ENOENT, "scandir", "sub", _removed, ("sub/data.txt",)),
+)
+
+
+@pytest.mark.parametrize(
+    ("code", "call", "name", "change", "unlisted"),
+    _PROGRAM_CAUSED_FAULTS,
+    ids=[f"{errno.errorcode[code]}-{call}" for code, call, *_ in _PROGRAM_CAUSED_FAULTS],
+)
+def test_the_record_counts_what_its_program_spoiled_as_changed_and_raises_on_a_host_fault(
+    tmp_path, monkeypatch, code, call, name, change, unlisted
+):
+    """An errno a program can cause at a call the record makes records the entry it hits as changed (kind 0), or the
+    directory whose listing it hits as one it could not list (kind ``S_IFDIR``), at inode 0, which no stamp matches; an
+    I/O error at that call is the host's and raises."""
+    workspace = _nested_workspace(tmp_path)
+    entry = tmp_path / name
+    if call == "getxattr":  # read only for a name listxattr gives, here one removed before it is read
+        _on_call(monkeypatch, "listxattr", entry, lambda made: ["user.gone"])
+    with monkeypatch.context() as patched:
+        _on_call(patched, call, entry, _raising(errno.EIO, entry))
+        with pytest.raises(OSError) as host_fault:
+            workspace.record()
+    assert host_fault.value.errno == errno.EIO
+    raised = _on_call(monkeypatch, call, entry, _raising(code, entry) if change is None else _after(change, entry))
+    entries = {prepared.path: prepared for prepared in workspace.record()}
+    assert raised == [code]
+    assert entries.keys() == {"", "sub", "sub/data.txt", "kept.txt"} - set(unlisted)
+    unexamined = [(path, entry.kind) for path, entry in entries.items() if entry.inode == 0]
+    assert unexamined == [(name, stat.S_IFDIR if unlisted else 0)]
+
+
+@pytest.mark.parametrize("code", [errno.ESTALE, errno.EACCES, errno.E2BIG], ids=errno.errorcode.get)
+@pytest.mark.parametrize("call", ["lstat", "open", "listxattr", "scandir"])
+def test_the_record_raises_on_any_error_reading_or_listing_the_working_directory(tmp_path, monkeypatch, call, code):
+    """Any errno, even one a program can cause, since a reset cannot remove the directory itself: recorded as
+    unexamined, it would be given mode 0 by the reset; left unlisted, the reset would remove what the prepare built and
+    report no change."""
+    workspace = _nested_workspace(tmp_path)
+    raised = _on_call(monkeypatch, call, tmp_path, _raising(code, tmp_path))
+    with pytest.raises(OSError) as error:
+        workspace.record()
+    assert error.value.errno == code and raised == [code]
+
+
+def test_a_reset_writes_again_an_input_the_record_could_not_read(tmp_path, monkeypatch):
+    """An input removed while the record reads it, as by a process a run left behind, is recorded as changed, and the
+    reset writes it again."""
+    workspace = _nested_workspace(tmp_path)
+    with monkeypatch.context() as patched:
+        raised = _on_call(patched, "lstat", tmp_path / "kept.txt", _after(_removed, tmp_path / "kept.txt"))
+        prepared = workspace.record()
+    assert raised == [errno.ENOENT]
+    assert workspace.reset_to(prepared, {"kept.txt": "written"})
+    assert (tmp_path / "kept.txt").read_text() == "written"
+
+
+def test_a_reset_writes_no_input_beneath_a_file_the_record_could_not_read(tmp_path, monkeypatch):
+    """A file a prepare wrote where an input's directory was, removed while the record reads it, is recorded as
+    changed and goes. The input beneath it, which the prepare did not leave, stays unwritten, so the next prepare can
+    write that file again: afterwards only ``kept.txt`` is left."""
+    workspace = _nested_workspace(tmp_path)
+    shutil.rmtree(tmp_path / "sub")
+    (tmp_path / "sub").write_text("F")
+    with monkeypatch.context() as patched:
+        raised = _on_call(patched, "lstat", tmp_path / "sub", _after(_removed, tmp_path / "sub"))
+        prepared = workspace.record()
+    assert raised == [errno.ENOENT]
+    assert workspace.reset_to(prepared, {"sub/data.txt": "x"})
+    assert os.listdir(tmp_path) == ["kept.txt"]
+
+
+def test_a_reset_writes_the_input_beneath_a_directory_the_record_could_not_list_not_the_one_at_it(
+    tmp_path, monkeypatch
+):
+    """Inputs at ``sub``, a directory the record could not list, and at ``sub/data.txt`` cannot both exist: the reset
+    writes only the one beneath, which the prepare may have left, and raises on neither."""
+    workspace = _nested_workspace(tmp_path)
+    with monkeypatch.context() as patched:
+        raised = _on_call(patched, "scandir", tmp_path / "sub", _raising(errno.EACCES, tmp_path / "sub"))
+        prepared = workspace.record()
+    assert raised == [errno.EACCES]
+    assert workspace.reset_to(prepared, {"sub": "1", "sub/data.txt": "2"})
+    assert (tmp_path / "sub" / "data.txt").read_text() == "2" and os.listdir(tmp_path / "sub") == ["data.txt"]
+
+
+def test_a_reset_writes_again_an_input_at_a_directory_the_record_could_not_list(tmp_path, monkeypatch):
+    """An input at a directory the record could not list, with none beneath it, as where a turn put a directory in
+    place of a ``write_file`` input: the reset removes that directory, an entry that went, and writes the input there
+    again."""
+    workspace = _nested_workspace(tmp_path)
+    with monkeypatch.context() as patched:
+        raised = _on_call(patched, "scandir", tmp_path / "sub", _raising(errno.EACCES, tmp_path / "sub"))
+        prepared = workspace.record()
+    assert raised == [errno.EACCES]
+    assert workspace.reset_to(prepared, {"sub": "A"})
+    assert (tmp_path / "sub").read_text() == "A"
+
+
+@pytest.mark.parametrize("name", ["pkg/mod.py", "gone.txt"], ids=["under-a-kept-file", "removed-by-a-turn"])
+def test_a_reset_writes_no_input_beside_a_directory_the_record_could_not_list(tmp_path, monkeypatch, name):
+    """A directory the record could not list makes due only the inputs beneath it. An input beside it, under the file
+    ``pkg`` the prepare left in place or one a turn removed before the prepare, stays unwritten, where its write would
+    raise or add what the prepare did not leave: afterwards the input beneath is written again, ``pkg`` is still a
+    file and the directory holds the names it held."""
+    workspace = _nested_workspace(tmp_path)
+    (tmp_path / "pkg").write_text("")
+    with monkeypatch.context() as patched:
+        raised = _on_call(patched, "scandir", tmp_path / "sub", _raising(errno.EACCES, tmp_path / "sub"))
+        prepared = workspace.record()
+    assert raised == [errno.EACCES]
+    assert workspace.reset_to(prepared, {name: "x", "sub/data.txt": "y"})
+    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "pkg", "sub"] and (tmp_path / "pkg").is_file()
+    assert (tmp_path / "sub" / "data.txt").read_text() == "y"
+
+
+def test_a_reset_writes_again_only_the_inputs_it_does_not_find_in_place(tmp_path, monkeypatch):
+    """An input the run removed is written again; one still in place is left as it is, so its change time stays and
+    the next reset still finds it in place."""
+    workspace = _nested_workspace(tmp_path)
+    prepared = workspace.record()
+    (tmp_path / "kept.txt").unlink()
+    written = []
+    write = Workspace.write
+
+    def recording(self, name, content):
+        written.append(name)
+        write(self, name, content)
+
+    monkeypatch.setattr(Workspace, "write", recording)
+    assert workspace.reset_to(prepared, {"sub/data.txt": "x", "kept.txt": "y"})
+    assert written == ["kept.txt"] and (tmp_path / "kept.txt").read_text() == "y"
 
 
 @pytest.mark.parametrize("field", ["kind", "inode", "changed_ns"])

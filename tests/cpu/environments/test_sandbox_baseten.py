@@ -639,6 +639,27 @@ def test_api_key_never_logged(fake, caplog):
     assert API_KEY not in caplog.text and TOKEN not in caplog.text
 
 
+def test_api_key_with_a_line_break_never_reaches_an_error(fake, monkeypatch):
+    """An error becomes the tool result the policy reads and a line of the run's log."""
+    sandbox = _sandbox(fake, max_retries=0)
+    # A key read from a file with CRLF endings (export BASETEN_API_KEY=$(cat key)) keeps its \r.
+    monkeypatch.setenv("BASETEN_API_KEY", f"{API_KEY}\r")
+
+    result = sandbox.run("print(1)")
+
+    assert result.error is not None and API_KEY not in result.error, result.error
+
+
+@pytest.mark.parametrize("key", [f"{API_KEY}\n", f"{API_KEY}\r"])
+def test_key_with_a_line_break_is_refused_at_construction_without_quoting_it(monkeypatch, key):
+    monkeypatch.setenv("BASETEN_API_KEY", key)
+
+    with pytest.raises(ValueError, match="BASETEN_API_KEY holds a line break") as refused:
+        BasetenSandbox()
+
+    assert API_KEY not in str(refused.value)
+
+
 def test_factory_and_env_config_select_baseten(fake, monkeypatch):
     monkeypatch.setenv("HALO_SANDBOX_BACKEND", "baseten")
     assert isinstance(build_sandbox(), BasetenSandbox)

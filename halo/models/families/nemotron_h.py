@@ -1,6 +1,6 @@
 """Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
-document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
-signature fails loud. The composite's head accessors, which change no forward, are set at import."""
+document, and Radio's layer scale, which no serving engine reads. Idempotent; a moved upstream signature fails loud. The
+composite's head accessors, which change no forward, are set at import."""
 
 import functools
 import logging
@@ -15,6 +15,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.hub_kernel_dispatch import resolve_kernels_wrapped
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -30,7 +31,6 @@ _MAX_PADDED_AREA = 1.25
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
-UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
@@ -164,7 +164,7 @@ def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_argum
     return torch.cat(outputs).reshape(hidden_states.shape)
 
 
-@functools.wraps(nemotron_modeling.mamba2_chunk_scan)
+@functools.wraps(resolve_kernels_wrapped(nemotron_modeling.mamba2_chunk_scan))
 def _document_chunk_scan(
     hidden_states,
     dt,
@@ -212,13 +212,7 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
 
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
-    original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
-
-    @functools.wraps(original_init)
-    def __init__(self, config, *args, **kwargs):
-        original_init(self, config, *args, **kwargs)
-        # Upstream clamps at ``time_step_min``; both engines apply (0, inf) whether a release declares it or not.
-        self.time_step_limit = tuple(config.time_step_limit)
+    original_forward = mixer_cls.forward
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
@@ -229,7 +223,6 @@ def _patch_mamba_mixer() -> None:
             )
         return original_forward(self, *args, **kwargs)
 
-    mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
 
 
@@ -317,7 +310,6 @@ def apply_nemotron_h_patches() -> None:
         patch,
     )
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
-    verify_upstream_parameters(mixer_cls.__init__, ("self", "config", "layer_idx", "initialize_mixer_weights"), patch)
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
@@ -331,6 +323,6 @@ def apply_nemotron_h_patches() -> None:
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan per group and document, Radio's lambda1, and PEFT's Mamba target check "
+            "to admit out_proj"
         )

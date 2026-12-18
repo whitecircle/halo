@@ -15,7 +15,7 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
-from halo.checkpoint.tools.deepseek_v4_dequant import reject_uneven_fp8_blocks
+from halo.model_loading.quantization_routes import reject_uneven_fp8_blocks
 from scripts.before_training.convert_deepseek_v4_bf16 import main
 from tests.common.models import TINY_DSV4_CONFIG
 from tests.common.tiny_models import randomize_tid2eid, word_level_tokenizer
@@ -149,6 +149,23 @@ def test_an_uneven_fp8_block_grid_is_refused_before_the_load(tmp_path):
     )
     with pytest.raises(ValueError, match="neither one block nor a multiple"):
         reject_uneven_fp8_blocks(str(tmp_path), _BLOCK)
+
+
+def test_the_converter_refuses_an_uneven_fp8_block_grid_before_any_write(tmp_path, monkeypatch):
+    """The refusal rides on the dequantize=True load the converter runs, which reads every fp8 header first."""
+    source, _, _ = _write_fp8_checkpoint(tmp_path / "src")
+    weights = os.path.join(source, "model.safetensors")
+    weight, scale = _block_quantize(torch.randn(192, 128))
+    save_file(
+        {**load_file(weights), "model.uneven.weight": weight, "model.uneven.weight_scale_inv": scale},
+        weights,
+        metadata={"format": "pt"},
+    )
+    output = str(tmp_path / "out")
+    monkeypatch.setattr(sys, "argv", ["convert_deepseek_v4_bf16.py", "--model_id", source, "--output_dir", output])
+    with pytest.raises(ValueError, match="dimension 192 is neither one block nor a multiple"):
+        main()
+    assert not os.path.exists(output)
 
 
 if __name__ == "__main__":

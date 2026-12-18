@@ -1,5 +1,5 @@
 """Qwen sparse attention (QSA) for uncached ``qwen4_exp`` training rows, memory linear in the row length, selecting the
-blocks transformers' dense indexer selects. Attention runs on the block-sparse kernel or, as reference and fallback, on
+blocks transformers' indexer selects. Attention runs on the block-sparse kernel or, as reference and fallback, on
 masked SDPA tiles. A checkpoint's recompute attends the first pass's selection."""
 
 import logging
@@ -24,6 +24,7 @@ from halo.kernels.block_sparse_attention import (
 from halo.kernels.fp32_matmul import to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.selection import flash_attention_deterministic
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.row_documents import RowDocument, row_documents
 from halo.runtime.ranks import is_global_main_process
@@ -54,13 +55,28 @@ class QSASelection:
 
 def _block_scores(queries: torch.Tensor, pooled: torch.Tensor) -> torch.Tensor:
     """The head-summed ReLU of the fp32 dot products, in transformers' op order."""
-    scores = torch.matmul(queries.float(), pooled.float().transpose(-1, -2)).transpose(-1, -2)
-    return torch.relu(scores).sum(dim=-1) / math.sqrt(pooled.shape[-1])
+    scores = torch.matmul(queries.float(), pooled.float().transpose(-1, -2))
+    return scores.relu().sum(dim=-2) / math.sqrt(pooled.shape[-1])
 
 
-def _rescore_like_transformers(query: torch.Tensor, pooled: torch.Tensor, count: int, block_topk: int) -> torch.Tensor:
-    """One query against its ``count`` complete blocks, so a tie at the cutoff resolves in transformers' order."""
-    return _block_scores(query, pooled[:count]).topk(min(block_topk, count), dim=0).indices
+def _visible_keys(doc: RowDocument, lo: int, hi: int, device: torch.device) -> torch.Tensor:
+    """Per query of ``[lo, hi)``, how many of the document's keys it sees: those up to itself, none for a padding
+    query, which transformers' indexer gives no key."""
+    return doc.visible_keys(lo, hi, device) * (torch.arange(lo, hi, device=device) < doc.key_stop)
+
+
+def _rescore_like_transformers(
+    scores: torch.Tensor, complete: torch.Tensor, candidates: int, block_topk: int
+) -> torch.Tensor:
+    """``[queries, block_topk]`` block ids: transformers' ``select_topk_indices`` over each query's ``candidates``
+    blocks, those past its ``complete`` ones at ``-inf``, so a tie at the cutoff resolves as its ``topk`` resolves it
+    on a row holding the document alone."""
+    blocks = scores.shape[-1]
+    row = scores.new_full((scores.shape[0], candidates), -torch.inf)
+    row[:, :blocks] = scores.masked_fill(
+        torch.arange(blocks, device=scores.device) >= complete.unsqueeze(-1), -torch.inf
+    )
+    return qwen4_exp_modeling.select_topk_indices(row, block_topk)
 
 
 def _indexer_chunk(blocks: int, index_heads: int) -> int:
@@ -97,7 +113,8 @@ def _compute_selection(
     attention_mask: torch.Tensor | None,
 ) -> QSASelection:
     batch, length, _ = hidden_states.shape
-    head_dim, ratio, block_topk = indexer.index_head_dim, indexer.compress_ratio, indexer.block_topk
+    head_dim, ratio = indexer.index_head_dim, indexer.compress_ratio
+    block_topk = indexer.token_budget // ratio
     if indexer.index_kv_heads != 1:
         raise ValueError(
             f"QSA pools one indexer key head per block, got indexer_kv_heads={indexer.index_kv_heads}: the config "
@@ -119,8 +136,9 @@ def _compute_selection(
     blocks = torch.full((batch, length, block_topk), -1, dtype=index_dtype, device=hidden_states.device)
     spans = torch.zeros(batch, length, 2, dtype=torch.int32, device=hidden_states.device)
     for doc in documents:
+        visible = _visible_keys(doc, doc.start, doc.stop, hidden_states.device)
         spans[doc.row, doc.start : doc.stop, 0] = doc.key_start
-        spans[doc.row, doc.start : doc.stop, 1] = doc.visible_keys(doc.start, doc.stop, hidden_states.device)
+        spans[doc.row, doc.start : doc.stop, 1] = visible
         count = (doc.key_stop - doc.key_start) // ratio
         if count == 0:
             continue
@@ -130,6 +148,7 @@ def _compute_selection(
         pooled = qwen4_exp_modeling.apply_rotary_pos_emb(
             pooled.unsqueeze(1), cos=cos[doc.row, block_starts], sin=sin[doc.row, block_starts]
         ).squeeze(1)
+        complete = visible // ratio
         # Read back once per document, as a host read per tile would stall the device per tile.
         tied = torch.zeros(doc.stop - doc.start, dtype=torch.bool, device=hidden_states.device)
         chunk = _indexer_chunk(count, queries.shape[2])
@@ -138,13 +157,20 @@ def _compute_selection(
             chunk_blocks = doc.tile_keys(hi) // ratio
             if chunk_blocks == 0:
                 continue
-            complete = doc.visible_keys(lo, hi, hidden_states.device) // ratio
-            selected, chunk_tied = _select_tile(queries[doc.row, lo:hi], pooled, complete, chunk_blocks, block_topk)
+            local = slice(lo - doc.start, hi - doc.start)
+            selected, chunk_tied = _select_tile(
+                queries[doc.row, lo:hi], pooled, complete[local], chunk_blocks, block_topk
+            )
             blocks[doc.row, lo:hi] = selected.to(index_dtype)
-            tied[lo - doc.start : hi - doc.start] = chunk_tied
-        for query in (tied.nonzero().flatten() + doc.start).tolist():
-            complete = doc.tile_keys(query + 1) // ratio
-            blocks[doc.row, query] = _rescore_like_transformers(queries[doc.row, query], pooled, complete, block_topk)
+            tied[local] = chunk_tied
+        local = tied.nonzero().flatten()
+        if local.numel():
+            # transformers' candidates for a row holding this document alone, padding included: packed or alone, a
+            # tie resolves the same way.
+            candidates = -(-(doc.stop - doc.start) // ratio)
+            scores = _block_scores(queries[doc.row, local + doc.start], pooled)
+            rescored = _rescore_like_transformers(scores, complete[local], candidates, block_topk)
+            blocks[doc.row, local + doc.start] = rescored.to(index_dtype)
     return QSASelection(documents=documents, blocks=blocks, spans=spans, compress_ratio=ratio)
 
 
@@ -209,7 +235,7 @@ def _tiles(selection: QSASelection, device: torch.device):
             hi = min(lo + QUERY_TILE, doc.stop)
             keys = doc.tile_keys(hi)
             if keys:
-                visible = doc.visible_keys(lo, hi, device)
+                visible = _visible_keys(doc, lo, hi, device)
                 mask = _tile_mask(selection.blocks[doc.row, lo:hi], visible, keys, selection.compress_ratio)
                 yield doc.row, lo, hi, slice(doc.key_start, doc.key_start + keys), mask
 
@@ -344,7 +370,7 @@ def qsa_layouts(model: nn.Module) -> set[tuple[torch.device, int, int, int, int]
             module.indexer.compress_ratio,
         )
         for module in model.modules()
-        if isinstance(module, qwen4_exp_modeling.Qwen4ExpTextAttention)
+        if isinstance(module, tuple(classes.attention for classes in FLASH_NEXT_CLASS_SETS))
     }
 
 
@@ -381,15 +407,16 @@ def qsa_attention_forward(
     seq_idx: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """``attention_mask`` is the 2-D padding mask or ``None`` and ``seq_idx`` marks the documents."""
+    """``attention_mask`` is the ``[batch, sequence]`` padding mask or ``None`` and ``seq_idx`` marks the documents."""
     if cache is not None:
         raise ValueError("QSA serves uncached rows; a call with cache takes the stock forward.")
     if module.training and module.attention_dropout:
         raise ValueError(f"QSA applies no attention dropout, got attention_dropout={module.attention_dropout}")
-    if attention_mask is not None and attention_mask.ndim != 2:
+    if attention_mask is not None and attention_mask.shape != hidden_states.shape[:2]:
         raise ValueError(
-            f"QSA reads documents from seq_idx and padding from a 2-D mask, got a {attention_mask.ndim}-D "
-            "attention_mask: pass the model the per-layer-type mask mapping."
+            f"QSA reads documents from seq_idx and padding from a [batch, sequence] mask, got an attention_mask of "
+            f"shape {tuple(attention_mask.shape)} for {tuple(hidden_states.shape[:2])} rows: pass the model the "
+            "per-layer-type mask mapping."
         )
     selection = select_qsa_keys(module.indexer, hidden_states, position_embeddings, seq_idx, attention_mask)
     input_shape = hidden_states.shape[:-1]

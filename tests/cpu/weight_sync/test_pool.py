@@ -244,7 +244,7 @@ def test_a_server_that_already_streamed_a_chunk_is_not_retried(monkeypatch):
     assert not clients[0].can_replay_sync, "a client that streamed a chunk must report itself unreplayable"
 
     wire.fail_on_send = True
-    with pytest.raises(RuntimeError, match="already streaming"):
+    with pytest.raises(RuntimeError, match=r"not retried: .* left PAUSED"):
         pool.finish_weight_update()
 
     assert reconnects == [], "a half-updated engine was reconnected and re-sent only the tail"
@@ -326,6 +326,7 @@ def test_reconnect_retires_the_old_client_before_probing_the_replacement():
 
     class RecordingClient:
         CHUNK_STAGER = PackedChunkStager
+        is_unusable = False
 
         def share_stager(self, stager):
             pass
@@ -437,15 +438,20 @@ def test_a_reconnected_client_is_built_like_the_first_connect():
     assert replacement._co_load_groups == scoped, "the replacement lost the scope the push gave the pool"
 
 
-def _reconnect_probe():
+def _reconnect_probe(*, unservable_after_close: bool = False):
     closed: list[str] = []
 
     class Old:
+        is_unusable = False
+        unusable_reason = None
+
         def drain_param_buffer(self):
             return []
 
         def close_communicator(self):
             closed.append("graceful")
+            if unservable_after_close:
+                self.is_unusable, self.unusable_reason = True, "it holds no model: RESTART it"
 
         def close_communicator_of_restarted_server(self):
             closed.append("local")
@@ -487,6 +493,31 @@ def test_a_failure_triggered_reconnect_still_closes_the_old_client_gracefully():
     pool._reconnect(0)
 
     assert closed == ["graceful"]
+
+
+def test_a_reconnect_whose_close_finds_the_engine_unservable_keeps_the_old_client_and_its_reason():
+    """vLLM refuses the close once a failed first chunk ended its session, its open having unloaded the model: a new
+    client would find the server paused and push into an engine with no model."""
+    pool, closed = _reconnect_probe(unservable_after_close=True)
+    old = pool._clients[0]
+
+    with pytest.raises(RuntimeError, match="it holds no model: RESTART it"):
+        pool._reconnect(0)
+
+    assert closed == ["graceful"]
+    assert pool._clients[0] is old, "a client was built for a server no replay can reach"
+
+
+def test_a_restarted_server_gets_a_new_client_even_where_a_failed_sync_left_the_old_one_unusable():
+    """The restart the unusable client asks for is what clears its state, so the replacement must be built."""
+    pool, closed = _reconnect_probe()
+    old = pool._clients[0]
+    old.is_unusable, old.unusable_reason = True, "it holds no model: RESTART it"
+
+    pool.reconnect_servers(["http://server0:8000"])
+
+    assert closed == ["local"]
+    assert pool._clients[0] is not old, "a restarted server was left on the client of the engine it replaced"
 
 
 def _blocking_pool(*, marked: bool):

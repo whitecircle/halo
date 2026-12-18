@@ -266,6 +266,45 @@ def test_the_self_distillation_policy_and_reference_loads_share_one_request():
     assert len(set(requests.values())) == 1, requests
 
 
+@pytest.mark.parametrize(
+    ("reference", "batch_size", "refused"),
+    [("org/gemma-2-27b", 2, True), ("org/gemma-2-27b", 1, False), (_MODEL_ID, 2, False)],
+    ids=["separate-padded-bs2", "separate-unpadded-bs1", "the-policys-own-checkpoint"],
+)
+def test_a_separate_softcapped_reference_on_fa4_is_refused_before_any_weight_loads(
+    tmp_path, reference, batch_size, refused
+):
+    """A head_dim-256 Gemma 2 policy's own load moves a pinned FA4 to FA2, while a Gemma 2 27B reference loads the
+    pin and keeps it on the same padded rows, which reach FA4's varlen kernels."""
+    module = _self_distill_module()
+    loads = []
+
+    def load(_context, *_args, **kwargs):
+        loads.append(kwargs)
+        raise _PolicyLoadReached
+
+    yaml_body = (
+        f"conversation_field: prompt\nsdpg_beta_base: 0\nattn_implementation: {FA4}\nreference_kl_coef: 0.5\n"
+        f"reference_model_name_or_path: {reference}\nper_device_train_batch_size: {batch_size}\n"
+    )
+    with (
+        _blackwell_main(module, tmp_path, yaml_body),
+        mock.patch.object(model_setup, "fetch_checkpoint_config", return_value=_gemma2(256)),
+        mock.patch.object(module, "_require_reference_token_ids"),
+        mock.patch.object(module, "_fetch_reference_config", return_value=_gemma2(128)),
+        mock.patch.object(module, "load_script_datasets", return_value=(_dataset(), False)),
+        mock.patch.object(module, "resolve_vlm_run", return_value=False),
+        mock.patch.object(module, "load_policy_model", side_effect=load),
+        contextlib.suppress(_PolicyLoadReached),
+    ):
+        if refused:
+            with pytest.raises(ValueError, match="cannot run model_type='gemma2' .* attention logit softcapping"):
+                module.main()
+        else:
+            module.main()
+    assert [load["attn_default"] for load in loads] == ([] if refused else [FA4])
+
+
 def _embedding_backbone_loads(
     *,
     batch_size: int,

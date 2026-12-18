@@ -79,6 +79,11 @@ file and `SGLANG_REASONING_PARSER=gemma4`.
 - **Attention.** Keep `attn_implementation: sdpa`. Halo redirects any flash label to SDPA and builds the
   model with FlexAttention on the sliding-window layers and matmul attention on short global layers. At
   16,384 tokens, full SFT runs 3.9 times as fast as on plain SDPA (EP2 on two B300s).
+- **Chat template.** The SFT, preference, self-distillation and offline GRPO recipes pin
+  `gemma4-chat.jinja`. With thinking off, the hub template opens a served reply with an empty thought
+  channel but trains each reply without it; this file writes the channel in training too. Keep it for
+  the 26B-A4B and 31B. E2B and E4B keep their stock template, which has no such gap
+  ([details](../../agent-docs/models/gemma4.md#training-chat-template)).
 - **Batch size.** Keep `per_device_train_batch_size: 1` and scale with `gradient_accumulation_steps`.
   Packing builds a dense mask over the whole batch, and its memory grows with the square of
   `batch size × max_length`.

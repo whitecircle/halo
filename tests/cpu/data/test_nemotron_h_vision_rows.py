@@ -17,11 +17,11 @@ from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMamba2Mi
 
 from halo.data.collators.smpo import DataCollatorForVLMSMPO, concatenate_pairs
 from halo.data.collators.vlm import PreprocessedVLMDataCollator, VLMDataCollator
-from halo.data.pipeline.preferences import tokenize_vlm_preference_row
+from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_vlm_preference_row
 from halo.data.pipeline.vlm_rows import build_vlm_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_vlm_dataset
-from halo.data.vlm_render import resolve_image_token_ids
+from halo.data.vlm_render import resolve_media_token_ids
 from halo.entrypoints import data_setup
 from halo.entrypoints.data_setup import resolve_preference_vlm_run
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -160,7 +160,7 @@ def test_a_placeholder_the_tokenizer_lacks_does_not_mask_the_unknown_token():
         tokenizer=tokenizer,
     )
     assert processor.video_token_id == tokenizer.unk_token_id, "the fixture stands for the release"
-    masked = resolve_image_token_ids(tokenizer, processor)
+    masked = resolve_media_token_ids(tokenizer, processor)
     assert tokenizer.unk_token_id not in masked
     assert {tokenizer.convert_tokens_to_ids(token) for token in ("<image>", "<img>", "</img>")} <= masked
 
@@ -211,7 +211,8 @@ def _smpo_batch(processor) -> dict[str, torch.Tensor]:
     )
     pad_token_id = processor.tokenizer.pad_token_id
     collator = DataCollatorForVLMSMPO(pad_token_id=pad_token_id, processor=processor)
-    return concatenate_pairs(collator.torch_call([row]), pad_token_id)
+    stored = Dataset.from_list([row], features=VLM_SMPO_FEATURES)[0]
+    return concatenate_pairs(collator.torch_call([stored]), pad_token_id)
 
 
 def test_the_smpo_collator_doubles_the_grid_with_its_pixels_for_the_rejected_rows():

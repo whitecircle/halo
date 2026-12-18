@@ -1,10 +1,53 @@
-"""A CPU tensor reporting ``is_cuda``, for tests of code branching to a CUDA-only path on that attribute alone, and
-stand-ins for the ``out_dtype`` matmuls and the attention kernels that path calls, which CPU lacks."""
+"""A CPU tensor reporting ``is_cuda``, for tests of code branching to a CUDA-only path on that attribute alone, stand-ins
+for the ``out_dtype`` matmuls and the attention kernels that path calls, which CPU lacks, and a device reporting a given
+compute capability, shared memory and cuDNN version, with the cuDNN SDPA switch held in the test."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 _KERNEL_ALIGNMENT = 8
 _LSE_QUERY_PADDING = 128
+
+
+@contextmanager
+def fake_gpu(capability: tuple[int, int], shared_memory: int | None = None):
+    """This process's CUDA device: its compute capability and opt-in shared memory per block, ``None`` where the code
+    under test reads none."""
+    properties = SimpleNamespace(shared_memory_per_block_optin=shared_memory)
+    with (
+        patch.object(torch.cuda, "is_available", lambda: True),
+        patch.object(torch.cuda, "get_device_capability", lambda device=None: capability),
+        patch.object(torch.cuda, "get_device_properties", lambda device=None: properties),
+    ):
+        yield
+
+
+class CudnnSdpaSwitch:
+    """``torch.backends.cuda``'s cuDNN SDPA switch, on until the code under test turns it off."""
+
+    def __init__(self):
+        self.enabled = True
+
+    def set(self, enabled: bool) -> None:
+        self.enabled = enabled
+
+
+@contextmanager
+def fake_cudnn_gpu(capability: tuple[int, int], cudnn: int | None) -> Iterator[CudnnSdpaSwitch]:
+    """:func:`fake_gpu` under cuDNN ``cudnn`` (``torch.backends.cudnn.version()``, ``None`` without cuDNN), yielding
+    the cuDNN SDPA switch that ``enable_cudnn_sdp`` and ``cudnn_sdp_enabled`` read and write."""
+    switch = CudnnSdpaSwitch()
+    with (
+        fake_gpu(capability),
+        patch.object(torch.backends.cudnn, "version", lambda: cudnn),
+        patch.object(torch.backends.cuda, "cudnn_sdp_enabled", lambda: switch.enabled),
+        patch.object(torch.backends.cuda, "enable_cudnn_sdp", switch.set),
+    ):
+        yield switch
 
 
 class CudaLike(torch.Tensor):

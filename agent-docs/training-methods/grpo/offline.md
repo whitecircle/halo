@@ -2,7 +2,7 @@
 
 Offline GRPO trains on pre-collected, off-policy data: several completions per prompt, each with a pre-computed reward. Trainer `OfflineGRPOTrainer`, script `scripts/training/grpo/offline.py`, config `OfflineGRPOConfig` ([field reference](../../reference/configuration-reference.md#offlinegrpoconfig)).
 
-- **Models:** decoder-only, text-only. An encoder-decoder model is refused at construction, and the script refuses an image column.
+- **Models:** decoder-only. An encoder-decoder model is refused at construction. Image groups train on a multimodal checkpoint ([Images](#images)).
 - **Parallelism:** EP, TP, EP+TP, EP+ETP, pure ETP (`ep_size=1`), CP, EP+CP, PP, PP+EP and PP+ETP.
 - **CP:** full fine-tuning only. PEFT and native expert LoRA are rejected under CP, even at `kl_beta: 0`.
 - **PP:** full fine-tuning with both `max_prompt_length` and `max_completion_length` set; rows pad to the two caps' sum. `use_chunked_grpo_logprobs`, `compute_metrics` and PEFT are refused ([Trainer support](../../parallelism/pipeline-parallelism.md#trainer-support)).
@@ -31,6 +31,22 @@ Three conversational columns. A group is one **row**: put every completion of a 
 
 `scripts/inference/reward_model/rejection_sample.py` emits this shape with `--output_format offline_grpo`. `scripts/before_training/score_offline_grpo.py` writes the `rewards` of rows that carry only `prompt` and `completions` with any reward terms, a `whitecircle` term included ([Offline GRPO](rewards/whitecircle.md#offline-grpo)).
 
+### Images
+
+A multimodal checkpoint with image data runs as an image run, resolved as for SMPO: image parts inside `prompt`, or an `images` / `image` column (`images_field` names another), whose entries fill the prompt's `{"type": "image"}` parts in order.
+
+- Images belong in the prompt, which every completion of the group shares; an image part in a completion raises.
+- The map expands each group's prompt once through the processor and stores the expanded ids, so `max_prompt_length` counts the image tokens. A group over it is dropped, not cut, since a cut would split the placeholders; the log reports the kept count, and a split left empty raises on every rank. A lower `max_pixels` lowers the count. The image processor's settings key the map's cache, so a changed `max_pixels` or `min_pixels` maps the split again.
+- The map stores each image as the SFT map does ([Dataset Formats → SFT-VLM](../../data/dataset-formats.md#sft-vlm)): its source file where the row gives one, a lossless copy of the pixels otherwise. The collator, the forward and the reference therefore read the same pixels.
+- The collator runs the processor again beside the pixels and raises if the ids differ from the stored ones. The per-token types (`mm_token_type_ids`, `token_type_ids`) are padded over the completion, which is how Gemma 4's vision block and Qwen3-VL's positions read them.
+- Both log-prob paths take the pixels. The [per-row scorer](#row-positions) cannot cut a batch's row-major `pixel_values`, so an image run whose chunked path would forward a batch of two or more rows one row at a time (FA4, or a row-position family) is refused before the model load; set both batch sizes to 1 and raise `gradient_accumulation_steps`, or turn `use_chunked_grpo_logprobs` off where the family allows it.
+- `freeze_vision_tower`, adapters on the tower, and the refusal of a text-only batch where FSDP2's reduces cannot pair work as in [SFT](../sft.md#vision-language-models).
+- Set `generate_eval_examples: false`: the generation prompts are text-only, so the default `true` is refused.
+- Refused: CP, PP, a prefix LM (PaliGemma, whose `token_type_ids` of 0 mark the bidirectional prefix: the collator fills the completion with 0, so each completion token would see its own target), the template columns (`tools_field`, `reasoning_effort_field`), a preprocessed `pixel_values` column, which the map would skip, and a backbone whose forward takes no `pixel_values` under `use_chunked_grpo_logprobs`.
+- The run-start [reference](#reference-model) keys each row on a hash of its images too, so two groups with the same tokens and other images never share a score.
+- A micro-batch encodes each distinct image list once. The collator processes the lists the batch repeats once more (rows of one group share a hash of their images), and the forward encodes those and indexes the features into slot order as `mm_encoder_outputs`, with the batch's own `pixel_values` and grids kept for the positions. The run-start reference sweep encodes the same way. In fp32 the loss and gradients are the per-row encode's, up to the order a trained tower's gradient sums its slots' terms in; in bf16 the tower's kernels round the smaller batch differently, about 1e-3 on a row's mean log-prob on Qwen3-VL-2B. The first forward of a batch that repeats an image encodes every row and checks that the family's features hold one entry per image. Lists of one image each cannot tell that from an entry per row (Idefics3), which index alike there, so the first batch repeating a longer list checks again. A batch with as many rows as images cannot tell them apart either, as a text-only row's entry is empty, so the check waits for a later batch, as it does where every image encodes to one token, whose entry an entry per token (Inkling) holds alike. A family whose features hold another layout keeps encoding every row, which the log says once, and so does every forward while dropout runs in the image path. The row shuffle rarely puts two rows of one group in a micro-batch: `group_contiguous_batches: true` shuffles groups instead, so a step of 16 rows from groups of 8 holds 2 or 3 groups, not up to 16.
+- A reference scored live with the adapters off takes the policy pass's image features (`mm_encoder_outputs`) and skips the image encoder, which halves the encoder's forwards on an adapter run. It encodes again where the two encodes would differ or the family cannot take the features, and the log at construction names the cause: an adapter or `modules_to_save` anywhere outside the language model and the head (a tower, a projector, Idefics' connector) or on the input embeddings, which Apertus 1.5 embeds its images with; a multimodal model that names no language model apart from itself (Chameleon); or a family whose forward takes no `mm_encoder_outputs` (which also encodes every row's images). A family whose forward returns no `image_outputs` (Emu3, Granite 4 Vision) encodes again from its first image forward, which logs it. A training pass with dropout active outside the language model, a dropout layer or a float rate, also encodes again.
+
 ## Configuration
 
 ```yaml
@@ -50,7 +66,7 @@ learning_rate: 5.0e-06
 Per token the default `policy_gradient_formulation: prob_weighted` trains `-(π·A)`, and `reinforce` trains `-(log π·A)`. `min_log_prob` floors the log-probs of negative-advantage rows only, below 0, ramped linearly from `initial_min_log_prob` when that is set (refused with no floor to ramp toward). `kl_beta` is the k3 KL coefficient (Schulman's KL estimator, [Reference model](#reference-model)). Types and defaults: [OfflineGRPOConfig](../../reference/configuration-reference.md#offlinegrpoconfig).
 
 - The shipped recipes run `learning_rate: 5.0e-06`, the top of the SFT full-FT band; a wider batch helps ([sizing](../sft.md#learning-rate-and-global-batch-size)).
-- Both length knobs truncate, and the tokenizer's window is pinned only when both are bounded. A completion cut at its cap gets no EOS, so it is never taught to stop there.
+- Both length knobs truncate, except that an image run drops a group whose prompt is over `max_prompt_length` ([Images](#images)). The tokenizer's window is pinned only when both are bounded. A completion cut at its cap gets no EOS, so it is never taught to stop there.
 
 ### Advantages
 

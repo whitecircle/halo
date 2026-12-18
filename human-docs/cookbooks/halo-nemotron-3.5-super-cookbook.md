@@ -88,10 +88,6 @@ per token.
 Image and text rows can mix under `torchrun`: half-image rows ran at EP8 on the release with no hang. Training the
 vision tower on mixed rows rests on tiny-model tests only.
 
-With Liger on, a training step logs `mean_token_accuracy` 0 and `entropy` ln(vocab), because Liger writes its gradient
-into the fp32 logits the forward returns. The loss, the gradients and eval metrics that mask label -100 are right; a
-`compute_metrics` that reads logits at ignored positions sees zeros in eval too.
-
 ## Settings that matter
 
 - **Gradient checkpointing stays on.** By arithmetic a token holds about 66 MB without it, so a GPU fits about

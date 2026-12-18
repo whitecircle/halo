@@ -146,9 +146,9 @@ def _probe_logps(trainer, probe, *, adapters_disabled: bool) -> torch.Tensor:
         with torch.no_grad():
             if adapters_disabled:
                 with _adapters_disabled(unwrapped):
-                    logps = trainer._get_per_token_logps(trainer.model, ids, mask, keep)
+                    logps = trainer._get_per_token_logps(trainer.model, ids, mask, keep, {})
             else:
-                logps = trainer._get_per_token_logps(trainer.model, ids, mask, keep)
+                logps = trainer._get_per_token_logps(trainer.model, ids, mask, keep, {})
     finally:
         reshard_fsdp2_modules(trainer.model)
         if was_training:

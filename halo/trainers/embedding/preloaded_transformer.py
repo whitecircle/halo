@@ -1,5 +1,5 @@
 """sentence-transformers adapters. ST's ``Transformer`` reloads from a path, discarding the EP/TP patches, and its
-``gradient_checkpointing_*`` lack the keywords transformers' trainer passes."""
+checkpointing entry points do not hand transformers' trainer call to one transformers model."""
 
 import inspect
 
@@ -135,20 +135,29 @@ def _transformers_model(self) -> PreTrainedModel:
     return model
 
 
-def _gradient_checkpointing_enable(
-    self, gradient_checkpointing_kwargs=None, every_n_layers: int = 1, offload: bool = False
+def _activation_checkpointing_enable(
+    self, activation_checkpointing_kwargs=None, every_n_layers: int = 1, offload: bool = False
 ) -> None:
-    _transformers_model(self).gradient_checkpointing_enable(
-        gradient_checkpointing_kwargs, every_n_layers=every_n_layers, offload=offload
+    _transformers_model(self).activation_checkpointing_enable(
+        activation_checkpointing_kwargs, every_n_layers=every_n_layers, offload=offload
     )
 
 
-def _gradient_checkpointing_disable(self) -> None:
-    _transformers_model(self).gradient_checkpointing_disable()
+def _activation_checkpointing_disable(self) -> None:
+    _transformers_model(self).activation_checkpointing_disable()
+
+
+def _gradient_checkpointing_enable(
+    self, gradient_checkpointing_kwargs=None, every_n_layers: int = 1, offload: bool = False
+) -> None:
+    _activation_checkpointing_enable(self, gradient_checkpointing_kwargs, every_n_layers, offload)
 
 
 def patch_sentence_transformer_gradient_checkpointing() -> None:
-    """ST's ``gradient_checkpointing_enable`` / ``_disable`` lack transformers' ``every_n_layers`` and ``offload``, so
-    route them to the pipeline's transformers model. Idempotent."""
+    """Route both of transformers' spellings to the pipeline's transformers model, which raises when there is none:
+    sentence-transformers 6.1 drops ``every_n_layers`` and ``offload``, and 6.3, whose ``activation_checkpointing_enable``
+    transformers' trainer calls first, enables nothing on a pipeline holding no transformers model. Idempotent."""
+    BaseModel.activation_checkpointing_enable = _activation_checkpointing_enable
+    BaseModel.activation_checkpointing_disable = _activation_checkpointing_disable
     BaseModel.gradient_checkpointing_enable = _gradient_checkpointing_enable
-    BaseModel.gradient_checkpointing_disable = _gradient_checkpointing_disable
+    BaseModel.gradient_checkpointing_disable = _activation_checkpointing_disable

@@ -135,8 +135,67 @@ def test_blank_conversation_keeps_the_content_shape_and_is_dropped():
         {"role": "user", "content": "", "name": "asker"}
     ]
     assert blank_conversation() == [{"role": "user", "content": ""}]
+    # A turn without content stays so: "" does not fit a content column typed as a list of parts.
+    assert blank_conversation([{"role": "assistant", "content": None}]) == [{"role": "assistant", "content": None}]
     with pytest.raises(ValueError, match="Only text content can be blanked"):
         blank_conversation([{"role": "user", "content": [{"type": "image", "image": "img0"}]}])
+
+
+def test_blank_conversation_empties_every_part_a_template_writes_as_text():
+    """A ``thinking`` part and a part with no type are text to a template, so a row holding one is dropped through its
+    blank copy like any other. A ``thinking`` part's chunks are blanked in place."""
+    think = {"type": "thinking", "text": None, "thinking": "Two and two."}
+    answer = {"type": "text", "text": "4", "thinking": None}
+    chunks = {"type": "thinking", "thinking": [{"type": "text", "text": "Two and two."}]}
+    parts = [{"role": "assistant", "content": [think, answer, {"text": "bare"}, chunks]}]
+
+    blank = blank_conversation(parts)
+
+    assert blank == [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "text": None, "thinking": ""},
+                {"type": "text", "text": "", "thinking": None},
+                {"text": ""},
+                {"type": "thinking", "thinking": [{"type": "text", "text": ""}]},
+            ],
+        }
+    ]
+    assert not is_valid_example({"prompt": blank}, filter_field="prompt")
+    for part in (think, answer, {"text": "bare"}, chunks):
+        assert is_valid_example({"prompt": [{"role": "assistant", "content": [part]}]}, filter_field="prompt"), part
+
+
+@pytest.mark.parametrize("part", [{"type": "text"}, {"type": "thinking"}], ids=["text", "thinking"])
+def test_a_typed_part_with_no_text_field_is_blank_as_it_stands(part):
+    """A ``Json`` column keeps a missing key missing, so such a part reaches the blank copy without its field."""
+    turn = [{"role": "user", "content": [part]}]
+
+    assert blank_conversation(turn) == turn
+    assert not is_valid_example({"prompt": turn}, filter_field="prompt")
+
+
+@pytest.mark.parametrize(
+    ("part", "named"),
+    [
+        # Arrow gives every part of a column the union of the keys, so an image part holds a null ``text``.
+        ({"type": "image", "image": "img0", "text": None, "thinking": None}, "image"),
+        ({"type": "thinking", "thinking": [{"type": "image", "image": "img0"}]}, "thinking"),
+        ({"type": "text", "text": 4}, "text"),
+        ({"name": "lookup"}, None),
+        ("bare string", "str"),
+    ],
+    ids=["padded-image", "image-in-thinking", "number-as-text", "no-text-field", "no-dict"],
+)
+def test_a_part_that_is_not_text_counts_as_content_and_is_not_blanked(part, named):
+    """The refusal names the refused part of the content alone, by its own type."""
+    turn = [{"role": "user", "content": [{"type": "text", "text": ""}, part]}]
+
+    assert is_valid_example({"prompt": turn}, filter_field="prompt")
+    refusal = rf"Only text content can be blanked, and parts of type \[{named!r}\] hold.*max_prompt_length"
+    with pytest.raises(ValueError, match=refusal):
+        blank_conversation(turn)
 
 
 def test_map_and_filter_survives_all_rejected_writer_batch():

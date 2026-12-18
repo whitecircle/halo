@@ -6,11 +6,13 @@ from types import SimpleNamespace
 import pytest
 from accelerate import PartialState
 from datasets import DatasetDict
+from transformers import Qwen3Config
 
 import scripts.training.grpo.offline as offline_script
-from halo.configs.grpo_offline import OfflineGRPOConfig
+from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.entrypoints import data_setup
 from tests.common.offline_grpo import offline_grpo_dataset
 
 PartialState(cpu=True)
@@ -25,7 +27,12 @@ def _run_script(monkeypatch, tmp_path, *, presharded: bool, kl_beta: float, use_
         output_dir=str(tmp_path), kl_beta=kl_beta, use_cpu=True, bf16=False, use_liger_kernel=False, report_to="none"
     )
     model_config = ModelArguments(model_name_or_path="local-policy", use_peft=use_peft)
-    parsed = (SimpleNamespace(dataset="org/offline", reset_sinks=True), config, model_config, SimpleNamespace())
+    parsed = (
+        OfflineGRPOScriptArguments(dataset="org/offline", reset_sinks=True),
+        config,
+        model_config,
+        SimpleNamespace(),
+    )
     splits = DatasetDict(train=offline_grpo_dataset(2), test=offline_grpo_dataset(2, offset=2))
 
     def model_load(*_args, **_kwargs):
@@ -36,6 +43,7 @@ def _run_script(monkeypatch, tmp_path, *, presharded: bool, kl_beta: float, use_
         offline_script, "init_training_script", lambda *a, **k: SimpleNamespace(parallelism_config=ParallelismConfig())
     )
     monkeypatch.setattr(offline_script, "load_script_datasets", lambda *a, **k: (splits, presharded))
+    monkeypatch.setattr(data_setup, "probe_checkpoint", lambda *a, **k: (Qwen3Config(), False))
     monkeypatch.setattr(offline_script, "default_padded_attn_implementation", lambda *a, **k: "sdpa")
     monkeypatch.setattr(offline_script, "load_model_and_tokenizer", model_load)
     offline_script.main()

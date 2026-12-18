@@ -375,7 +375,7 @@ def test_pre_sm89_falls_back():
     orig = torch.cuda.get_device_capability
     try:
         for capability, mxfp4_calls in [((8, 0), 1), ((7, 5), 0)]:
-            q._device_capability.cache_clear()
+            q.device_capability.cache_clear()
             torch.cuda.get_device_capability = lambda *_, _c=capability: _c
             sm = f"SM {capability[0]}.{capability[1]}"
             with _Spy() as s:
@@ -393,7 +393,7 @@ def test_pre_sm89_falls_back():
                 assert s.calls["mxfp4"] == 2 * mxfp4_calls, f"{sm}: {s.calls['mxfp4']} mxfp4 kernel calls"
     finally:
         torch.cuda.get_device_capability = orig
-        q._device_capability.cache_clear()
+        q.device_capability.cache_clear()
     print("  pre-SM 8.9 eager fallback — OK")
 
 

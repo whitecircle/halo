@@ -85,7 +85,7 @@ def _trainer(path: str, loss_type: str, theta: torch.Tensor, beta: float, cp: tu
     trainer.max_completion_length = WIDTH
     trainer.args = SimpleNamespace(policy_gradient_formulation="reinforce", average_tokens_across_devices=True)
     trainer._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
-    trainer._get_per_token_logps = lambda model, ids, mask, keep: theta[ids[:, 0] - ROW_TOKEN, :keep]
+    trainer._get_per_token_logps = lambda model, ids, mask, keep, vision_inputs: theta[ids[:, 0] - ROW_TOKEN, :keep]
 
     def cp_shard_logps(model, ids, mask, labels):
         start, end = cp_chunk_bounds(ids.size(1), cp_rank, cp_size)

@@ -8,6 +8,7 @@ import inspect
 import re
 import textwrap
 from dataclasses import fields
+from types import SimpleNamespace
 from typing import get_args, get_type_hints
 
 import pytest
@@ -42,6 +43,12 @@ class _LowpTrainer(DistributedTrainerMixin):
 
     SUPPORTS_LOWP_PRECISION = True
     SUPPORTS_NATIVE_LOWP = True
+
+
+# A declared per-forward token budget, which moe_backend='mok' sizes its buffers from.
+_TOKEN_BUDGET = SimpleNamespace(per_device_train_batch_size=1, max_length=1024)
+# What a knob's non-default value needs beside it to be a valid config: mok refuses FSDP2-managed experts at EP 1.
+_COMPANIONS = {"moe_backend": {"fsdp_shard_ep1_experts": False}}
 
 
 def _defaults(cls) -> dict:
@@ -125,6 +132,28 @@ def test_the_native_backend_is_refused_on_a_trainer_no_test_runs_it_on():
     assert not simulated.lowp.native
 
 
+def test_under_mok_the_native_refusal_offers_a_remedy_mok_takes():
+    """MoK's one low-precision recipe is the native one, so it refuses the simulated backend the DeepGEMM message
+    offers; its bf16 kernels are what a trainer with no native test can train."""
+
+    class SimulatedOnly(DistributedTrainerMixin):
+        SUPPORTS_LOWP_PRECISION = True
+
+    def build(**arguments):
+        return parallelism_config_from_args(
+            ParallelismArguments(moe_backend="mok", fsdp_shard_ep1_experts=False, **arguments),
+            trainer_cls=SimulatedOnly,
+            training_config=SimpleNamespace(per_device_train_batch_size=1, max_length=1024),
+        )
+
+    mxfp8 = {"lowp_backend": "native", "lowp_backward_precision": "fp8", "lowp_apply_dense_mlp": False}
+    with pytest.raises(ValueError, match=re.escape("on MoK's MXFP8 kernels. Remove the lowp_* settings")):
+        build(lowp_precision="fp8", **mxfp8)
+    with pytest.raises(ValueError, match="moe_backend='mok' cannot run this configuration: lowp_precision='fp8'"):
+        build(lowp_precision="fp8")
+    assert not build().lowp.enabled
+
+
 def test_the_sft_trainer_admits_the_native_backend_and_teacher_distillation_refuses_it():
     native = ParallelismArguments(lowp_precision="fp8", lowp_backend="native", lowp_apply_dense_mlp=False)
     assert parallelism_config_from_args(native, trainer_cls=DistributedSFTTrainer).lowp.native
@@ -193,8 +222,9 @@ def test_every_same_name_knob_lands_on_the_built_config(subtests):
             requested = _non_default_value(arg_field)
 
             config = parallelism_config_from_args(
-                ParallelismArguments(**{arg_field: requested}),
+                ParallelismArguments(**{arg_field: requested, **_COMPANIONS.get(arg_field, {})}),
                 trainer_cls=_LowpTrainer,
+                training_config=_TOKEN_BUDGET,
             )
 
             assert getattr(config, arg_field) == requested, (

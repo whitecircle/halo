@@ -301,16 +301,22 @@ def test_only_a_loss_recording_the_sft_metrics_flushes_them_per_log(trainer_cls,
     assert folded.call_count == flushes
 
 
-def _vision_reuse_probe(model_type):
-    """Returns ``(activated, wrapper_installed)`` for a fake VLM of ``model_type``."""
+def _vision_reuse_probe(model_type, *, beta=BETA, projector_dropout=0.0, attention_dropout=0.0):
+    """Returns ``(activated, wrapper_installed)`` for a fake VLM of ``model_type`` whose projector holds a dropout of
+    ``projector_dropout``."""
 
     def original_get_image_features(*args, **kwargs):
         return "features"
 
     inner = nn.Module()
-    inner.config = types.SimpleNamespace(model_type=model_type)
-    inner.model = types.SimpleNamespace(get_image_features=original_get_image_features)
+    inner.config = types.SimpleNamespace(
+        model_type=model_type, vision_config=types.SimpleNamespace(attention_dropout=attention_dropout)
+    )
+    inner.model = nn.Module()
+    inner.model.multi_modal_projector = nn.Sequential(nn.Linear(4, 4), nn.Dropout(projector_dropout))
+    inner.model.get_image_features = original_get_image_features
     me = types.SimpleNamespace(
+        sdpg=SDPGArguments(sdpg_beta_base=beta),
         _vision_reuse_setup=False,
         _vision_reuse_active=False,
         _vision_record=False,
@@ -323,10 +329,21 @@ def _vision_reuse_probe(model_type):
 
 def test_vision_reuse_only_for_validated_families():
     """Replaying the student's features on the teacher pass is sound only where both passes call ``get_image_features``
-    once with identical inputs (LFM2-VL)."""
+    once with identical inputs (LFM2-VL). A dropout at ``p=0`` drops nothing, so it keeps the reuse."""
     assert _vision_reuse_probe("lfm2_vl") == (True, True)
     for model_type in ("qwen3_vl", "gemma4", "mistral3", None):
         assert _vision_reuse_probe(model_type) == (False, False), model_type
+
+
+@pytest.mark.parametrize(
+    "off",
+    [{"beta": 0.0}, {"projector_dropout": 0.1}, {"attention_dropout": 0.1}],
+    ids=["sdpg_beta_base=0", "projector_dropout", "vision_attention_dropout"],
+)
+def test_vision_reuse_stays_off_without_a_teacher_pass_or_where_the_image_path_drops_out(off):
+    """``sdpg_beta_base: 0`` runs no teacher pass to replay into, and the teacher pass runs in eval mode, so it must
+    not read features a train-mode dropout on the image path moved."""
+    assert _vision_reuse_probe("lfm2_vl", **off) == (False, False)
 
 
 if __name__ == "__main__":

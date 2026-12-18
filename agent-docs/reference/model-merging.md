@@ -11,6 +11,8 @@ Combine several fine-tuned checkpoints of the **same architecture** into one mod
 
 All checkpoints must share the architecture: every input carries the merge's reference key set (the base's under `task_arithmetic`/`ties`, else the first model's), nothing beyond it, and each key at one shape. A mismatch is refused from the safetensors headers before any output is written.
 
+A quantized input or base is refused before any tensor is read: one whose config declares a `quantization_config`, or whose safetensors store fp8 tensors under none (the claim [Quantized checkpoints](checkpoints.md#quantized-checkpoints) reads). A merge averages each stored tensor as a value, so it would average codes and their scales apart under the source's claim. Merge the BF16 checkpoints, and quantize the merge afterwards (`quantize_to_lowp.py`) where a quantized artifact is wanted.
+
 Floating-point tensors are merged in float32 and cast to `--dtype` (default `bfloat16`), except router-balancing tensors, which keep their source dtype (a bf16 cast quantizes away the fp32 sign steps the balancing update writes). Non-float tensors (routing tables, expert-count buffers) are copied through unchanged, and a disagreement between models raises rather than inventing an average.
 
 ## Usage
@@ -66,7 +68,7 @@ Two kinds of base key that no fine-tune stores pass the reference key set check.
 - a Hub base's stored tied `lm_head.weight`, when every fine-tune stores the embedding and the shipped config ties the pair at both levels (a multimodal wrapper's own `tie_word_embeddings` and its text sub-config's). The load rebuilds the head from the merged embedding;
 - keys the shipped config's model class drops at load (`_keys_to_ignore_on_load_unexpected`): the `mtp.*` head of the Qwen3.5/3.6 Hub checkpoints, GLM-4.7-Flash's `model.layers.47.*` MTP layer, Nemotron-H's `mtp.*` or `language_model.mtp.*`, which its composite's text class names. A text class's other drops stay refused, as its composite reads them: Qwen3.5's `model.visual.*`.
 
-The merge keeps its inputs' key layout, so the result loads with `from_pretrained` and serves wherever its inputs would ([serving rules](checkpoints.md#serving-on-vllm--sglang)). A `--tokenizer_source` that ships no tokenizer files raises once the weights are written, since no `from_pretrained`-based consumer could build a tokenizer from the output. Point it at a directory that carries one, or pass `--allow_missing_tokenizer` to accept the tokenizer-less artifact.
+The merge keeps its inputs' key layout, so the result loads with `from_pretrained` and serves wherever its inputs would ([serving rules](checkpoints.md#serving-on-vllm--sglang)). Before any output exists, the merge refuses a `--tokenizer_source`, or the model it defaults to, that holds no `config.json` or no tokenizer files. Without them the output has no config to load, and no `from_pretrained`-based consumer can build a tokenizer from it. Point it at a directory that carries both, or pass `--allow_missing_tokenizer` to accept a tokenizer-less artifact.
 
 `slerp` falls back to linear interpolation when the two tensors are near-(anti-)colinear (`|cosine| > 0.9995`), where spherical interpolation is numerically unstable and nearly equal to it.
 

@@ -1,10 +1,8 @@
 #!/usr/bin/env python
-"""Distributed sequence-classification training. Text-only: few families have a multimodal classification head
-upstream, and halo/models/upstream/seq_cls_heads.py registers Gemma 4 and MoE Qwen3.5/3.6.
-
-Modes: EP, TP, ETP, PP. CP is not supported, as the trainer pools over the complete sequence, which no CP shard holds.
-Under PP a multimodal checkpoint trains its text tower and score head; untouched vision tensors ride every checkpoint
-under the wrapper layout."""
+"""Distributed sequence-classification training. Text-only: few families have a multimodal classification head,
+upstream or registered by ``halo.models.upstream.seq_cls_heads``. Modes: EP, TP, ETP, PP. CP is not supported, as the
+trainer pools over the complete sequence, which no CP shard holds. Under PP a multimodal checkpoint trains its text
+tower and score head; untouched vision tensors ride every checkpoint under the wrapper layout."""
 
 import logging
 
@@ -26,7 +24,7 @@ from halo.data.conversation import (
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.render_columns import render_column_checks_across_ranks
 from halo.data.sources.paths import EVAL_SPLIT_NAMES
-from halo.data.vlm_detection import reject_image_columns
+from halo.data.vlm_detection import reject_audio_columns, reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_max_length,
@@ -245,6 +243,7 @@ def main():
     ds, dataset_presharded = load_script_datasets(args, parallelism_config)
     with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
         reject_image_columns(ds, "Classification")
+        reject_audio_columns(ds, "Classification")
 
     require_prompt_or_text_column(ds["train"].column_names, args.text_field)
     used_splits = run_splits(classification_config)

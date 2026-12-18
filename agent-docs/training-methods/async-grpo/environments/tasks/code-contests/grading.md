@@ -11,7 +11,7 @@ and runs without `max_grading_seconds` ([Re-grading](../../../evaluation.md#re-g
 - One sandbox session serves the whole grade through its batch (`run_batch`), which starts each test only once the
   last is judged, so `stop_on_first_failure` and the [grading budget](#grading-budget) start no test after their stop.
 - On every backend but `remote` a compiled submission builds once. `bubblewrap` runs every test in one jail
-  ([Batch jails](../../sandbox.md#batch-jails)); `local`, `modal` and `baseten` reset the session after every test;
+  ([Batch jails](../../sandbox.md#batch-jails)); `local`, `modal`, `baseten` and `daytona` reset the session after every test;
   `remote` sends the source with every test, so its service rebuilds per test.
 - The verdict lists non-passing tests only, one entry per distinct verdict with the tests that failed the same way
   folded in, at most five.
@@ -25,7 +25,7 @@ and `bubblewrap`.
 |---|---|---|---|
 | `bubblewrap` | Compiler's first error | Compiler's first error | First error in both modes, no run |
 | `local` | Verdict class alone | Compiler's first error | First error in both modes, no run |
-| `remote`, `modal`, `baseten` | Verdict class alone | Compiler's first error | Runs; graded as the sandbox reports it |
+| `remote`, `modal`, `baseten`, `daytona` | Verdict class alone | Compiler's first error | Runs; graded as the sandbox reports it |
 
 - `bubblewrap` shows the error: its one build runs before any test, on an empty stdin.
 - `local` hides it: a program can force a rebuild that reads a test's input.

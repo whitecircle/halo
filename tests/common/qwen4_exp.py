@@ -20,19 +20,14 @@ from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.external_tables import ExternalTable, named_external_tables
 from halo.models.families.qwen4_exp.forwards import patch_qwen4_exp_document_forwards
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.families.qwen4_exp.sparse_attention import QSASelection
 from halo.models.segment_markers import document_ids, segment_marker_kwargs, segment_markers_for
 from tests.common.models import TINY_QWEN4_EXP_CONFIG
-from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_SHARD_SIZE, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_SHARD_SIZE, TinyFamily, tiny_family_model
 
 EOS_TOKEN_ID = TINY_QWEN4_EXP_CONFIG["eos_token_id"]
 QSA_LAYER_IDX = TINY_QWEN4_EXP_CONFIG["layer_types"].index("full_attention")
-# The classes whose forwards the document patch replaces.
-_DOCUMENT_FORWARD_CLASSES = (
-    qwen4_exp_modeling.Qwen4ExpTextModel,
-    qwen4_exp_modeling.Qwen4ExpTextDecoderLayer,
-    qwen4_exp_modeling.Qwen4ExpTextAttention,
-)
 TINY_QWEN4_EXP_FAMILY = TINY_MOE_FAMILIES["qwen4_exp_text"]
 # Where the tiny text model's one PLE layer holds its table.
 NGRAM_TABLE_PATH = "model.layers.1.ple.ple_embedding.ngram_embedding"
@@ -73,15 +68,14 @@ def packed_markers(config, position_ids: torch.Tensor, *, cu_seq_lens: bool = Tr
 
 
 def selection_keys(selection: QSASelection, batch: int, length: int) -> torch.Tensor:
-    """``[batch, length, length]`` on the CPU: the keys ``selection`` lets each query attend, to compare with
-    transformers' dense mask."""
+    """``[batch, length, length]`` on the CPU: the keys ``selection`` lets each query attend, a padding query's tail
+    empty, to compare with transformers' selection mask."""
     keys = torch.zeros(batch, length, length, dtype=torch.bool)
     blocks = selection.blocks.cpu().long()
     ratio = selection.compress_ratio
     for doc in selection.documents:
-        span = doc.key_stop - doc.key_start
         for query in range(doc.start, doc.stop):
-            visible = min(max(query - doc.key_start + 1, 0), span)
+            visible = query - doc.key_start + 1 if doc.key_start <= query < doc.key_stop else 0
             keys[doc.row, query, doc.key_start + visible // ratio * ratio : doc.key_start + visible] = True
             chosen = blocks[doc.row, query]
             chosen = chosen[chosen >= 0]
@@ -91,9 +85,12 @@ def selection_keys(selection: QSASelection, batch: int, length: int) -> torch.Te
 
 @contextlib.contextmanager
 def transformers_forwards():
-    """transformers' own forwards in place of the toolkit's document forwards, for a stock reference."""
-    patch_qwen4_exp_document_forwards()
-    installed = {cls: cls.forward for cls in _DOCUMENT_FORWARD_CLASSES}
+    """transformers' own forwards in place of the toolkit's document forwards on every class set, for a stock
+    reference."""
+    installed = {}
+    for classes in FLASH_NEXT_CLASS_SETS:
+        patch_qwen4_exp_document_forwards(classes)
+        installed |= {cls: cls.forward for cls in (classes.model, classes.layer, classes.attention)}
     for cls, forward in installed.items():
         # A checkpointing layer's replacement sits inside transformers' checkpoint wrapper.
         replacement = forward.__wrapped__ if issubclass(cls, GradientCheckpointingLayer) else forward
@@ -119,10 +116,13 @@ class LargestTensor(TorchDispatchMode):
         return output
 
 
-def build_tiny_qwen4_exp_checkpoint(directory: str, *, seed: int = 0, overrides: dict | None = None) -> None:
-    """The seeded tiny text model in bf16 as the release stores it: fused banks beside the table's ``shard_*`` keys."""
+def build_tiny_qwen4_exp_checkpoint(
+    directory: str, *, seed: int = 0, overrides: dict | None = None, family: TinyFamily = TINY_QWEN4_EXP_FAMILY
+) -> None:
+    """The seeded tiny text model in bf16 as the release stores it: fused banks beside the table's ``shard_*`` keys.
+    ``family`` builds Flash-Next's classes under either spelling, its own or Qwen4's."""
     torch.manual_seed(seed)
-    model = tiny_family_model(TINY_QWEN4_EXP_FAMILY, overrides=overrides).to(torch.bfloat16)
+    model = tiny_family_model(family, overrides=overrides).to(torch.bfloat16)
     model._weight_conversions = [
         conversion
         for conversion in get_model_conversion_mapping(model, add_legacy=False)

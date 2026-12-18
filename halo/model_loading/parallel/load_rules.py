@@ -12,6 +12,7 @@ from halo.distributed.expert_parallel.deepep.capacity import (
     ep_dispatch_capacity,
     reject_oversized_dispatch,
 )
+from halo.distributed.expert_parallel.mok import require_mok
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import reject_custom_parallelism_under_accelerate
 from halo.distributed.tensor_parallel.parallelize_attention import (
@@ -19,10 +20,12 @@ from halo.distributed.tensor_parallel.parallelize_attention import (
     validate_tp_head_divisibility,
 )
 from halo.env import is_accelerate_launch
+from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
-from halo.model_loading.parallel.frozen_experts import reject_frozen_experts_family
+from halo.model_loading.parallel.frozen_experts import reject_frozen_expert_lora, reject_frozen_experts_family
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.tp import uses_attention_only_tp
+from halo.model_loading.quantization_routes import reject_undecodable_quantization
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, reject_trainable_sinks_without_sinks, uses_gpt_oss_sinks
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.introspection.config_access import text_config
@@ -33,7 +36,18 @@ from halo.models.moe.config_fields import (
     resolve_expert_count,
     resolve_expert_ffn_width,
 )
-from halo.models.moe.family_specs import find_moe_family_spec_for_config
+from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec_for_config
+from halo.runtime.ranks import has_process_group
+
+# A config.json transformers' own save wrote for a remote-code class that declares no model_type carries none.
+_UNTYPED_CONFIG_REMEDY = (
+    "If it was saved from a family Halo supports, write that release's model_type into its config.json (Halo's own "
+    "saves write it)"
+)
+
+
+def _untyped_config_cause(model_config) -> str:
+    return f"this {type(model_config).__name__}'s config.json names no model_type, so no Halo family spec claims it"
 
 
 def _divisors_up_to(value: int, ceiling: int) -> list[int]:
@@ -75,8 +89,15 @@ def _reject_undispatchable_token_budget(pc: ParallelismConfig, model_config) -> 
 
 def reject_unsupported_run(pc: ParallelismConfig, dtype: torch.dtype) -> None:
     """Refuse EP/CP/TP/PP under ``accelerate launch`` (the trainer's own axis set, reached first so the
-    message can name the launcher), and fp32 training under Expert Parallelism."""
+    message can name the launcher), a run dtype other than bf16 under ``moe_backend: mok``, and fp32 training under
+    Expert Parallelism."""
     reject_custom_parallelism_under_accelerate(pc)
+    if pc.moe_backend == "mok" and dtype != torch.bfloat16:
+        raise ValueError(
+            f"moe_backend='mok' cannot run a {dtype} run: MoK's kernels compute the routed experts in bf16 or MXFP8 "
+            f"whatever the run's dtype, so the experts would train at another precision than the rest of the model. "
+            f"Train in bf16."
+        )
     # DeepEP's dispatch buffer is sized for 2-byte tokens, so fp32 trips a raw C++ assert naming neither fp32 nor the
     # config. Keyed on ep_size, as pure ETP folds into has_ep_group but never reaches the transport.
     if dtype == torch.float32 and pc.ep_size > 1:
@@ -105,6 +126,15 @@ def reject_unsupported_model(
         )
     if pc.frozen_quantized_experts:
         reject_frozen_experts_family(model_config)
+        reject_frozen_expert_lora(model_config, pc.expert_lora)
+    else:
+        # The lazy EP loader, which decodes a static-FP8 release, reads the model under an EP group outside PP with
+        # ep_lazy_loading on. A release its gate turns away falls to the whole-model load, which refuses it in
+        # from_pretrained_verified. A run without an EP group or with ep_lazy_loading off loads it whole, and PP is
+        # outside this route, so those stop here.
+        reject_undecodable_quantization(
+            None, config=model_config, lazy_ep_load=pc.has_ep_group and not pc.is_pp_mode and pc.ep_lazy_loading
+        )
     if pc.ep_size > 1:
         num_experts = resolve_expert_count(model_config)
         if num_experts and num_experts % pc.ep_size != 0:
@@ -117,6 +147,13 @@ def reject_unsupported_model(
                 f"(the topology gates narrow this further — a single-domain job takes 2 or the "
                 f"domain width)."
             )
+    spec = find_moe_family_spec_for_config(model_config)
+    if pc.expert_tp_size > 1 and spec is not None and spec.expert_tp_refusal is not None:
+        raise ValueError(
+            f"expert_tensor_parallel_size={pc.expert_tp_size} cannot train {model_config.model_type!r}: expert TP sums "
+            f"the partial outputs of an expert's shards after the combine, and {spec.expert_tp_refusal}. Set "
+            f"expert_tensor_parallel_size: 1 and shard the experts with expert_parallel_size."
+        )
     if pc.expert_tp_size > 1:
         width = resolve_expert_ffn_width(model_config)
         if width and width % pc.expert_tp_size != 0:
@@ -168,7 +205,6 @@ def reject_unsupported_model(
             "softmax normalization in every layer."
         )
     # Declared on the family spec (``supports_fp32_non_ep_params``); else DeepEP's C++ assert fires at first dispatch.
-    spec = find_moe_family_spec_for_config(model_config)
     if pc.fp32_non_ep_params and pc.ep_size > 1 and spec is not None and not spec.supports_fp32_non_ep_params:
         family = "/".join(spec.model_types)
         raise ValueError(
@@ -180,6 +216,30 @@ def reject_unsupported_model(
         )
 
 
+def reject_mok_backend(pc: ParallelismConfig, model_config, *, wraps_experts: bool) -> None:
+    """Refuse ``moe_backend: mok`` before the checkpoint loads, at any EP size: on a model whose experts it would not
+    run, where its package is absent, and in a process with no process group."""
+    if pc.moe_backend != "mok":
+        return
+    if not wraps_experts:
+        raise ValueError(
+            f"moe_backend='mok' runs the routed experts of a MoE block Halo wraps, and "
+            f"{model_config.model_type!r} has none, so the setting would be ignored. Remove moe_backend."
+        )
+    if not find_moe_family_spec_for_config(model_config).supports_mok:
+        supported = sorted(s.model_types[0] for s in MOE_FAMILY_SPECS if s.supports_mok)
+        raise ValueError(
+            f"moe_backend='mok' cannot compute {model_config.model_type!r}'s experts: its family does not "
+            f"declare supports_mok ({', '.join(supported)} do). Use moe_backend='deepep'."
+        )
+    require_mok()
+    if not has_process_group():
+        raise ValueError(
+            "moe_backend='mok' builds its workspace on a process group, which a plain python launch does not "
+            "initialize. Launch it under torchrun --nproc_per_node=1."
+        )
+
+
 def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_experts: bool) -> None:
     """Refuse an EP group on a model no EP layer wraps, before ``pc.ep_config()`` builds its process groups. Past here
     only ``apply_ep_layers`` notices, after the load and with a message written for a family with no layer."""
@@ -188,6 +248,11 @@ def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_exper
     axes = f"expert_parallel_size={pc.ep_size}, expert_tensor_parallel_size={pc.expert_tp_size}"
     model_type = model_config.model_type
     if not wraps_experts:
+        if has_routed_experts(model_config) and not model_type:
+            raise ValueError(
+                f"Expert Parallelism ({axes}) needs a family EP layer, and {_untyped_config_cause(model_config)}, "
+                f"so its stock experts would stay replicated. {_UNTYPED_CONFIG_REMEDY}; else set both sizes to 1."
+            )
         if has_routed_experts(model_config):
             raise ValueError(
                 f"Expert Parallelism ({axes}) needs a family EP layer, and {model_type!r} is a MoE with no Halo family "
@@ -195,8 +260,8 @@ def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_exper
                 f"(agent-docs/models/adding-a-model.md)."
             )
         raise ValueError(
-            f"Expert Parallelism ({axes}) needs routed experts, and {model_type!r} is a dense model. Set both sizes "
-            f"to 1; a dense model scales with data, tensor or context parallelism."
+            f"Expert Parallelism ({axes}) needs routed experts, and {model_type or type(model_config).__name__!r} is "
+            f"a dense model. Set both sizes to 1; a dense model scales with data, tensor or context parallelism."
         )
     spec = find_moe_family_spec_for_config(model_config)
     if spec.ep_layer_needs_remote_code and not is_remote_code_class(type(model_config)):
@@ -217,6 +282,31 @@ def reject_remote_composite(model_config) -> None:
         f"trust_remote_code loaded {model_config.model_type!r} through the release's own modeling file, which cannot "
         f"train here: {spec.remote_composite_refusal}. Set trust_remote_code: false to load transformers' classes, "
         f"which read the same checkpoint, or text_only_model: true."
+    )
+
+
+def _reject_lowp_experts_without_ep_layers(lowp: LowpSpec, model_config, *, wraps_experts: bool) -> None:
+    """Refuse ``lowp_apply_moe_experts`` on a MoE no EP layer wraps, as only an EP layer quantizes routed experts: they
+    would train in bf16 under a low ``lowp_precision`` with nothing to tell."""
+    if not (lowp.apply_moe_experts and has_routed_experts(model_config)) or wraps_experts:
+        return
+    dense_alone = "lowp_apply_moe_experts: false to take low precision on the dense MLP and shared-expert projections"
+    model_type = model_config.model_type
+    if find_moe_family_spec_for_config(model_config) is not None:
+        cause = (
+            f"with expert_parallel_size and expert_tensor_parallel_size both 1 and use_grouped_gemm: false, this run "
+            f"builds none for {model_type!r}"
+        )
+        remedy = f"Set use_grouped_gemm: true (under torchrun) to quantize the experts, or {dense_alone} alone"
+    elif model_type:
+        cause = f"no Halo family spec gives {model_type!r} one"
+        remedy = f"Set lowp_precision: bf16, or {dense_alone} where the model holds them outside its experts"
+    else:
+        cause = f"{_untyped_config_cause(model_config)} and none gives it one"
+        remedy = f"{_UNTYPED_CONFIG_REMEDY}; else set lowp_precision: bf16"
+    raise ValueError(
+        f"lowp_apply_moe_experts runs lowp_precision={lowp.precision!r} inside the EP layers that wrap a MoE's routed "
+        f"experts, and {cause}: the experts would train in bf16. {remedy}."
     )
 
 
@@ -265,6 +355,7 @@ def reject_unsupported_load(
                 "lowp_precision requires bf16/fp32 master weights, but dtype=float16. "
                 "Set bf16 (the toolkit default) — low precision affects only the GEMM operands."
             )
+        _reject_lowp_experts_without_ep_layers(pc.lowp, model_config, wraps_experts=wraps_experts)
     if init_from_scratch and pc.is_cp_mode and uses_gpt_oss_sinks(model_config):
         # Reached only with reset_sinks: true: reject_unsupported_model refuses live sinks under CP.
         raise ValueError(

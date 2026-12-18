@@ -122,6 +122,16 @@ def find_module_path(model: torch.nn.Module, module: torch.nn.Module) -> str | N
     return next((name for name, candidate in model.named_modules() if candidate is module), None)
 
 
+def text_backbone_prefix(model: torch.nn.Module) -> str | None:
+    """Dotted name of the model's text decoder (``get_decoder()``), so block numbering never counts a vision tower's
+    ``layers.N``; None when the whole model is the backbone."""
+    get_decoder = getattr(model, "get_decoder", None)
+    decoder = get_decoder() if get_decoder is not None else None
+    if decoder is None or decoder is model:
+        return None
+    return find_module_path(model, decoder)
+
+
 def module_path(model: torch.nn.Module, module: torch.nn.Module) -> str:
     path = find_module_path(model, module)
     if path is None:

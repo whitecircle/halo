@@ -72,7 +72,7 @@ jobs:
               `2. If it's accepted, a maintainer comments \`/approve @${author}\` on it — that adds you to \`.github/APPROVED_CONTRIBUTORS\`.`,
               `3. Open your PR against that issue. To reuse this one, reopen it, or ask on the issue and a maintainer will.`,
               ``,
-              // Temporary, for the Halo Competition: after Dec 18 remove this comment, the next line and the empty line after it.
+              // Temporary, for the Halo Competition: after Dec 21 remove this comment, the next line and the empty line after it.
               `Taking part in the [Halo Competition](https://whitecircle.com/halo/competition)? A pull request here is not a submission: you submit by pushing your final code to your own public fork, as the [competition branch](https://github.com/${owner}/${repo}/tree/competition#submit) says. Competition questions go to the organizers on Discord or at halo@whitecircle.ai.`,
               ``,
               `Details: [CONTRIBUTING.md](https://github.com/${owner}/${repo}/blob/${branch}/CONTRIBUTING.md). Thanks for understanding!`,

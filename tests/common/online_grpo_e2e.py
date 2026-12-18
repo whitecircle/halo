@@ -17,6 +17,7 @@ from trl import GRPOConfig
 
 from halo.checkpoint.parallel.resume_source import resolve_resume_weights_source
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.env import env_flag, env_str
 from halo.model_loading.parallel.frozen_models import load_frozen_auxiliary_model
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.trainers.distillation.divergences import token_divergence
@@ -76,6 +77,9 @@ LORA_LEARNING_RATE = 1e-3
 MAX_COMPLETION_LENGTH = 64
 NUM_GENERATIONS = 2
 PER_DEVICE_BATCH_SIZE = 2
+# A composite checkpoint whose text tower the server holds inside it (Qwen4's), loaded text-only as a run does.
+TEXT_ONLY = env_flag("HALO_TEST_ONLINE_GRPO_TEXT_ONLY", False)
+TOKENIZER_SUBFOLDER = env_str("HALO_TEST_ONLINE_GRPO_TOKENIZER_SUBFOLDER") or None
 
 
 @dataclass(frozen=True)
@@ -204,6 +208,8 @@ def _build_trainer(
         parallelism_config,
         spec.adapter,
         lora_target_modules=[*attention_target_modules(model_name), "lm_head"] if spec.adapts_head else None,
+        text_only_model=TEXT_ONLY,
+        tokenizer_subfolder=TOKENIZER_SUBFOLDER,
     )
     kwargs = {
         "model": model,
@@ -581,8 +587,12 @@ def run_online_grpo_e2e(
         record_served_baseline(server_url, model_name, checks)
     ctx.barrier()
 
-    ensure_model_downloaded(model_name, ctx.rank)
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    # A release that ships its tokenizer in a subfolder (Qwen4) keeps remote code at the root, which no load here runs.
+    if TOKENIZER_SUBFOLDER is None:
+        ensure_model_downloaded(model_name, ctx.rank)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name, trust_remote_code=True, **({"subfolder": TOKENIZER_SUBFOLDER} if TOKENIZER_SUBFOLDER else {})
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     build_kwargs = {

@@ -55,6 +55,7 @@ dataloader_num_workers: 2
 use_peft: false
 
 # --- Tokens & chat template ---
-# chat_template left unset: the tokenizer's bundled template is used.
+chat_template: jinja-templates/gemma4/gemma4-chat.jinja  # 26B-A4B and 31B: the hub template plus the closed thought channel its generation prompt writes, in every trained turn (E2B and E4B keep their stock template)
+force_chat_template: true      # over the stock template the checkpoint ships
 assistant_message_template: "<|turn>model\n"
 pad_token: <pad>

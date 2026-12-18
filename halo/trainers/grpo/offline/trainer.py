@@ -15,6 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Union
 
 import datasets
@@ -39,16 +40,20 @@ from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import (
     REF_PER_TOKEN_LOGPS_COLUMN,
+    VISION_INPUTS_KEY,
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
+    OfflineGRPOVLMDataCollatorWithPadding,
 )
+from halo.data.vlm_render import split_unique_images
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
-from halo.models.introspection.context_window import is_bounded_length
+from halo.models.attention.selection import effective_attn_implementation
+from halo.models.introspection.context_window import ROW_BUDGET_FIELDS, is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -69,14 +74,19 @@ from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
     reject_encoder_decoder,
+    reject_image_batches_cut_per_row,
     reject_offline_cp_options,
     reject_offline_pp_options,
+    reject_offline_vlm_parallelism,
     reject_unsupported_reference_input,
+    require_processor,
     require_tokenizer,
     resolve_pp_max_length,
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
+from halo.trainers.image_encodes import ImageEncodes, build_image_encodes
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -91,7 +101,8 @@ class OfflineGRPOTrainer(
     Trainer,
 ):
     """Full fine-tuning freezes run-start per-token reference scores in each checkpoint; PEFT scores its base with
-    adapters disabled; native expert LoRA uses an explicit frozen base model."""
+    adapters disabled; native expert LoRA uses an explicit frozen base model. ``is_vlm`` takes raw rows whose prompts
+    hold images, tokenized through ``processing_class``, a processor; it excludes CP and PP."""
 
     _tag_names = ["trl", "offline-grpo"]
 
@@ -112,6 +123,13 @@ class OfflineGRPOTrainer(
         "ref_logps": ("positive", "negative"),
         "ref_logps_unclamped": ("negative",),
     }
+    # Set at construction on an image run whose multimodal model takes its image features as mm_encoder_outputs.
+    _image_encodes: ImageEncodes | None = None
+
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        """The two budgets: the config's ``max_length`` is not a key."""
+        return " plus ".join(ROW_BUDGET_FIELDS)
 
     def __init__(
         self,
@@ -135,8 +153,12 @@ class OfflineGRPOTrainer(
         ref_model: PreTrainedModel | nn.Module | None = None,
         parallelism_config: "ParallelismConfig" = None,
         save_sharded_ep: bool = False,
+        is_vlm: bool = False,
         **kwargs,
     ):
+        processor = require_processor(processing_class) if is_vlm else None
+        if is_vlm:
+            reject_offline_vlm_parallelism(parallelism_config)
         resume_context_given = "resume_checkpoint" in kwargs
         self._init_reference_logps(
             resume_checkpoint=kwargs.pop("resume_checkpoint", None), resume_context_given=resume_context_given
@@ -171,6 +193,9 @@ class OfflineGRPOTrainer(
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
         )
+        if is_vlm and self._use_chunked_grpo_logprobs:
+            reject_backbone_without_image_inputs(model, flag="use_chunked_grpo_logprobs")
+            reject_image_batches_cut_per_row(args, model.config, effective_attn_implementation(model.config))
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
@@ -182,11 +207,14 @@ class OfflineGRPOTrainer(
             model=model,
         )
         model = dist_kwargs.pop("model")
-        data_collator = (
-            OfflineGRPOCPDataCollatorWithPadding(pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size)
-            if parallelism_config.is_cp_mode
-            else OfflineGRPODataCollatorWithPadding(pad_token_id=self.padding_value)
-        )
+        if parallelism_config.is_cp_mode:
+            data_collator = OfflineGRPOCPDataCollatorWithPadding(
+                pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size
+            )
+        elif is_vlm:
+            data_collator = OfflineGRPOVLMDataCollatorWithPadding(pad_token_id=self.padding_value, processor=processor)
+        else:
+            data_collator = OfflineGRPODataCollatorWithPadding(pad_token_id=self.padding_value)
         keep_all_dataset_columns(
             args,
             "OfflineGRPODataCollatorWithPadding requires remove_unused_columns=False (it reads "
@@ -200,9 +228,14 @@ class OfflineGRPOTrainer(
             processing_class,
             getattr(model, "config", None),
             getattr(model, "generation_config", None),
+            is_vlm=is_vlm,
         )
 
         self.ref_model = self._kl_reference(model, ref_model, self.beta, self.parallelism_config, peft_config)
+        if is_vlm and self._use_chunked_grpo_logprobs and self.ref_model is not None:
+            reject_image_batches_cut_per_row(
+                args, self.ref_model.config, effective_attn_implementation(self.ref_model.config)
+            )
         if self.ref_model is not None and args.disable_dropout:
             disable_dropout_in_model(self.ref_model)
         callbacks = self._with_min_log_prob_scheduler(args, model, callbacks)
@@ -223,6 +256,12 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
+        if is_vlm:
+            self._image_encodes = build_image_encodes(
+                self.accelerator.unwrap_model(self.model),
+                reference_reads_policy=self.beta != 0.0 and not self._precompute_reference and self.ref_model is None,
+            )
+            self.data_collator.encode_unique_images = self._image_encodes is not None
         self._finish_offline_init(train_dataset, eval_dataset)
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
@@ -347,10 +386,12 @@ class OfflineGRPOTrainer(
         """``normalizer`` is the train loop's share of the step's denominator; evaluation batches normalize alone."""
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
-        input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
+        input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        image_encodes = self._image_encodes
+        with image_encodes.recording() if image_encodes else nullcontext():
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -359,8 +400,14 @@ class OfflineGRPOTrainer(
                 if ref_logps is None:
                     raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
             else:
-                with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(reference, input_ids, attention_mask, logits_to_keep)
+                with (
+                    torch.no_grad(),
+                    self._reference_policy() as reference,
+                    image_encodes.replaying() if image_encodes else nullcontext(),
+                ):
+                    ref_logps = self._get_per_token_logps(
+                        reference, input_ids, attention_mask, logits_to_keep, vision_inputs
+                    )
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]
@@ -415,28 +462,38 @@ class OfflineGRPOTrainer(
         return loss
 
     @staticmethod
-    def _joined_rows(batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Each left-padded prompt joined to its right-padded completion in one causal row, and the width the scorer
-        keeps."""
+    def _joined_rows(
+        batch: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, int, dict[str, torch.Tensor]]:
+        """Each left-padded prompt joined to its right-padded completion in one causal row, the width the scorer
+        keeps, and an image run's processor tensors (empty on a text run), already as wide as the rows."""
         completion_ids = batch["completion_input_ids"]
         input_ids = torch.cat([batch["prompt_input_ids"], completion_ids], dim=1)
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
-        return input_ids, attention_mask, completion_ids.size(1)
+        return input_ids, attention_mask, completion_ids.size(1), batch.get(VISION_INPUTS_KEY, {})
 
-    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
-        if self._scores_full_logits:
+    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, vision_inputs):
+        """A batch's distinct images reach the policy's hooks; a separate reference model encodes every row's."""
+        unique_images, vision_inputs = split_unique_images(vision_inputs)
+        encodes = self._image_encodes if unique_images is not None and model is not self.ref_model else None
+        if encodes is not None and not encodes.uses_unique_images:
+            # Loader workers keep the copy they started with: until the next epoch, or for the whole run when they
+            # persist, building distinct images nothing reads.
+            self.data_collator.encode_unique_images = False
+        with encodes.encoding(unique_images) if encodes else nullcontext():
+            if not self._scores_full_logits:
+                return self._chunked_completion_logps(
+                    model, input_ids, attention_mask, logits_to_keep, vision_inputs=vision_inputs
+                )[0]
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
-                input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                logits_to_keep=logits_to_keep + 1,
+                **vision_inputs,
             ).logits
-            logits = logits[:, :-1, :]  # (B, L-1, V)
-
-            input_ids = input_ids[:, -logits_to_keep:]
-            logits = logits[:, -logits_to_keep:]
-            selected_logps = selective_log_softmax(logits, input_ids)
-        else:
-            selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
-        return selected_logps
+        logits = logits[:, :-1, :]  # (B, L-1, V)
+        return selective_log_softmax(logits[:, -logits_to_keep:], input_ids[:, -logits_to_keep:])
 
     @property
     def _scores_full_logits(self) -> bool:

@@ -9,7 +9,11 @@ import torch
 from transformers.integrations import hub_kernels
 from transformers.models.qwen3_5 import modeling_qwen3_5
 
-from halo.kernels.hub_kernel_dispatch import _segmented_chunk_gated_delta_rule, ensure_device_aware_kernel_dispatch
+from halo.kernels.hub_kernel_dispatch import (
+    _segmented_chunk_gated_delta_rule,
+    ensure_device_aware_kernel_dispatch,
+    resolve_kernels_wrapped,
+)
 
 HEADS, KEY_DIM, VALUE_DIM = 2, 8, 6
 SEGMENTS = (11, 7)
@@ -55,8 +59,10 @@ def _assert_segments_match(packed, alone, cu_seqlens):
 
 @pytest.fixture(scope="module")
 def body():
-    """The undecorated torch delta rule."""
-    return inspect.unwrap(modeling_qwen3_5.torch_chunk_gated_delta_rule)
+    """The undecorated torch delta rule, from under kernels' wrapper and the dispatch's."""
+    body = inspect.unwrap(resolve_kernels_wrapped(modeling_qwen3_5.torch_chunk_gated_delta_rule))
+    assert body.__code__.co_filename == modeling_qwen3_5.__file__, f"premise: {body!r} is the modeling file's body"
+    return body
 
 
 def test_the_fixup_runs_each_segment_from_its_own_state(body):

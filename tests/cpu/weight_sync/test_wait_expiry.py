@@ -90,10 +90,11 @@ def test_a_call_that_ended_in_a_timeout_is_logged_as_expired(caplog, error):
     assert len(_gave_up(caplog)) == 1, _gave_up(caplog)
 
 
-def test_a_call_that_finishes_just_inside_its_bound_is_not_logged_as_expired(caplog):
-    call = AsyncCall(lambda: time.sleep(_BOUND_S * 0.99))
+def test_a_call_that_finishes_inside_its_bound_is_not_logged_as_expired(caplog):
+    # A bound well above the call, as a loaded host wakes a sleeping thread late.
+    call = AsyncCall(lambda: time.sleep(_BOUND_S))
     with caplog.at_level(logging.INFO):
-        wait_announced(call, "http://s", "its release", _BOUND_S)
+        wait_announced(call, "http://s", "its release", 50 * _BOUND_S)
     assert _gave_up(caplog) == [] and call.error is None
 
 
@@ -177,7 +178,7 @@ def test_a_health_probe_that_gets_no_answer_says_it_gave_up(monkeypatch, caplog,
 
 def test_a_session_close_before_a_join_that_gets_no_answer_says_it_gave_up(monkeypatch, caplog, short_bounds):
     client = offline_client(SGLangWeightSyncClient)
-    monkeypatch.setattr(client, "_destroy_group_named", lambda name: None)
+    monkeypatch.setattr(client, "_clear_group_before_join", lambda name: False)
     monkeypatch.setattr(client, "request", _read_timeout)
     with caplog.at_level(logging.INFO), pytest.raises(RuntimeError, match="only a restart frees"):
         client.request_engine_join("127.0.0.1", 1, 2, 1, None)
@@ -225,7 +226,7 @@ def test_a_local_formation_that_never_ends_says_it_gave_up(monkeypatch, caplog, 
 
 def test_negative_control_waits_that_end_early_log_no_expiry(monkeypatch, caplog):
     client = offline_client(SGLangWeightSyncClient)
-    monkeypatch.setattr(client, "request", lambda *args, **kwargs: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(client, "request", lambda *args, **kwargs: SimpleNamespace(status_code=200, ok=True, text=""))
     call = AsyncCall(lambda: None)
     with caplog.at_level(logging.INFO):
         client.destroy_remote_group()

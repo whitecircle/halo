@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import torch
 from torch._dynamo.exc import TorchDynamoException
+from torch.optim.optimizer import register_optimizer_step_post_hook
 from triton.runtime.jit import JITFunction
 
 from halo.env import env_flag
@@ -39,6 +40,9 @@ _AMAX_FLOOR = torch.finfo(torch.float32).tiny
 # Tensor amax NVFP4's global scale normalizes to, so the largest block's e4m3 scale reaches E4M3_MAX.
 _NVFP4_GLOBAL_SCALE_DIVISOR = E4M3_MAX * E2M1_MAX
 
+# The oldest compute capability whose Triton backend lowers the fp8 type, which a kernel loading or rounding through
+# e4m3 needs.
+TRITON_FP8_MIN_CAPABILITY = (8, 9)
 # Elements per shared scale; the checkpoint exporter sizes its contraction axis from this.
 FORMAT_BLOCK_SIZE: dict[QuantFormat, int] = {"mxfp8": 32, "mxfp4": 32, "nvfp4": 16}
 # e8m0 power-of-two block scales (MX) or e4m3 ones (NVFP4).
@@ -48,6 +52,12 @@ _ELEMENT_MAX: dict[QuantFormat, float] = {"mxfp8": E4M3_MAX, "mxfp4": E2M1_MAX, 
 # Only power-of-two scales survive compile's reciprocal-multiply exactly; compiled NVFP4 would not match
 # the eager checkpoint quantizer, so its weights take the fused kernel instead.
 _COMPILABLE = tuple(fmt for fmt, pow2 in _POW2_SCALE.items() if pow2)
+
+_compiled_round_trip = None
+_compile_failed = False
+# Every live WeightVersionCache, whose cached weights an optimizer step advances once the hook is registered.
+_version_caches: weakref.WeakSet[WeightVersionCache] = weakref.WeakSet()
+_steps_advance_cached_weight_versions = False
 
 
 @dataclass(frozen=True)
@@ -62,12 +72,12 @@ class _FusedFakeQuant:
 
 
 # One entry per format (test_lowp_spec.py holds the tables together). The mxfp8 and nvfp4 kernels round through
-# Triton's fp8 type, which Triton lowers only on SM 8.9 and newer. The mxfp4 kernel stores through bf16, which PTX
-# converts to from SM 8.0. Older GPUs keep the eager path.
+# Triton's fp8 type. The mxfp4 kernel stores through bf16, which PTX converts to from SM 8.0. Older GPUs keep the
+# eager path.
 _FUSED_FAKE_QUANT: dict[QuantFormat, _FusedFakeQuant] = {
-    "mxfp8": _FusedFakeQuant(mxfp8_fake_quant_kernel, min_capability=(8, 9)),
+    "mxfp8": _FusedFakeQuant(mxfp8_fake_quant_kernel, min_capability=TRITON_FP8_MIN_CAPABILITY),
     "mxfp4": _FusedFakeQuant(mxfp4_fake_quant_kernel, min_capability=(8, 0)),
-    "nvfp4": _FusedFakeQuant(nvfp4_fake_quant_kernel, min_capability=(8, 9), scale_max=E4M3_MAX),
+    "nvfp4": _FusedFakeQuant(nvfp4_fake_quant_kernel, min_capability=TRITON_FP8_MIN_CAPABILITY, scale_max=E4M3_MAX),
 }
 
 
@@ -80,7 +90,7 @@ def _fused_entry(t: torch.Tensor, fmt: QuantFormat, axis: int) -> _FusedFakeQuan
         and t.is_cuda
         and not t.is_complex()  # Triton has no complex type
         and t.shape[axis] % FORMAT_BLOCK_SIZE[fmt] == 0
-        and _device_capability(t.device.index) >= fused.min_capability
+        and device_capability(t.device.index) >= fused.min_capability
     ):
         return fused
     return None
@@ -117,10 +127,6 @@ def _fused_along(
     return out.movedim(-1, axis).contiguous()
 
 
-_compiled_round_trip = None
-_compile_failed = False
-
-
 @dataclass(frozen=True)
 class BlockScaledTensor:
     """``data`` holds ``float8_e4m3fn`` elements, or two ``e2m1`` nibbles per byte when ``packed``; ``scales`` one
@@ -142,8 +148,9 @@ def _device_constant(values: tuple[float, ...], device: torch.device, dtype: tor
 
 
 @functools.cache
-def _device_capability(device_index: int) -> tuple[int, int]:
-    """Cached, as ``fake_quant`` asks on every call."""
+def device_capability(device_index: int | None) -> tuple[int, int]:
+    """The compute capability of CUDA device ``device_index`` (the current one for ``None``), cached, as
+    ``fake_quant`` asks on every call."""
     return torch.cuda.get_device_capability(device_index)
 
 
@@ -226,9 +233,11 @@ def _mxfp4_core(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]
 def nvfp4_global_scale(amax: torch.Tensor) -> torch.Tensor:
     """The per-tensor fp32 global scale nvfp4 gives a tensor whose max ``|x|`` is ``amax``. It lifts that amax to
     ``E4M3_MAX``, as a single absolute scale zeroes any block whose amax is below ``E2M1_MAX x`` half e4m3's smallest
-    subnormal (5.86e-3), where the residual-scaled ``down_proj`` init sits. Rounded up to a power of two, it keeps e4m3
-    rounding invariant, so an EP rank's shard and the gathered tensor dequantize identically, for one bit of the second
-    level's ~4.6 decades. The export plans merged layers' shared scales with it, so it cannot drift from the quantizer."""
+    subnormal (5.86e-3), where the residual-scaled ``down_proj`` init sits. Rounded up to a power of two, for one bit
+    of the second level's ~4.6 decades, it keeps e4m3 rounding invariant while a block scale stays normal under the
+    larger global scale, so a shard and the gathered tensor dequantize a block identically when its amax is at least
+    2^-14.8 to 2^-13.8 of the tensor's. The export plans merged layers' shared scales with it, so it cannot drift from
+    the quantizer."""
     return torch.exp2(torch.ceil(torch.log2(amax.clamp(min=_AMAX_FLOOR) / _NVFP4_GLOBAL_SCALE_DIVISOR)))
 
 
@@ -382,12 +391,32 @@ def fake_quant(t: torch.Tensor, fmt: QuantFormat, axis: int = -1) -> torch.Tenso
     return _FakeQuant.apply(t, fmt, axis)
 
 
+def _advance_cached_weight_versions(optimizer: torch.optim.Optimizer, args, kwargs) -> None:
+    # Live objects never share an ``id``, so a cached weight whose ``id`` the optimizer holds is that parameter.
+    stepped = {id(param) for group in optimizer.param_groups for param in group["params"]}
+    cached = {id(weight): weight for cache in _version_caches for weight in cache.weights() if id(weight) in stepped}
+    if cached:
+        torch.autograd.graph.increment_version(list(cached.values()))
+
+
+def _ensure_steps_advance_cached_weight_versions() -> None:
+    """Every optimizer step in the process advances the version counter of each cached weight it holds, whatever built
+    the optimizer: torch's fused steps and the bitsandbytes and flashoptim kernels write without advancing it. A step
+    that did advance it loses nothing to the second advance, as the weight is cast again once per step either way."""
+    global _steps_advance_cached_weight_versions
+    if not _steps_advance_cached_weight_versions:
+        register_optimizer_step_post_hook(_advance_cached_weight_versions)
+        _steps_advance_cached_weight_versions = True
+
+
 class WeightVersionCache:
-    """Keyed by tensor identity plus a caller fingerprint, for values derived once per optimizer step. A ``weakref``
-    finalizer evicts a collected weight's entry, so its reused ``id`` never serves a stale hit."""
+    """Keyed by tensor identity plus a caller fingerprint holding the weight's ``_version``, for values derived once
+    per optimizer step: an optimizer step advances the ``_version`` of each of its weights the cache holds an entry
+    for. A ``weakref`` finalizer evicts a collected weight's entry, so its reused ``id`` never serves a stale hit."""
 
     def __init__(self) -> None:
         self._entries: dict[int, tuple[weakref.ref, tuple, object]] = {}
+        _version_caches.add(self)
 
     def get(self, weight: torch.Tensor, fingerprint: tuple) -> object | None:
         entry = self._entries.get(id(weight))
@@ -399,10 +428,17 @@ class WeightVersionCache:
         return value
 
     def put(self, weight: torch.Tensor, fingerprint: tuple, value: object) -> None:
+        # Ahead of the first entry, so no optimizer step leaves a cached weight's fingerprint unchanged.
+        _ensure_steps_advance_cached_weight_versions()
         wid = id(weight)
         entries = self._entries
         ref = weakref.ref(weight, lambda _ref, wid=wid: entries.pop(wid, None))
         entries[wid] = (ref, fingerprint, value)
+
+    def weights(self) -> list[torch.Tensor]:
+        """The live weights the cache holds an entry for."""
+        # Over a copy: a weight freed during the walk, by a collection or another thread, pops its entry from the dict.
+        return [weight for ref, _, _ in list(self._entries.values()) if (weight := ref()) is not None]
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -430,6 +466,7 @@ def cached_fake_quant(weight: torch.Tensor, fmt: QuantFormat, axis: int = -1) ->
     Only leaf params cache, as a fp32 master's ``weight.to(bf16)`` copy churns its ``id`` at ``_version`` 0."""
     if not weight.is_leaf or not env_flag("HALO_LOWP_WEIGHT_CACHE", default=True):
         return fake_quant(weight, fmt, axis)
+    # ``weight`` must be the optimizer's own Parameter: the step hook finds the weights it advances by identity.
     fingerprint = (weight._version, fmt, axis)
     dequant = _weight_dequant_cache.get(weight, fingerprint)
     if dequant is None:

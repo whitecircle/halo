@@ -63,11 +63,14 @@ FLEX_FAMILIES = {
     "gemma4_text",
     "laguna",
     "mistral",
+    "muse_glimmer",
+    "muse_spark",
     "olmo3",
     "step3p7",
 }
-# The families whose forward reaches the attention interface (DeepSeek-V4 runs eager).
-FORWARD_FAMILIES = sorted(FLEX_FAMILIES - {"deepseek_v4"})
+# The families whose forward reaches the attention interface (DeepSeek-V4 runs eager). Muse Spark's fp32 gradients land
+# 1.2e-4 apart on this tiny model, round-off its post-expert norm amplifies: test_muse_spark_support.py compares at fp64.
+FORWARD_FAMILIES = sorted(FLEX_FAMILIES - {"deepseek_v4", "muse_spark"})
 TILE = sdpa_flex_sliding._TILE
 
 

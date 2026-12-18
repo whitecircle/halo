@@ -15,7 +15,17 @@ from tests.common.repo import REPO_ROOT
 TOOLKIT_LOAD_CALLS = frozenset({from_pretrained_verified.__name__, auto_load_model.__name__, load_task_model.__name__})
 MODEL_LOAD_CALLS = TOOLKIT_LOAD_CALLS | {"SentenceTransformer"}
 MODEL_FACTORIES = frozenset({"from_pretrained", "from_config", "_from_config"})
-NON_MODEL_CLASSES = frozenset({"AutoTokenizer", "AutoProcessor", "AutoConfig", "GenerationConfig", "PeftConfig"})
+NON_MODEL_CLASSES = frozenset(
+    {
+        "AutoTokenizer",
+        "AutoProcessor",
+        "AutoImageProcessor",
+        "AutoVideoProcessor",
+        "AutoConfig",
+        "GenerationConfig",
+        "PeftConfig",
+    }
+)
 
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 

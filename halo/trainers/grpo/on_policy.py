@@ -93,6 +93,9 @@ class OnPolicyGRPOInitMixin:
     SYNCS_TO_EXTERNAL_GENERATOR = True
     REFERENCE_ALTERNATIVES = ON_POLICY_GRPO_REFERENCE_ALTERNATIVES
     GENERATION_SHAPED_ROWS = True
+    # Whether an engine run validated this trainer's push of a text tower its server holds inside the composite
+    # (``COMPOSITE_SERVED_TOWERS``).
+    VALIDATED_COMPOSITE_PUSH = False
     # What the weight push stores on the rollout servers; the trainer's own weights stay bf16.
     _rollout_weight_precision: RolloutWeightPrecision = "bf16"
     # Set by a trainer that serves its policy as an adapter beside the launch base, which pushes no base.
@@ -181,6 +184,7 @@ class OnPolicyGRPOInitMixin:
             self._rollout_backend,
             self._rollout_weight_precision,
             adapter_sync=self._rollout_adapter_sync,
+            validated_composite_push=self.VALIDATED_COMPOSITE_PUSH,
         )
         self._install_weight_sync()
         self._disable_dropout_for_onpolicy()

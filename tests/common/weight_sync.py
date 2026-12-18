@@ -1,6 +1,7 @@
 """Weight-sync stand-ins shared by the suites, and the probes of what a LoRA push leaves behind."""
 
 import copy
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import NamedTuple
@@ -53,6 +54,24 @@ def offline_client[Client: WeightSyncClientBase](
     """A client built by its real ``__init__`` minus the live-server probe."""
     with patch.object(client_class, "check_server"):
         return client_class(base_url=base_url, **kwargs)
+
+
+def run_bounded(fn: Callable[[], object], timeout_s: float) -> list[BaseException | None]:
+    """``[None]`` once ``fn`` returned, ``[error]`` once it raised, ``[]`` while it still runs after ``timeout_s``: a
+    call that never returns is the defect under test, and ``pytest-timeout`` is not in the image."""
+    outcome: list[BaseException | None] = []
+
+    def runner():
+        try:
+            fn()
+            outcome.append(None)
+        except BaseException as e:
+            outcome.append(e)
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout_s)
+    return outcome
 
 
 def push(client: WeightSyncClientBase, named_params: Iterable[tuple[str, torch.Tensor]]) -> None:

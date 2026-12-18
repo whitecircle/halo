@@ -50,14 +50,20 @@ def _stub_pc() -> SimpleNamespace:
 
 
 def _load_steps(monkeypatch, model_dir: str) -> list[str]:
-    """Which EP loader, then TP, with heavy steps stubbed."""
+    """Which EP loader, then TP, then the MoE input agreement over the TP group, with heavy steps stubbed."""
     steps: list[str] = []
     sentinel = torch.nn.Linear(2, 2)
     monkeypatch.setattr(ep_loading, "load_ep_model_lazy", lambda *a, **k: steps.append("lazy") or sentinel)
     monkeypatch.setattr(
         ep_loading, "_load_ep_model_huggingface", lambda *a, **k: steps.append("from_pretrained") or sentinel
     )
-    monkeypatch.setattr(tp_loading, "_apply_attention_only_tp", lambda model, *a: steps.append("attention_tp"))
+
+    def attention_tp(model, *args):
+        steps.append("attention_tp")
+        model._device_mesh = None
+
+    monkeypatch.setattr(tp_loading, "_apply_attention_only_tp", attention_tp)
+    monkeypatch.setattr(tp_loading, "install_moe_input_agreement", lambda model, group: steps.append("agreement"))
 
     model = tp_loading.load_ep_tp_model(
         ModelSource(model_dir, None, model_dir),
@@ -72,12 +78,12 @@ def _load_steps(monkeypatch, model_dir: str) -> list[str]:
 
 
 def test_ep_tp_uses_lazy_loader_for_supported_layout(monkeypatch, tmp_path):
-    assert _load_steps(monkeypatch, _write_index(tmp_path, _SUPPORTED_KEYS)) == ["lazy", "attention_tp"]
+    assert _load_steps(monkeypatch, _write_index(tmp_path, _SUPPORTED_KEYS)) == ["lazy", "attention_tp", "agreement"]
 
 
 def test_ep_tp_falls_back_on_unsupported_per_expert_layout(monkeypatch, tmp_path):
     steps = _load_steps(monkeypatch, _write_index(tmp_path, _UNSUPPORTED_KEYS))
-    assert steps == ["from_pretrained", "attention_tp"]
+    assert steps == ["from_pretrained", "attention_tp", "agreement"]
 
 
 def _moved_models_rank(rank, checkpoint, family):

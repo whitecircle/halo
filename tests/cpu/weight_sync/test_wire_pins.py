@@ -25,6 +25,7 @@ from tests.common.repo import REPO_ROOT
 GOLDEN = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
 VLLM_DOCKERFILE = REPO_ROOT / "Dockerfile.vllm"
 VLLM_VERIFY_SCRIPT = REPO_ROOT / "docker/vllm/verify_image.py"
+SGLANG_VERIFY_SCRIPT = REPO_ROOT / "docker/sglang/verify_image.py"
 SHIM_ROOT = "/opt/nccl_compat"
 SGLANG_STORE_TIMEOUT_S = 7.0
 SGLANG_GROUP_TIMEOUT_S = 700.0
@@ -146,6 +147,14 @@ def test_the_sglang_client_gives_its_group_the_chunk_deadline_and_its_formation_
     client.prepare_local_formation("127.0.0.1", None, 2)()
     [kwargs] = built
     assert (kwargs["store_timeout_s"], kwargs["group_timeout_s"]) == (11.0, 777.0)
+
+
+def test_the_sglang_image_build_asserts_the_join_clean_up_replies_the_client_reads():
+    """The client reads a fresh server's two 400s by their text, and only the image build can read SGLang's source."""
+    check = SGLANG_VERIFY_SCRIPT.read_text(encoding="utf-8")
+    for reply in (sglang_module._NO_GROUP_REPLY, sglang_module._NO_SESSION_REPLY):
+        assert f'"{reply}"' in check, f"docker/sglang/verify_image.py does not assert {reply!r}"
+    assert "    check_join_cleanup_replies,\n" in check, "the build runs no check of the join clean-up replies"
 
 
 if __name__ == "__main__":

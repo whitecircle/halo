@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Modality is a property of the run: the checkpoint must be multimodal and the run must declare image data
-(``images_field``, an image column, or embedded content parts), read off the Arrow schema or, for JSON strings,
-the first row. Every text renderer refuses an image part, so it cannot become an unbacked placeholder."""
+(``images_field``, an image column, or embedded content parts), read off the Arrow schema or, where the type leaves it
+open, every row. Every text renderer refuses an image part, so it cannot become an unbacked placeholder."""
 
 import json
 import re
@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from datasets import Dataset, DatasetDict, Features, Value
+from datasets import Dataset, DatasetDict, Features, Json, List, Value
 from datasets import Image as ImageFeature
 from PIL import Image as PILImage
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
@@ -161,7 +161,9 @@ def test_a_checkpoint_verdict_already_taken_is_not_probed_again(monkeypatch, vlm
     monkeypatch.setattr(data_setup, "probe_checkpoint", lambda *a, **k: pytest.fail("the checkpoint was probed again"))
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
 
-    verdict = resolve_vlm_run(_args(), model_config, None, text_only_model=False, vlm_checkpoint=vlm_checkpoint)
+    verdict = resolve_vlm_run(
+        _args(), model_config, None, text_only_model=False, checkpoint_probe=(None, vlm_checkpoint)
+    )
     assert verdict is False
 
 
@@ -176,22 +178,26 @@ def test_a_checkpoint_verdict_already_taken_is_not_probed_again(monkeypatch, vlm
 )
 def test_a_text_checkpoint_refuses_image_data_it_would_drop(args, dataset):
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
-    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares image data"):
-        resolve_vlm_run(args, model_config, dataset, text_only_model=False, vlm_checkpoint=False)
+    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares media data"):
+        resolve_vlm_run(args, model_config, dataset, text_only_model=False, checkpoint_probe=(None, False))
 
 
 def test_a_text_checkpoint_on_text_rows_stays_a_text_run():
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
     dataset = _dataset([TEXT_TURNS])
     assert not resolve_vlm_run(
-        _args(conversation_field="prompt"), model_config, dataset, text_only_model=False, vlm_checkpoint=False
+        _args(conversation_field="prompt"),
+        model_config,
+        dataset,
+        text_only_model=False,
+        checkpoint_probe=(None, False),
     )
 
 
 def test_a_multimodal_checkpoint_keeps_its_verdict_on_image_data():
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
     assert resolve_vlm_run(
-        _args(images_field="images"), model_config, None, text_only_model=False, vlm_checkpoint=True
+        _args(images_field="images"), model_config, None, text_only_model=False, checkpoint_probe=(None, True)
     )
 
 
@@ -263,6 +269,44 @@ def test_an_image_run_refuses_a_text_teacher_by_name(monkeypatch):
     with pytest.raises(ValueError, match="'org/teacher' is a text model"):
         module._teacher_takes_image_class(
             args, SimpleNamespace(trust_remote_code=False), image_run=True, multimodal_student=True
+        )
+
+
+def test_an_audio_run_refuses_an_audio_less_teacher(monkeypatch):
+    module = _script_module("distillation/teacher_distill.py")
+    monkeypatch.setattr(module, "probe_checkpoint", lambda *args, **kwargs: (CONFIG_MAPPING["gemma4_unified"](), True))
+    args = _args(teacher_model="org/teacher", teacher_model_revision=None)
+    dataset = _dataset([TEXT_TURNS], {"audios": [[b"clip"]]})
+    with pytest.raises(ValueError, match="'org/teacher' has audio_config=None"):
+        module._teacher_takes_image_class(
+            args,
+            SimpleNamespace(trust_remote_code=False),
+            image_run=True,
+            multimodal_student=True,
+            dataset=dataset,
+        )
+
+
+def test_an_audio_run_refuses_an_audio_less_reference_before_loading_it(monkeypatch):
+    module = _script_module("distillation/self_distill.py")
+    monkeypatch.setattr(module, "probe_checkpoint", lambda *args, **kwargs: (CONFIG_MAPPING["gemma4_unified"](), True))
+    monkeypatch.setattr(
+        module,
+        "load_frozen_reference_model",
+        lambda *args, **kwargs: pytest.fail("the audio-less reference's weights were loaded"),
+    )
+    args = SimpleNamespace(reference_kl_coef=0.1, reference_model_name_or_path="org/reference", reset_sinks=False)
+    model_config = SimpleNamespace(model_name_or_path="org/student", trust_remote_code=False)
+    dataset = _dataset([TEXT_TURNS], {"audios": [[b"clip"]]})
+    with pytest.raises(ValueError, match="'org/reference' has audio_config=None"):
+        module._load_sdpg_reference(
+            args=args,
+            model_config=model_config,
+            sft_config=None,
+            tokenizer=None,
+            is_vlm=True,
+            attn_default=None,
+            dataset=dataset,
         )
 
 
@@ -366,7 +410,7 @@ def test_conversation_carries_images_predicate():
 
 
 def test_text_renderer_refuses_an_image_content_part():
-    """A JSON-string column has no Arrow struct and only its first row probed, so this shape reaches the renderer."""
+    """The per-row backstop for an image row on a text run: a text checkpoint, or a row the dispatch never saw."""
     with pytest.raises(ValueError, match="image content part"):
         render_row_conversation({"prompt": IMAGE_TURNS}, tokenizer=None, conversation_field="prompt")
 
@@ -444,11 +488,11 @@ def test_classification_renderer_refuses_an_image_content_part():
 def test_every_image_part_site_reads_the_shared_constants(monkeypatch):
     """Re-spelling the constants moves all four sites together; a re-inlined literal keeps the old spelling and
     fails here. A detector and extractor that disagree read as no images, training placeholders."""
-    alt_type, alt_key = "picture", "picture_payload"
-    for module in (conversation_module, vlm_render_module, vlm_rows_module):
+    # Past U+FFFF, which JSON text escapes as a surrogate pair.
+    alt_type, alt_key = "picture\U0001f5bc", "picture_payload"
+    for module in (conversation_module, vlm_render_module, vlm_rows_module, vlm_detection_module):
         monkeypatch.setattr(module, "IMAGE_PART_TYPE", alt_type)
         monkeypatch.setattr(module, "IMAGE_PART_PAYLOAD_KEY", alt_key)
-    monkeypatch.setattr(vlm_detection_module, "IMAGE_PART_PAYLOAD_KEY", alt_key)
     # The offline preprocessor extracts through extract_conversation_images rather than walking the
     # parts itself, so it has no spelling of its own; a re-inlined extractor would re-import these.
     assert not hasattr(tokenization_module, "IMAGE_PART_TYPE"), (
@@ -477,6 +521,35 @@ def test_every_image_part_site_reads_the_shared_constants(monkeypatch):
     old_split = Dataset.from_list([{"prompt": TEXT_PARTS_TURNS}, {"prompt": IMAGE_TURNS}])
     assert not dataset_declares_images_across_ranks(DatasetDict({"train": old_split}), "prompt"), (
         "the Arrow-schema probe hardcodes the old spelling"
+    )
+
+    json_messages = Features({"prompt": List(Json())})
+    respelled_parts = [{"role": "user", "content": [{"type": alt_type, alt_key: "b64"}]}]
+    respelled_json = Dataset.from_dict({"prompt": [TEXT_TURNS, respelled_parts]}, features=json_messages)
+    assert dataset_declares_images_across_ranks(DatasetDict({"train": respelled_json}), "prompt"), (
+        "the JSON-text row scan ignored the constants"
+    )
+    old_json = Dataset.from_dict({"prompt": [TEXT_TURNS, IMAGE_TURNS]}, features=json_messages)
+    assert not dataset_declares_images_across_ranks(DatasetDict({"train": old_json}), "prompt"), (
+        "the JSON-text row scan hardcodes the old spelling"
+    )
+
+    placeholder = Dataset.from_dict(
+        {"prompt": [TEXT_PARTS_TURNS, [{"role": "user", "content": [{"type": alt_type}]}]]}
+    )
+    assert dataset_declares_images_across_ranks(DatasetDict({"train": placeholder}), "prompt"), (
+        "the typed-parts row scan ignored the constants"
+    )
+    type_leaf = Features(
+        {"prompt": List({"role": Value("string"), "content": List({"type": Json(), "text": Value("string")})})}
+    )
+    typed = [
+        [{"role": "user", "content": [{"type": "text", "text": "q"}]}],
+        [{"role": "user", "content": [{"type": alt_type, "text": None}]}],
+    ]
+    respelled_leaf = Dataset.from_dict({"prompt": typed}, features=type_leaf)
+    assert dataset_declares_images_across_ranks(DatasetDict({"train": respelled_leaf}), "prompt"), (
+        "the Json type-leaf row scan ignored the constants"
     )
 
 

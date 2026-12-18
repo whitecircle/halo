@@ -1,5 +1,6 @@
-"""Concrete ``EPMoELayerBase`` subclasses for CPU tests, and a rank's real EP layer on stubbed process groups. A new
-abstract method on the real base surfaces here, and each test's export contract stays visible in its own file."""
+"""Concrete ``EPMoELayerBase`` subclasses for CPU tests, a rank's real EP layer on stubbed process groups, and DeepEP's
+transport on a real gloo dispatch group. A new abstract method on the real base surfaces here, and each test's export
+contract stays visible in its own file."""
 
 from __future__ import annotations
 
@@ -9,9 +10,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from halo.distributed.expert_parallel import config as ep_config_module
+from halo.distributed.expert_parallel.deepep import dispatcher as dispatcher_module
 from halo.distributed.expert_parallel.deepep.backends import DeepEPBackend
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
@@ -51,6 +54,72 @@ class LoopbackBackend(DeepEPBackend):
     def combine_backward(self, grad_combined_x, handle):
         self._log.append(("combine_backward", self._d, handle))
         return grad_combined_x.clone()
+
+
+class GlooDispatchBackend(DeepEPBackend):
+    """DeepEP's four ops over the dispatcher's real dispatch group on gloo: every rank gathers the group's tokens and
+    keeps those routed to its experts, with the other picks at -1 and weight 0, and a combine sums each token's partial
+    outputs back on the rank that sent it. Every rank of the group must send as many tokens."""
+
+    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+        pass
+
+    def dispatch_forward(self, x, topk_idx, topk_weights):
+        group = self._d.dispatch_group
+        experts_per_rank = self._d.num_experts // dist.get_world_size(group)
+        first = dist.get_rank(group) * experts_per_rank
+        group_idx = self._gathered(topk_idx)
+        local = (group_idx >= first) & (group_idx < first + experts_per_rank)
+        received = local.any(dim=-1)
+        recv_idx = torch.where(local, group_idx - first, -1)[received]
+        recv_weights = torch.where(local, self._gathered(topk_weights), 0.0)[received]
+        counts = tuple(torch.bincount(recv_idx[recv_idx >= 0], minlength=experts_per_rank).tolist())
+        return self._gathered(x)[received], recv_idx, recv_weights, (received, local, x.shape[0]), counts
+
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+        received, local, tokens = handle
+        grad_x = self._summed_to_senders(grad_recv_x, received, tokens)
+        if grad_recv_topk_weights is None:
+            return grad_x, None
+        grad_weights = torch.where(local[received], grad_recv_topk_weights, 0.0)
+        return grad_x, self._summed_to_senders(grad_weights, received, tokens)
+
+    def combine_forward(self, x, topk_weights, handle):
+        received, _local, tokens = handle
+        return self._summed_to_senders(x, received, tokens)
+
+    def combine_backward(self, grad_combined_x, handle):
+        received, _local, _tokens = handle
+        return self._gathered(grad_combined_x)[received]
+
+    def _gathered(self, tensor: torch.Tensor) -> torch.Tensor:
+        """COLLECTIVE over the dispatch group: every rank's ``tensor`` stacked in group-rank order."""
+        group = self._d.dispatch_group
+        parts = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
+        dist.all_gather(parts, tensor.contiguous(), group=group)
+        return torch.cat(parts)
+
+    def _summed_to_senders(self, rows: torch.Tensor, received: torch.Tensor, tokens: int) -> torch.Tensor:
+        """COLLECTIVE over the dispatch group: ``rows`` (one per received token) summed over the group onto the rows of
+        the rank that sent each token."""
+        group = self._d.dispatch_group
+        full = rows.new_zeros(received.numel(), *rows.shape[1:])
+        full[received] = rows
+        dist.all_reduce(full, group=group)
+        rank = dist.get_rank(group)
+        return full[rank * tokens : (rank + 1) * tokens].clone()
+
+
+@contextmanager
+def gloo_ep_dispatch() -> Iterator[None]:
+    """EP layers built and run inside dispatch through :class:`GlooDispatchBackend` on their real dispatch group, with
+    DeepEP's index dtype and no native extension."""
+    with (
+        patch.object(dispatcher_module, "deep_ep_available", return_value=True),
+        patch.object(dispatcher_module, "deep_ep", return_value=SimpleNamespace(topk_idx_t=torch.int64)),
+        patch.object(dispatcher_module, "build_ep_backend", lambda dispatcher, _kind: GlooDispatchBackend(dispatcher)),
+    ):
+        yield
 
 
 class ReadyGather:

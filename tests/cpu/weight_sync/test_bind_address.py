@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import os
 import socket
+import threading
 from pathlib import Path
 from typing import NamedTuple
 
@@ -19,7 +20,7 @@ from halo.inference.endpoints import is_loopback
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.transport.rendezvous import RendezvousListener, _master_address, _route_source_ip
-from tests.common.fake_engines import FakeVLLMServer
+from tests.common.fake_engines import SGLANG_NO_GROUP, SGLANG_NO_SESSION, FakeVLLMServer, engine_reply
 from tests.common.ports import free_port
 from tests.common.weight_sync import offline_client
 
@@ -68,6 +69,8 @@ class _JoinRequest(NamedTuple):
 class _InlineCall:
     """``AsyncCall`` run on the issuing thread, so the call happens at the moment it is issued."""
 
+    ended = True
+
     def __init__(self, fn, name: str = "server call"):
         self.name, self.result, self.error = name, None, None
         try:
@@ -77,6 +80,9 @@ class _InlineCall:
 
     def is_alive(self) -> bool:
         return False
+
+    def wake_on_end(self, waker: threading.Event) -> None:
+        waker.set()
 
     def join(self, grace: float) -> "_InlineCall":
         return self
@@ -124,8 +130,12 @@ def _recording_engine(engine_requests: list[_JoinRequest], server_calls: list[st
             return _Response(
                 {"vllm_env": {"VLLM_HALO_PATCHES": f"{FakeVLLMServer.VERSION}|vllm_layerwise_reload_patch"}}
             )
-        if path in ("/health", "/end_weight_update"):
+        if path == "/health":
             return _Response({})
+        if path == "/destroy_weights_update_group":
+            return engine_reply(400, {"success": False, "message": SGLANG_NO_GROUP})
+        if path == "/end_weight_update":
+            return engine_reply(400, {"success": False, "message": SGLANG_NO_SESSION})
         server_calls.append(path)
         body = kwargs["json"]
         group = body.get("init_info", body)  # vLLM nests the group fields, SGLang does not

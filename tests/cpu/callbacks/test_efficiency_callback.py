@@ -220,9 +220,10 @@ def test_simulated_compute_scores_against_the_run_dtype(monkeypatch, lowp_precis
     assert callback.gpu_peak_flops == 2250.0e12
 
 
-@pytest.mark.parametrize(("lowp_precision", "expected"), [("fp8", "fp8"), ("mxfp4", "fp4")])
+@pytest.mark.parametrize(("lowp_precision", "expected"), [("fp8", "fp8"), ("mxfp4", "fp8")])
 def test_native_expert_gemms_score_against_the_recipe_peak(lowp_precision, expected):
-    """A bf16 peak would charge a kernel issuing at 2-4x that rate, reading MFU 2-4x high."""
+    """A bf16 peak would charge a kernel issuing at 2-4x that rate, reading MFU 2-4x high. Native mxfp4 multiplies an
+    fp8 activation by the fp4 weight, an MMA DeepGEMM issues at the fp8 rate, so an fp4 peak would halve its MFU."""
     model = nn.ModuleList([_lowp_ep_layer(lowp_precision)])
     assert efficiency._detect_precision(model, MockTrainingArgs(bf16=True), lowp_precision) == expected
 

@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.grad_reduce import AgreeAcrossGroup
 from halo.models.moe.family_specs import GEMMA4
 
 
@@ -18,6 +19,7 @@ class EPGemma4MoELayer(EPMoELayerBase):
 
     # The router is a sibling module in the decoder layer, so only expert grad-sync hooks register.
     _ROUTER_ATTR = None
+    _SIBLING_ROUTER_ATTR = "router"
 
     @classmethod
     def _find_experts_container(cls, layer: nn.Module) -> nn.Module:
@@ -37,3 +39,11 @@ class EPGemma4MoELayer(EPMoELayerBase):
         return self._dispatch_compute_combine(
             hidden_states, top_k_index.long(), top_k_weights.float(), hidden_states.dtype
         )
+
+    def _agreed_call_inputs(self, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        """COLLECTIVE over the expert-TP group: the hidden states alone. The picks and weights come from the sibling
+        router, which reads the group's first rank's input, so they agree as a router inside a layer agrees."""
+        if args:
+            return (AgreeAcrossGroup.apply(args[0], self.expert_tp_group), *args[1:]), kwargs
+        agreed = AgreeAcrossGroup.apply(kwargs["hidden_states"], self.expert_tp_group)
+        return args, {**kwargs, "hidden_states": agreed}

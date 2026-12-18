@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""The chunked log-probs of an EP model against its own forward, on Nemotron-H's text class and its composite, whose
-hidden path enters the tower below the forward: padded and per-row, the gradient reaching the embedding, the head and
-each rank's experts."""
+"""The chunked log-probs of an EP model against its own forward, on Nemotron-H's text class and its composite and on
+Muse Spark's composite, whose hidden paths enter the tower below the forward: padded and per-row, the gradient reaching
+the embedding, the head and each rank's experts."""
 
 import argparse
 from types import SimpleNamespace
@@ -34,7 +34,11 @@ ROW_COUNTS = (1, 2)
 # bf16 logits against the sweep's fp32 ones; a wrong backbone moves every completion token by whole nats.
 LOGP_MEAN_TOL = 5e-2
 LOGP_MAX_TOL = 0.5
-FAMILIES = {"nemotron_h": TINY_MOE_FAMILIES["nemotron_h"], "nemotron_h_omni": TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]}
+FAMILIES = {
+    "nemotron_h": TINY_MOE_FAMILIES["nemotron_h"],
+    "nemotron_h_omni": TINY_MOE_VLM_FAMILIES["nemotron_h_omni"],
+    "muse_spark": TINY_MOE_FAMILIES["muse_spark"],
+}
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--family", choices=sorted(FAMILIES), required=True)
@@ -92,7 +96,9 @@ def run(ctx):
         logps.sum().backward()
         checks[f"rows{rows}_gradient_reaches_the_embedding"] = _has_gradient(model.get_input_embeddings().weight)
         checks[f"rows{rows}_gradient_reaches_the_head"] = _has_gradient(model.get_output_embeddings().weight)
-        checks[f"rows{rows}_gradient_reaches_the_experts"] = all(_has_gradient(layer.up_proj) for layer in layers)
+        checks[f"rows{rows}_gradient_reaches_the_experts"] = all(
+            _has_gradient(bank) for layer in layers for _, bank in layer.expert_named_params()
+        )
     return {"checks": checks, "metrics": metrics}
 
 

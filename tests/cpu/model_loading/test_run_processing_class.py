@@ -68,7 +68,10 @@ def _step3p7_checkpoint(path, *, with_processor: bool) -> str:
 
 def _load(model_name_or_path: str, *, vlm_run: bool, revision: str | None = None):
     model_config = SimpleNamespace(
-        model_name_or_path=model_name_or_path, model_revision=revision, trust_remote_code=False
+        model_name_or_path=model_name_or_path,
+        model_revision=revision,
+        trust_remote_code=False,
+        tokenizer_subfolder=None,
     )
     dist_args = SimpleNamespace(text_only_model=False, init_from_scratch=False)
     return model_setup.load_policy_model(
@@ -112,7 +115,9 @@ def _hub_answers(monkeypatch, error: Exception):
     monkeypatch.setattr(model_setup, "hf_hub_download", download)
 
 
-_HUB_MODEL = SimpleNamespace(model_name_or_path="org/multimodal", model_revision=None, trust_remote_code=False)
+_HUB_MODEL = SimpleNamespace(
+    model_name_or_path="org/multimodal", model_revision=None, trust_remote_code=False, tokenizer_subfolder=None
+)
 
 
 def test_a_hub_404_reads_as_no_processor_config(monkeypatch):
@@ -168,7 +173,9 @@ def test_the_resolved_tokenizer_lands_on_whichever_class_the_run_loaded(tmp_path
 
 
 def _export_args(path: str, *, text_only_model: bool = False):
-    model_config = SimpleNamespace(model_name_or_path=path, model_revision=None, trust_remote_code=False)
+    model_config = SimpleNamespace(
+        model_name_or_path=path, model_revision=None, trust_remote_code=False, tokenizer_subfolder=None
+    )
     return model_config, SimpleNamespace(text_only_model=text_only_model)
 
 

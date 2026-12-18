@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, Features, List, Value
 from transformers import PreTrainedTokenizer
 
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     SpanBounds,
@@ -227,6 +228,7 @@ def prepare_tree_dataset(
         # A map over no rows returns its input untouched, so the tree columns would not exist below.
         if agree_probe_across_ranks(len(dataset[split]) == 0, f"the {split} split", "empty split"):
             raise ValueError(f"tree packing got an empty {split} split on at least one data-parallel rank.")
+    warn_if_reply_misses_generation_prompt(tokenizer)
     # A worker boundary cuts a run into two trees: per-node load ranks must build with one count, held in the key.
     num_proc = rank_min([num_proc])[0]
     processed = coordinated_map(

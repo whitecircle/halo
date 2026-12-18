@@ -45,11 +45,12 @@ def _binaries() -> int:
 
 
 def _run(rows: int, dtype: torch.dtype):
-    x = torch.randn(
-        rows, WIDTH, device="cuda", dtype=dtype, generator=torch.Generator(device="cuda").manual_seed(rows)
-    )
+    """``dy`` is drawn apart from ``x``: the norm's gradient along its own input is zero, so ``dy = x`` would leave the
+    backward nothing but rounding to compare, which a different tuned config reorders."""
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    x, dy = (torch.randn(rows, WIDTH, device="cuda", dtype=dtype, generator=generator) for _ in range(2))
     y, rstd = fla_l2norm.l2norm_fwd(x)
-    return y, fla_l2norm.l2norm_bwd(y, rstd, x)
+    return y, fla_l2norm.l2norm_bwd(y, rstd, dy)
 
 
 def _gated_delta_rule(dtype: torch.dtype):

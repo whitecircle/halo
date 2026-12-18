@@ -151,7 +151,7 @@ torchrun --nproc_per_node=8 \
 CUDA_VISIBLE_DEVICES=0 python tests/gpu/optimizers/bench_adamw_bf16.py
 ```
 
-`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, and that every shipped optimizer advances `param._version` across a step (the low-precision weight cache keys on it).
+`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, that AdamWBF16 and Muon advance `param._version` in their step, and that after a step of AdamWBF16, Muon, FlashAdamW or torch's fused AdamW the low-precision weight cache serves the stepped weight. [Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path) lists the weight caches' own tests.
 
 `test_bf16_optimizer_ep.py` runs full + LoRA training under EP=8 and asserts the two distributed SR claims: `exp_avg_sq` on a local expert shard tracks an fp32 reference (de-bias), and the SR-rounded weight is bit-identical across the EP replicate group.
 

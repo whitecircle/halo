@@ -192,7 +192,7 @@ def test_the_hub_layout_is_not_the_canonical_one(family):
     _, model_class, path = family
     weight_map = resolve_checkpoint_weights(path).weight_map
     with torch.device("meta"):
-        live = set(model_class.from_pretrained(path, device_map="meta").state_dict())
+        live = set(model_class.from_pretrained(path, device_map="meta", use_kernels=False).state_dict())
     assert set(weight_map) - live, "every disk key is a live key — nothing to convert"
 
 

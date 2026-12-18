@@ -101,6 +101,12 @@ Card body written by the model's authors.
 """
 
 
+@pytest.fixture(autouse=True)
+def _rearm_export_card_warning(monkeypatch):
+    """The export warning fires once per card path, and pytest may hand a test the ``tmp_path`` of one that passed."""
+    monkeypatch.setattr(model_card, "_warned_export_cards", set())
+
+
 def _tiny_qwen3() -> Qwen3ForCausalLM:
     torch.manual_seed(0)
     return Qwen3ForCausalLM(Qwen3Config(**_TINY_QWEN3))

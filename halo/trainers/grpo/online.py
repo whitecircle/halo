@@ -84,6 +84,8 @@ class DistributedOnlineGRPOTrainer(
     )
     # TRL's server-mode generation is vLLM-only, so the engine the weight-sync gate reads is fixed here.
     _rollout_backend = VLLM_BACKEND
+    # Its push spells a composite-served tower's names for _rollout_backend (``_distributed_sync_weights``).
+    VALIDATED_COMPOSITE_PUSH = True
     # Whether the first weight push has been checked against the trainer's own log-probs (``verify_first_push_parity``).
     first_push_verified: bool = False
     # MaxRL advantages; off unless ``_adopt_advantage_hooks`` reads ``use_maxrl``.
@@ -220,7 +222,9 @@ class DistributedOnlineGRPOTrainer(
         client = self.vllm_generation.vllm_client if self.accelerator.is_main_process else None
         with self.unbinned_scoring():
             with self._phase_timers.span(Phase.SYNC, "host"):
-                sync_trainer_weights(self, client, precision=self._rollout_weight_precision)
+                sync_trainer_weights(
+                    self, client, backend=self._rollout_backend, precision=self._rollout_weight_precision
+                )
             verify_first_push_parity(self, client)
 
     def _generate_single_turn(self, *args, **kwargs):

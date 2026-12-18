@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import socket
 import socketserver
 import struct
@@ -14,6 +15,7 @@ from pathlib import Path
 import msgspec
 import pytest
 
+from whitehalo import docker_api as docker_api_mod
 from whitehalo.docker_api import (
     DaemonlessPodmanEndpoint,
     DockerEngineClient,
@@ -23,7 +25,13 @@ from whitehalo.docker_api import (
     demux_docker_logs,
     resolve_docker_endpoint,
 )
-from whitehalo.errors import DockerApiError, DockerNotRunningError, InvalidConfigError, InvalidRequestError
+from whitehalo.errors import (
+    DockerApiError,
+    DockerNotRunningError,
+    DockerPermissionDeniedError,
+    InvalidConfigError,
+    InvalidRequestError,
+)
 from whitehalo.probe import probe_rollout_server
 from whitehalo.transport import ModernHttpTransport, SocketTuning, UnixHttpTransport, build_tcp_socket_options
 from whitehalo.types import (
@@ -433,6 +441,147 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
         assert env["DOCKER_HOST"] == "tcp://10.20.30.40:2376"
         assert env["DOCKER_TLS_VERIFY"] == "1"
         assert "DOCKER_CONTEXT" not in env
+
+
+@pytest.mark.parametrize(
+    ("engine", "dead", "live", "clis", "expected"),
+    [
+        pytest.param(ContainerEngine.AUTO, ("xdg_docker",), ("podman",), ("docker",), "podman", id="podman"),
+        pytest.param(ContainerEngine.AUTO, ("rootful",), ("xdg_docker",), ("docker",), "xdg_docker", id="rootless"),
+        pytest.param(ContainerEngine.DOCKER, ("rootful",), ("xdg_docker",), ("docker",), "xdg_docker", id="docker"),
+        pytest.param(ContainerEngine.AUTO, ("rootful",), ("desktop",), ("docker",), "desktop", id="desktop"),
+        pytest.param(ContainerEngine.AUTO, (), ("rootful", "podman"), ("docker",), "rootful", id="both-live"),
+        pytest.param(ContainerEngine.AUTO, ("xdg_docker",), (), ("docker", "podman"), "xdg_docker", id="none-live"),
+        pytest.param(ContainerEngine.AUTO, ("xdg_docker",), (), ("podman",), "podman-cli", id="podman-cli"),
+    ],
+)
+def test_endpoint_resolution_passes_over_socket_files_nothing_listens_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: ContainerEngine,
+    dead: tuple[str, ...],
+    live: tuple[str, ...],
+    clis: tuple[str, ...],
+    expected: str,
+) -> None:
+    paths = {
+        "rootful": tmp_path / "run" / "docker.sock",
+        "xdg_docker": tmp_path / "xdg" / "docker.sock",
+        "desktop": tmp_path / "home" / ".docker" / "run" / "docker.sock",
+        "podman": tmp_path / "xdg" / "podman" / "podman.sock",
+    }
+    for path in paths.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _which(name: str) -> str | None:
+        return f"/usr/bin/{name}" if name in clis else None
+
+    # The fixed host paths move into tmp_path, so an engine running on the test host never answers.
+    monkeypatch.setattr(docker_api_mod, "DEFAULT_DOCKER_SOCKET", paths["rootful"])
+    monkeypatch.setattr(docker_api_mod, "DEFAULT_ROOTFUL_PODMAN_SOCKET", tmp_path / "run" / "podman" / "podman.sock")
+    monkeypatch.setattr(docker_api_mod.os, "getuid", lambda: -1)
+    monkeypatch.setattr(docker_api_mod.shutil, "which", _which)
+    for key in dead:
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(paths[key]))
+        stale.close()
+    servers = [_MockDockerServer(paths[key]) for key in live]
+    try:
+        endpoint = resolve_docker_endpoint(
+            engine=engine, env={"XDG_RUNTIME_DIR": str(tmp_path / "xdg")}, home=tmp_path / "home"
+        )
+        if expected == "podman-cli":
+            assert endpoint == DaemonlessPodmanEndpoint(binary=Path("/usr/bin/podman"))
+            return
+        kind = ResolvedContainerEngine.PODMAN if expected == "podman" else ResolvedContainerEngine.DOCKER
+        assert endpoint == UnixSocketEndpoint(socket_path=paths[expected], engine=kind)
+        with DockerEngineClient(endpoint, timeout_seconds=1.0) as client:
+            if expected in live:
+                assert client.ping() is True
+            else:
+                with pytest.raises(DockerNotRunningError):
+                    client.ping()
+    finally:
+        for server in servers:
+            server.close()
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() == 0, reason="root opens a mode-000 socket")
+@pytest.mark.parametrize(
+    ("engine", "live", "expected"),
+    [
+        pytest.param(ContainerEngine.AUTO, ("podman",), "podman", id="podman"),
+        pytest.param(ContainerEngine.DOCKER, ("xdg_docker",), "xdg_docker", id="rootless"),
+        pytest.param(ContainerEngine.AUTO, (), "rootful", id="nothing-else"),
+    ],
+)
+def test_a_docker_socket_closed_to_this_user_yields_to_one_that_answers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: ContainerEngine,
+    live: tuple[str, ...],
+    expected: str,
+) -> None:
+    paths = {
+        "rootful": tmp_path / "run" / "docker.sock",
+        "xdg_docker": tmp_path / "xdg" / "docker.sock",
+        "podman": tmp_path / "xdg" / "podman" / "podman.sock",
+    }
+    for path in paths.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(docker_api_mod, "DEFAULT_DOCKER_SOCKET", paths["rootful"])
+    monkeypatch.setattr(docker_api_mod, "DEFAULT_ROOTFUL_PODMAN_SOCKET", tmp_path / "run" / "podman" / "podman.sock")
+    monkeypatch.setattr(docker_api_mod.os, "getuid", lambda: -1)
+
+    def _which(name: str) -> str | None:
+        return f"/usr/bin/{name}" if name == "docker" else None
+
+    monkeypatch.setattr(docker_api_mod.shutil, "which", _which)
+    servers = [_MockDockerServer(paths[key]) for key in ("rootful", *live)]
+    paths["rootful"].chmod(0)
+    try:
+        endpoint = resolve_docker_endpoint(
+            engine=engine, env={"XDG_RUNTIME_DIR": str(tmp_path / "xdg")}, home=tmp_path / "home"
+        )
+        kind = ResolvedContainerEngine.PODMAN if expected == "podman" else ResolvedContainerEngine.DOCKER
+        assert endpoint == UnixSocketEndpoint(socket_path=paths[expected], engine=kind)
+        with DockerEngineClient(endpoint, timeout_seconds=1.0) as client:
+            if expected in live:
+                assert client.ping() is True
+            else:
+                with pytest.raises(DockerPermissionDeniedError):
+                    client.ping()
+    finally:
+        for server in servers:
+            server.close()
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() == 0, reason="root opens a mode-000 socket")
+@pytest.mark.parametrize("engine", [ContainerEngine.AUTO, ContainerEngine.PODMAN])
+def test_a_podman_socket_closed_to_this_user_is_kept_so_the_error_names_the_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: ContainerEngine
+) -> None:
+    rootful = tmp_path / "run" / "podman" / "podman.sock"
+    rootful.parent.mkdir(parents=True)
+    monkeypatch.setattr(docker_api_mod, "DEFAULT_DOCKER_SOCKET", tmp_path / "run" / "docker.sock")
+    monkeypatch.setattr(docker_api_mod, "DEFAULT_ROOTFUL_PODMAN_SOCKET", rootful)
+    monkeypatch.setattr(docker_api_mod.os, "getuid", lambda: -1)
+
+    def _which(_name: str) -> str | None:
+        return None
+
+    monkeypatch.setattr(docker_api_mod.shutil, "which", _which)
+    server = _MockDockerServer(rootful)
+    rootful.chmod(0)
+    try:
+        endpoint = resolve_docker_endpoint(
+            engine=engine, env={"XDG_RUNTIME_DIR": str(tmp_path / "xdg")}, home=tmp_path / "home"
+        )
+        assert endpoint == UnixSocketEndpoint(socket_path=rootful, engine=ResolvedContainerEngine.PODMAN)
+        with DockerEngineClient(endpoint, timeout_seconds=1.0) as client, pytest.raises(DockerPermissionDeniedError):
+            client.ping()
+    finally:
+        server.close()
 
 
 def test_podman_info_decodes_oci_runtime_object() -> None:

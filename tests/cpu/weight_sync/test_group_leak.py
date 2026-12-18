@@ -11,6 +11,7 @@ import halo.weight_sync.clients.sglang as sglang_module
 import halo.weight_sync.clients.vllm as vllm_module
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
+from tests.common.fake_engines import SGLANG_NO_GROUP, SGLANG_NO_SESSION, engine_reply
 from tests.common.ports import free_port
 from tests.common.weight_sync import offline_client
 
@@ -25,12 +26,22 @@ def _recording_destroy(destroyed: list):
     return release
 
 
+def _fresh_server_cleanup(path: str):
+    """A fresh SGLang server's answers to the clean-up ahead of a join, ``None`` for any other route."""
+    if path == "/destroy_weights_update_group":
+        return engine_reply(400, {"success": False, "message": SGLANG_NO_GROUP})
+    if path == SGLangWeightSyncClient.SESSION_CLOSE_ENDPOINT:
+        return engine_reply(400, {"success": False, "message": SGLANG_NO_SESSION})
+    return None
+
+
 def _failing_server_call(built: threading.Event):
     """The engine's group-init POST, failing only once the local half has succeeded."""
 
     def request(method, path, **kwargs):
-        if path == SGLangWeightSyncClient.SESSION_CLOSE_ENDPOINT:
-            return None  # the stale-session clear ahead of the join
+        cleanup = _fresh_server_cleanup(path)
+        if cleanup is not None:
+            return cleanup
         assert built.wait(timeout=30), "the local half never completed — test would not exercise the leak window"
         raise RuntimeError(_SERVER_REFUSED)
 
@@ -82,7 +93,7 @@ def test_sglang_releases_the_group_when_the_local_half_cannot_even_start(monkeyp
 
     monkeypatch.setattr(client, "require_engine_world_size", lambda: 1)
     monkeypatch.setattr(client, "destroy_remote_group", lambda: None)
-    monkeypatch.setattr(client, "request", lambda method, path, **kwargs: None)
+    monkeypatch.setattr(client, "request", lambda method, path, **kwargs: _fresh_server_cleanup(path))
     monkeypatch.setattr(base_module, "AsyncCall", no_threads)
     monkeypatch.setattr(sglang_module, "release_weight_update_group", _recording_destroy(destroyed))
 

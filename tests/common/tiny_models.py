@@ -9,8 +9,8 @@ from pathlib import Path
 
 import torch
 from huggingface_hub import snapshot_download
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
+from tokenizers import Tokenizer, decoders
+from tokenizers.models import BPE, WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import (
     AutoConfig,
@@ -32,6 +32,8 @@ from transformers import (
     Gemma4ForCausalLM,
     Gemma4ForConditionalGeneration,
     Gemma4TextConfig,
+    Gemma4UnifiedConfig,
+    Gemma4UnifiedForConditionalGeneration,
     GemmaConfig,
     GemmaForCausalLM,
     Glm4MoeLiteConfig,
@@ -70,6 +72,10 @@ from transformers import (
     MistralForCausalLM,
     MixtralConfig,
     MixtralForCausalLM,
+    MuseGlimmerConfig,
+    MuseGlimmerForConditionalGeneration,
+    MuseSparkConfig,
+    MuseSparkForConditionalGeneration,
     NemotronH_Omni_Reasoning_V3,
     NemotronH_Omni_Reasoning_V3_Config,
     NemotronHConfig,
@@ -101,13 +107,20 @@ from transformers import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
     Qwen4ExpTextConfig,
+    Qwen4MoeConfig,
+    Qwen4MoeForCausalLM,
+    Qwen4MoeForConditionalGeneration,
+    Qwen4MoeTextConfig,
     Step3p7Config,
     Step3p7ForConditionalGeneration,
     ZayaConfig,
     ZayaForCausalLM,
 )
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import PrefixChange
 from transformers.models.mistral4 import Mistral4Config, Mistral4ForCausalLM
-from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
+from transformers.models.muse_spark.modeling_muse_spark import MuseSparkResidualGate
+from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedDeltaNet
 from transformers.models.zaya.modeling_zaya import ZayaQKNorm
 
 from halo.checkpoint.config_export import restore_model_type
@@ -115,6 +128,7 @@ from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.sdpa_flex_sliding import FLEX_MIN_HEAD_DIM
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.introspection.param_roles import fp32_pinned_names
 from halo.models.upstream.seq_cls_heads import Gemma4TextForSequenceClassification
 from tests.common.distributed import shared_scratch_dir
@@ -151,6 +165,13 @@ from tests.common.models import (
     TINY_MISTRAL4_CONFIG,
     TINY_MISTRAL_SLIDING_CONFIG,
     TINY_MIXTRAL_CONFIG,
+    TINY_MUSE_GLIMMER_TEXT_CONFIG,
+    TINY_MUSE_GLIMMER_VISION_CONFIG,
+    TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
+    TINY_MUSE_SPARK_AUDIO_CONFIG,
+    TINY_MUSE_SPARK_PROJECTOR,
+    TINY_MUSE_SPARK_TEXT_CONFIG,
+    TINY_MUSE_SPARK_VISION_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
     TINY_PIXTRAL_VISION_CONFIG,
     TINY_QWEN3_CONFIG,
@@ -172,6 +193,7 @@ from tests.common.models import (
     TINY_TIED_QWEN3_MOE_FIELDS,
     TINY_ZAYA_CONFIG,
 )
+from tests.common.qwen4_moe_release import load_record as load_qwen4_moe_release_record
 
 # Multiple a tiny family checkpoint pads the tokenizer's vocab to, and the shard size it is saved at.
 VOCAB_PAD_MULTIPLE = 128
@@ -185,12 +207,18 @@ PINNED_FP32_FAMILIES = (
     "inkling_text",
     "inkling2_text",
     "inkling2_loop_text",
+    "muse_spark",
     "nemotron_h",
 )
 # A release's router bias: far from zero with a small spread, where bf16's spacing erases its differences. A bias near
 # zero survives the cast, so a lost fp32 pin would pass.
 RELEASE_BIAS_CENTER = 42.0
 RELEASE_BIAS_SPREAD = 0.1
+# Muse Spark's residual-gate logit (gate / temperature) and its spread. Random init (logit 0) lets every normalized
+# sublayer output write half the stream, and a random tiny Spark then doubles a bf16 rounding at each layer, so its bf16
+# gradients point elsewhere than its fp32 ones; at -3 a sublayer writes about 5%, and they agree.
+MUSE_SPARK_GATE_LOGIT = -3.0
+MUSE_SPARK_GATE_LOGIT_SPREAD = 0.3
 # Copied from a release so ``AutoTokenizer`` loads a synthetic checkpoint offline.
 TOKENIZER_FILE_PREFIXES = ("tokenizer", "special_tokens", "chat_template")
 CONTENT_ONLY_CHAT_TEMPLATE = "{% for message in messages %}{{ message['content'] }} {% endfor %}"
@@ -290,6 +318,14 @@ def word_level_tokenizer(words: Sequence[str] = ()) -> PreTrainedTokenizerFast:
     return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>", eos_token="<eos>", pad_token="<eos>")
 
 
+def byte_fallback_tokenizer(*decoder_steps) -> PreTrainedTokenizerFast:
+    """An offline byte-fallback BPE named ``org/byte-fallback`` whose decoder runs ``decoder_steps`` after the byte
+    fallback, as Gemma's runs none and Llama 2's a ``Strip``."""
+    backend = Tokenizer(BPE(vocab={"a": 0, "b": 1, "<unk>": 2}, merges=[], byte_fallback=True, unk_token="<unk>"))
+    backend.decoder = decoders.Sequence([decoders.ByteFallback(), *decoder_steps])
+    return PreTrainedTokenizerFast(tokenizer_object=backend, name_or_path="org/byte-fallback")
+
+
 def build_wide_head_gemma4_reward_checkpoint(path: str, words: Sequence[str], *, seed: int = 0) -> None:
     """Save a random-init single-score Gemma 4 text classifier with wide global heads, as reward scorers load one. The
     shape whose ``sdpa`` takes the wide-head SDPA pin and, on CUDA, the flex-sliding variant."""
@@ -323,13 +359,16 @@ def remote_config(repo: str, **overrides) -> PretrainedConfig:
     return AutoConfig.from_pretrained(repo, trust_remote_code=True, **overrides)
 
 
-def build_tied_qwen3_checkpoint(target_dir: str, tokenizer, *, moe: bool, seed: int) -> None:
-    """Save a random-init :data:`TINY_TIED_QWEN3_CONFIG` model at ``tokenizer``'s padded vocab, with that tokenizer.
-    Rank 0 only."""
+def build_tied_qwen3_checkpoint(
+    target_dir: str, tokenizer, *, moe: bool, seed: int, expert_width: int | None = None
+) -> None:
+    """Save a random-init :data:`TINY_TIED_QWEN3_CONFIG` model at ``tokenizer``'s padded vocab, with that tokenizer;
+    ``expert_width`` replaces the MoE's expert intermediate size. Rank 0 only."""
     torch.manual_seed(seed)
     fields = {**TINY_TIED_QWEN3_CONFIG, "vocab_size": padded_vocab_size(tokenizer)}
     if moe:
-        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**fields, **TINY_TIED_QWEN3_MOE_FIELDS))
+        width = {} if expert_width is None else {"moe_intermediate_size": expert_width}
+        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**{**fields, **TINY_TIED_QWEN3_MOE_FIELDS, **width}))
     else:
         model = Qwen3ForCausalLM(Qwen3Config(**fields))
     model.to(torch.bfloat16).save_pretrained(target_dir)
@@ -420,6 +459,40 @@ def _tiny_gemma4(overrides: dict) -> PreTrainedModel:
     return Gemma4ForCausalLM(Gemma4TextConfig(**config))
 
 
+def _tiny_gemma4_unified(overrides: dict) -> PreTrainedModel:
+    wrapper = {
+        name: overrides.pop(name, default)
+        for name, default in {
+            "boi_token_id": 120,
+            "eoi_token_id": 121,
+            "image_token_id": 122,
+            "video_token_id": 123,
+            "boa_token_id": 124,
+            "eoa_token_index": 125,
+            "audio_token_id": 126,
+        }.items()
+    }
+    text = {
+        "vocab_size": 128,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "head_dim": 8,
+        "global_head_dim": 16,
+        "num_global_key_value_heads": 2,
+        "attention_k_eq_v": True,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "sliding_window": 64,
+        "max_position_embeddings": 512,
+        **overrides,
+    }
+    return Gemma4UnifiedForConditionalGeneration(
+        Gemma4UnifiedConfig(text_config=text, vision_config=None, audio_config={}, **wrapper)
+    )
+
+
 def _tiny_zaya(overrides: dict) -> PreTrainedModel:
     """Random init zeroes ``ZayaQKNorm.temp``, which zeroes every key and every gradient into q and k; a release
     carries it learned."""
@@ -430,12 +503,97 @@ def _tiny_zaya(overrides: dict) -> PreTrainedModel:
     return model
 
 
+def _tiny_muse_spark(overrides: dict) -> PreTrainedModel:
+    """The audio tower writes onto the text embeddings, so its output width follows the text tower's. The residual
+    gates are drawn at :data:`MUSE_SPARK_GATE_LOGIT`, from their own generator."""
+    text = {**TINY_MUSE_SPARK_TEXT_CONFIG, **overrides}
+    model = MuseSparkForConditionalGeneration(
+        MuseSparkConfig(
+            text_config=text,
+            vision_config=dict(TINY_MUSE_SPARK_VISION_CONFIG),
+            audio_config={**TINY_MUSE_SPARK_AUDIO_CONFIG, "out_hidden_size": text["hidden_size"]},
+            **TINY_MUSE_SPARK_PROJECTOR,
+        )
+    )
+    gen = torch.Generator().manual_seed(0)
+    for module in model.modules():
+        if isinstance(module, MuseSparkResidualGate):
+            logits = MUSE_SPARK_GATE_LOGIT + MUSE_SPARK_GATE_LOGIT_SPREAD * torch.randn(
+                module.gate.shape, generator=gen
+            )
+            module.gate.data = (logits * module.temperature).to(module.gate.dtype)
+    return model
+
+
 def _with_live_ple_convs(model: PreTrainedModel) -> PreTrainedModel:
     """Random init zeroes every PLE depthwise conv, and every gradient into it; a release carries it learned."""
+    ple_classes = tuple(classes.ple for classes in FLASH_NEXT_CLASS_SETS)
     for module in model.modules():
-        if isinstance(module, Qwen4ExpTextPLELayer):
+        if isinstance(module, ple_classes):
             torch.nn.init.normal_(module.conv1d.weight, std=model.config.get_text_config().initializer_range)
     return model
+
+
+def _flash_next_text(config_cls: type, model_cls: type, tiny: dict) -> Callable[[dict], PreTrainedModel]:
+    return lambda overrides: _with_live_ple_convs(_causal(config_cls, model_cls, tiny)(overrides))
+
+
+def _flash_next_composite(
+    config_cls: type, model_cls: type, text: dict, vision: dict
+) -> Callable[[dict], PreTrainedModel]:
+    """The vision tower writes onto the text embeddings, so its output width follows the text tower's."""
+    return lambda overrides: _with_live_ple_convs(
+        _composite(
+            config_cls,
+            model_cls,
+            text,
+            {**vision, "out_hidden_size": overrides.get("hidden_size", text["hidden_size"])},
+        )(overrides)
+    )
+
+
+def _qwen4_moe_release_fields(part: str) -> dict:
+    """The recorded tiny Qwen4 release's ``part`` config (``text_config`` or ``vision_config``), less the fields only a
+    save writes."""
+    return {
+        key: value
+        for key, value in load_qwen4_moe_release_record()["config"][part].items()
+        if key not in ("model_type", "dtype", "architectures", "transformers_version")
+    }
+
+
+# The recorded tiny release at twice its width, with 8 key and 16 value heads, which keeps every width the release sets
+# against its hidden size.
+TINY_QWEN4_MOE_TEXT_CONFIG = {
+    **_qwen4_moe_release_fields("text_config"),
+    "hidden_size": 128,
+    "ple_embed_dim": 128,
+    "linear_num_key_heads": 8,
+    "linear_num_value_heads": 16,
+}
+TINY_QWEN4_MOE_VISION_CONFIG = {
+    **_qwen4_moe_release_fields("vision_config"),
+    "out_hidden_size": TINY_QWEN4_MOE_TEXT_CONFIG["hidden_size"],
+}
+
+
+def _with_release_decays(build: Callable[[dict], PreTrainedModel]) -> Callable[[dict], PreTrainedModel]:
+    """Random init draws each GatedDeltaNet value head's decay rate from U(0.01, 16) at ``dt_bias`` 1, so about 78% of
+    the heads forget their state within a token, where 2.6% of the Qwen4 release's do. Then fla's TF32 dots round the
+    decay gates' (``A_log``, ``dt_bias``) gradients past the rows' bars, and a reordered bf16 sum moves the routers
+    behind them past the near-tie bar. Draws ``A_log`` from U(-2, 3) and ``dt_bias`` from U(-7, 0) instead, the
+    release's 5th to 95th percentiles."""
+
+    def build_decayed(overrides: dict) -> PreTrainedModel:
+        model = build(overrides)
+        with torch.no_grad():
+            for module in model.modules():
+                if isinstance(module, Qwen4MoeTextGatedDeltaNet):
+                    module.A_log.uniform_(-2.0, 3.0)
+                    module.dt_bias.uniform_(-7.0, 0.0)
+        return model
+
+    return build_decayed
 
 
 def _with_release_scale_bias(build: Callable[[dict], PreTrainedModel]) -> Callable[[dict], PreTrainedModel]:
@@ -518,11 +676,24 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
     # Neither attention is one the Ulysses wrapper implements.
     "laguna": TinyFamily(_causal(LagunaConfig, LagunaForCausalLM, TINY_LAGUNA_CONFIG)),
     "lfm2_moe": TinyFamily(_causal(Lfm2MoeConfig, Lfm2MoeForCausalLM, TINY_LFM2_MOE_CONFIG)),
-    # No AutoModelForCausalLM entry for mistral4 in transformers 5.24.
+    # No AutoModelForCausalLM entry for mistral4 in transformers 5.26.
     "mistral4": TinyFamily(
         _causal(Mistral4Config, Mistral4ForCausalLM, TINY_MISTRAL4_CONFIG),
         load_class=Mistral4ForCausalLM,
         ulysses_cp=True,
+    ),
+    # Composite only: vision and audio towers beside the text tower, whose attention no Ulysses wrapper implements. Its
+    # vision tower also names q/k/v_proj (under ``attn``), so LoRA names the text attention by its container.
+    "muse_spark": TinyFamily(
+        _with_release_scale_bias(_tiny_muse_spark),
+        load_class=AutoModelForImageTextToText,
+        attention_targets=(
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "self_attn.gate_proj",
+        ),
     ),
     # Mamba: a conv and a recurrent scan along the sequence. Its layers are ``mixer``, which no attention spelling names,
     # and most hold Mamba's two projections. PEFT takes an adapter on ``out_proj`` only past the family patches.
@@ -538,10 +709,10 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
     "qwen3_moe": TinyFamily(_causal(Qwen3MoeConfig, Qwen3MoeForCausalLM, TINY_QWEN3_MOE_CONFIG), ulysses_cp=True),
     "qwen3_next": TinyFamily(_causal(Qwen3NextConfig, Qwen3NextForCausalLM, TINY_QWEN3_NEXT_CONFIG)),
     # Gated DeltaNet layers and the PLE conv along the sequence.
-    "qwen4_exp_text": TinyFamily(
-        lambda overrides: _with_live_ple_convs(
-            _causal(Qwen4ExpTextConfig, Qwen4ExpForCausalLM, TINY_QWEN4_EXP_CONFIG)(overrides)
-        ),
+    "qwen4_exp_text": TinyFamily(_flash_next_text(Qwen4ExpTextConfig, Qwen4ExpForCausalLM, TINY_QWEN4_EXP_CONFIG)),
+    # Qwen4's classes, transformers' renamed copy of Flash-Next's, at the release's shape.
+    "qwen4_moe_text": TinyFamily(
+        _with_release_decays(_flash_next_text(Qwen4MoeTextConfig, Qwen4MoeForCausalLM, TINY_QWEN4_MOE_TEXT_CONFIG))
     ),
     # Not an attention the Ulysses wrapper implements.
     "step3p7": TinyFamily(
@@ -556,6 +727,11 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
         attention_targets=("o_proj",),
     ),
 }
+TINY_GEMMA4_UNIFIED_FAMILY = TinyFamily(
+    _tiny_gemma4_unified,
+    load_class=AutoModelForImageTextToText,
+)
+
 # The multimodal wrappers a text tower ships under, keyed by the wrapper's ``model_type``; GLM-5 Next and Step-3.7
 # above are already wrappers. ``test_ep_hub_namespace_export.py`` holds both rosters to the EP registry.
 TINY_MOE_VLM_FAMILIES: dict[str, TinyFamily] = {
@@ -636,16 +812,19 @@ TINY_MOE_VLM_FAMILIES: dict[str, TinyFamily] = {
         load_class=AutoModelForImageTextToText,
     ),
     "qwen4_exp": TinyFamily(
-        lambda overrides: _with_live_ple_convs(
-            _composite(
-                Qwen4ExpConfig,
-                Qwen4ExpForConditionalGeneration,
-                TINY_QWEN4_EXP_CONFIG,
-                {
-                    **TINY_QWEN4_EXP_VISION_CONFIG,
-                    "out_hidden_size": overrides.get("hidden_size", TINY_QWEN4_EXP_CONFIG["hidden_size"]),
-                },
-            )(overrides)
+        _flash_next_composite(
+            Qwen4ExpConfig, Qwen4ExpForConditionalGeneration, TINY_QWEN4_EXP_CONFIG, TINY_QWEN4_EXP_VISION_CONFIG
+        ),
+        load_class=AutoModelForImageTextToText,
+    ),
+    "qwen4_moe": TinyFamily(
+        _with_release_decays(
+            _flash_next_composite(
+                Qwen4MoeConfig,
+                Qwen4MoeForConditionalGeneration,
+                TINY_QWEN4_MOE_TEXT_CONFIG,
+                TINY_QWEN4_MOE_VISION_CONFIG,
+            )
         ),
         load_class=AutoModelForImageTextToText,
     ),
@@ -681,7 +860,23 @@ TINY_DENSE_FAMILY = TinyFamily(_causal(Qwen3Config, Qwen3ForCausalLM, TINY_QWEN3
 TINY_QWEN35_DENSE_FAMILY = TinyFamily(
     _causal(Qwen3_5TextConfig, Qwen3_5ForCausalLM, TINY_QWEN35_CONFIG), ulysses_cp=True
 )
-TINY_DENSE_FAMILIES: dict[str, TinyFamily] = {"qwen3": TINY_DENSE_FAMILY, "qwen3_5": TINY_QWEN35_DENSE_FAMILY}
+# Muse Glimmer: a dense text tower under its composite, which is the only class transformers maps it to.
+TINY_MUSE_GLIMMER_FAMILY = TinyFamily(
+    _composite(
+        MuseGlimmerConfig,
+        MuseGlimmerForConditionalGeneration,
+        TINY_MUSE_GLIMMER_TEXT_CONFIG,
+        TINY_MUSE_GLIMMER_VISION_CONFIG,
+        **TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
+    ),
+    load_class=AutoModelForImageTextToText,
+    ulysses_cp=True,
+)
+TINY_DENSE_FAMILIES: dict[str, TinyFamily] = {
+    "qwen3": TINY_DENSE_FAMILY,
+    "qwen3_5": TINY_QWEN35_DENSE_FAMILY,
+    "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY,
+}
 # Ring-mini-linear-2.0: the Bailing family's other attention layout (Lightning Attention-2 beside softmax).
 TINY_BAILING_RING_FAMILY = TinyFamily(
     _tiny_remote(BAILING_MOE_RING_MINI, TINY_BAILING_RING_CONFIG),
@@ -714,6 +909,7 @@ TINY_UNWRAPPED_COMPOSITE_FAMILIES: dict[str, TinyFamily] = {
         ),
         load_class=AutoModelForImageTextToText,
     ),
+    "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY,
 }
 # A dense composite holding ``language_model`` at its root and embedding in its own forward.
 TINY_LLAMA4_FAMILY = TinyFamily(
@@ -837,6 +1033,24 @@ def tiny_family_model(family: TinyFamily, tokenizer=None, *, overrides: dict | N
     return family.build(overrides)
 
 
+def tiny_gemma4_unified_model(processor) -> PreTrainedModel:
+    """The unified tiny model whose marker ids match ``processor``'s local tokenizer."""
+    tokenizer = processor.tokenizer
+    return tiny_family_model(
+        TINY_GEMMA4_UNIFIED_FAMILY,
+        tokenizer,
+        overrides={
+            "boi_token_id": tokenizer.convert_tokens_to_ids(processor.boi_token),
+            "eoi_token_id": tokenizer.convert_tokens_to_ids(processor.eoi_token),
+            "image_token_id": processor.image_token_id,
+            "video_token_id": processor.video_token_id,
+            "boa_token_id": tokenizer.convert_tokens_to_ids(processor.boa_token),
+            "eoa_token_index": tokenizer.convert_tokens_to_ids(processor.eoa_token),
+            "audio_token_id": processor.audio_token_id,
+        },
+    )
+
+
 def build_tiny_family_checkpoint(
     family: TinyFamily,
     target_dir: str,
@@ -869,6 +1083,20 @@ def build_tiny_family_checkpoint(
     restore_model_type(model.config, target_dir)
     if tokenizer is not None:
         tokenizer.save_pretrained(target_dir)
+
+
+def save_tiny_hub_checkpoint(family: TinyFamily, directory: str) -> None:
+    """``family``'s seeded bf16 tiny model saved in its hub checkpoint's namespace, the one an EP-gathered save writes.
+    transformers drops every ``PrefixChange`` when it saves a config-built model, so a sub-model's own is kept;
+    DeepSeek-V4's root keys keep the ``model.`` prefix."""
+    torch.manual_seed(0)
+    model = tiny_family_model(family).to(torch.bfloat16)
+    model._weight_conversions = [
+        conversion
+        for conversion in get_model_conversion_mapping(model, add_legacy=False)
+        if not (isinstance(conversion, PrefixChange) and not conversion.scope_prefix)
+    ]
+    model.save_pretrained(directory)
 
 
 def shared_tiny_family_checkpoint(

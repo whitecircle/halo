@@ -25,6 +25,13 @@ own k-th logit, so a wrong selection, short by a top-k gap, still fails, and tha
 to a token's (k+1)-th best expert; each token's picks must name ``top_k`` distinct experts, which the gap alone cannot
 see, and the TP and expert-TP partners of a DP replica must pick alike, since the references follow one of them.
 
+A Flash-Next or Qwen4 PLE layer gates each stream by the signed square root of a key-query logit, whose slope at a
+logit within bf16 rounding of zero bf16 cannot resolve: one such pair can carry a quarter of its key projection's
+gradient and move it by 2x between two bf16 paths through the same row. Both references therefore run on the logits the
+policy's gradient read (its recomputes' under reentrant checkpointing), their gradients still flowing through their own
+logits; each pin must sit within ``TOL.ple_gate_logit_abs`` of the bf16 reference's own logit, each recompute must
+equal its forward exactly, and the partners of a DP replica must compute alike logits.
+
 A near-cancelled gradient outside the direction and norm bars (its reference under
 ``TOL.bf16_noise_excusable_layer_fraction`` of its layer's largest) is excused when it sits within
 ``TOL.bf16_noise_excuse_factor`` of its parameter's measured bf16 noise from an fp32 copy of the reference
@@ -59,6 +66,8 @@ import contextlib
 import copy
 import os
 from collections import defaultdict
+from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -97,6 +106,7 @@ from tests.common.ep_reference import (
 )
 from tests.common.harness import gpu_test_main
 from tests.common.models import QWEN3_0_6B
+from tests.common.ple_gates import captured_gate_logits, gate_logits_pinned, gate_pins
 from tests.common.pp_equivalence import hub_layout_expert_grads
 from tests.common.rank_log import log, log_all
 from tests.common.tiny_models import TINY_MOE_FAMILIES, shared_tiny_family_checkpoint
@@ -122,6 +132,14 @@ LAYOUTS = {
 }
 FAMILIES = tuple(TINY_MOE_FAMILIES)
 LORA_TARGETS = ["q_proj", "o_proj"]
+
+
+class ReplicaShare(NamedTuple):
+    """One rank's step: its DP replica's rows, its per-EP-layer picks and its PLE gate pins."""
+
+    rows: dict
+    picks: list[torch.Tensor]
+    gates: list[torch.Tensor]
 
 
 def rows_loss(model, inputs) -> torch.Tensor:
@@ -258,8 +276,9 @@ def load_reference(checkpoint: str, dtype: torch.dtype):
 
 def with_policy_adapters(reference, policy, peft_config):
     """COLLECTIVE (the policy's DTensors gathered): ``reference`` under ``peft_config`` with the policy's adapter
-    weights."""
-    reference = get_peft_model(reference, copy.deepcopy(peft_config))
+    weights, at the reference's own dtype as the trainer keeps the policy's at its compute dtype. PEFT's default fp32
+    upcast would run the bf16 reference's LoRA path in fp32 and flip near-tied picks the policy's bf16 path made."""
+    reference = get_peft_model(reference, copy.deepcopy(peft_config), autocast_adapter_dtype=False)
     reference_params = dict(reference.named_parameters())
     with torch.no_grad():
         for name, param in policy.named_parameters():
@@ -288,12 +307,18 @@ def load_policy(args, checkpoint: str, pc: ParallelismConfig):
 
 
 def reference_grads(
-    reference, batches: list[list[dict]], picks: list[list[list[torch.Tensor]]] | None, etp_layers: list[str], device
-) -> tuple[list[dict], list[list[PinnedRoute]]]:
+    reference,
+    batches: list[list[dict]],
+    picks: list[list[list[torch.Tensor]]] | None,
+    gates: list[list[list[torch.Tensor]]],
+    etp_layers: list[str],
+    device,
+) -> tuple[list[dict], list[list[PinnedRoute]], float]:
     """Per step, the gradient of the DP replicas' mean loss over every replica's rows, without checkpointing; None for
-    a parameter no gradient reaches. With ``picks``, routed on them, each step also reporting each EP layer's
+    a parameter no gradient reaches. Its PLE gates run on ``gates`` (per step, per replica, per call), and the largest
+    pin shift is returned. With ``picks``, routed on them, each step also reporting each EP layer's
     :class:`PinnedRoute`."""
-    per_step, routes = [], []
+    per_step, routes, shift = [], [], 0.0
     named = [(name, param) for name, param in reference.named_parameters() if param.requires_grad]
     for step, step_batches in enumerate(batches):
         reference.zero_grad(set_to_none=True)
@@ -302,13 +327,15 @@ def reference_grads(
             if picks is not None
             else contextlib.nullcontext([])
         )
-        with pinned as step_routes:
+        step_gates = [pin for replica in gates[step] for pin in replica]
+        with pinned as step_routes, gate_logits_pinned(step_gates) as pinned_gates:
             loss = sum(rows_loss(reference, batch) for batch in step_batches) / len(step_batches)
         loss.backward()
+        shift = max(shift, pinned_gates.shift)
         grads = {name: None if param.grad is None else param.grad.detach().float().clone() for name, param in named}
         per_step.append(grads | etp_expert_grads(reference, etp_layers, device))
         routes.append(step_routes)
-    return per_step, routes
+    return per_step, routes, shift
 
 
 def step_pairs(step, grads, ref_grads, fp32_grads, slices, checks: dict, metrics: dict) -> dict:
@@ -358,6 +385,21 @@ def record_pinned_routes(
     checks["reference_routers_select_their_logit_top_k"] = own <= TOL.router_own_pick_logit_abs
 
 
+def record_pinned_gates(shift: float, shift_fp32: float, drift: float, checks: dict, metrics: dict) -> None:
+    """Every PLE gate pin within the bar of the bf16 reference's own logit: a pin computed off another row, layer or
+    hidden state misses by the logits' own spread. Every recompute equals its forward exactly, as a reentrant
+    checkpoint reruns the layer on its saved inputs: one off by any amount read another input."""
+    metrics["pinned_gate_shift_max"] = shift
+    metrics["pinned_gate_shift_max_fp32"] = shift_fp32
+    metrics["gate_recompute_drift_max"] = drift
+    log(
+        f"  pinned PLE gates: the policy's logits sit at most {shift:.3e} from the bf16 reference's own (fp32 "
+        f"{shift_fp32:.3e}; bar {TOL.ple_gate_logit_abs:g}); its recomputes at most {drift:.3e} from its forwards"
+    )
+    checks["pinned_gates_are_reference_near_values"] = shift <= TOL.ple_gate_logit_abs
+    checks["gate_recomputes_equal_their_forwards"] = drift == 0.0
+
+
 def record_scores(scored: list[dict], checks: dict, metrics: dict) -> None:
     """Each step's direction and norm checks; every parameter must score inside the bars at its best resolved step."""
     for step, scores in enumerate(scored):
@@ -397,17 +439,22 @@ def record_scores(scored: list[dict], checks: dict, metrics: dict) -> None:
         )
 
 
-def by_dp_replica(gathered: list[tuple]) -> dict[int, list[tuple]]:
-    """Every rank's ``(DP replica, rows, per-EP-layer picks)``, grouped with its TP and expert-TP partners'."""
+def by_dp_replica(gathered: list[tuple]) -> dict[int, list[ReplicaShare]]:
+    """Every rank's ``(DP replica, rows, per-EP-layer picks, PLE gate pins)``, grouped with its TP and expert-TP
+    partners'."""
     replicas = defaultdict(list)
-    for replica, rows, layer_picks in gathered:
-        replicas[replica].append((rows, layer_picks))
+    for replica, *share in gathered:
+        replicas[replica].append(ReplicaShare(*share))
     return replicas
 
 
-def partners_pick_alike(replicas: dict[int, list[tuple]]) -> bool:
+def partners_alike(
+    replicas: dict[int, list[ReplicaShare]], field: Callable[[ReplicaShare], list[torch.Tensor]]
+) -> bool:
+    """Whether every partner of each DP replica holds the first one's ``field`` of its :class:`ReplicaShare`
+    exactly."""
     return all(
-        all(torch.equal(mine, theirs) for mine, theirs in zip(partners[0][1], partner[1], strict=True))
+        all(torch.equal(mine, theirs) for mine, theirs in zip(field(partners[0]), field(partner), strict=True))
         for partners in replicas.values()
         for partner in partners[1:]
     )
@@ -473,6 +520,10 @@ def run(ctx):
         logging_nan_inf_filter=False,
         average_tokens_across_devices=False,
     )
+    if peft_config is not None:
+        # TRL draws the adapters from the global RNG before HF's Trainer seeds it, which each process otherwise starts
+        # at its own random state; the entry scripts seed it before the load.
+        ctx.broadcast_seed(SEED)
     trainer = RowsTrainer(
         model=model,
         args=config,
@@ -527,14 +578,20 @@ def run(ctx):
 
     # HF's per-step order, with gradient accumulation 1.
     trainer.current_gradient_accumulation_steps = 1
-    step_grads, batches, picks = [], [], []
+    step_grads, batches, picks, gates = [], [], [], []
+    recompute_drift = 0.0
     for step in range(STEPS):
         trainer.state.global_step = step
         trainer.accelerator.gradient_state._set_sync_gradients(True)
         batch = make_batch(vocab, step, dp_rank, ctx.device)
         recomputes.update(dict.fromkeys(recomputes, 0))
-        with captured_picks(policy) if pinned else contextlib.nullcontext([]) as captured:
+        with (
+            captured_picks(policy) if pinned else contextlib.nullcontext([]) as captured,
+            captured_gate_logits() as gate_calls,
+        ):
             trainer.training_step(policy, batch)
+        step_gates, drift = gate_pins(gate_calls)
+        recompute_drift = max(recompute_drift, drift)
         # Each row's forward, before a reentrant backward's recomputes.
         forwards = [layer_picks[:ROWS] for layer_picks in captured]
         if pinned:
@@ -559,20 +616,37 @@ def run(ctx):
             checks[f"step{step}_every_group_sharded"] = fsdp2_groups_sharded(policy)
         gathered = [None] * world
         replica_picks = [torch.cat(rows).cpu() for rows in forwards]
-        dist.all_gather_object(gathered, (dp_rank, {key: value.cpu() for key, value in batch.items()}, replica_picks))
+        dist.all_gather_object(
+            gathered,
+            (
+                dp_rank,
+                {key: value.cpu() for key, value in batch.items()},
+                replica_picks,
+                [gate.cpu() for gate in step_gates],
+            ),
+        )
         replicas = by_dp_replica(gathered)
         if pinned:
-            checks[f"step{step}_dp_replica_partners_pick_alike"] = partners_pick_alike(replicas)
+            checks[f"step{step}_dp_replica_partners_pick_alike"] = partners_alike(replicas, lambda share: share.picks)
+        if step_gates:
+            checks[f"step{step}_dp_replica_partners_gate_alike"] = partners_alike(replicas, lambda share: share.gates)
         order = sorted(replicas)
-        batches.append([{key: value.to(ctx.device) for key, value in replicas[r][0][0].items()} for r in order])
-        picks.append([replicas[r][0][1] for r in order])
+        batches.append([{key: value.to(ctx.device) for key, value in replicas[r][0].rows.items()} for r in order])
+        picks.append([replicas[r][0].picks for r in order])
+        gates.append([replicas[r][0].gates for r in order])
     checks["every_dp_replica_held_its_own_rows"] = len(batches[0]) == pc.data_parallel_size
 
     pinned_picks = picks if pinned else None
-    ref_steps, ref_routes = reference_grads(reference, batches, pinned_picks, etp_layers, ctx.device)
-    fp32_steps, fp32_routes = reference_grads(reference_fp32, batches, pinned_picks, etp_layers, ctx.device)
+    ref_steps, ref_routes, gate_shift = reference_grads(
+        reference, batches, pinned_picks, gates, etp_layers, ctx.device
+    )
+    fp32_steps, fp32_routes, gate_shift_fp32 = reference_grads(
+        reference_fp32, batches, pinned_picks, gates, etp_layers, ctx.device
+    )
     if pinned:
         record_pinned_routes(ref_routes, fp32_routes, checks, metrics)
+    if any(replica for step_pins in gates for replica in step_pins):
+        record_pinned_gates(gate_shift, gate_shift_fp32, recompute_drift, checks, metrics)
     steps = [
         step_pairs(step, step_grads[step], ref_steps[step], fp32_steps[step], slices, checks, metrics)
         for step in range(STEPS)
@@ -590,7 +664,8 @@ def run(ctx):
         if pc.data_parallel_size > 1:
             first_rows = [step_batches[:1] for step_batches in batches]
             first_picks = None if pinned_picks is None else [step_picks[:1] for step_picks in pinned_picks]
-            replica_grads = reference_grads(reference, first_rows, first_picks, etp_layers, ctx.device)[0]
+            first_gates = [step_pins[:1] for step_pins in gates]
+            replica_grads = reference_grads(reference, first_rows, first_picks, first_gates, etp_layers, ctx.device)[0]
         check_sync_faults_fail(steps, excused, replica_grads, slices, checks)
     return {"checks": checks, "metrics": metrics}
 

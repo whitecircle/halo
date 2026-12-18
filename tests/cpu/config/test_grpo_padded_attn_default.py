@@ -89,14 +89,14 @@ def _requested_attn(
         for name, fake in loaders.items():
             if hasattr(module, name):
                 stack.enter_context(mock.patch.object(module, name, fake))
-        # SMPO reads its data before the model load to decide the run's modality: a text run here.
-        if hasattr(module, "resolve_preference_vlm_run"):
-            stack.enter_context(mock.patch.object(module, "load_script_datasets", return_value=(None, False)))
-            stack.enter_context(mock.patch.object(module, "resolve_preference_vlm_run", return_value=False))
         # Offline GRPO refuses splits its run-start reference cannot read before the model load.
-        elif rel_path == "grpo/offline.py":
+        if rel_path == "grpo/offline.py":
             splits = DatasetDict(train=offline_grpo_dataset(2), test=offline_grpo_dataset(2, offset=2))
             stack.enter_context(mock.patch.object(module, "load_script_datasets", return_value=(splits, False)))
+        # SMPO reads its data before the model load to decide the run's modality: a text run here.
+        elif hasattr(module, "resolve_preference_vlm_run"):
+            stack.enter_context(mock.patch.object(module, "load_script_datasets", return_value=(None, False)))
+            stack.enter_context(mock.patch.object(module, "resolve_preference_vlm_run", return_value=False))
         # The on-policy scripts refuse a dataset's columns before the model load.
         elif rel_path in ("grpo/online.py", "grpo/environmental.py"):
             rows = Dataset.from_dict({"prompt": ["q"], "answer": ["a"]})

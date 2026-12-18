@@ -22,6 +22,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.peft_adapters import lora_fold_targets
 from halo.runtime.collectives import broadcast_from_rank0
+from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.rollout.weight_push import (
     gather_and_send_weights,
     reject_unsyncable_model,
@@ -91,8 +92,17 @@ def syncable_ep_classes() -> set[type]:
 
 
 def syncable_moe_families() -> tuple[str, ...]:
+    """The MoE roster some engine updates online: its EP class syncable and its own ``model_type`` unrefused by a
+    client, which a release sharing another family's EP class (Qwen4 on Flash-Next's) can be."""
     registry, syncable = ep_layer_class_by_model_type(), syncable_ep_classes()
-    return tuple(sorted(name for name in TINY_MOE_FAMILIES if registry[name] in syncable))
+    clients = [resolve_weight_sync_client(backend) for backend in rollout_backends()]
+    return tuple(
+        sorted(
+            name
+            for name in TINY_MOE_FAMILIES
+            if registry[name] in syncable and any(name not in client.UNSERVABLE_MODEL_TYPES for client in clients)
+        )
+    )
 
 
 def row_families() -> tuple[str, ...]:
@@ -255,7 +265,11 @@ def _layout_checks(family: str, mode: str, adapters: str, unwrapped, peft_model)
     admitted = []
     for backend in rollout_backends():
         try:
-            reject_unsyncable_model(unwrapped, backend)
+            reject_unsyncable_model(
+                unwrapped,
+                backend,
+                validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH,
+            )
             admitted.append(backend)
         except ValueError as refusal:
             log(f"  {backend} refuses the sync: {str(refusal).splitlines()[0][:160]}")

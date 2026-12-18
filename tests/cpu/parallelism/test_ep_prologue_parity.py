@@ -32,6 +32,8 @@ FAMILIES = [(name, wrapper, factory) for name, wrapper, factory, _inputs in _NUM
 ]
 _FIELDS = ("family", "wrapper", "factory")
 _IDS = [family[0] for family in FAMILIES]
+# The projections a block runs its tokens through before the dispatch: Nemotron-H's and Muse Spark's latents.
+_LATENT_PROJECTIONS = ("fc1_latent_proj", "pre_expert_proj")
 
 # Resolved by name so the comparison stays a statement about the upstream module; a family default standing in for a
 # number the block owns is the failure caught here.
@@ -178,7 +180,8 @@ def test_the_hidden_dim_and_expert_count_come_from_the_block(family, wrapper, fa
     if expected_hidden is None:
         expected_hidden = experts.gate_up_proj.shape[2]
     # A block projecting tokens into a latent dispatches that latent.
-    if isinstance(latent := getattr(block, "fc1_latent_proj", None), nn.Linear):
+    latent = next((p for name in _LATENT_PROJECTIONS if isinstance(p := getattr(block, name, None), nn.Linear)), None)
+    if latent is not None:
         expected_hidden = latent.out_features
     assert layer.hidden_dim == expected_hidden, f"{family}: hidden_dim {layer.hidden_dim} != {expected_hidden}"
 
@@ -311,7 +314,11 @@ def test_the_gathered_export_carries_exactly_the_blocks_expert_tensors(family, w
     experts = wrapper._find_experts_container(block)
 
     exported = torch.cat([tensor.flatten().float() for tensor in layer.gather_expert_state_dict().values()])
-    held = torch.cat([parameter.detach().flatten().float() for parameter in experts.parameters()])
+    # A tensor the container holds for every expert alike (Muse Spark's post-expert norm) is replicated, not gathered.
+    replicated = {id(parameter) for _, parameter in layer.replicated_named_params()}
+    held = torch.cat(
+        [parameter.detach().flatten().float() for parameter in experts.parameters() if id(parameter) not in replicated]
+    )
 
     assert held.numel() > 0, f"{family}: the block's expert container holds no parameters — nothing compared"
     assert exported.numel() == held.numel(), (

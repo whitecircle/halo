@@ -12,6 +12,7 @@ from datasets import Dataset
 from PIL import Image
 
 from halo.data.collators.vlm import VLMDataCollator
+from halo.data.pipeline.map_column_types import build_pinned_map_fn
 from halo.data.pipeline.text_rows import render_row_conversation
 from halo.data.pipeline.vlm_rows import _VLM_SIGNATURE_COLUMNS, build_vlm_row_processor, vlm_map_features
 from halo.data.vlm_render import extract_conversation_images, render_vlm_text, vlm_row_template_kwargs
@@ -78,8 +79,9 @@ def _mapped_row(conversation: list[dict]) -> dict:
     dataset = Dataset.from_list(
         [{"conversation": json.dumps(conversation), "tools": json.dumps(TOOLS), "images": [image]}]
     )
+    process = build_vlm_row_processor(conversation_field="conversation", tools_field="tools", images_field="images")
     mapped = dataset.map(
-        build_vlm_row_processor(conversation_field="conversation", tools_field="tools", images_field="images"),
+        build_pinned_map_fn(process, vlm_map_features(), batched=False),
         remove_columns=sorted(set(dataset.column_names) - set(_VLM_SIGNATURE_COLUMNS)),
         features=vlm_map_features(),
         load_from_cache_file=False,
@@ -97,7 +99,7 @@ class _RecordingProcessor:
 
 
 def test_every_message_key_reaches_the_template():
-    """As the row holds them, text in parts form: a null key is no field, and an empty or null content stays."""
+    """As the row holds them: a null key is no field, and a string, empty or null content stays as written."""
     processor = _RecordingProcessor()
     conversation = _conversation(image=True, wire_form=False)
     conversation[-1]["content"] = None
@@ -106,19 +108,14 @@ def test_every_message_key_reaches_the_template():
     render_vlm_text(processor, row["history"], **vlm_row_template_kwargs(row))
 
     calls = copy.deepcopy(CALLS)
-    assert processor.conversations == [
-        [
-            {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "What does a say?"}]},
-            {"role": "assistant", "content": "", "reasoning_content": "Read it first.", "tool_calls": [calls[0]]},
-            {"role": "tool", "content": [{"type": "text", "text": REPLY}], "tool_call_id": "call_0", "name": "read"},
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "It says hello."}],
-                "reasoning_content": "Done.",
-            },
-            {"role": "user", "content": [{"type": "text", "text": "Read b too."}]},
-            {"role": "assistant", "content": None, "tool_calls": [calls[1]]},
-        ]
+    # The last render is the row's; those before it probe the template.
+    assert processor.conversations[-1] == [
+        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "What does a say?"}]},
+        {"role": "assistant", "content": "", "reasoning_content": "Read it first.", "tool_calls": [calls[0]]},
+        {"role": "tool", "content": REPLY, "tool_call_id": "call_0", "name": "read"},
+        {"role": "assistant", "content": "It says hello.", "reasoning_content": "Done."},
+        {"role": "user", "content": "Read b too."},
+        {"role": "assistant", "content": None, "tool_calls": [calls[1]]},
     ]
 
 

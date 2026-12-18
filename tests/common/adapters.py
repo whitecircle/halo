@@ -183,6 +183,8 @@ def load_peft_model_from_config(
     attn_implementation: str | None = None,
     use_liger_kernel: bool = True,
     reset_sinks: bool = True,
+    text_only_model: bool = False,
+    tokenizer_subfolder: str | None = None,
 ):
     """:func:`load_peft_model` for a config the caller holds. Returns (model, tokenizer, peft_config)."""
     model, tokenizer = load_distributed_model(
@@ -195,6 +197,8 @@ def load_peft_model_from_config(
         use_liger_kernel=use_liger_kernel,
         quantization_config=get_quantization_config(model_config),
         reset_sinks=reset_sinks,
+        text_only_model=text_only_model,
+        tokenizer_subfolder=tokenizer_subfolder,
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -213,6 +217,8 @@ def load_peft_model(
     use_liger_kernel: bool = True,
     reset_sinks: bool = True,
     lora_target_modules: list[str] | None = None,
+    text_only_model: bool = False,
+    tokenizer_subfolder: str | None = None,
 ):
     """Load a model and adapters through the production path. Returns (model, tokenizer, peft_config). ``peft_config``
     is the attention config, or None for expert-LoRA-only. ``reset_sinks`` is forwarded: on-policy RL keeps GptOss's
@@ -226,6 +232,8 @@ def load_peft_model(
         attn_implementation=attn_implementation,
         use_liger_kernel=use_liger_kernel,
         reset_sinks=reset_sinks,
+        text_only_model=text_only_model,
+        tokenizer_subfolder=tokenizer_subfolder,
     )
 
 

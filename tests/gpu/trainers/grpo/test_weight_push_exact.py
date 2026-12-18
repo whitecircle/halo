@@ -9,7 +9,7 @@ vLLM (all GPUs visible, masked by CUDA_VISIBLE_DEVICES; ``--trust-remote-code`` 
 ``--max-model-len 1024`` for Step-3.7's tiny checkpoint):
     docker run -d --gpus all -e CUDA_VISIBLE_DEVICES=7 -e VLLM_SERVER_DEV_MODE=1 -e VLLM_ENFORCE_STRICT_TOOL_CALLING=0 \\
         --network host --ipc host \\
-        -v $HF_HOME:/root/.cache/huggingface:ro -e HF_HUB_OFFLINE=1 -e HF_MODULES_CACHE=/root/hf_modules \\
+        -v "$HF_HOME":/root/.cache/huggingface:ro -e HF_HUB_OFFLINE=1 -e HF_MODULES_CACHE=/root/hf_modules \\
         -e NCCL_IB_DISABLE=1 -e NCCL_NET=Socket -e NCCL_P2P_LEVEL=NVL \\
         halo:vllm-0.32.0 $MODEL --port 8000 --dtype auto --weight-transfer-config '{"backend": "nccl"}' \\
         --moe-backend triton --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching
@@ -42,6 +42,15 @@ then vLLM with ``--max-model-len 1024 --enforce-eager --gpu-memory-utilization 0
 '{"image":0,"video":0}' --max-logprobs 64``, and ``HALO_TEST_QWEN4_EXP_MODEL=$DIR`` on the trainer. SGLang takes the
 same checkpoint on an image carrying the hyper-connection mix-up patch (``halo_patches`` on ``/server_info``); it
 registers only the multimodal class, so a text-only export goes through ``reattach_vision_tower.py`` first.
+
+Qwen4 trains its text tower alone (``text_only_model``), so its row writes the gathered text export and rebuilds the
+tiny composite around it with ``reattach_vision_tower.py`` (the Hub supplies the release's ``tokenizer-compat``):
+    torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_weight_push_exact.py --family qwen4_moe_text \\
+        --write-checkpoint $DIR
+then vLLM with the Flash-Next flags above, or SGLang with ``SGLANG_MODEL=$DIR`` and ``SGLANG_EXTRA_ARGS`` holding
+``--json-model-override-args '{"language_model_only": true}' --context-length 4096`` on an image reporting
+``qwen4_moe_release``, and ``HALO_TEST_QWEN4_MOE_MODEL=$DIR`` on the trainer, which spells every pushed name as the
+composite does.
 
 A server launched from a local path takes ``--served-model-name`` (or SGLang's ``SGLANG_MODEL``) equal to
 ``HALO_TEST_PUSH_EXACT_MODEL``, the same path for the trainer.

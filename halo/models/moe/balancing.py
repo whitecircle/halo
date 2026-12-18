@@ -124,13 +124,17 @@ def _materialize_hub_balancing_slot(
     return None
 
 
+def _family_balancing_slot(model: torch.nn.Module) -> NativeBalancingSlot | None:
+    spec = find_moe_family_spec_for_config(getattr(unwrap_framework_wrappers(model), "config", None))
+    return spec.balancing_slot if spec else None
+
+
 def apply_balancing_bias_sidecar(
     model: torch.nn.Module, sidecar: dict[str, torch.Tensor]
 ) -> tuple[list[str], list[str]]:
     """Copy ``router_balancing_biases.pt`` into a HUB model's own slots, returning ``(applied, skipped)`` module names.
     A family with no native slot trained a transient bias no artifact can serve, so its entries are skipped."""
-    spec = find_moe_family_spec_for_config(getattr(unwrap_framework_wrappers(model), "config", None))
-    slot = spec.balancing_slot if spec else None
+    slot = _family_balancing_slot(model)
     applied: list[str] = []
     skipped: list[str] = []
     for name, bias in sidecar.items():
@@ -156,6 +160,23 @@ def apply_balancing_bias_sidecar(
         target.data.copy_(bias.to(device=target.device, dtype=target.dtype))
         applied.append(target_name)
     return applied, skipped
+
+
+def transient_sidecar_routers(model: torch.nn.Module, sidecar: dict[str, torch.Tensor]) -> list[str]:
+    """The routers ``router_balancing_biases.pt`` names whose module in a HUB ``model`` holds no balancing tensor: they
+    trained a transient bias, which ``model`` serves without. A name ``model`` lacks is passed over, as a loaded export
+    may drop a module the run trained (an MTP head its class ignores at load)."""
+    slot = _family_balancing_slot(model)
+    transient: list[str] = []
+    for name in sidecar:
+        target_name = plain_module_name(name)
+        try:
+            module = model.get_submodule(target_name)
+        except AttributeError:
+            continue
+        if _native_balancing_tensor(module, slot) is None:
+            transient.append(target_name)
+    return transient
 
 
 def iter_balancing_routers(model: torch.nn.Module):

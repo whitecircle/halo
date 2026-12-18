@@ -42,6 +42,7 @@ _PACKING_MEASURED_DENSE_MODEL_TYPES = frozenset(
         "ministral3",
         "mistral",
         "mixtral",
+        "muse_glimmer_text",
         "olmo3",
         "paligemma",
         "qwen2",

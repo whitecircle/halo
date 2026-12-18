@@ -43,10 +43,10 @@ Each family's page says where its file renders otherwise than its hub template.
 | [Qwen3 Instruct-2507](../../models/qwen3.md#rl-chat-template) | `qwen3/qwen3-instruct-2507-reasoning-effort.jinja` | below | refused: never reasons |
 | [Qwen3.5](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.5-reasoning-effort.jinja` | below | closes the block |
 | [Qwen3.6](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.6-reasoning-effort.jinja` | below | closes the block |
-| [Qwen3.8-27B](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.8-reasoning-effort.jinja` | native: `low`, `medium`; `high` refused | closes the block, states no level |
+| [Qwen3.8-27B](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.8-reasoning-effort.jinja` | native: `low`, `medium`; `high` as `xhigh` | closes the block, states no level |
 | [GLM-4.7-Flash](../../models/glm4.md#rl-chat-template) | `glm/glm4.7-reasoning-effort.jinja` | below | closes the block |
 | [GLM-5.3-Flash](../../models/glm5-next.md#rl-chat-template) | `glm/glm5.3-reasoning-effort.jinja` | below, in place of the hub's level turn | refused: always reasons |
-| [Gemma 4](../../models/gemma4.md#rl-chat-template) | `gemma4/gemma4-reasoning-effort.jinja` | below | drops `<\|think\|>`, as the hub |
+| [Gemma 4](../../models/gemma4.md#rl-chat-template) | `gemma4/gemma4-reasoning-effort.jinja` | below | drops `<\|think\|>` and closes the channel, past turns too |
 | [Laguna](../../models/laguna.md#rl-chat-template) | `laguna/laguna-reasoning-effort.jinja` | below | closes the block |
 | [Step-3.7 Flash](../../models/step3p7.md#rl-chat-template) | `step3p7/step3.7-reasoning-effort.jinja` | native: `Reasoning: <level>` | refused: always reasons |
 | [LFM-2 MoE](../../models/lfm2.md#rl-chat-template) | `lfm2/lfm2-reasoning-effort.jinja` | below | refused: never reasons |
@@ -77,6 +77,8 @@ each setting the run's template cannot render (`verify_rollout_template`).
 - **Levels** (`verify_template_states_effort`): a template raising at a level an episode can run at, the
   environment's (a fixed one included) or one the dataset's rows set, and one rendering the same generation prompt at
   two of those levels (under `reasoning_effort: random`, or where the rows set a level other than the environment's).
+  A template that takes a level with thinking on and raises at it beside `enable_thinking: false`, as Qwen4's does, is
+  refused naming `rollout_thinking: false`.
 - **`rollout_thinking: false`**: a template rendering one generation prompt either way
   (`verify_template_closes_thinking`, [below](#thinking-off)).
 - **`carry_reasoning: true`**: a template dropping a tool-calling turn's reasoning, as the harmony file does
@@ -135,6 +137,10 @@ in [AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutc
 - Either knob outside `[1, rollout_max_tokens)` is refused when the config is parsed.
 - Any cap on vLLM needs a reasoning parser on the server, which enforces it on the image's Model Runner V2
   ([Rollout Servers](../../infrastructure/rollout-servers.md#vllm)).
+- Under the `qwen3` parser the engine counts from the last `<think>` in the prompt and the turn. A turn that opens a
+  chat turn of its own past a forced close writes a new `<think>`, which is counted and cut again, while the trainer
+  counts the turn's reasoning only up to its first close. Stop turns on `<|im_start|>` (`rollout_stop_tokens`), as the
+  Qwen3.6 code-contests recipes do.
 - A vLLM cap on Mistral 4 is refused at trainer construction and when an eval loads a training config: vLLM serves the
   family with its `mistral_common` tokenizer, which encodes the `[THINK]`/`[/THINK]` markers as plain text, so the
   budget would never start counting ([Mistral4](../../models/mistral4.md#serving)). The fact is the vLLM client's

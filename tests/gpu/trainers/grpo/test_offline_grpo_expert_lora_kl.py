@@ -92,6 +92,7 @@ def _build(ctx, base, output, train, evaluation, *, checkpoint=None):
         tokenizer=tokenizer,
         peft_config=peft_config,
         attn_default="flash_attention_2",
+        is_vlm=False,
     )
     return offline_grpo_trainer(
         ctx,

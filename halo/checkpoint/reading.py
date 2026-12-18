@@ -14,10 +14,10 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
 
-import httpx
 import torch
 from huggingface_hub import get_safetensors_metadata, try_to_load_from_cache
 from huggingface_hub.errors import HfHubHTTPError, NotASafetensorsRepoError, OfflineModeIsEnabled
+from huggingface_hub.utils import httpx  # the Hub's own client: httpx2 from huggingface_hub 2.0, not httpx
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import load_file as _safetensors_load_file
 from transformers.utils import CONFIG_NAME
@@ -32,7 +32,14 @@ from halo.checkpoint.format import (
     index_declares_ep_shards,
 )
 
-SAFETENSORS_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16"})
+# The float dtypes a value reads from directly, by safetensors header name.
+SAFETENSORS_FLOAT_TORCH_DTYPES: dict[str, torch.dtype] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+}
+SAFETENSORS_FLOAT_DTYPES = frozenset(SAFETENSORS_FLOAT_TORCH_DTYPES)
 FP8_HEADER_DTYPE = "F8_E4M3"
 # Sizes feed warn-only preflights, so an unknown spelling falls back to bf16-sized rather than aborting a conversion.
 _SAFETENSORS_DTYPE_BYTES = {
@@ -333,8 +340,7 @@ def _reject_indexless_ep_shards(checkpoint_dir: str) -> None:
 
 
 def reject_partial_checkpoint(checkpoint_dir: str) -> None:
-    """Refuse a directory that reads as whole but is not, which ``from_pretrained`` would random-initialize around.
-    Every tool that opens a checkpoint directory calls this first."""
+    """Refuse a directory that reads as whole but is not, which ``from_pretrained`` would random-initialize around."""
     if is_ep_sharded_checkpoint(checkpoint_dir):
         raise ValueError(ep_sharded_checkpoint_reason(checkpoint_dir))
     _reject_indexless_ep_shards(checkpoint_dir)

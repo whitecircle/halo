@@ -20,6 +20,7 @@ from tests.common.fla_autotune import pin_fla_autotune_first_fit
 from tests.common.harness import gpu_test_main, skip_unless_blackwell
 from tests.common.models import TINY_QWEN3_CONFIG, TINY_QWEN35_CONFIG
 from tests.common.rank_log import log, log_all
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 GLOBAL_BATCH = 8
 SEQ_LEN = 32
@@ -27,7 +28,8 @@ SEQ_LEN = 32
 ATTN_IMPL = "eager"
 EXPLICIT_POSITIONS = False
 # qwen3_5: period-4 L,L,L,F layer_types, partial interleaved mrope and linear-attn conv state, the strongest probe of
-# whether the generic split inherits a family's own machinery.
+# whether the generic split inherits a family's own machinery. muse_glimmer: period-4 sliding RoPE layers and full NoPE
+# ones behind a composite, whose stages read both per-layer lists by position.
 FAMILY = "qwen3"
 
 # A rebase bug hands sliding layers a full mask (or vice versa) and the grads diverge. head_dim 64 so FA4 runs a
@@ -54,6 +56,10 @@ _DECAY_PARAM_SUFFIXES = ("A_log", "dt_bias")
 
 def build_model(device):
     torch.manual_seed(1234)
+    if FAMILY == "muse_glimmer":
+        model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"])
+        model.set_attn_implementation(ATTN_IMPL)
+        return model.to(device=device, dtype=_dtype())
     if FAMILY == "qwen3_5":
         config = Qwen3_5TextConfig(**TINY_QWEN35_CONFIG, attn_implementation=ATTN_IMPL)
         return Qwen3_5ForCausalLM(config).to(device=device, dtype=_dtype())

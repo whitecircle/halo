@@ -132,6 +132,7 @@ def _offline_grpo_reference(*, reset_sinks):
         tokenizer=_tokenizer(),
         peft_config=None,
         attn_default=None,
+        is_vlm=False,
     )
 
 
@@ -191,6 +192,7 @@ POLICY_CONFIG = ModelArguments(model_name_or_path=AUX_MODEL, model_revision="abc
 def _anchor_args(reference):
     args = _token_setup_args()
     args.reference_kl_coef, args.reference_model_name_or_path, args.reset_sinks = 0.1, reference, True
+    args.reference_tokenizer_subfolder = None
     return args
 
 

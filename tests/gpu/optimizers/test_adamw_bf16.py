@@ -346,77 +346,86 @@ def test_sr_removes_second_moment_bias_eager():
 
 
 def test_step_advances_the_version_counter():
-    """A step must advance ``param._version``, which ``cached_fake_quant`` keys on. The Triton kernel stores through a
-    raw pointer the dispatcher cannot see, so it must bump the counter itself, or ``lowp_precision != 'bf16'`` runs
-    silently serve the step-0 quantized weights. The weight-changed assertion is the anti-vacuity control."""
+    """AdamWBF16's step advances ``param._version`` itself, since its Triton store goes through a raw pointer the
+    dispatcher cannot see. The counter is read on a parameter no cache holds, which the caches' step hook leaves alone.
+    The weight-changed assertion is the anti-vacuity control."""
     print("\nTEST 9: an optimizer step advances param._version (low-precision cache invalidation)")
 
     for use_triton in (True, False):
         path = "Triton" if use_triton else "eager"
         # 3D, mxfp8-block-divisible: the EP expert-weight shape cached_fake_quant is built for.
         p = torch.nn.Parameter(torch.randn(4, 128, 128, device="cuda", dtype=torch.bfloat16))
-        opt = AdamWBF16([("p", p)], lr=1e-1, weight_decay=0.0, use_triton=use_triton)
+        uncached = torch.nn.Parameter(torch.randn_like(p))
+        opt = AdamWBF16([("p", p), ("uncached", uncached)], lr=1e-1, weight_decay=0.0, use_triton=use_triton)
 
         quant_before = cached_fake_quant(p, "mxfp8", 1).clone()
-        weight_before = p.detach().clone()
-        version_before = p._version
+        weight_before = uncached.detach().clone()
+        version_before = uncached._version
 
-        p.grad = torch.randn_like(p)
+        p.grad, uncached.grad = torch.randn_like(p), torch.randn_like(uncached)
         opt.step()
 
-        assert not torch.equal(weight_before, p.detach()), f"{path}: the step did not move the weight"
-        assert p._version > version_before, (
-            f"{path}: param._version stayed at {p._version} across a step that changed the weight — "
-            f"cached_fake_quant would serve the step-0 quantization for the whole run"
+        assert not torch.equal(weight_before, uncached.detach()), f"{path}: the step did not move the weight"
+        assert uncached._version > version_before, (
+            f"{path}: param._version stayed at {uncached._version} across a step that changed the weight — "
+            f"the step left the write unrecorded for every reader of the counter"
         )
         quant_after = cached_fake_quant(p, "mxfp8", 1)
         assert not torch.equal(quant_before, quant_after), (
             f"{path}: the cached low-precision weight did not follow the master across a step"
         )
-        print(f"  {path}: _version {version_before} -> {p._version}, quantized weight tracked the master")
+        print(f"  {path}: uncached _version {version_before} -> {uncached._version}, cache tracked the master")
 
     print("  PASSED: both paths invalidate the low-precision weight cache")
 
 
-def test_every_optimizer_advances_the_version_counter():
-    """No optimizer may leave ``param._version`` frozen, since ``cached_fake_quant`` keys on it. Muon builds through
-    ``build_muon_optimizer``: the bare upstream ``Muon`` bumps the counter and would mask the fused path."""
-    print("\nTEST 10: every optimizer advances param._version (low-precision cache invalidation)")
+def test_the_weight_cache_follows_every_optimizer_step():
+    """After a step of any shipped optimizer, torch's fused AdamW (the default ``optim``) among them,
+    ``cached_fake_quant`` serves the stepped weight, as the caches' step hook advances the counter of each weight a
+    cache holds. AdamWBF16 and Muon also advance it in their step, read on a parameter no cache holds; torch's fused
+    step and ``flashoptim``'s do not. Muon builds through ``build_muon_optimizer``: the bare upstream ``Muon`` bumps
+    the counter and would mask the fused path."""
+    print("\nTEST 10: the low-precision cache follows every optimizer's step")
 
-    def _named(builder):
-        def build(param):
-            model = nn.Module()
-            model.register_parameter("w", param)
-            return builder(model)
-
-        return build
-
+    # Each build, and whether its step advances ``_version`` itself.
     builders = {
-        "AdamWBF16 (Triton)": lambda p: AdamWBF16([("p", p)], lr=1e-1, weight_decay=0.0),
-        "AdamWBF16 (eager)": lambda p: AdamWBF16([("p", p)], lr=1e-1, weight_decay=0.0, use_triton=False),
-        "Muon (fused step)": _named(lambda m: build_muon_optimizer(m, lr=1e-1, weight_decay=0.01)),
-        "FlashAdamW": _named(lambda m: build_flash_adamw_optimizer(m, lr=1e-1, weight_decay=0.0)),
+        "AdamWBF16 (Triton)": (lambda m: AdamWBF16(m.named_parameters(), lr=1e-1, weight_decay=0.0), True),
+        "AdamWBF16 (eager)": (
+            lambda m: AdamWBF16(m.named_parameters(), lr=1e-1, weight_decay=0.0, use_triton=False),
+            True,
+        ),
+        "Muon (fused step)": (lambda m: build_muon_optimizer(m, lr=1e-1, weight_decay=0.01), True),
+        "FlashAdamW": (lambda m: build_flash_adamw_optimizer(m, lr=1e-1, weight_decay=0.0), False),
+        "torch AdamW (fused)": (
+            lambda m: torch.optim.AdamW(m.parameters(), lr=1e-1, weight_decay=0.0, fused=True),
+            False,
+        ),
     }
-    for label, build in builders.items():
-        param = torch.nn.Parameter(torch.randn(256, 256, device="cuda", dtype=torch.bfloat16))
+    for label, (build, advances_itself) in builders.items():
+        model = nn.Module()
+        model.cached = nn.Parameter(torch.randn(256, 256, device="cuda", dtype=torch.bfloat16))
+        model.uncached = nn.Parameter(torch.randn_like(model.cached))
         # No ImportError swallow: gram-newton-schulz is a core dependency and flashoptim is in both images, so a failed
         # build is a regression.
-        opt = build(param)
-        before_quant = cached_fake_quant(param, "mxfp8", -1).clone()
-        before_weight = param.detach().clone()
-        before_version = param._version
-        param.grad = torch.randn_like(param)
+        opt = build(model)
+        before_quant = cached_fake_quant(model.cached, "mxfp8", -1).clone()
+        before_weights = {name: p.detach().clone() for name, p in model.named_parameters()}
+        before_version = model.uncached._version
+        for p in model.parameters():
+            p.grad = torch.randn_like(p)
         opt.step()
 
-        assert not torch.equal(before_weight, param.detach()), f"{label}: the step did not move the weight"
-        assert param._version > before_version, (
-            f"{label}: param._version stayed at {param._version} across a step that changed the "
-            f"weight — cached_fake_quant would serve the step-0 quantization for the whole run"
-        )
-        assert not torch.equal(before_quant, cached_fake_quant(param, "mxfp8", -1)), (
+        for name, p in model.named_parameters():
+            assert not torch.equal(before_weights[name], p.detach()), f"{label}: the step did not move {name}"
+        if advances_itself:
+            assert model.uncached._version > before_version, (
+                f"{label}: param._version stayed at {model.uncached._version} across a step that changed the "
+                f"weight — the step left the write unrecorded for every reader of the counter"
+            )
+        assert not torch.equal(before_quant, cached_fake_quant(model.cached, "mxfp8", -1)), (
             f"{label}: the cached low-precision weight did not follow the master across a step"
         )
-        print(f"  {label}: _version {before_version} -> {param._version}, cache tracked the master")
+        print(f"  {label}: uncached _version {before_version} -> {model.uncached._version}, cache tracked the master")
 
     print("  PASSED: no optimizer leaves the low-precision cache stale")
 
@@ -580,7 +589,7 @@ def run(ctx) -> dict:
     record_check(checks, "exp_avg_stays_nearest", test_exp_avg_stays_nearest)
     record_check(checks, "step_advances_the_version_counter", test_step_advances_the_version_counter)
     record_check(
-        checks, "every_optimizer_advances_the_version_counter", test_every_optimizer_advances_the_version_counter
+        checks, "weight_cache_follows_every_optimizer_step", test_the_weight_cache_follows_every_optimizer_step
     )
     record_check(
         checks, "deferred_grad_scale_matches_prescaled_grads", test_deferred_grad_scale_matches_prescaled_grads

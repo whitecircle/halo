@@ -95,7 +95,7 @@ def test_a_checkpoint_that_is_already_quantized_is_refused(tmp_path):
     torch.manual_seed(0)
     tiny_family_model(_FAMILIES["qwen3_5_moe_text"]).to(torch.bfloat16).save_pretrained(tmp_path / "bf16")
     export_block_fp8_checkpoint(str(tmp_path / "bf16"), str(tmp_path / "fp8"))
-    with pytest.raises(ValueError, match="already declares a quantization_config"):
+    with pytest.raises(ValueError, match="config.json declares quantization_config quant_method .fp8."):
         export_block_fp8_checkpoint(str(tmp_path / "fp8"), str(tmp_path / "again"))
 
 

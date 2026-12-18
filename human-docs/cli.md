@@ -24,7 +24,7 @@ halo launch <method> <config.yaml> [launcher flags] [field overrides]
 | `--accelerate <yaml>` | `-a` | launch with `accelerate launch` and this config (plain FSDP), such as `launcher-configs/accelerate/fsdp2_gradop_config.yaml` |
 | `--port P` | `-p` | rendezvous port for a multi-process launch; set it when two jobs share a host |
 | `--numa-binding <mode>` | | `torchrun`'s NUMA binding: `node`, `socket`, `exclusive` or `core-complex` (`node` runs each rank on its GPU's NUMA node); `torchrun` launches only, refused with `--accelerate` or one process ([NUMA binding](../agent-docs/optimization/throughput-benchmarks.md#numa-binding) ↗) |
-| `--halo-rollout-backend <name>` | | run the RL environments' code execution on a hosted sandbox (`modal`, `baseten`). With `baseten` the Python REPL tools still run on the training host, in the environment's process, unless `HALO_SANDBOX_REPL=1` is set ([Modal](../agent-docs/training-methods/async-grpo/environments/sandbox.md#modal) ↗, [Baseten](../agent-docs/training-methods/async-grpo/environments/sandbox.md#baseten-sandboxes) ↗) |
+| `--halo-rollout-backend <name>` | | run the RL environments' code execution on a hosted sandbox (`modal`, `baseten`, `daytona`). With `baseten` and `daytona` the Python REPL tools still run on the training host, in the environment's process, unless `HALO_SANDBOX_REPL=1` is set ([Modal](../agent-docs/training-methods/async-grpo/environments/sandbox.md#modal) ↗, [Baseten](../agent-docs/training-methods/async-grpo/environments/sandbox.md#baseten-sandboxes) ↗, [Daytona](../agent-docs/training-methods/async-grpo/environments/sandbox.md#daytona-sandboxes) ↗) |
 | `--list` | | print every method and its script |
 | `--dry_run` | | print the command instead of running it |
 | `--root <dir>` | | repository root (defaults to the checkout the CLI lives in); the script imports `halo` and `scripts` from it |
@@ -65,7 +65,8 @@ halo run <tool> [launcher flags] [tool flags]
 ```
 
 `halo run` takes `--list`, `--dry_run`, `--root` and `--halo-rollout-backend`, and runs the tool as one
-process from your current directory: every tool is single-process. Everything
+process from your current directory: every tool is single-process, except
+`calibrate_lowp.py`, which takes more than one rank under `torchrun` directly. Everything
 else goes to the tool, a Gradio app's own `--port` included.
 
 When a tool flag has the same name as a launcher flag (`--help`, `--dry_run`,
@@ -82,7 +83,7 @@ tool's help, not the launcher's.
 | `patch-vocab` | add tokens to a model's vocabulary before training |
 | `export-block-fp8` | write the block-FP8 checkpoint a rollout server boots from under `rollout_weight_precision: fp8_block`; see [Rollout Servers](rollout-servers.md) |
 | `export-engine-adapter` | write a saved LoRA adapter as the directory a rollout server loads by path; see [Checkpoints](checkpoints.md) |
-| `convert-glm5-bf16` / `convert-mistral4-bf16` / `convert-deepseek-v4-bf16` | convert that family's low-precision Hub release to bf16, required before training it |
+| `convert-glm5-bf16` / `convert-mistral4-bf16` / `convert-deepseek-v4-bf16` | convert that family's low-precision Hub release to bf16, required before training it (Mistral 4 under expert parallelism with `ep_lazy_loading: true` and no pipeline parallelism loads its release as published) |
 | `prepare-dataset` / `s3` | tokenize SFT or pretraining data offline, optionally packed and sharded; move datasets to and from S3 |
 | `compact-code-tests` / `prepare-code-dataset` | build a code-contests pool: cap the test corpus, then build prompts, pack tests and checker, and publish rating bands |
 | `deduplicate-dataset` | deduplicate generated or collected data |

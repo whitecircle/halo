@@ -110,6 +110,7 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
                 max_workers=args.max_workers,
                 collect_trajectories=bool(traj_path),
                 include_reasoning=args.save_reasoning,
+                seed=args.seed,
             )
         )
     finally:

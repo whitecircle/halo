@@ -60,7 +60,8 @@ def reject_fa4_varlen_training(model_config, *, varlen_rows: bool, attn_impl: st
     if refused is None:
         return
     raise ValueError(
-        f"attn_implementation='flash_attention_4' cannot train this model on packed, padding-free or padded rows: "
+        f"attn_implementation='flash_attention_4' cannot run model_type={getattr(model_config, 'model_type', None)!r} "
+        f"on packed, padding-free or padded rows: "
         f"they reach FA4's varlen kernels, which are not validated with {refused}. "
         f"Leave attn_implementation unset (these rows then take flash_attention_2) or set flash_attention_2, or "
         f"train unpacked at per_device_train_batch_size: 1 (and per_device_eval_batch_size: 1 where the run "

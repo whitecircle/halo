@@ -23,12 +23,16 @@ _CHOICE_LETTER = f"[{MULTIPLE_CHOICE_LETTERS}]"
 _LETTER_LABEL = re.compile(rf"\(?({_CHOICE_LETTER})[).:]\s")
 
 # Most specific first. In prose a choice is an uppercase letter standing alone: read case-insensitively or up to the
-# next letter, "the answer is a tie", "the answer is definitely C" and "e.g." would each name a choice. A bracketed or
-# bare letter is a choice in either case.
+# next letter, "the answer is a tie", "the answer is definitely C" and "e.g." would each name a choice. After an
+# "Answer:" label, markdown included, only a letter that ends its line counts: "Answer: A close look", "Answer: I, II
+# and III" and "Answer: H2O" lead with a word, a list or a number. A boxed, bracketed or bare letter is a choice in
+# either case.
 _MULTIPLE_CHOICE_PATTERNS = [
     re.compile(pattern)
     for pattern in (
         rf"(?i:answer\s+is)\s*:?\s*[(*]*({_CHOICE_LETTER})(?![A-Za-z])",
+        rf"(?i:answer)[\s*]*:[\s(*]*({_CHOICE_LETTER})[)*.]*[^\S\n]*(?:\n|$)",
+        rf"\\boxed\{{\s*(?:\\[A-Za-z]+\{{\s*)?\(?((?i:{_CHOICE_LETTER}))\)?\s*\}}",
         rf"[\(\[]((?i:{_CHOICE_LETTER}))[\)\]]",
         rf"(?:^|\s)({_CHOICE_LETTER})[.):](?![A-Za-z])",
         rf"(?i:option|choice)\s+({_CHOICE_LETTER})(?![A-Za-z])",

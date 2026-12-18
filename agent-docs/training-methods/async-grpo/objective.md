@@ -18,17 +18,18 @@ Three kinds of turn are tagged untrainable ([Untrainable turns](#untrainable-tur
 - `empty`: neither a tool call nor visible content.
 - `calls_rejected`: every tool call named a nonexistent tool or was refused unrun.
 
-A tagged turn stays in the next turn's prompt.
+A tagged turn stays in the next turn's prompt, unless it shows nothing ([Unproductive turns](episodes.md#unproductive-turns)).
 
 A tagged row needs the turn's sampled ids; without them, or on the single-row path, the turn trains on nothing. `sampling/untrainable_turns_rowless_frac` is the share of untrainable turns left with no row (missing ids, over `max_train_row_tokens`, a rejected re-render, or the single-row path).
 
 ### Single-row fallback
 
 - **Lost completion ids** on any untagged turn drop the whole trajectory to one re-tokenized row, warned once with the remedy. Under an environment whose view rewrites earlier turns (`rewrites_history_in_view`) no one render matches what the engine saw, so the episode is invalidated instead.
+- **A turn that showed only its carried reasoning** (`carry_reasoning`: a cut or empty turn with no visible text or call) is in its retry's request with its thought and left out of every later one. The single row renders what the later requests show, so the episode is invalidated when that retry trains.
 - **Lost prompt ids** alone re-render that prompt through the serving template, silently. A prefix the template rejects invalidates the episode (on an untrainable turn, only that row).
 - **A span boundary** the single-row path cannot pin **invalidates the episode** rather than training a guessed span.
 
-The single-row path locates every assistant span inside one full-conversation render, because chat templates are not prefix-monotone (harmony rewrites an archived turn's terminator and drops its reasoning; Qwen3 drops reasoning once a later user message arrives). A boundary is a prefix render verified to be an exact prefix, or the block's own length, measured by re-rendering with the message duplicated. The trained span starts where the engine's generation prompt stops agreeing with the render. No boundary carries across turns, since BPE merges a role header with each turn's first token differently.
+The single-row path locates every assistant span inside one render of the turns the engine's later requests show ([Unproductive turns](episodes.md#unproductive-turns)), because chat templates are not prefix-monotone (harmony rewrites an archived turn's terminator and drops its reasoning; Qwen3 drops reasoning once a later user message arrives). A boundary is a prefix render verified to be an exact prefix, or the block's own length, measured by re-rendering with the message duplicated. Each prefix is also tried with `turns_follow` set, as more turns follow it. The trained span starts where the engine's generation prompt stops agreeing with the render. No boundary carries across turns, since BPE merges a role header with each turn's first token differently.
 
 `train_on_sampled_tokens: false` forces the single-row path and disables the importance-sampling correction, so batches train uncorrected, with a warning. It is refused wherever [forced reasoning closes](#forced-reasoning-closes) need the correction, and under an environment whose view rewrites earlier turns, at construction and by the script before the model load.
 
@@ -49,9 +50,9 @@ Watch `sampling/logratio_mean` first: the unclamped mean log-ratio in nats, near
 
 A reasoning close the engine forced at a turn's reasoning cap ([Reasoning cap](reasoning.md#reasoning-cap)) gets ratio 0, keeping the DAPO normalizer. The policy did not choose it, so training it would shift the model's own probability of ending its reasoning.
 
-- **Detection.** A forced close is a run of `rollout_reasoning_end_token` ids, each at sampling log-prob exactly 0: one token for Qwen3.x `</think>` and Gemma 4 `<channel|>`, six for gpt-oss's `<|end|><|start|>assistant<|channel|>final<|message|>`. `sampling/forced_close_frac` is their share of the tokens carrying sampling log-probs.
+- **Detection.** A forced close is a run of `rollout_reasoning_end_token` ids, each at sampling log-prob exactly 0: one token for Qwen3.x `</think>`, Gemma 4 `<channel|>` and Inkling 2 `<|end_message|>`, six for gpt-oss's `<|end|><|start|>assistant<|channel|>final<|message|>`. `sampling/forced_close_frac` is their share of the tokens carrying sampling log-probs.
 - **Required correction.** A run whose vLLM reasoning cap can bind (`rollout_max_thinking_tokens`, or `rollout_max_tokens` less `rollout_max_answer_tokens`) and whose tokenizer resolves the marker is refused at construction without the correction.
-- **Unresolved marker.** A marker the tokenizer does not write (`</think>` on Gemma 4 or gpt-oss) is refused at construction where a cap can bind, since the forced closes could not leave the loss; a soft-only run only warns.
+- **Unresolved marker.** A marker the tokenizer does not write (`</think>` on Gemma 4, gpt-oss or Inkling 2) is refused at construction where a cap can bind, since the forced closes could not leave the loss; a run with no cap never reads it.
 
 ## Trust region masks
 
@@ -153,7 +154,7 @@ A non-finite mass raises on every rank, knob on or off. The balance raises unles
 - `recompute` (R2) captures the mask in the trainer's no-grad log-prob pass and replays it in the update. Both passes are the trainer's, so it leaves the trainer-versus-engine gap where it was. It needs a config that runs that pass: the IS correction, a nonzero `beta`, `num_iterations > 1`, or misaligned gradient accumulation. It keeps the pass: `loss_forward_importance_weights` is a blocker for it, as with one forward there is no pass to pin the update to.
 - `rollout` (R3, experimental) replays the engine's own selection through the update and, where it runs, the no-grad pass, so it can narrow that gap. It needs `train_on_sampled_tokens` and a capture-capable server. Positions the engine did not cover (prefix-cache hits) keep natural routing, so check the capture coverage on your serving shape before a long run.
 
-Both need MoE EP layers; Gemma 4, Inkling-2-Mini and Zaya are rejected at construction. The mask costs 2 bytes per token per MoE layer per top-k slot. `routing/replay_flip_rate` is the share of (token, layer) pairs on which the live top-k would have flipped a selection.
+Both need MoE EP layers; Gemma 4, Inkling-2-Mini and Zaya are rejected at construction. They pin the MoE selection alone: a sparse-attention key selection, QSA's on Qwen3.8-Flash-Next and Qwen4 ([Qwen3.8-Flash-Next](../../models/qwen4_exp.md#rl-weight-sync)) and DSA's on GLM-5 Next, is recomputed in each trainer forward. The mask costs 2 bytes per token per MoE layer per top-k slot. `routing/replay_flip_rate` is the share of (token, layer) pairs on which the live top-k would have flipped a selection.
 
 Under both modes the host holds only each row's covered positions, ragged, for the whole train round; `recompute` copies each row's captured tokens off the device when the no-grad pass ends. Every gradient micro-batch pads just the rows it forwards, on the device, and frees them with its forward. The batch carries row ids in place of a dense mask, and the ids follow the rows through TRL's shuffle and the length-ordered deal, so no tensor of the whole round's width ever exists on the host or the device. Under `rollout` the no-grad pass scores `per_device_train_batch_size` rows per call (one call per bin under packed micro-batches) and pads just those.
 
@@ -165,9 +166,9 @@ Under `rollout`, the step fails on every rank when a trainable batch carries no 
 
 ### Trainer and engine noise
 
-Trainer and engine disagree on identical weights. bf16 round-off flips near-tie MoE top-k selections, and each flip compounds through the later layers. This is numerics, not a sync error: an unchanged push leaves the served log-probs bit-identical ([Coverage](../../infrastructure/rollout-servers.md#coverage)).
+Trainer and engine disagree on identical weights. bf16 round-off flips near-tie MoE top-k selections, and each flip compounds through the later layers. The gap comes from numerics, not from a sync error. An unchanged push leaves the served log-probs bit-identical ([Coverage](../../infrastructure/rollout-servers.md#coverage)). On Qwen4-35B-A3B's release past its 2,048-key sparse-attention budget that holds on `halo:vllm-0.32.0` because its build sorts that selection. `halo:sglang-0.5.22` does not sort it, so there two identical requests differ, and an unchanged push stays within twice that repeat noise ([Qwen4](../../models/qwen4_exp.md#environment-grpo-on-sglang)).
 
-Forcing the routing closes most of that floor on gpt-oss, Laguna and LFM-2, and not on GLM-4.7 or Gemma 4. Measured with no engine, on CPU kernels and fixed text, forcing the top-k takes Laguna-XS from 0.679 nats to 0.058 and LFM-2 from 0.375 to 0.050, but GLM-4.7, whose logits reach 140, only from 0.095 to 0.072 and Gemma 4 from 0.683 to 0.623. On those two most of the gap is not routing.
+Forcing the routing closes most of that floor on gpt-oss, Laguna and LFM-2, and not on GLM-4.7 or Gemma 4. Measured with no engine, on CPU kernels and fixed text, forcing the top-k takes Laguna-XS from 0.679 nats to 0.058 and LFM-2 from 0.375 to 0.050, but GLM-4.7, whose logits reach 140, only from 0.095 to 0.072 and Gemma 4 from 0.683 to 0.623. On those two most of the gap is not routing. On Qwen4-35B-A3B's served release, forcing the server's own routes closes 76 to 89% of the trainer-versus-server gap on rows up to 1,024 tokens ([Qwen4](../../models/qwen4_exp.md#environment-grpo-on-vllm)).
 
 ![bf16's mean absolute gap to an fp32 forward with natural routing and with fp32's top-k forced: gpt-oss-20b 0.400 to 0.079, Laguna-XS 0.679 to 0.058 and LFM-2 0.375 to 0.050, where forcing closes most of it, and GLM-4.7 0.095 to 0.072 and Gemma 4 0.683 to 0.623, where most of it is not routing](../../assets/benchmarks/routing_forced_gap.png)
 

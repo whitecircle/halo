@@ -1,0 +1,75 @@
+# Muse Spark Open's NVFP4 release (ModelOpt: the routed experts of layers 1-60 packed, layers 0 and 61 bf16) — EP=4
+# LoRA SFT of the text tower's attention over the packed experts (frozen_quantized_experts) on UltraChat 200K, as a
+# 4-GPU job: on one 8-GPU node, EP=4 makes two dispatch groups in one NVLink domain, which is refused. Measured on
+# 4x B300 in one run of 10 steps, the allocator at its default: each rank's share is 156.65 GiB against the card's
+# 267.69 GiB as torch reports it, the load takes 39.8 s, 130.46 GiB stay allocated after the load and the FSDP2 wrap,
+# and the peak is 193.5 to 196.6 GiB by nvidia-smi (198,105 to 201,319 MiB of 275,040). Steps ran at 563 attended
+# tokens/s per GPU, the loss went from 0.91 to 0.87, 134,086,656 parameters trained, and the banks' checksums were
+# unchanged after training. Expert adapters are refused over the banks.
+# See agent-docs/models/muse-spark.md#nvfp4-release.
+# Launch: CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc_per_node=4 scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
+model_revision: fc6908f53c6882d4ec48fca5ba144e41d21e1f92
+# The release's correction bias routes as it ships; adapters on attention leave it alone and no export would carry a
+# trained one.
+moe_balancing: none
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+test_size: 0.01
+
+# --- Parallelism & MoE precision ---
+expert_parallel_size: 4               # 256 routed experts -> 64/rank; one dispatch group, the whole 4-GPU job
+frozen_quantized_experts: true        # keep the release's NVFP4 experts packed; each expert GEMM dequantizes its bank
+fp32_router: true                     # route from the checkpoint's fp32 router, as transformers does
+
+# --- LoRA on the text tower's attention and its output gate ---
+# A list of bare names would also adapt the vision tower's q/k/v_proj, and pre/post_expert_proj sit inside the EP layer,
+# where a PEFT adapter is refused.
+use_peft: true
+lora_r: 32                            # a multiple of 8
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)'
+
+# --- Attention & sequence ---
+max_length: 4096
+gradient_checkpointing_kwargs:
+  use_reentrant: true                 # EP requires reentrant GC (the trainer force-promotes false)
+
+# --- Training schedule ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8        # 1 x 8 x 4 GPUs = a 32-sequence effective batch
+num_train_epochs: 1.0
+
+# --- Optimizer & LR schedule ---
+learning_rate: 1.0e-04                # the generic LoRA SFT start (agent-docs/optimization/peft.md)
+lr_scheduler_type: cosine
+warmup_steps: 32
+
+# --- Checkpointing & evaluation ---
+save_steps: 1000
+eval_strategy: steps
+eval_steps: 300
+save_total_limit: 1
+save_only_model: true                 # adapters only; false adds the optimizer, scheduler and RNG an exact resume reads
+output_dir: checkpoints/muse-spark-open-nvfp4-ep4-lora
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Chat template ---
+# The hub template stamps the day it renders into its system block; this one renders a row alike on any day.
+chat_template: jinja-templates/muse-spark/muse-spark-fixed-date.jinja
+force_chat_template: true
+# Every assistant message opens <|start|>assistant to=<recipient><|message|>; the generation prompt stops before the
+# recipient, which the model writes.
+assistant_message_template: "<|start|>assistant"

@@ -7,7 +7,7 @@ import gc
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -17,6 +17,7 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
+from halo.hardware import device_total_bytes
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
@@ -297,6 +298,71 @@ def init_checkpoint_absent_modules(
         f"{context}: initialized {len(absent)} tensor(s) absent from the checkpoint: {absent[:KEY_PREVIEW_COUNT]}"
     )
     return absent
+
+
+def planned_device_bytes(
+    model: nn.Module,
+    plans: list[WeightPlan],
+    dtype: torch.dtype | None,
+    keep_fp32: frozenset[str],
+    fused: Iterable[tuple[str, int]] = (),
+) -> int:
+    """Bytes the load leaves on the device at the dtypes :meth:`SafetensorsWeightLoader.load_into_model` assigns: each
+    plan's tensor (this rank's slice of an expert-sharded one) and each ``fused`` ``(model key, experts)`` tensor the
+    per-expert fuser stacks on its first axis; a float parameter at ``dtype`` or fp32 as a ``keep_fp32`` master, a
+    pinned float buffer at fp32, anything else at its meta dtype. Not counted: heads initialized for keys the
+    checkpoint lacks, storage a pipeline stage drops, transient read copies and memory already on the device."""
+    pinned = fp32_pinned_names(model, include_buffers=True)
+    extents = [
+        (
+            plan.model_key,
+            plan.shard_dim,
+            plan.shard_end - plan.shard_start if plan.action == WeightAction.EXPERT_SHARD else None,
+        )
+        for plan in plans
+        if plan.action != WeightAction.IGNORE
+    ]
+    extents += [(key, 0, experts) for key, experts in fused]
+    total = 0
+    for key, dim, rows in extents:
+        target = _target_tensor(model, key)
+        if not isinstance(target, torch.Tensor):
+            continue
+        elements = target.numel() if rows is None else target.numel() // target.shape[dim] * rows
+        if target.is_floating_point() and isinstance(target, nn.Parameter) and dtype is not None:
+            itemsize = torch.float32.itemsize if key in keep_fp32 else dtype.itemsize
+        elif target.is_floating_point() and key in pinned:
+            itemsize = torch.float32.itemsize
+        else:
+            itemsize = target.element_size()
+        total += elements * itemsize
+    return total
+
+
+def reject_oversized_load(
+    model: nn.Module,
+    plans: list[WeightPlan],
+    *,
+    fused: Iterable[tuple[str, int]] = (),
+    dtype: torch.dtype | None,
+    keep_fp32: frozenset[str],
+    device: str,
+) -> None:
+    """Refuse a load whose :func:`planned_device_bytes` outgrow the total memory of ``device`` (checked on CUDA only):
+    each tensor sits there until the FSDP2 wrap shards the non-expert ones, so the stream could only run out of memory
+    after reading most of this rank's share."""
+    device_bytes = device_total_bytes(device)
+    if device_bytes is None:
+        return
+    planned = planned_device_bytes(model, plans, dtype, keep_fp32, fused)
+    if planned > device_bytes:
+        raise ValueError(
+            f"This rank's share of the checkpoint takes {planned / 2**30:.1f} GiB on its device, whose total memory is "
+            f"{device_bytes / 2**30:.1f} GiB: the lazy load keeps every planned tensor on the device until the FSDP2 "
+            f"wrap shards the non-expert ones, so it would run out of memory after streaming most of them. Raise "
+            f"expert_parallel_size so each rank holds fewer experts (pipeline_parallel_size under pipeline "
+            f"parallelism, so each stage holds fewer layers), or train on GPUs with more memory."
+        )
 
 
 def stream_planned_weights(

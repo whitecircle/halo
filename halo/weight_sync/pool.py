@@ -344,8 +344,8 @@ class WeightSyncPool:
             )
 
     def _with_recovery(self, operation: Callable[[int], None], what: str, index: int) -> str | None:
-        """Run one client's step, reconnecting and retrying once where nothing of the sync landed yet; ``None`` on
-        success, else the error for the aggregated raise."""
+        """Run one client's step, reconnecting and retrying once where nothing of the sync landed and the engine holds
+        what a replay can reach; ``None`` on success, else the error for the aggregated raise."""
         client = self._clients[index]
         url = self.server_configs[index]["url"]
         try:
@@ -353,29 +353,28 @@ class WeightSyncPool:
             return None
         except Exception as e:
             first_error = e
-        if not client.can_replay_sync:
-            client.drain_param_buffer()
-            return (
-                f"{url}: {first_error} (not retried: this sync was already streaming, so the engine "
-                f"holds part of the new weights and the trainer no longer has the rest to re-send — "
-                f"restart that server before serving again)"
-            )
-        logger.error(f"Weight-sync {what} failed for {url}: {first_error}; attempting one reconnect")
-        try:
-            with self._reconnect_lock:
-                self._reconnect(index)
-            operation(index)
-            logger.warning(f"Weight sync to {url} recovered after reconnect")
-            return None
-        except Exception as retry_error:
-            # The pool entry holds the snapshots: the original after a failed reconnect, else the replacement.
-            self._clients[index].drain_param_buffer()
-            return f"{url}: {first_error} (reconnect retry failed: {retry_error})"
+        if client.can_replay_sync and not client.is_unusable:
+            logger.error(f"Weight-sync {what} failed for {url}: {first_error}; attempting one reconnect")
+            try:
+                with self._reconnect_lock:
+                    self._reconnect(index)
+                operation(index)
+                logger.warning(f"Weight sync to {url} recovered after reconnect")
+                return None
+            except Exception as retry_error:
+                # The pool entry holds the snapshots: the original after a failed reconnect, else the replacement.
+                self._clients[index].drain_param_buffer()
+                if not client.is_unusable:
+                    return f"{url}: {first_error} (reconnect retry failed: {retry_error})"
+        client.drain_param_buffer()
+        why = client.unusable_reason or "this sync had already reached the engine"
+        return f"{url}: {first_error} (not retried: {why})"
 
     def _reconnect(self, index: int, *, peer_gone: bool = False) -> None:
         """Replace server ``index``'s client, carrying its buffer over; the replacement serves base weights until the
         re-flush. The old client closes first, lifting its failed sync's pause and freeing the group port; with
-        ``peer_gone`` (a server known to have restarted) it is dropped without contacting the old peer."""
+        ``peer_gone`` (a server known to have restarted) it is dropped without contacting the old peer. Raises,
+        keeping the old client and its pause, when that close found the engine holding what no replay repairs."""
         url = self.server_configs[index]["url"]
         old = self._clients[index]
         logger.warning(
@@ -390,6 +389,9 @@ class WeightSyncPool:
                 old.close_communicator()
         except Exception as e:  # the old client is already dead; never mask the rebuild
             logger.warning(f"Error closing stale client for {url}: {e}")
+        if not peer_gone and old.is_unusable:
+            # vLLM refuses the close once a failed chunk ended its session, and its open unloaded the model.
+            raise RuntimeError(old.unusable_reason)
         client = self._connect_client(index, self._device)
         for name, snapshot in buffered:
             client.buffer_param(name, snapshot)

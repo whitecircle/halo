@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
-from transformers import Glm5NextConfig, Qwen3_5MoeConfig, Step3p7Config
+from transformers import Glm5NextConfig, MuseGlimmerConfig, Qwen3_5MoeConfig, Step3p7Config
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.data.collators.factory import select_data_collator
@@ -28,6 +28,9 @@ from tests.common.models import (
     TINY_LAGUNA_CONFIG,
     TINY_LFM2_MOE_CONFIG,
     TINY_MISTRAL4_CONFIG,
+    TINY_MUSE_GLIMMER_TEXT_CONFIG,
+    TINY_MUSE_GLIMMER_VISION_CONFIG,
+    TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
     TINY_QWEN3_CONFIG,
     TINY_QWEN3_MOE_CONFIG,
@@ -38,13 +41,18 @@ from tests.common.models import (
     TINY_STEP3P7_CONFIG,
     TINY_STEP3P7_VISION_CONFIG,
 )
-from tests.common.tiny_models import remote_config, unknown_hybrid_config, word_level_tokenizer
+from tests.common.tiny_models import (
+    TINY_QWEN4_MOE_TEXT_CONFIG,
+    remote_config,
+    unknown_hybrid_config,
+    word_level_tokenizer,
+)
 
 _REFUSAL = "packing under pipeline parallelism is refused"
 
 
-# Backbone -> (stage config, whether a packed row is refused); shipped GLM-5 Next and Step-3.7 stages carry the
-# wrapper's config.
+# Backbone -> (stage config, whether a packed row is refused); shipped GLM-5 Next, Step-3.7 and Muse Glimmer stages
+# carry the wrapper's config.
 _PP_ROSTER = {
     "Qwen3Model": (lambda: CONFIG_MAPPING["qwen3"](**TINY_QWEN3_CONFIG), False),
     "GptOssModel": (lambda: CONFIG_MAPPING["gpt_oss"](**TINY_GPTOSS_CONFIG), False),
@@ -62,11 +70,20 @@ _PP_ROSTER = {
     "Qwen3_5TextModel": (lambda: CONFIG_MAPPING["qwen3_5_text"](**TINY_QWEN35_CONFIG), False),
     "Qwen3_5MoeTextModel": (lambda: CONFIG_MAPPING["qwen3_5_moe_text"](**TINY_QWEN35_MOE_CONFIG), False),
     "Qwen4ExpTextModel": (lambda: CONFIG_MAPPING["qwen4_exp_text"](**TINY_QWEN4_EXP_CONFIG), False),
+    "Qwen4MoeTextModel": (lambda: CONFIG_MAPPING["qwen4_moe_text"](**TINY_QWEN4_MOE_TEXT_CONFIG), False),
     "Glm5NextTextModel": (
         lambda: Glm5NextConfig(text_config=dict(TINY_GLM5_CONFIG), vision_config=dict(TINY_GLM5_VISION_CONFIG)),
         True,
     ),
     "NemotronHModel": (lambda: CONFIG_MAPPING["nemotron_h"](**TINY_NEMOTRON_H_CONFIG), False),
+    "MuseGlimmerTextModel": (
+        lambda: MuseGlimmerConfig(
+            text_config=dict(TINY_MUSE_GLIMMER_TEXT_CONFIG),
+            vision_config=dict(TINY_MUSE_GLIMMER_VISION_CONFIG),
+            **TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
+        ),
+        False,
+    ),
 }
 # The composite config a multimodal Qwen3.5/3.6 MoE stage carries, and off the roster a seq_idx-only family, an
 # unmarked layer-group family, an unlisted family, a softmax-only MoE.

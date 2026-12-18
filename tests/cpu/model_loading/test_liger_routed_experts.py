@@ -11,6 +11,7 @@ import types
 
 import pytest
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
+from transformers import PreTrainedModel
 from transformers.loss import loss_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
@@ -213,9 +214,9 @@ print("FAILURES:" + "|".join(failures))
 @pytest.fixture(autouse=True)
 def _restore_loss_utils():
     """An upstream-resolved application installs the scoped CE patch."""
-    original = loss_utils.nn
+    original, loss_function = loss_utils.nn, PreTrainedModel.loss_function
     yield
-    loss_utils.nn = original
+    loss_utils.nn, PreTrainedModel.loss_function = original, loss_function
 
 
 class _RecordingApplier:

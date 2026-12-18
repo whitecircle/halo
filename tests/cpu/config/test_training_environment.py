@@ -257,6 +257,9 @@ def _banner_trainer(model: torch.nn.Module) -> SimpleNamespace:
         callback_handler=SimpleNamespace(callbacks=[]),
         state=TrainerState(max_steps=0),
         model=model,
+        train_dataset=None,
+        eval_dataset=None,
+        processing_class=None,
         train=lambda resume_from_checkpoint=None: None,
         cleanup_ep=lambda: None,
     )

@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+from transformers import PretrainedConfig
 
 from halo.distributed.mesh import MeshDim
 from halo.distributed.tensor_parallel import local_linears
@@ -24,9 +25,9 @@ WIDTH = 64  # A multiple of every block size (32 mx, 16 nvfp4).
 MISALIGNED_INTERMEDIATE = 96
 MISALIGNED_HIDDEN = 48  # The input colwise TP leaves whole, at a width only the 16-block format divides.
 TP_PLAN = {
-    "layers.*.gate_proj": "colwise",
-    "layers.*.up_proj": "colwise",
-    "layers.*.down_proj": "rowwise",
+    "layers.*.mlp.gate_proj": "colwise",
+    "layers.*.mlp.up_proj": "colwise",
+    "layers.*.mlp.down_proj": "rowwise",
 }
 
 
@@ -38,13 +39,24 @@ class _MLP(nn.Module):
         self.down_proj = nn.Linear(intermediate, hidden, bias=False)
 
 
+class _Layer(nn.Module):
+    def __init__(self, intermediate: int, hidden: int):
+        super().__init__()
+        self.mlp = _MLP(intermediate, hidden)
+
+
 class _Model(nn.Module):
+    """What transformers' TP reads off a ``PreTrainedModel``: its plan, its config and the mesh manager
+    ``from_pretrained`` stamps, which only the per-head unit styles use."""
+
     tp_plan = TP_PLAN
     _tp_plan = TP_PLAN
+    config = PretrainedConfig()
+    _mesh_manager = None
 
     def __init__(self, intermediate: int = WIDTH, hidden: int = WIDTH):
         super().__init__()
-        self.layers = nn.ModuleList([_MLP(intermediate, hidden)])
+        self.layers = nn.ModuleList([_Layer(intermediate, hidden)])
 
 
 def _tp_model(tp_size: int, intermediate: int, hidden: int = WIDTH) -> _Model:
@@ -89,7 +101,7 @@ def test_apply_refuses_a_shadow_it_cannot_reinstall():
     """Converting under it would report ``dense_linears`` while computing bf16."""
     model = _Model()
     model._tp_plan = {}
-    _shadow_like_transformers(model.layers[0].down_proj)
+    _shadow_like_transformers(model.layers[0].mlp.down_proj)
 
     with pytest.raises(RuntimeError, match="instance-level forward"):
         apply_lowp_compute(model, LowpSpec(precision="fp8"), expert_weight_cacheable=True)
@@ -101,7 +113,7 @@ def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision):
     with fake_process_group(0, 1):
         model = _tp_model(1, WIDTH)
         for proj in ("gate_proj", "up_proj", "down_proj"):
-            module = getattr(model.layers[0], proj)
+            module = getattr(model.layers[0].mlp, proj)
             assert "forward" in vars(module), "premise: transformers installs an instance-level forward"
             assert isinstance(module.weight, DTensor), "premise: transformers shards into DTensor params"
 
@@ -111,7 +123,7 @@ def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision):
         x = torch.randn(4, WIDTH)
         quant_format = LOWP_RECIPES[precision].quant_format
         for proj in ("gate_proj", "up_proj", "down_proj"):
-            module = getattr(model.layers[0], proj)
+            module = getattr(model.layers[0].mlp, proj)
             assert isinstance(module, LowPrecisionLinear)
             assert vars(module)["forward"].__module__ == local_linears.__name__, "not the local-shard forward"
             # ``to_local()`` is differentiable, so a plain clone stays attached and accumulates a second time. On a
@@ -142,7 +154,7 @@ def test_apply_refuses_a_rowwise_shard_its_format_cannot_block(precision, rank):
             apply_lowp_compute(model, LowpSpec(precision=precision), expert_weight_cacheable=True)
     message = str(raised.value)
     for fragment in (
-        "layers.0.down_proj",
+        "layers.0.mlp.down_proj",
         "over 48",
         "blocks of 32",
         "lower tensor_parallel_size",
@@ -156,7 +168,7 @@ def test_apply_refuses_a_rowwise_shard_its_format_cannot_block(precision, rank):
 def test_the_refusal_guards_a_rowwise_matmul_that_fails(rank):
     """The premise: past the load, that shard's low-precision matmul fails inside the quantizer."""
     with fake_process_group(rank, 2):
-        weight = _tp_model(2, MISALIGNED_INTERMEDIATE).layers[0].down_proj.weight
+        weight = _tp_model(2, MISALIGNED_INTERMEDIATE).layers[0].mlp.down_proj.weight
         x = distribute_tensor(
             torch.randn(4, MISALIGNED_INTERMEDIATE), weight.device_mesh, [Shard(-1)], src_data_rank=None
         )
@@ -174,7 +186,7 @@ def test_apply_converts_rowwise_shards_its_format_blocks(intermediate, precision
         model = _tp_model(2, intermediate)
         summary = apply_lowp_compute(model, LowpSpec(precision=precision), expert_weight_cacheable=True)
         assert summary["dense_linears"] == 3
-        down_proj = model.layers[0].down_proj
+        down_proj = model.layers[0].mlp.down_proj
         weight = down_proj.weight.to_local().detach()
         x = torch.randn(4, intermediate // 2)
         with torch.no_grad():
@@ -188,7 +200,7 @@ def test_apply_refuses_a_whole_axis_without_the_tp_remedy():
     with pytest.raises(ValueError) as raised:
         apply_lowp_compute(model, LowpSpec(precision="fp8"), expert_weight_cacheable=True)
     message = str(raised.value)
-    for fragment in ("layers.0.down_proj", "over 48", "['fp4']", "lowp_apply_dense_mlp"):
+    for fragment in ("layers.0.mlp.down_proj", "over 48", "['fp4']", "lowp_apply_dense_mlp"):
         assert fragment in message, f"{fragment!r} missing from: {message}"
     assert "tensor_parallel_size" not in message, message
 
@@ -198,11 +210,11 @@ def test_apply_refuses_a_colwise_input_without_the_tp_remedy(rank):
     """A smaller ``tensor_parallel_size`` leaves that axis whole, so the refusal does not offer it."""
     with fake_process_group(rank, 2):
         model = _tp_model(2, 2 * WIDTH, hidden=MISALIGNED_HIDDEN)
-        assert isinstance(model.layers[0].gate_proj.weight, DTensor), "premise: the projection is TP-sharded"
+        assert isinstance(model.layers[0].mlp.gate_proj.weight, DTensor), "premise: the projection is TP-sharded"
         with pytest.raises(ValueError) as raised:
             apply_lowp_compute(model, LowpSpec(precision="fp8"), expert_weight_cacheable=True)
     message = str(raised.value)
-    for fragment in ("layers.0.gate_proj", "over 48", "['fp4']", "lowp_apply_dense_mlp"):
+    for fragment in ("layers.0.mlp.gate_proj", "over 48", "['fp4']", "lowp_apply_dense_mlp"):
         assert fragment in message, f"{fragment!r} missing from: {message}"
     assert "tensor_parallel_size" not in message, message
 

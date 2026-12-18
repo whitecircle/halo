@@ -1,8 +1,10 @@
-{#- Qwen3.8 for text-only tool-use RL: the hub template cut to what the rollouts use. It states reasoning_effort in
-    the hub's own words (xhigh when none is passed, no line at medium, any other level raises) and reads
-    enable_thinking and preserve_thinking as the hub does, except that under preserve_thinking false with thinking on a
-    turn carrying no reasoning renders no think block, since with no reasoning carried a history of empty blocks leads the model to
-    end its turn inside its reasoning. Tool calls and responses keep the hub spellings the qwen3_xml parser reads. -#}
+{#- Qwen3.8 for text-only tool-use RL: the hub template cut to what the rollouts use. With thinking on (the default)
+    it states reasoning_effort in the hub's own words (its xhigh line when reasoning_effort is not passed and at xhigh
+    or high, its low line at low, no line at medium; any other value raises); with thinking off it ignores
+    reasoning_effort. It reads enable_thinking and preserve_thinking as the hub does, except that under
+    preserve_thinking false with thinking on a turn carrying no reasoning renders no think block, since with no
+    reasoning carried a history of empty blocks leads the model to end its turn inside its reasoning. Tool calls and
+    responses keep the hub spellings the qwen3_xml parser reads. -#}
 {%- macro render_content(content) %}
     {%- if content is string %}
         {{- content }}
@@ -26,8 +28,11 @@
 {%- set reasoning_instructions = '' %}
 {%- if enable_thinking is undefined or enable_thinking is true %}
     {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}
+    {%- if resolved_reasoning_effort == 'high' %}
+        {%- set resolved_reasoning_effort = 'xhigh' %}
+    {%- endif %}
     {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}
-        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}
+        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default, also as high), medium, and low.') }}
     {%- endif %}
     {%- if resolved_reasoning_effort == 'xhigh' %}
         {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.' %}

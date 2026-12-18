@@ -103,6 +103,10 @@ class ServerRequirements(NamedTuple):
     llama_4_scale_start: int | None = None
     """The first position the trained tower's llama-4 query scale moves
     (:func:`~halo.models.moe.family_specs.llama_4_query_scale_start`); ``None`` for a tower with none."""
+    composite_served: bool = False
+    """The trained tower is one the engine serves only inside its composite
+    (:func:`~halo.trainers.grpo.rollout.weight_push.is_composite_served`), whose push a server takes on one rank
+    alone."""
 
 
 def _no_tool_parser(client_cls: type[WeightSyncClientBase]) -> str:
@@ -203,6 +207,15 @@ def _server_flag_refusals(
         refusals.append(f"its image lacks the {patch} patch, which the served model's updates need: {effect}")
     if needs.pushes_base:
         refusals.extend(_quantization_refusals(flags, needs))
+    if needs.composite_served:
+        sizes = [(fact, int(flags.extras.get(fact) or 1)) for fact in client_cls.MODEL_RANK_FACTS]
+        if split := [f"{fact} {size}" for fact, size in sizes if size > 1]:
+            refusals.append(
+                f"it places the model on more than one rank ({', '.join(split)}), and every push of a text tower it "
+                f"serves inside the composite ({', '.join(needs.model_types)}) has gone to a server of one rank, so "
+                f"nothing shows the spelled names reach each rank's slice or copy of the model. Serve it at tensor, "
+                f"pipeline and data-parallel size 1."
+            )
     if needs.pushes_base and needs.is_moe and flags.moe_backend not in (None, "triton"):
         refusals.append(
             f"its MoE backend is {flags.moe_backend!r}, which repacks expert weights, so every push would corrupt "

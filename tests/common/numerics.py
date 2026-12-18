@@ -1,5 +1,5 @@
 """Numerical comparisons the correctness tests bound: error metrics, NaN-carrying extremes, Muon orthogonality,
-autograd graphs."""
+autograd graphs, and the weight perturbations their measured floors start from."""
 
 import math
 from collections.abc import Callable, Iterable
@@ -168,3 +168,14 @@ def perturb_trainable(model: torch.nn.Module, relative: float) -> int:
             changed += int((perturbed != local).sum())
             local.copy_(perturbed)
     return changed
+
+
+def nudge_one_ulp(model: torch.nn.Module, seed: int) -> None:
+    """Move every stored parameter element one ULP up or down in place, each direction drawn from ``seed``: the
+    smallest change of a model's arithmetic, whose effect over seeds is that model's own round-off spread."""
+    generator = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for param in model.parameters():
+            local = param.to_local() if isinstance(param, DTensor) else param
+            up = torch.rand(local.shape, generator=generator) < 0.5
+            local.copy_(torch.nextafter(local, torch.where(up, torch.inf, -torch.inf).to(local.device)))

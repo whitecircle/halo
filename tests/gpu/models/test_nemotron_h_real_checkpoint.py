@@ -118,7 +118,7 @@ def _load_checks(model, source: str, rss_gib: float) -> dict[str, bool]:
         "load_reads_only_the_cut_layers": rss_gib < LOAD_RSS_GIB,
         "scan_is_the_toolkits": nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan,
         "mixers_take_the_configs_time_step_limit": bool(mixers)
-        and all(mixer.time_step_limit == (0.0, math.inf) for mixer in mixers),
+        and all(tuple(mixer.time_step_limit) == (0.0, math.inf) for mixer in mixers),
         "attention_resolves_to_fa4": effective_attn_implementation(model.config) == "flash_attention_4",
     }
 
@@ -283,8 +283,8 @@ def _token_scores(model, rows: torch.Tensor) -> torch.Tensor:
 
 
 def _reload_checks(export: str, rows: torch.Tensor, trained: torch.Tensor, text_only: bool) -> dict[str, bool]:
-    """Rank 0. A CPU load of the export scores real text at the trained model's mean NLL. In this process, so under the
-    family patches: a stock process keeps upstream's time-step floor, which the docs name."""
+    """Rank 0. A CPU load of the export, in this process and so under the family patches, scores real text at the
+    trained model's mean NLL."""
     model_class = AutoModelForCausalLM if text_only else AutoModelForImageTextToText
     reloaded, info = model_class.from_pretrained(export, dtype=torch.bfloat16, output_loading_info=True)
     problems = loading_problems(info)

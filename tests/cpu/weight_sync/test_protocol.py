@@ -33,7 +33,7 @@ from halo.weight_sync.transport.pynccl import PyNcclCommunicator, UniqueIdStore
 from halo.weight_sync.transport.rendezvous import RendezvousListener
 from tests.common.fake_engines import FakeSGLangServer, FakeVLLMServer, fake_server_class
 from tests.common.ports import free_port
-from tests.common.weight_sync import offline_client, push
+from tests.common.weight_sync import offline_client, push, run_bounded
 
 # Well above the client deadlines each test monkeypatches down, so a block is observed, not waited out.
 JOIN_TIMEOUT_S = 30.0
@@ -116,24 +116,6 @@ def _bindable(port: int) -> bool:
     return _bind_error(port) is None
 
 
-def _run_bounded(fn) -> list:
-    """Returns ``[outcome]``, or ``[]`` if ``fn`` never returned: an unbounded spin is a defect under test, and
-    ``pytest-timeout`` is not in the image."""
-    outcome: list = []
-
-    def runner():
-        try:
-            fn()
-            outcome.append(None)
-        except BaseException as e:
-            outcome.append(e)
-
-    thread = threading.Thread(target=runner, daemon=True)
-    thread.start()
-    thread.join(timeout=JOIN_TIMEOUT_S)
-    return outcome
-
-
 def test_pause_keeps_in_flight_generations(server, client, monkeypatch):
     """``mode=abort``, the default, kills the prefetched rollout round and hands each back as a fragment with an
     ordinary stop reason. ``keep`` freezes those requests to resume under the new weights."""
@@ -153,19 +135,22 @@ def test_a_chunk_waits_on_its_update_rpc_for_the_configured_chunk_deadline(serve
     monkeypatch.setattr(client_base, "CHUNK_SYNC_TIMEOUT_S", 1234.0)
     deadlines = []
     real_start = client._start_collective_rpc
+    real_wait = client_base.wait_for_calls
 
     def start(path, *, timeout, json):
-        call = real_start(path, timeout=timeout, json=json)
         if path == "/update_weights":
             deadlines.append(("rpc", timeout))
-            real_wait = call.wait
-            call.wait = lambda timeout: deadlines.append(("wait", timeout)) or real_wait(timeout)
-        return call
+        return real_start(path, timeout=timeout, json=json)
+
+    def wait(calls, timeout):
+        deadlines.append(("wait", [call.name for call in calls], timeout))
+        real_wait(calls, timeout)
 
     monkeypatch.setattr(client, "_start_collective_rpc", start)
+    monkeypatch.setattr(client_base, "wait_for_calls", wait)
     push(client, [("w", torch.zeros(4, dtype=torch.bfloat16))])
 
-    assert deadlines == [("rpc", 1234.0), ("wait", 1234.0)], deadlines
+    assert deadlines == [("rpc", 1234.0), ("wait", ["/update_weights", "the chunk's broadcast"], 1234.0)], deadlines
 
 
 def test_lost_pause_reply_still_resumes_the_server(server, client, monkeypatch):
@@ -501,7 +486,7 @@ def test_check_server_honours_the_deadline_on_a_non_200_health(server, monkeypat
     monkeypatch.setattr(wsc, "HTTP_PROBE_TIMEOUT_S", 5)
     server.status["/health"] = 503
 
-    outcome = _run_bounded(lambda: VLLMWeightSyncClient(base_url=server.url, connection_timeout=1.0))
+    outcome = run_bounded(lambda: VLLMWeightSyncClient(base_url=server.url, connection_timeout=1.0), JOIN_TIMEOUT_S)
 
     assert outcome, "check_server never returned — the deadline is only consulted on the exception path"
     assert isinstance(outcome[0], ConnectionError), f"expected ConnectionError, got {outcome[0]!r}"
@@ -513,7 +498,7 @@ def test_probe_generation_reports_a_paused_server(server, client):
     requests.post(f"{server.url}/pause")
     assert server.paused is True
 
-    outcome = _run_bounded(client.probe_generation)
+    outcome = run_bounded(client.probe_generation, JOIN_TIMEOUT_S)
 
     assert outcome, "probe_generation blocked instead of reading /is_paused"
     assert isinstance(outcome[0], RuntimeError), f"a paused server was not reported: {outcome[0]!r}"
@@ -522,7 +507,7 @@ def test_probe_generation_reports_a_paused_server(server, client):
 
 
 def test_probe_generation_passes_on_a_serving_server(server, client):
-    assert _run_bounded(client.probe_generation) == [None]
+    assert run_bounded(client.probe_generation, JOIN_TIMEOUT_S) == [None]
 
 
 def _record_session_gets(client, monkeypatch) -> list[str]:
@@ -629,7 +614,7 @@ def test_a_control_routes_refusal_carries_its_reason():
     server = FakeSGLangServer()
     try:
         client = SGLangWeightSyncClient(base_url=server.url)
-        with pytest.raises(requests.exceptions.HTTPError, match="must alternate"):
+        with pytest.raises(requests.exceptions.HTTPError, match="no weight-update session is open"):
             client.request("POST", "/end_weight_update", retry=False, timeout=5, json={})
     finally:
         server.close()
@@ -767,7 +752,7 @@ def test_group_port_is_released_when_group_formation_fails(server, monkeypatch):
     port = free_port()
     handle = VLLMWeightSyncClient(base_url=server.url, group_port=port, connection_timeout=5.0)
     try:
-        outcome = _run_bounded(lambda: handle.init_communicator(device="cpu"))
+        outcome = run_bounded(lambda: handle.init_communicator(device="cpu"), JOIN_TIMEOUT_S)
         assert library.parked.is_set(), "the communicator never reached ncclCommInitRank — nothing was parked"
         assert outcome, "init_communicator parked in the blocking group init"
         assert isinstance(outcome[0], Exception), f"a 500 from the server did not raise: {outcome[0]!r}"
@@ -821,7 +806,7 @@ def test_init_communicator_surfaces_a_server_side_init_failure(server, monkeypat
     # ncclCommInitRank blocks until the peer joins; a server that failed never will.
     monkeypatch.setattr(wsc, "PyNcclCommunicator", lambda store, device: released.wait())
 
-    outcome = _run_bounded(lambda: handle.init_communicator(device="cpu"))
+    outcome = run_bounded(lambda: handle.init_communicator(device="cpu"), JOIN_TIMEOUT_S)
     released.set()
 
     assert outcome, "init_communicator parked in the blocking group init with the HTTP error unread"

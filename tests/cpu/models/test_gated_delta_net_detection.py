@@ -33,10 +33,22 @@ SEQ_IDX_PREFIXES = ("lfm2", "nemotron_h")
 ROSTER = {**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}
 # The transformers configs whose verdict moves: GatedDeltaNet under a name the list never held, and the Qwen3.5
 # vision towers the prefix matched, which hold no GatedDeltaNet layer.
-# Lara Mini (transformers 5.24) interleaves LaraMiniGatedDeltaNet layers, which read cu_seq_lens_q.
-MOVED = {"lara_mini", "olmo_hybrid", "qwen4_exp", "qwen4_exp_text", "qwen3_5_vision", "qwen3_5_moe_vision"}
+# Lara Mini interleaves LaraMiniGatedDeltaNet layers, which read cu_seq_lens_q, and so do Qwen4's
+# dense and MoE towers (transformers 5.26).
+MOVED = {
+    "lara_mini",
+    "olmo_hybrid",
+    "qwen4",
+    "qwen4_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen3_5_vision",
+    "qwen3_5_moe_vision",
+}
 # The configs that refuse default construction, so the sweep cannot judge them.
-UNCONSTRUCTIBLE = {"gemma4_assistant", "nougat"}
+UNCONSTRUCTIBLE = {"gemma4_assistant"}
 GDN_HEADS = {"linear_num_key_heads": 2, "linear_num_value_heads": 4}
 
 
@@ -70,7 +82,16 @@ def test_every_roster_family_keeps_its_verdict(family):
 def test_the_roster_spans_both_verdicts():
     """A sweep where nothing is detected, or everything is, would pass the per-family pin vacuously."""
     detected = {family for family in ROSTER if segment_markers_for(_roster_config(family)).cu_seq_lens}
-    assert detected == {"qwen3_5", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next", "qwen4_exp", "qwen4_exp_text"}
+    assert detected == {
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_next",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    }
 
 
 def test_every_qwen3_next_fixture_builds_qwen3_next():

@@ -51,6 +51,23 @@ class NemotronH_Omni_Reasoning_V3(torch.nn.Module):
 """
 
 
+# Laguna 2.1's modeling file: a plain function handed to the kernel decorator, which ``kernels`` refuses at import.
+PLAIN_KERNELIZED_SOURCE = """
+import torch
+from transformers.integrations import use_kernelized_func
+
+
+def apply_rotary_pos_emb(q, k, cos, sin):
+    return q, k
+
+
+@use_kernelized_func(apply_rotary_pos_emb)
+class LagunaLikeAttention(torch.nn.Module):
+    def forward(self, hidden_states):
+        return hidden_states
+"""
+
+
 PROBE_PREFIX = "remote_probe_"
 
 
@@ -106,6 +123,13 @@ def test_the_releases_own_composite_answers_with_its_towers_head(tmp_path, monke
 def test_another_remote_file_is_left_alone(tmp_path, monkeypatch):
     composite_class = _load(tmp_path, monkeypatch, REMOTE_SOURCE, "RingLikeModel")
     assert not hasattr(composite_class, "get_output_embeddings")
+
+
+def test_a_plain_function_listed_to_the_kernel_decorator_imports(tmp_path, monkeypatch):
+    """The class imports and runs as written, the function left unswapped."""
+    cls = _load(tmp_path, monkeypatch, PLAIN_KERNELIZED_SOURCE, "LagunaLikeAttention")
+    hidden = torch.ones(2, 3)
+    assert torch.equal(cls()(hidden), hidden)
 
 
 if __name__ == "__main__":

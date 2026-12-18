@@ -5,8 +5,8 @@ HuggingFace stack (Transformers, TRL, Accelerate). It adds expert, context,
 tensor, expert-tensor and pipeline parallelism to native HuggingFace models.
 
 It covers supervised fine-tuning through asynchronous multi-turn RL, on dense
-models and nineteen MoE families. You start from a HuggingFace model, and the
-result loads with `from_pretrained`.
+models and the MoE families in the [Supported matrix](supported-matrix.md#model-families).
+You start from a HuggingFace model, and the result loads with `from_pretrained`.
 
 Read the guide in order for a first run, or jump to the section you need. Links
 marked ↗ go to [`agent-docs/`](../agent-docs/README.md), the detailed reference
@@ -73,6 +73,8 @@ mechanism.
   (`h200`, `rtx-pro-6000`) with Storage Buckets and Network Groups.
 - [Modal](modal.md): run Halo on Modal GPUs (`B200`, `H200`, `H100`) with
   `whitehalo`, Volumes v2, and multi-node clusters.
+- [Daytona](daytona.md): run Halo in one Daytona GPU sandbox, and send
+  environmental GRPO's code execution to Daytona sandboxes.
 - [Performance](performance.md): the throughput to expect, the levers that move
   it, and the ones that don't.
 - [Supported matrix](supported-matrix.md): model family × mode, runtime

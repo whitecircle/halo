@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""transformers 5.24 renamed ``past_key_values`` and ``cache_params`` to ``cache`` and keeps the old names on its
-forwards. The toolkit's replacement forwards take them the same way, so a legacy cache is neither dropped nor let past
-a refusal."""
+"""Since transformers 5.24 the forwards call ``past_key_values`` and ``cache_params`` ``cache`` and still take the old
+names. The toolkit's replacement forwards take them the same way, so a legacy cache is neither dropped nor let past a
+refusal."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from halo.models.families.qwen4_exp.forwards import (
     patch_qwen4_exp_document_forwards,
     patch_qwen4_exp_ngram_embedding,
 )
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -59,8 +60,8 @@ def _upstream_attention(self, hidden_states, attention_mask, cache=None, prev_to
 def _forwards_naming_cache() -> dict:
     """Each toolkit forward that names ``cache``, as installed."""
     apply_inkling2_patches()
-    patch_qwen4_exp_document_forwards()
-    patch_qwen4_exp_ngram_embedding()
+    patch_qwen4_exp_document_forwards(QWEN4_EXP_CLASSES)
+    patch_qwen4_exp_ngram_embedding(QWEN4_EXP_CLASSES)
     installed = (
         inkling2_modeling.Inkling2ShortConvolution,
         inkling2_modeling.Inkling2DynamicShortConvolution,
@@ -147,7 +148,7 @@ def _ids(model) -> torch.Tensor:
 
 def test_the_qwen4_exp_backbone_continues_a_legacy_cache_as_it_does_cache():
     """The document forward replaces the backbone's own, so the legacy name reaches it unrenamed."""
-    patch_qwen4_exp_document_forwards()
+    patch_qwen4_exp_document_forwards(QWEN4_EXP_CLASSES)
     backbone = _tiny("qwen4_exp_text").model
     ids = _ids(backbone)
     with torch.no_grad():

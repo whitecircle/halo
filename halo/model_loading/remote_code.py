@@ -13,6 +13,7 @@ from types import ModuleType, SimpleNamespace
 
 import torch.nn.functional as F
 import transformers.dynamic_module_utils
+import transformers.integrations
 import transformers.utils.import_utils
 from transformers.cache_utils import DynamicLayer
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -29,6 +30,7 @@ _UNIMPORTED_REMOTE_GLOBALS = {"DynamicLayer": DynamicLayer}
 # Marks a remote class whose list-form ``_tied_weights_keys`` was converted to ``{}``.
 TIED_KEYS_WERE_LIST_ATTR = "_halo_tied_keys_were_list"
 _FUNNEL_WRAPPED_MARKER = "_halo_remote_class_hook"
+_PLAIN_FUNCS_SKIPPED_MARKER = "_halo_skips_plain_funcs"
 _WHOLE_COPY_MARKER = "_halo_whole_copy"
 
 _hooks: list[Callable[[ModuleType], None]] = []
@@ -37,6 +39,21 @@ _hooks: list[Callable[[ModuleType], None]] = []
 def _halo_is_torch_fx_available() -> bool:
     """The v4 ``is_torch_fx_available``; a def, so a traceback through the calling third-party module names it."""
     return True
+
+
+def _kernelized_or_plain(use_kernelized_func: Callable) -> Callable:
+    """``use_kernelized_func`` over the functions ``kernels`` can swap, dropping the rest. A remote file written before
+    ``kernels`` became a transformers requirement lists plain functions there (Laguna 2.1's ``apply_rotary_pos_emb``),
+    which the decorator then took as a no-op and ``kernels`` refuses at the file's import."""
+
+    @functools.wraps(use_kernelized_func)
+    def kernelized(module_names):
+        functions = [module_names] if callable(module_names) else list(module_names)
+        swappable = [function for function in functions if hasattr(function, "kernel_layer_name")]
+        return use_kernelized_func(swappable) if swappable else (lambda cls: cls)
+
+    setattr(kernelized, _PLAIN_FUNCS_SKIPPED_MARKER, True)
+    return kernelized
 
 
 def _shim_dispatchless_eager_attention(module) -> None:
@@ -116,10 +133,15 @@ def register_remote_class_hook(hook: Callable[[ModuleType], None]) -> None:
 
 
 def apply_remote_code_compat_shims() -> None:
-    """Restore the v4 surface remote files still reach and repair each such module as it loads; idempotent. The
-    ``"default"`` RoPE entry v5 dropped is the buffer repair's own function, so the two cannot disagree."""
+    """Restore the v4 surface remote files still reach, and the no-op ``use_kernelized_func`` was for a plain function,
+    and repair each such module as it loads; idempotent. The ``"default"`` RoPE entry v5 dropped is the buffer repair's
+    own function, so the two cannot disagree."""
     if not hasattr(transformers.utils.import_utils, "is_torch_fx_available"):
         transformers.utils.import_utils.is_torch_fx_available = _halo_is_torch_fx_available
+    if not getattr(transformers.integrations.use_kernelized_func, _PLAIN_FUNCS_SKIPPED_MARKER, False):
+        transformers.integrations.use_kernelized_func = _kernelized_or_plain(
+            transformers.integrations.use_kernelized_func
+        )
     ROPE_INIT_FUNCTIONS.setdefault("default", default_rope_parameters)
     register_remote_class_hook(_repair_remote_module)
 

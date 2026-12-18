@@ -25,7 +25,7 @@ from halo.checkpoint.parallel.reading import consensus_read
 from halo.diagnostics.phase_timers import Phase
 from halo.environments.rollout_config import resolve_reasoning_end_token_id
 from halo.environments.rollouts.episode_loop import RolloutResult
-from halo.environments.rollouts.ray_actors import RolloutManager, ray_init_kwargs
+from halo.environments.rollouts.ray_actors import RolloutManager, ensure_ray_initialized
 from halo.environments.rollouts.rollout_pool import RolloutPoolPlan, resolve_rollout_pool
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import broadcast_from_rank0
@@ -200,8 +200,7 @@ class AsyncRolloutMixin:
         return tools_schema
 
     def _start_rollout_pool(self) -> None:
-        if not ray.is_initialized():
-            ray.init(**ray_init_kwargs(address=self.async_config.ray_address))
+        ensure_ray_initialized(self.async_config.ray_address)
 
         plan = self._resolve_rollout_pool()
         if is_global_main_process():
@@ -362,7 +361,12 @@ class AsyncRolloutMixin:
         self._form_weight_sync_group()
         with profiling_context(self, "weight_sync"), self._phase_timers.span(Phase.SYNC, "host"):
             if self._adapter_sync is None:
-                sync_trainer_weights(self, self._weight_sync_client, precision=self._rollout_weight_precision)
+                sync_trainer_weights(
+                    self,
+                    self._weight_sync_client,
+                    precision=self._rollout_weight_precision,
+                    backend=self._rollout_backend,
+                )
             else:
                 self._adapter_sync.sync(self, self._weight_sync_client)
         if self._adapter_sync is None:

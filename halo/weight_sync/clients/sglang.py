@@ -12,9 +12,11 @@ from urllib.parse import urlparse
 import requests
 import torch
 import torch.distributed as dist
+from transformers import Qwen4MoeTextConfig
 
 from halo.checkpoint.reading import find_checkpoint_config
-from halo.models.moe.family_specs import QWEN4_EXP, STEP3P7
+from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
+from halo.models.moe.family_specs import MUSE_SPARK, QWEN4_EXP, STEP3P7
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -44,6 +46,10 @@ logger = logging.getLogger(__name__)
 _INFLIGHT_CHUNKS = 2
 # Past the 20 s the server's /health gives a scheduler step before answering 503 itself, so a busy engine answers.
 _ENGINE_ANSWER_TIMEOUT_S = 30.0
+# The 400s a join's clean-up gets from a server holding nothing to clean: the destroy of a group it never registered,
+# and the close of a session never opened. Any other refusal is the server failing to clean up.
+_NO_GROUP_REPLY = "The group to be destroyed does not exist."
+_NO_SESSION_REPLY = "no weight-update session is open"
 
 
 def _served_quantization(info: dict) -> str | None:
@@ -95,13 +101,31 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
             f"{ENGINE_RELEASE}'s deepseek_v4 loader maps per-expert w1/w3/w2 names where the gather emits the "
             "fused pair, and no end-to-end sync has been validated for the family"
         ),
+        **dict.fromkeys(
+            MUSE_SPARK.model_types,
+            f"{ENGINE_RELEASE} registers no Muse Spark model class; train it with offline GRPO, which needs no server "
+            "(agent-docs/models/muse-spark.md#serving)",
+        ),
     }
+    # The image's source edit serves Qwen4's composite release, never a text export, on Qwen3.8-Flash-Next's model,
+    # whose loader folds ``model.language_model.`` into the ``model.`` its parameters sit under.
+    COMPOSITE_SERVED_TOWERS = frozenset({Qwen4MoeTextConfig.model_type})
+    # AsyncRolloutConfig refuses rollout_max_thinking_tokens on SGLang for every model.
+    COMPOSITE_SERVED_UNVALIDATED_FIELDS = frozenset({"routing_replay", "rollout_max_answer_tokens"})
     REQUIRED_PATCHES = {
-        **dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up"),
+        **dict.fromkeys(QWEN4_EXP.model_types, ("hyperconnection_mix_up",)),
+        # Qwen4 is served on Flash-Next's model only through the release patch (docker/sglang/patches/patch_sglang.py).
+        **dict.fromkeys(QWEN4_MOE_CLASSES.model_types, ("hyperconnection_mix_up", "qwen4_moe_release")),
         # Every update of a ``mistral3`` composite answers 500 without it (docker/sglang/patches/patch_sglang.py).
-        "mistral3": "llava_selected_processor",
+        "mistral3": ("llava_selected_processor",),
     }
     MISSING_PATCH_EFFECTS = {
+        "qwen4_moe_release": (
+            "without it the server parses no qwen4_moe config, and a server that reads Qwen4's release as Flash-Next's "
+            "another way decodes its special </think> and <tool_call> markers away on a request without tools, so the "
+            "reasoning parser serves the whole turn as reasoning. Serve from an image built from this tree (make "
+            "build-sglang)."
+        ),
         "llava_selected_processor": (
             "without it every update answers 500, as LlavaMultimodalProcessor has no mm_preprocess_cache for the cache "
             "clear after the load, and SGLang images published before Halo 1.3.0 lack it. Pull the 1.3.0 SGLang image "
@@ -114,10 +138,12 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
     # The MLA loaders fuse this pair from a cache local to one ``load_weights`` call and silently drop a lone half.
     CO_LOADED_PARAM_GROUPS = (("self_attn.q_a_proj.weight", "self_attn.kv_a_proj_with_mqa.weight"),)
     ADAPTER_SYNC_REFUSAL = None
-    # The engine's answer to a chunk it cannot load is "partially updated", whatever the cause.
+    # The engine's answer to a chunk its loader failed, whatever the cause; one it failed to receive loaded nothing.
+    PARTIAL_LOAD_REPLY = "partially updated"
     CHUNK_FAILURE_REMEDIES = {
-        "partially updated": (
-            "If this run pushes block-FP8 weights (rollout_weight_precision: fp8_block), the usual cause is DeepGEMM "
+        PARTIAL_LOAD_REPLY: (
+            "The engine reports a partially updated model: restart the server before serving again. If this run "
+            "pushes block-FP8 weights (rollout_weight_precision: fp8_block), the usual cause is DeepGEMM "
             "requantizing the checkpoint's dense scales to UE8M0 at boot, which rejects the fp32 scales a push "
             "carries: launch the server with SGLANG_ENABLE_JIT_DEEPGEMM=0."
         )
@@ -152,6 +178,7 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
     )
     TOOL_PARSER_FLAG = "--tool-call-parser (SGLANG_TOOL_PARSER, the family's name where auto cannot read the template)"
     CHAT_TEMPLATE_FLAG = "--chat-template (SGLANG_CHAT_TEMPLATE)"
+    MODEL_RANK_FACTS = ("tp_size", "pp_size", "dp_size")
     LAUNCH_FACTS = {
         name: (name,)
         for name in (
@@ -258,19 +285,18 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
         if group_name is not None:
             self.group_name = group_name
         # The engine refuses a second join under a registered name, so a dead trainer's entry is cleared first, and a
-        # second begin under its open session. Unchecked, as with no session open the close answers 400. The
-        # per-server name is cleared too on the first join (a restart may switch topology), but later only if this
-        # client formed it: on a server still parked in an earlier destroy, asking for a group that was never
-        # formed here is answered only when that destroy ends.
+        # second begin under its open session; on a server holding neither, both calls answer 400. The per-server name
+        # is cleared too on the first join (a restart may switch topology), but later only if this client formed it:
+        # on a server still parked in an earlier destroy, asking for a group that was never formed here is answered
+        # only when that destroy ends.
         names = [self.group_name]
         if not self._joined_names or self._own_group_name in self._joined_names:
             names.insert(0, self._own_group_name)
-        for name in dict.fromkeys(names):
-            self._destroy_group_named(name)
+        cleared = [f"group {name!r}" for name in dict.fromkeys(names) if self._clear_group_before_join(name)]
         self._joined_names.add(self.group_name)
         try:
             with announced_wait(self.base_url, "its session close before it joins a group", CLEANUP_TIMEOUT_S):
-                self.request(
+                closed = self.request(
                     "POST",
                     self.SESSION_CLOSE_ENDPOINT,
                     retry=False,
@@ -284,6 +310,21 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
                 f"cannot join a weight-update group. Its scheduler is likely parked in the destroy of an earlier "
                 f"group, which only a restart frees."
             ) from e
+        if not closed.ok and _NO_SESSION_REPLY not in closed.text:
+            raise RuntimeError(
+                f"SGLang server {self.base_url} failed to close the weight-update session an earlier trainer left "
+                f"open: HTTP {closed.status_code}, {closed.text[:300]}. It refuses the next update's "
+                f"{self.SESSION_OPEN_ENDPOINT} while that session stays open: restart the server."
+            )
+        if closed.ok:
+            cleared.append("an open update session")
+        if cleared:
+            logger.info(f"Cleared {' and '.join(cleared)} that an earlier trainer left on {self.base_url}")
+        else:
+            logger.info(
+                f"{self.base_url} holds no weight-update group or update session of an earlier trainer: its 400s to "
+                f"this join's clean-up say so"
+            )
         return self._start_collective_rpc(
             "/init_weights_update_group",
             timeout=GROUP_FORMATION_TIMEOUT_S,
@@ -436,14 +477,7 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
                 )
             except RuntimeError as deadline:
                 drain_error = deadline
-        self._raise_if_server_failed(
-            error,
-            declared,
-            hint=(
-                " The engine reports a partially updated model after such a failure — restart "
-                "the server before serving again."
-            ),
-        )
+        self._raise_if_server_failed(error, declared)
         if drain_error is not None:
             raise drain_error from error
         raise error
@@ -541,23 +575,50 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
         return response.status_code in (200, 503)
 
     def destroy_remote_group(self) -> None:
-        self._destroy_group_named(self.group_name)
-
-    def _destroy_group_named(self, group_name: str) -> None:
-        """Best-effort; never masks the caller's failure."""
+        """Never masks the caller's failure: a server that does not answer is logged by the wait, and a refusal other
+        than holding no such group is logged with its reply."""
+        name = self.group_name
         try:
-            with announced_wait(
-                self.base_url, f"weight-update group {group_name!r} to be destroyed", CLEANUP_TIMEOUT_S
-            ):
-                self.request(
-                    "POST",
-                    "/destroy_weights_update_group",
-                    retry=False,
-                    timeout=CLEANUP_TIMEOUT_S,
-                    json={"group_name": group_name},
-                )
+            reply = self._request_group_destroy(name)
         except Exception as e:
+            logger.debug(f"Could not release weight-update group {name!r} on {self.base_url}: {e}")
+            return
+        if not reply.ok and _NO_GROUP_REPLY not in reply.text:
+            logger.warning(
+                f"SGLang server {self.base_url} failed to destroy weight-update group {name!r}: HTTP "
+                f"{reply.status_code}, {reply.text[:300]}. A later join under that name can be refused: restart the "
+                f"server before the next run joins it."
+            )
+
+    def _clear_group_before_join(self, group_name: str) -> bool:
+        """Destroy a group an earlier trainer left under ``group_name``; whether there was one. A server that cannot
+        answer is left to the session close that follows, whose wait names it. Any refusal but holding no such group
+        raises, as the server would refuse the join under that name."""
+        try:
+            reply = self._request_group_destroy(group_name)
+        except requests.exceptions.RequestException as e:
             logger.debug(f"Could not clear weight-update group {group_name!r} on {self.base_url}: {e}")
+            return False
+        if reply.ok:
+            return True
+        if _NO_GROUP_REPLY in reply.text:
+            return False
+        raise RuntimeError(
+            f"SGLang server {self.base_url} failed to destroy weight-update group {group_name!r}, which an earlier "
+            f"trainer left: HTTP {reply.status_code}, {reply.text[:300]}. It refuses a join under a group name it "
+            f"still holds: restart the server."
+        )
+
+    def _request_group_destroy(self, group_name: str) -> requests.Response:
+        with announced_wait(self.base_url, f"weight-update group {group_name!r} to be destroyed", CLEANUP_TIMEOUT_S):
+            return self.request(
+                "POST",
+                "/destroy_weights_update_group",
+                retry=False,
+                timeout=CLEANUP_TIMEOUT_S,
+                check=False,
+                json={"group_name": group_name},
+            )
 
     def _settle_inflight(self, *, keep: int) -> None:
         while len(self._inflight) > keep:

@@ -653,12 +653,14 @@ def test_a_launch_without_numa_binding_is_unchanged(tmp_path, launcher, expected
     ]
 
 
-def test_rollout_backend_flag_sets_the_sandbox_backend_for_the_launched_process(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["baseten", "daytona"])
+def test_rollout_backend_flag_sets_the_sandbox_backend_for_the_launched_process(tmp_path, monkeypatch, backend):
     write_script(tmp_path / "scripts/training/grpo/environmental.py")
     write_config(tmp_path / "cfg.yaml")
     envs: list[dict[str, str]] = []
     _, argvs = stub_exec(monkeypatch, envs)
     monkeypatch.delenv("HALO_SANDBOX_BACKEND", raising=False)
+    monkeypatch.delenv("HALO_SANDBOX_REPL", raising=False)
 
     result = runner.invoke(
         app,
@@ -669,27 +671,30 @@ def test_rollout_backend_flag_sets_the_sandbox_backend_for_the_launched_process(
             "-n",
             "4",
             "--halo-rollout-backend",
-            "baseten",
+            backend,
             "--root",
             str(tmp_path),
         ],
     )
 
     assert result.exit_code == 0, result.output
-    assert envs[0]["HALO_SANDBOX_BACKEND"] == "baseten"
+    assert envs[0]["HALO_SANDBOX_BACKEND"] == backend
+    # Each REPL call would create a hosted sandbox, so the flag leaves the Python REPL tools in process.
+    assert "HALO_SANDBOX_REPL" not in envs[0]
     assert argvs[0][:2] == ["torchrun", "--nproc_per_node=4"]
     assert "HALO_SANDBOX_BACKEND" not in os.environ
 
 
-def test_rollout_backend_flag_reaches_tools_and_dry_run(tmp_path):
+@pytest.mark.parametrize("backend", ["baseten", "daytona"])
+def test_rollout_backend_flag_reaches_tools_and_dry_run(tmp_path, backend):
     write_script(tmp_path / "scripts/environments/inference/eval_code_contests.py")
 
     result = runner.invoke(
-        app, ["run", "eval-code-contests", "--halo-rollout-backend", "baseten", "--dry_run", "--root", str(tmp_path)]
+        app, ["run", "eval-code-contests", "--halo-rollout-backend", backend, "--dry_run", "--root", str(tmp_path)]
     )
 
     assert result.exit_code == 0, result.output
-    assert result.stdout.startswith("HALO_SANDBOX_BACKEND=baseten ")
+    assert result.stdout.startswith(f"HALO_SANDBOX_BACKEND={backend} ")
 
 
 def test_without_the_flag_the_sandbox_backend_is_left_alone(tmp_path, monkeypatch):

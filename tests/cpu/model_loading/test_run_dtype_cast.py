@@ -101,7 +101,7 @@ TOOL_BUILDS = frozenset(
 NON_MODEL_BUILDERS = frozenset(
     {
         ("scripts/training/grpo/offline.py", "main"),
-        ("scripts/training/sft.py", "main"),
+        ("scripts/training/sft.py", "build_trainer"),
         ("halo/rewards/terms.py", "from_config"),
         ("halo/rewards/terms.py", "parse_reward_terms"),
         ("halo/entrypoints/data_setup.py", "prepare_script_preference_data"),
@@ -111,8 +111,9 @@ NON_MODEL_BUILDERS = frozenset(
 # A lazy loader plans against ``from_pretrained``'s meta shell or, for ``config_shell``, the config-built one; PP loads
 # the single stage of a one-stage split.
 FP32_MASTER_LOADERS = ("path_string", "ep_lazy", "ep_lazy_config_shell", "pp_stage", "pp_stage_config_shell")
-# The pinned families whose text model a declared PP refusal claims, as their pipeline load refuses before the pins.
-_PP_REFUSED_FAMILIES = {"inkling2_text", "inkling2_loop_text"}
+# The pinned families whose pipeline load refuses before the pins: a declared PP refusal claims their text model, or no
+# PP spec covers it (Muse Spark).
+_PP_REFUSED_FAMILIES = {"inkling2_text", "inkling2_loop_text", "muse_spark"}
 
 
 class _Mixed(nn.Module):

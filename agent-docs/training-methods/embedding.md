@@ -79,7 +79,7 @@ The load takes the loader's attention pick, except that a softcapped backbone (G
 
 Every other backbone takes the plain ST loader with its stock experts: a dense one, a MoE no EP layer class wraps (Mixtral), or any MoE at `use_grouped_gemm: false`. That loader applies the family patches the parallel loader does, and the backend-independent ones (Zaya's checkpointing refusal) even when no backend is pinned. It builds no EP layer, so `fp32_router` and `fp32_experts` raise there before any weight loads.
 
-`EmbeddingTrainer` calls `patch_sentence_transformer_gradient_checkpointing()` from the same module at construction. sentence-transformers' own `gradient_checkpointing_enable` lacks the `every_n_layers` and `offload` keywords transformers' trainer passes, so without the patch every run with gradient checkpointing on would fail at that call.
+`EmbeddingTrainer` calls `patch_sentence_transformer_gradient_checkpointing()` from the same module at construction. It routes both of transformers' spellings, `activation_checkpointing_enable` (the one transformers' trainer calls first) and `gradient_checkpointing_enable`, with `every_n_layers` and `offload`, to the pipeline's transformers model, and raises when the pipeline holds none. sentence-transformers' own methods drop those keywords (6.1) or enable nothing on such a pipeline (6.3).
 
 ## PEFT / LoRA
 

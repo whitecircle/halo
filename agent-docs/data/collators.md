@@ -10,7 +10,7 @@ The per-method leaves (`smpo.py`, `vlm.py`, `self_distill.py`, `classification.p
 (PaliGemma) the VLM collators of `vlm.py` and `self_distill.py` write `token_type_ids` from the labels and handle the
 processor's `<bos>` and appended newline as [SFT → Vision-language models](../training-methods/sft.md#vision-language-models)
 describes. Every VLM collator hands the processor one image list per row (`run_vlm_processor`), since Gemma 3 and
-Gemma 4 processors read a flat list as one row's images and refuse a batch of several rows.
+Gemma 4 processors read a flat list as one row's images and refuse a batch of several rows. Audio clips are decoded and passed as one flat list in row order. The processor's expanded audio tokens and their opening and closing markers are masked from the labels, as are image and video placeholder tokens and markers.
 `fixed_shape.py` wraps any of them for a consumer whose buffer shapes freeze on the first batch.
 
 | Collator | Packing | Padding-Free | Completion Masking | Position IDs |
@@ -128,6 +128,14 @@ A batch of several rows or a padded one keeps transformers' mask path, and a mul
 documents. A remote-code forward declaring no `**kwargs` raises on the set at the first step, as it does on a packed
 row's.
 
+### Teacher tokens
+
+`TeacherTokensCollator` (`teacher_tokens.py`) wraps the student's collator for a
+[cross-tokenizer](../training-methods/distillation/teacher-distillation.md#cross-tokenizer) teacher-distillation
+run. The student's collator never sees the teacher's columns. The wrapper right-pads `teacher_input_ids` with a
+`teacher_attention_mask`, and places `student_group_ids` at the student's attended positions, so any padding side
+and `pad_to_multiple_of` keep them beside their tokens; `-1` pads both group columns.
+
 ### Offline GRPO
 
 `OfflineGRPODataCollatorWithPadding` and, under CP, `OfflineGRPOCPDataCollatorWithPadding` are built
@@ -226,6 +234,8 @@ row index. A crossing RL step corrupts the policy gradient without a trace ([Pac
 | Zaya | isolated — flash needs `patch_zaya_packed_document_isolation` | CCA convolution + delayed-value recurrence — isolated exactly by the same patch, which restarts both at every document start ([Zaya](../models/zaya.md#document-isolation-under-packing)) |
 | Cohere2 MoE | isolated on every backend, no patch needed — the forward feeds `position_ids` into mask construction and through layer kwargs to the attention interface | — |
 | Nemotron-H | isolated on FA4, FA2 and SDPA | the Mamba conv and scan are isolated exactly: the collators and SMPO's padding-free forward emit `seq_idx` for the family, and Halo's scan runs each document from a zero state ([Nemotron-H](../models/nemotron-h.md#mamba-layers)) |
+| Muse Glimmer | isolated on FA4, FA2 and SDPA, no patch needed — the forward feeds `position_ids` into both mask constructions (full and sliding); measured on CPU (SDPA) and on GPU (FA4, FA2 and plain SDPA). Training path only: a live cache suppresses the packed mask (`use_cache=False`) | — |
+| Muse Spark | isolated on FA4, no patch needed — the decoder passes its kwargs, which carry the collator's `cu_seq_lens` set on a flash run and the packed `position_ids`, to every attention call, and feeds `position_ids` into both mask constructions (full and sliding); measured on GPU (FA4) at EP1, at EP2 and with Liger's kernels ([Muse Spark → Tests](../models/muse-spark.md#tests)) | — |
 | Step-3.7 Flash | isolated on SDPA and eager, no patch needed — the forward feeds `position_ids` into both mask constructions (full and sliding); bit-exact through dense layers, MoE layers add expert-summation reduction noise (~1e-7 fp32). Training path only: a live cache suppresses the packed mask (`use_cache=False`, as DeepSeek-V4) | — |
 
 `select_data_collator` refuses these families' multi-document rows. Its checks read the text sub-config
@@ -418,7 +428,9 @@ the resolved set, the row takes the tokenizer's eos.
 
 The training renders append it to the token ids (`close_final_assistant_turn`,
 `halo/data/chat_render.py`): the text row maps (flat SFT, teacher-distillation and tree rows, the
-offline text bake), the text self-distillation collator's student and teacher branches. The VLM renders
+offline text bake), the text self-distillation collator's student and teacher branches. A
+cross-tokenizer teacher-distillation row also hands the closer's decoded text to the teacher, which
+tokenizes it with the rest of the row. The VLM renders
 (the runtime collators, their over-length filter and the offline VLM bake) append it to the text
 (`render_vlm_training_text`, `halo/data/vlm_render.py`), probed on the processor's template, since a processor tokenizes and pads in one call. On a prefix LM it lands ahead of the newline the processor appends.
 
@@ -443,7 +455,10 @@ block (`find_injected_block`), off the tokenizer and chat template once per coll
 The block probe renders one tool round with two answers; where the call's span ends at a
 stop and neither a terminator nor the marker's first token comes between that stop and the answer, the
 stop is the block's opener, its last special token its closer, and its first token, where special, its
-head. `resolve_completion_spans` then ends a span at the opener and opens a new one after the closer,
+head. The closer is read only up to where the round rendered with no answer ends. What the template
+writes past that point opens the answer (Gemma 4's thought channel after a reply with thinking on), and
+trains with it.
+`resolve_completion_spans` then ends a span at the opener and opens a new one after the closer,
 past every further block that opens at the opener or the head (one reply per parallel call).
 
 The row trains the call and its stop, then the answer and its terminator, never the tool's output;
@@ -452,6 +467,31 @@ terminator, which no reply holds. Every completion route takes both bounds: the 
 collators, the VLM and self-distillation collators, tree rows and both offline bakes. A template that
 opens a new turn for the answer, or renders no tool round, yields no block, and its spans end at their
 terminators alone.
+
+A turn the template writes in segments trains whole. Muse Glimmer opens each segment at the marker and
+closes all but the turn's last with `<|eom|>`, which ends no turn:
+`<|start|>assistant to=self<|message|>REASONING<|eom|><|start|>assistant to=user<|message|>ANSWER<|eot|>`.
+Every tool call but a turn's last closes the same way. Muse Spark's template does too, and also closes a
+commentary before a call with `<|eom|>`. Inkling and Inkling 2 open each segment of a model message at
+`<|message_model|>` and close its thinking, its text before a call and every call but the last with
+`<|end_message|>`, so those train with the answer too. Under
+`assistant_message_template: <|start|>assistant`, gpt-oss's templates close an analysis channel with
+`<|end|>` and open the final channel at the marker, so that analysis trains with the answer: the last
+turn's on the hub template and `gpt-oss-harmony.jinja`, and the empty analysis segment that
+`gpt-oss-multiturn.jinja` writes before every turn's answer
+([GPT-OSS → Chat template](../models/gpt-oss.md#chat-template)). Served, the model writes the whole run,
+the inner markers included.
+
+`resolve_span_bounds` reads that closer as a third bound (`find_segment_closer`). Its probe renders one
+reply with its reasoning (`reasoning_content`), and the closer is the special token right before a second
+marker that no terminator and no other role's turn precede. Under the padded and packed policies a span
+that no terminator closes runs on through the next marker where the closer stands right before it, so the
+turn is one span, under `train_on_last_assistant_only` too. The span's marker must open a message, at the
+row's start or right after a terminator or the closer, and the span must hold no earlier closer, so text
+that spells the marker joins nothing. A closer before another role's turn ends
+nothing, and a turn whose last segment has no terminator trains nothing. The self-distillation policy's
+single scan already runs through a turn's markers. Every other recipe's template writes a reply as one
+segment and yields no closer, and so does gpt-oss under the final-channel marker its recipes pass.
 
 Every completion mask locates its spans with `resolve_completion_spans` in `halo/data/completion_spans.py`, under one
 of three declared policies:
@@ -473,7 +513,7 @@ builder (`build_training_labels`) share one batch masker on top of it,
 `mask_batch_to_completion_spans`. It additionally takes an optional `attention_mask` confining the
 span search to a row's real tokens.
 
-It also takes `extra_ignore_token_ids` (image tokens on the VLM path) and masks them after the span refill. The refill
+It also takes `extra_ignore_token_ids` (media tokens on the VLM path) and masks them after the span refill. The refill
 copies from `input_ids`, so masking them first would hand every extra id inside a completion span back as a trainable
 target.
 

@@ -14,6 +14,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.qwen4_exp.forwards import patch_qwen4_exp_document_forwards
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.hyper_connections import _PATCHED_ATTR, apply_hyper_connection_patches
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -24,7 +25,7 @@ _PATCHED_LAYERS = {
     "deepseek_v4": (apply_hyper_connection_patches, deepseek_v4_modeling.DeepseekV4DecoderLayer, "attn_hc"),
     "glm5_next": (apply_hyper_connection_patches, glm5_next_modeling.Glm5NextTextDecoderLayer, "attn_hc"),
     "qwen4_exp_text": (
-        lambda _config: patch_qwen4_exp_document_forwards(),
+        lambda _config: patch_qwen4_exp_document_forwards(QWEN4_EXP_CLASSES),
         qwen4_exp_modeling.Qwen4ExpTextDecoderLayer,
         "attn_hyper_connection",
     ),

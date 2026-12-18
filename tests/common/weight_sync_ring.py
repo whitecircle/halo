@@ -15,14 +15,16 @@ from tests.common.fake_engines import FakeEngineServer, FakeSGLangServer, FakeVL
 
 class FakeRing:
     """What the leader's broadcast crosses. A send completes once ``peers_ready`` is set and blocks until then, or until
-    :meth:`abort`, as a broadcast does with a peer that never posted its receive."""
+    :meth:`abort`, as a broadcast does with a peer that never posted its receive. Unless ``abortable``, a blocked send
+    ignores the abort, as one held where NCCL creates the communicator does, and only ``peers_ready`` ends it."""
 
-    def __init__(self, *, ready: bool = True):
+    def __init__(self, *, ready: bool = True, abortable: bool = True):
         self.chunks: list[list[str]] = []
         self.peers_ready = threading.Event()
         if ready:
             self.peers_ready.set()
         self.aborted = threading.Event()
+        self.abortable = abortable
         self.released = 0
 
     def form_group(self) -> None:
@@ -31,8 +33,8 @@ class FakeRing:
 
     def send(self, chunk: list[tuple[str, torch.Tensor]]) -> None:
         self.chunks.append([name for name, _ in chunk])
-        while not (self.peers_ready.is_set() or self.aborted.is_set()):
-            self.aborted.wait(0.01)
+        while not (self.peers_ready.is_set() or (self.abortable and self.aborted.is_set())):
+            self.peers_ready.wait(0.01)
         if self.aborted.is_set():
             raise RuntimeError("the ring was aborted mid-broadcast")
 

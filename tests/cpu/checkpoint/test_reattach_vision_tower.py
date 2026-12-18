@@ -4,6 +4,8 @@ composite."""
 import json
 import logging
 import os
+import re
+import shutil
 
 import pytest
 import torch
@@ -147,6 +149,109 @@ def test_an_export_whose_keys_do_not_match_its_config_is_refused(artifacts, tmp_
     with pytest.raises(ValueError, match=match):
         reattach_vision_tower(relabelled, base_dir, str(out), trust_remote_code=False)
     assert not out.exists(), "a refused re-attachment must not create its output directory"
+
+
+def _export_without(export_dir: str, target, key: str) -> str:
+    """``export_dir`` with ``key`` left out of its tensors and its config kept."""
+    target.mkdir()
+    tensors = load_file(os.path.join(export_dir, "model.safetensors"))
+    del tensors[key]
+    save_file(tensors, str(target / "model.safetensors"), metadata={"format": "pt"})
+    AutoConfig.from_pretrained(export_dir).save_pretrained(target)
+    return str(target)
+
+
+@pytest.mark.parametrize(
+    ("dropped", "superseded"),
+    [
+        ("model.norm.weight", "model.language_model.norm.weight"),
+        ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight"),
+        ("model.layers.0.mlp.gate.weight", "model.language_model.layers.0.mlp.gate.weight"),
+        ("lm_head.weight", "lm_head.weight"),
+    ],
+    ids=["final_norm", "embedding", "layer_weight", "untied_head"],
+)
+def test_an_export_lacking_a_tensor_it_supersedes_is_refused(artifacts, tmp_path, dropped, superseded):
+    """The base's copy is left out, so the composite would load the tensor random-initialized."""
+    base_dir, export_dir = artifacts
+    incomplete = _export_without(export_dir, tmp_path / "incomplete", dropped)
+    out = tmp_path / "out"
+    with pytest.raises(
+        ValueError, match=rf"supplies no tensor for 1 weight\(s\) .* \(e\.g\. '{re.escape(superseded)}'\)"
+    ):
+        reattach_vision_tower(incomplete, base_dir, str(out), trust_remote_code=False)
+    assert not out.exists(), "a refused re-attachment must not create its output directory"
+
+
+def _fused(source: str, target, model_class) -> str:
+    """``source`` saved under the live names, whose expert banks are fused, where ``save_pretrained`` stores each
+    expert apart."""
+    target.mkdir()
+    state = model_class.from_pretrained(source, dtype=torch.float32).state_dict()
+    save_file({key: value.contiguous() for key, value in state.items()}, str(target / "model.safetensors"))
+    AutoConfig.from_pretrained(source).save_pretrained(target)
+    return str(target)
+
+
+def _stores_fused_experts(directory: str) -> bool:
+    return any(key.endswith(".mlp.experts.gate_up_proj") for key in _weight_map(directory))
+
+
+@pytest.mark.parametrize("fused_side", ["export", "base"])
+def test_expert_banks_stored_in_another_layout_than_the_bases_reattach(artifacts, tmp_path, fused_side):
+    """A fused and a per-expert checkpoint spell the same expert banks differently, which the load converts alike."""
+    base_dir, export_dir = artifacts
+    if fused_side == "export":
+        export_dir = _fused(export_dir, tmp_path / "fused", Qwen3_5MoeForCausalLM)
+    else:
+        base_dir = _fused(base_dir, tmp_path / "fused", Qwen3_5MoeForConditionalGeneration)
+    assert [_stores_fused_experts(export_dir), _stores_fused_experts(base_dir)] == [
+        fused_side == "export",
+        fused_side == "base",
+    ]
+    out = str(tmp_path / "out")
+    reattach_vision_tower(export_dir, base_dir, out, trust_remote_code=False)
+    reloaded, info = Qwen3_5MoeForConditionalGeneration.from_pretrained(
+        out, dtype=torch.float32, output_loading_info=True
+    )
+    assert not info["missing_keys"], sorted(info["missing_keys"])[:4]
+    assert torch.all(reloaded.get_input_embeddings().weight == 3.5), "the trained export was not the one written"
+
+
+def _tied_pair(artifacts, tmp_path, *, base_ties: bool, export_ties: bool) -> tuple[str, str]:
+    """The base storing its own head under a root flag of ``base_ties``, and the export without one under a text flag
+    of ``export_ties``."""
+    base_dir, export_dir = artifacts
+    base = tmp_path / "base"
+    shutil.copytree(base_dir, base)
+    config = AutoConfig.from_pretrained(base)
+    config.tie_word_embeddings = base_ties
+    config.save_pretrained(base)
+    export = _export_without(export_dir, tmp_path / "export", "lm_head.weight")
+    export_config = AutoConfig.from_pretrained(export)
+    export_config.tie_word_embeddings = export_ties
+    export_config.save_pretrained(export)
+    assert "lm_head.weight" in _weight_map(str(base))
+    return str(base), export
+
+
+def test_a_head_tied_at_every_level_reattaches_as_the_trained_embedding(artifacts, tmp_path):
+    """Neither side need store a tied head; the base's own copy stays out, so the head loads as the trained embedding."""
+    base, export = _tied_pair(artifacts, tmp_path, base_ties=True, export_ties=True)
+    out = str(tmp_path / "out")
+    reattach_vision_tower(export, base, out, trust_remote_code=False)
+    assert "lm_head.weight" not in _weight_map(out)
+    reloaded = Qwen3_5MoeForConditionalGeneration.from_pretrained(out, dtype=torch.float32)
+    assert torch.all(reloaded.lm_head.weight == 3.5), "the head is not the trained embedding"
+
+
+@pytest.mark.parametrize(("base_ties", "export_ties"), [(False, True), (True, False)], ids=["root", "text"])
+def test_a_head_some_config_level_unties_is_still_required(artifacts, tmp_path, base_ties, export_ties):
+    """transformers' composite class reads the root's flag and vLLM the text level's, so either untied reads the head
+    off the checkpoint."""
+    base, export = _tied_pair(artifacts, tmp_path, base_ties=base_ties, export_ties=export_ties)
+    with pytest.raises(ValueError, match=r"supplies no tensor for 1 weight\(s\) .* 'lm_head\.weight'"):
+        reattach_vision_tower(export, base, str(tmp_path / "out"), trust_remote_code=False)
 
 
 def test_a_base_storing_its_text_tower_under_another_prefix_is_refused(artifacts, tmp_path):
@@ -398,6 +503,20 @@ def test_the_graft_lands_in_the_attribute_holding_the_text_config(artifacts, mon
     trained = Qwen3_5MoeConfig(text_config=_tiny_composite_config().text_config).text_config
     assert vision_reattach._grafted_composite_config(base_dir, trained, True) is remote
     assert remote.llm_config is trained
+
+
+@pytest.mark.parametrize("declared_composite", ["minimax_m3_vl"], indirect=True)
+def test_an_export_lacking_a_buffer_the_load_reads_is_refused(declared_composite, tmp_path):
+    """A persistent buffer, here a router's score-correction bias, loads off the checkpoint as a weight does."""
+    _, _composite, _tensors, base_dir, export_dir = declared_composite
+    tensors = load_file(os.path.join(export_dir, "model.safetensors"))
+    dropped = next(key for key in sorted(tensors) if key.endswith(".e_score_correction_bias"))
+    del tensors[dropped]
+    save_file(tensors, os.path.join(export_dir, "model.safetensors"), metadata={"format": "pt"})
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"supplies no tensor for 1 weight\(s\) .*e_score_correction_bias"):
+        reattach_vision_tower(export_dir, base_dir, str(out), trust_remote_code=False)
+    assert not out.exists()
 
 
 def test_an_undeclared_composite_of_that_layout_is_refused(declared_composite, tmp_path, monkeypatch):

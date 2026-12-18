@@ -69,7 +69,7 @@ def main() -> None:
     parser.add_argument("--calls", type=int, default=96, help="the release runs two per layer on 48 layers")
     parser.add_argument("--dtype", choices=("bf16", "fp32"), default="bf16")
     args = parser.parse_args()
-    patch_qwen4_exp_gated_residual()
+    patch_qwen4_exp_gated_residual(qwen4_exp_modeling.Qwen4ExpTextGatedResidual)
     torch.manual_seed(0)
     config = Qwen4ExpTextConfig(hidden_size=args.hidden, hc_count=args.streams, hc_lowrank=args.lowrank)
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32

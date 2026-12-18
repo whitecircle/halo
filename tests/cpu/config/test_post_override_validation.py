@@ -5,13 +5,14 @@ once from the YAML and the overrides, so every ``__post_init__`` guard sees the 
 import ast
 import inspect
 import textwrap
-from typing import get_type_hints
+from typing import get_args, get_type_hints
 
 import pytest
 
 from halo.config_validation import ValidatedConfig
 from halo.configs.classification import ClassificationConfig
 from halo.configs.distillation import (
+    AlignedGroupDistillLoss,
     SDPGArguments,
     SelfDistillScriptArguments,
     TeacherDistillationConfig,
@@ -28,6 +29,7 @@ from halo.entrypoints.script import init_training_script
 from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES
 from halo.subclass_registry import iter_subclasses
 from halo.trainers.distillation.divergences import DIVERGENCES
+from halo.trainers.distillation.uld import GROUP_COMPARISONS
 
 # bf16/use_cpu keep TrainingArguments constructible on a GPU-less runner.
 _CPU_TAIL = "bf16: false\nuse_cpu: true\n"
@@ -250,9 +252,9 @@ def _divergence_choices(owner, field_name) -> set:
 
 @pytest.mark.parametrize(("owner", "field_name"), _DIVERGENCE_FIELDS, ids=[name for _, name in _DIVERGENCE_FIELDS])
 def test_every_admitted_divergence_resolves_in_the_registry(owner, field_name):
-    """A name the parser admits but the registry lacks raises only at trainer construction."""
-    unresolved = _divergence_choices(owner, field_name) - set(DIVERGENCES)
-    assert not unresolved, f"{owner.__name__}.{field_name} admits {sorted(unresolved)}, which DIVERGENCES lacks"
+    """A name the parser admits but no registry holds raises only at trainer construction."""
+    unresolved = _divergence_choices(owner, field_name) - set(DIVERGENCES) - set(GROUP_COMPARISONS)
+    assert not unresolved, f"{owner.__name__}.{field_name} admits {sorted(unresolved)}, which no registry holds"
 
 
 def test_the_reference_anchor_admits_only_the_divergences_that_take_no_beta():
@@ -266,7 +268,13 @@ def test_the_reference_anchor_admits_only_the_divergences_that_take_no_beta():
 def test_every_registered_divergence_is_admitted_by_some_arm():
     """A registry entry no Literal admits is dead code that a YAML can never reach."""
     admitted = set().union(*(_divergence_choices(owner, field_name) for owner, field_name in _DIVERGENCE_FIELDS))
-    assert set(DIVERGENCES) == admitted
+    assert set(DIVERGENCES) | set(GROUP_COMPARISONS) == admitted
+    assert not set(DIVERGENCES) & set(GROUP_COMPARISONS)
+
+
+def test_the_aligned_group_losses_are_exactly_the_group_comparisons():
+    """The config routes a run by this Literal: a loss in one but not the other reaches the wrong data path."""
+    assert set(get_args(AlignedGroupDistillLoss)) == set(GROUP_COMPARISONS)
 
 
 def test_unknown_pipeline_schedule_is_rejected_at_parse_time(tmp_path):

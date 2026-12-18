@@ -91,5 +91,5 @@ env = NativeMCPClientEnvironment(
 
 ## Related pages
 
-- [Native Tool-Use](native-tool-use.md) — the protocol, its knobs and reward.
-- [Environments](../README.md) — registry and common knobs.
+- [Native Tool-Use](native-tool-use.md) covers the protocol, its knobs and its reward.
+- [Environments](../README.md) holds the registry and the common knobs.

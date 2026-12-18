@@ -147,6 +147,18 @@ def test_is_vlm_model_probe_is_revision_pinned(subtests):
                 )
 
 
+def test_text_only_column_guards_cover_audio():
+    """Every method that refuses pruned image inputs also refuses the audio column its text pipeline would drop."""
+    guarded = []
+    for path in _TRAINING_SCRIPTS:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if not _named_calls(tree, "reject_image_columns"):
+            continue
+        guarded.append(path)
+        assert _named_calls(tree, "reject_audio_columns"), f"{path}: image inputs are refused but audios is pruned"
+    assert guarded, "No text-only image-column guard found; the audio-column contract is no longer tested."
+
+
 def test_is_vlm_model_probe_threads_trust_remote_code(subtests):
     """Left at its default the probe refuses a remote-code config the run trusted; forced on it executes code the
     run never trusted, on its first hub contact."""
@@ -275,12 +287,12 @@ def test_sft_holds_the_preprocessed_rows_to_the_template_the_trainer_exports():
     checked = {kw.arg: kw.value for kw in check.keywords}.get("run_processing_class")
     assert isinstance(checked, ast.Name), "sft.py must pass the run's processing class as run_processing_class"
     checker = next(name for name, node in functions.items() if _named_calls(node, "verify_preprocessed_dataset"))
-    (trainer,) = _named_calls(functions["main"], "DistributedSFTTrainer")
+    (trainer,) = _named_calls(functions["build_trainer"], "DistributedSFTTrainer")
     exported = {kw.arg: kw.value for kw in trainer.keywords}["processing_class"].id
     for path in ("_prepare_text_data", "_prepare_vlm_data"):
         (inner,) = _named_calls(functions[path], checker)
         path_param = _passed_name(inner, functions[checker], checked.id)
-        (outer,) = _named_calls(functions["main"], path)
+        (outer,) = _named_calls(functions["build_trainer"], path)
         assert path_param is not None and _passed_name(outer, functions[path], path_param) == exported, (
             f"sft.py {path} checks another object than the processing_class the trainer exports"
         )
@@ -314,11 +326,14 @@ def test_sft_resolves_every_terminator_set_with_the_models_generation_config():
         len(call.args) == 3 and getattr(call.args[2], "id", None) == "generation_config" for call in calls
     ), "every resolve_eos_token_ids call in sft.py must pass the run's generation_config"
     for path in ("_prepare_text_data", "_prepare_vlm_data"):
-        (outer,) = _named_calls(functions["main"], path)
+        (outer,) = _named_calls(functions["build_trainer"], path)
         passed = _passed_value(outer, functions[path], "generation_config")
         assert passed is not None and ast.unparse(passed) == "model.generation_config", (
             f"sft.py main passes {path} another generation config than the model's"
         )
+
+
+_JOINED_CHECKS = ("reject_image_columns", "reject_preprocessed_pixel_columns")
 
 
 def test_post_load_column_checks_join_across_ranks_on_the_loaders_shard_verdict():
@@ -344,9 +359,15 @@ def test_post_load_column_checks_join_across_ranks_on_the_loaders_shard_verdict(
                     assert isinstance(sharded, ast.Name) and sharded.id in flags, (
                         f"{script.name}:{join.lineno} joins its checks on another verdict than the loader's"
                     )
-                    joined |= {id(call) for stmt in node.body for call in _named_calls(stmt, "reject_image_columns")}
-            for call in _named_calls(func, "reject_image_columns"):
-                assert id(call) in joined, f"{script.name}:{call.lineno} checks image columns outside the join"
+                    joined |= {
+                        id(call)
+                        for stmt in node.body
+                        for check in _JOINED_CHECKS
+                        for call in _named_calls(stmt, check)
+                    }
+            for check in _JOINED_CHECKS:
+                for call in _named_calls(func, check):
+                    assert id(call) in joined, f"{script.name}:{call.lineno} runs {check} outside the join"
 
 
 def _run_main_with_yaml(module, yaml_body: str, tmp_path: Path):
@@ -563,6 +584,7 @@ def test_the_vision_arguments_contract_is_not_vacuous():
         "sft.py",
         "dpo.py",
         "kto.py",
+        "offline.py",
         "smpo.py",
         "reward_model.py",
         "self_distill.py",

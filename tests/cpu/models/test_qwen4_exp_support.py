@@ -28,6 +28,7 @@ from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.attention.tree import reject_unsupported_tree_attention
+from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
 from halo.models.moe.balancing import resolve_balancing_mode
 from halo.models.moe.family_specs import QWEN4_EXP, find_moe_family_spec, wraps_experts
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_model
@@ -209,7 +210,7 @@ def test_tree_packing_is_refused():
         reject_unsupported_tree_attention(_config(), "sdpa", "gather")
 
 
-@pytest.mark.parametrize("model_type", QWEN4_EXP.model_types)
+@pytest.mark.parametrize("model_type", sorted(set(QWEN4_EXP.model_types) - set(QWEN4_MOE_CLASSES.model_types)))
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
 def test_weight_sync_needs_the_live_ep_layers_on_both_engines(backend, model_type):
     """Without them the push would forward the stock fused expert tensors, which both loaders drop with no error."""

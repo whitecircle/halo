@@ -122,24 +122,6 @@ def _run_environmental_grpo(tmp_path, dataset: DatasetDict) -> None:
     _run(module, tmp_path, "environment_type: code_contests\n", patches)
 
 
-def _run_offline_grpo(tmp_path, dataset: DatasetDict) -> None:
-    module = _script_module("grpo/offline.py")
-    tokenizer = types.SimpleNamespace(padding_side="right")
-
-    patches = [
-        mock.patch.object(module, "init_training_script", return_value=_runtime()),
-        mock.patch.object(
-            module, "load_model_and_tokenizer", return_value=(types.SimpleNamespace(config=None), tokenizer)
-        ),
-        mock.patch.object(module, "apply_prompt_completion_window", return_value=(tokenizer, None)),
-        mock.patch.object(module, "configure_adapter_training", return_value=None),
-        mock.patch.object(module, "log_model_info"),
-        mock.patch.object(module, "load_script_datasets", return_value=(dataset, False)),
-        mock.patch.object(module, "coordinated_map", side_effect=_PastTheGuard),
-    ]
-    _run(module, tmp_path, "max_completion_length: 64\n", patches)
-
-
 def _run_classification(tmp_path, dataset: DatasetDict) -> None:
     """Run ``classification.py:main()`` to its dataset stage (it loads the dataset before the model)."""
     module = _script_module("classification.py")
@@ -157,11 +139,6 @@ _CASES = {
     "grpo/online": (_run_online_grpo, {"prompt": ["2+2?"], "answer": ["4"]}, "RLVR Online GRPO"),
     "embedding": (_run_embedding, {"anchor": ["question"], "positive": ["answer"]}, "Embedding training"),
     "grpo/environmental": (_run_environmental_grpo, {"prompt": ["2+2?"], "answer": ["4"]}, "Environmental GRPO"),
-    "grpo/offline": (
-        _run_offline_grpo,
-        {"prompt": [_TEXT_TURNS], "completions": [[_TEXT_TURNS]], "rewards": [[1.0]]},
-        "Offline GRPO",
-    ),
     "classification": (_run_classification, {"prompt": [_TEXT_TURNS], "label": [0]}, "Classification"),
 }
 

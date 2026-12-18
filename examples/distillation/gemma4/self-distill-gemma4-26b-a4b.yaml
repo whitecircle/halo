@@ -17,6 +17,8 @@ expert_parallel_size: 8
 sdpg_beta_warmup_steps: 50
 sdpg_beta_decay_steps: 100
 
+chat_template: jinja-templates/gemma4/gemma4-chat.jinja  # 26B-A4B and 31B: the hub template plus the closed thought channel its generation prompt writes, in every trained turn (E2B and E4B keep their stock template)
+force_chat_template: true      # over the stock template the checkpoint ships
 assistant_message_template: "<|turn>model\n"
 
 per_device_train_batch_size: 1

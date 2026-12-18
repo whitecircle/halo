@@ -97,7 +97,7 @@ earns `1 + 0.3 × 0.8 + 0.5 × 1 = 1.74`. In Async GRPO, put `source: environmen
 ## What leaves your machine
 
 - `accuracy` and `format` are computed in the trainer, and the `environment` grade wherever the environment
-  runs it: a `remote`, `modal` or `baseten` sandbox receives the programs it runs.
+  runs it: a `remote`, `modal`, `baseten` or `daytona` sandbox receives the programs it runs.
 - A judge receives, for every scored completion and eval sample, the term's `context`, the policy's system
   prompt, task and tool descriptions, the row's reference answer (unless `include_reference: false`) and the
   chosen view, with the reasoning under `full` and `digest` (unless `include_reasoning: false`). In online

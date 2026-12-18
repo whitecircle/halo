@@ -195,7 +195,7 @@ def export_schemas(target: SchemaTarget = SchemaTarget.ALL) -> bytes:
 
 def _resolve_env_file_for_lint(policy: EnvFilePolicy, cwd: Path) -> Path | None:
     if isinstance(policy, ExplicitEnvFile):
-        return policy.path.expanduser().resolve()
+        return (cwd / policy.path.expanduser()).resolve()
     if isinstance(policy, AutoEnvFile):
         candidate = cwd / ".env"
         return candidate.resolve() if candidate.is_file() else None
@@ -456,7 +456,7 @@ class HaloClient:
             explicit_image=request.image is not None,
         )
 
-        scratch = None if is_remote else discover_scratch_volume(request.scratch)
+        scratch = None if is_remote else discover_scratch_volume(request.scratch, cwd=self._cwd)
         if is_remote:
             checks.append(
                 PreflightCheck(
@@ -1058,7 +1058,7 @@ class HaloClient:
     def plan_launch(self, request: LaunchRequest, *, write_staged_file: bool = False) -> CommandPlan:
         """Compute a side-effect-free :class:`CommandPlan` for a training launch."""
         active_mode = self._effective_mode(request.container.engine)
-        scratch = discover_scratch_volume(request.container.scratch)
+        scratch = discover_scratch_volume(request.container.scratch, cwd=self._cwd)
         if active_mode is ExecutionMode.CONTAINER:
             return plan_launch(
                 request,
@@ -1090,7 +1090,7 @@ class HaloClient:
     def launch(self, request: LaunchRequest, *, stream_to_stderr: bool = False) -> RunResult | JobHandle:
         """Validate preflight, stage any inline config, and launch a Halo training run."""
         active_mode = self._effective_mode(request.container.engine)
-        scratch = discover_scratch_volume(request.container.scratch)
+        scratch = discover_scratch_volume(request.container.scratch, cwd=self._cwd)
         image: ImageRef | None = None
         needs_nvidia = False
         rootless = False
@@ -1131,7 +1131,7 @@ class HaloClient:
     def plan_run(self, request: RunRequest) -> CommandPlan:
         """Compute a side-effect-free :class:`CommandPlan` for a Halo non-training tool."""
         active_mode = self._effective_mode(request.container.engine)
-        scratch = discover_scratch_volume(request.container.scratch)
+        scratch = discover_scratch_volume(request.container.scratch, cwd=self._cwd)
         if active_mode is ExecutionMode.CONTAINER:
             return plan_run(request, mode=active_mode, image=None, scratch=scratch, cwd=self._cwd)
         _, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
@@ -1154,7 +1154,7 @@ class HaloClient:
     def run(self, request: RunRequest, *, stream_to_stderr: bool = False) -> RunResult | JobHandle:
         """Validate preflight and execute a Halo non-training tool."""
         active_mode = self._effective_mode(request.container.engine)
-        scratch = discover_scratch_volume(request.container.scratch)
+        scratch = discover_scratch_volume(request.container.scratch, cwd=self._cwd)
         image: ImageRef | None = None
         needs_nvidia = False
         rootless = False
@@ -1191,7 +1191,7 @@ class HaloClient:
     def plan_shell(self, request: ShellRequest = _DEFAULT_SHELL, *, interactive_tty: bool = True) -> CommandPlan:
         """Compute a side-effect-free :class:`CommandPlan` for an interactive Halo shell."""
         active_mode = self._effective_mode(request.container.engine)
-        scratch = discover_scratch_volume(request.container.scratch)
+        scratch = discover_scratch_volume(request.container.scratch, cwd=self._cwd)
         if active_mode is ExecutionMode.CONTAINER:
             return plan_shell(request, mode=active_mode, image=None, scratch=scratch, cwd=self._cwd)
         _, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
@@ -1221,7 +1221,7 @@ class HaloClient:
     ) -> RunResult | JobHandle:
         """Open an interactive shell inside the configured Halo container."""
         active_mode = self._effective_mode(request.container.engine)
-        scratch = discover_scratch_volume(request.container.scratch)
+        scratch = discover_scratch_volume(request.container.scratch, cwd=self._cwd)
         image: ImageRef | None = None
         needs_nvidia = False
         rootless = False

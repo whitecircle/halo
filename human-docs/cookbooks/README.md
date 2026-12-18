@@ -21,8 +21,8 @@ Rewards: [White Circle policy rewards](halo-whitecircle-cookbook.md) trains `Qwe
 
 Every model cookbook has the same sections: Support, Recipes, Settings that matter, Limits, Export and serve,
 and Reference. The GPU counts are the ones the recipes are written for, B300s unless a page says otherwise. On
-H100 or H200, use the Hopper image. Those GPUs have far less memory than a B300, so a recipe may need
-more GPUs or a shorter `max_length` there.
+H100 or H200, use the Hopper image. An H100 holds 80 GB and an H200 141 GB against a B300's 288 GB, so a
+recipe may need more GPUs or a shorter `max_length` there.
 
 ## What ran on 1.2.0
 

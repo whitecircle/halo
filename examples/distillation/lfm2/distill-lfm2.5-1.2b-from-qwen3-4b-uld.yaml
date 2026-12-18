@@ -1,0 +1,35 @@
+# Cross-tokenizer teacher distillation (uld): LFM2.5-1.2B-Instruct student from a Qwen3-4B-Instruct-2507 teacher on
+# the Tulu-3 SFT mixture. The two tokenizers differ, so the loss compares byte-aligned token groups.
+# Launch: torchrun --nproc_per_node=8 scripts/training/distillation/teacher_distill.py <this config>
+
+model_name_or_path: LiquidAI/LFM2.5-1.2B-Instruct
+teacher_model: Qwen/Qwen3-4B-Instruct-2507
+distill_loss: uld
+distill_alpha: 0.5
+use_chunked_distillation_loss: true   # no [tokens, vocab] logits on either side
+dataset: allenai/tulu-3-sft-mixture
+test_size: 0.02
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+num_train_epochs: 1.0
+learning_rate: 5.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+gradient_checkpointing: true
+max_length: 4096   # checked on both tokenizations; a row over it on either side is dropped at prep
+assistant_message_template: "<|im_start|>assistant\n"
+output_dir: checkpoints/distill-lfm2.5-1.2b-from-qwen3-4b-uld
+save_steps: 100
+eval_strategy: steps
+eval_steps: 200
+save_total_limit: 5
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+run_name: distill-lfm2.5-1.2b-from-qwen3-4b-uld
+use_peft: true
+lora_target_modules: all-linear
+weight_decay: 0.01
+dataloader_num_workers: 2

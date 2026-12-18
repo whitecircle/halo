@@ -1,16 +1,20 @@
 """The parallelism flags a script parses (``ParallelismArguments``) and the ``ParallelismConfig`` they build."""
 
+import logging
 import math
 from dataclasses import dataclass, field, fields
 
 from halo.config_validation import ValidatedConfig, present, require_int
-from halo.distributed.expert_parallel.config import EPBufferBackend
+from halo.distributed.expert_parallel.config import EPBufferBackend, MoEBackend
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
 from halo.env import env_str
 from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
-from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES
+from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, MUSE_SPARK_ATTENTION_TARGETS
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -111,7 +115,8 @@ class ParallelismArguments(ValidatedConfig):
         metadata={
             "help": "'simulated' (the block-scaled fake-quant QAT oracle, any GPU) or 'native' (the MoE experts on "
             "DeepGEMM's fp8 kernels: FP8 x FP8 for 'fp8', FP8 activations x MXFP4 weights for 'mxfp4'; Blackwell "
-            "image, lowp_apply_dense_mlp false). "
+            "image, lowp_apply_dense_mlp false). Under moe_backend 'mok' it runs MoK's MXFP8 kernels, with "
+            "lowp_precision 'fp8' and lowp_backward_precision 'fp8'. "
             "See agent-docs/optimization/low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path."
         },
     )
@@ -119,7 +124,8 @@ class ParallelismArguments(ValidatedConfig):
         default=LowpSpec.backward_precision,
         metadata={
             "help": "Precision of the expert backward GEMMs (dgrad and wgrad): 'bf16' or 'fp8' (e4m3, the gradient "
-            "cast per 1x128 for the dgrad and per 128x1 for the wgrad; lowp_backend 'native' only)."
+            "cast per 1x128 for the dgrad and per 128x1 for the wgrad; lowp_backend 'native' only). Under "
+            "moe_backend 'mok', 'fp8' is MoK's MXFP8 backward (e4m3 with an e8m0 scale per 32 elements)."
         },
     )
     lowp_apply_dense_mlp: bool = field(
@@ -168,8 +174,8 @@ class ParallelismArguments(ValidatedConfig):
         default=ParallelismConfig.frozen_quantized_experts,
         metadata={
             "help": "Keep a block-scaled release's routed experts in their shipped NVFP4/MXFP8 layout as a frozen "
-            "base, dequantized per expert GEMM, instead of a bf16 copy (Inkling 2). "
-            "See agent-docs/models/inkling2.md#frozen-quantized-experts."
+            "base, dequantized per expert GEMM, instead of a bf16 copy. "
+            "See agent-docs/optimization/low-precision-moe-kernels.md#frozen-expert-banks."
         },
     )
     ep_buffer_backend: EPBufferBackend = field(
@@ -179,6 +185,15 @@ class ParallelismArguments(ValidatedConfig):
             "capable), 'legacy' the CUDA-IPC Buffer (numerically identical, intranode only). Pick 'legacy' for "
             "long-context ep8, where elastic at about 64k tokens/rank or more deadlocks its combine against FSDP2. "
             "See agent-docs/infrastructure/deepep.md#transport-backend."
+        },
+    )
+    moe_backend: MoEBackend = field(
+        default=ParallelismConfig.moe_backend,
+        metadata={
+            "help": "Routed-expert path: 'deepep' (DeepEP dispatch, grouped GEMMs, combine) or 'mok' (Mixture-of-Kittens' "
+            "fused dispatch + SwiGLU experts + combine megakernels over NVLink; Blackwell image, families that "
+            "declare it, ep_size 1, 4 or 8 in one NVLink domain, a declared row length). "
+            "See agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend."
         },
     )
     context_parallel_size: int = field(
@@ -301,8 +316,9 @@ class ParallelismArguments(ValidatedConfig):
         default=False,
         metadata={
             "help": "Build the model from model_name_or_path's config with freshly initialized random weights, "
-            "reusing its tokenizer, instead of loading the pretrained weights. SFT only. Every layout it runs on "
-            "draws the same keyed weights for one seed. Pair it with max_steps and a warmup-plus-decay schedule. "
+            "reusing its tokenizer, instead of loading the pretrained weights. SFT only, and refused with use_peft. "
+            "Every layout it runs on draws the same keyed weights for one seed. Pair it with max_steps and a "
+            "warmup-plus-decay schedule. "
             "See agent-docs/training-methods/pretraining.md#random-initialization."
         },
     )
@@ -344,19 +360,26 @@ def _reject_unsupported_lowp(lowp: LowpSpec, trainer_cls) -> None:
         )
 
 
-def _declared_forward_budget(trainer_cls, training_config, row_sources: tuple) -> tuple[int, int]:
+def _declared_forward_budget(
+    trainer_cls, training_config, row_sources: tuple, *, every_forward: bool = False
+) -> tuple[int, int]:
     """``(rows per forward, row length)`` the run declares to the EP dispatch gate; ``(0, 0)`` for a config with no
     ``max_length`` field unless the trainer's rows are generation-shaped. Length 0 is unbounded: the gate then judges
-    the model's context window. A generation-shaped run also sizes the rows of an evaluation it runs."""
+    the model's context window. A generation-shaped run, or one whose MoE buffers must hold ``every_forward``, also
+    sizes the rows of an evaluation it runs."""
     generation_shaped = trainer_cls.GENERATION_SHAPED_ROWS
     if not (generation_shaped or hasattr(training_config, "max_length")):
         return 0, 0
     batch_sizes = [int(getattr(training_config, "per_device_train_batch_size", 0) or 0)]
-    if generation_shaped and (
+    eval_batch = int(getattr(training_config, "per_device_eval_batch_size", 0) or 0)
+    if (generation_shaped or every_forward) and (
         getattr(training_config, "eval_strategy", "no") not in ("no", None)
         or getattr(training_config, "eval_on_start", False)
     ):
-        batch_sizes.append(int(getattr(training_config, "per_device_eval_batch_size", 0) or 0))
+        batch_sizes.append(eval_batch)
+    if every_forward and getattr(training_config, "precompute_ref_log_probs", False):
+        # TRL sweeps the train split and any eval split it is handed at these sizes, whatever eval_strategy says.
+        batch_sizes.append(int(getattr(training_config, "precompute_ref_batch_size", None) or eval_batch))
     rows = trainer_cls.FORWARD_ROWS_PER_EXAMPLE * max(batch_sizes)
     return rows, trainer_cls.declared_row_length(training_config, *row_sources) or 0
 
@@ -382,8 +405,24 @@ def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None
             "frozen_quantized_experts needs a LoRA target outside the routed experts, and lora_target_modules "
             f"{targets!r} names none: expert targets train as native expert adapters with no PEFT model beside them, "
             "which adapter sync and the export-engine-adapter tool serve only beside an attention adapter, and no "
-            "merge folds a delta into the packed experts. Add an attention target, such as the linear inside o_proj: "
-            f"lora_target_modules: [{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']}, gate_up_proj, down_proj]."
+            "merge folds a delta into the packed experts. Add an attention target as the family's recipes name it: "
+            f"{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']} on Inkling 2, '{MUSE_SPARK_ATTENTION_TARGETS}' on Muse "
+            "Spark, which takes no expert target over its packed experts."
+        )
+
+
+def reject_peft_adapters_under_init_from_scratch(dist_args, model_config) -> None:
+    """Refuse ``use_peft`` beside ``init_from_scratch``, whatever the targets (attention, expert or both). The saved
+    adapter records ``model_name_or_path`` as its base, so the merges fold the delta into the pretrained weights and
+    an engine serving it applies it over them, never over the random draw it trained against."""
+    if dist_args.init_from_scratch and model_config.use_peft:
+        raise ValueError(
+            "use_peft: true is refused under init_from_scratch: the saved adapter records model_name_or_path as its "
+            "base, so the merge tools and every engine would apply it to the pretrained weights instead of the random "
+            "weights it trained over. Set use_peft: false for a full fine-tune of the random weights, drop "
+            "init_from_scratch to train adapters over the pretrained checkpoint, or, for adapters over random "
+            "weights, save the draw with build_keyed_model and set model_name_or_path to that directory without "
+            "init_from_scratch."
         )
 
 
@@ -412,9 +451,15 @@ def parallelism_config_from_args(
     if not trainer_cls.SUPPORTS_LOWP_PRECISION:
         _reject_unsupported_lowp(lowp, trainer_cls)
     elif lowp.native and not trainer_cls.SUPPORTS_NATIVE_LOWP:
+        # MoK's one low-precision recipe is the native one, so the simulated backend is no remedy there.
+        kernels, remedy = (
+            ("MoK's MXFP8 kernels", "Remove the lowp_* settings to train MoK's bf16 kernels")
+            if dist_args.moe_backend == "mok"
+            else ("DeepGEMM's kernels", "Set lowp_backend='simulated'")
+        )
         raise ValueError(
-            f"lowp_backend='native' is not supported by {trainer_cls.__name__}: no test trains it on DeepGEMM's "
-            "kernels. Set lowp_backend='simulated', or train with the SFT script."
+            f"lowp_backend='native' is not supported by {trainer_cls.__name__}: no test trains it on {kernels}. "
+            f"{remedy}, or train with the SFT script."
         )
 
     # Only SFT threads init_from_scratch into the loader; elsewhere the run would fine-tune pretrained weights.
@@ -428,7 +473,24 @@ def parallelism_config_from_args(
         cp_size=dist_args.context_parallel_size, pp_size=dist_args.pipeline_parallel_size
     )
 
-    rows_per_forward, row_length = _declared_forward_budget(trainer_cls, training_config, row_sources)
+    # MoK sizes its buffers once, so an evaluation forward must fit them too.
+    mok = dist_args.moe_backend == "mok"
+    rows_per_forward, row_length = _declared_forward_budget(
+        trainer_cls, training_config, row_sources, every_forward=mok
+    )
+    train_rows, _ = _declared_forward_budget(trainer_cls, training_config, row_sources)
+    if mok and (uncounted := trainer_cls.uncounted_row_tokens(training_config, *row_sources)):
+        raise ValueError(
+            f"moe_backend='mok' sizes its buffers once from the declared budget, and {trainer_cls.__name__}'s rows "
+            f"carry {uncounted}. Use moe_backend='deepep', whose buffer grows."
+        )
+    if mok and rows_per_forward > train_rows > 0 and is_global_main_process():
+        logger.warning(
+            f"moe_backend='mok' pads every forward to one token count, here the largest batch's among an evaluation's "
+            f"and a reference precompute's ({rows_per_forward} rows against {train_rows} in training): each training "
+            f"step computes {rows_per_forward / train_rows:.1f}x its own tokens through the experts. Set "
+            f"per_device_eval_batch_size and precompute_ref_batch_size to the training batch's rows to avoid it."
+        )
 
     # Fields both dataclasses spell identically forward themselves; only renames and derivations stay explicit.
     kwargs = {
@@ -445,6 +507,7 @@ def parallelism_config_from_args(
         lowp=lowp,
         ep_rows_per_device=rows_per_forward,
         ep_declared_max_length=row_length,
+        ep_row_length_field=trainer_cls.row_length_field(training_config, *row_sources),
     )
     config = ParallelismConfig(**kwargs)
     # An open-ended generation-shaped row has only the context window to be judged by, which every node-local run

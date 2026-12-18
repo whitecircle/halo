@@ -52,6 +52,7 @@ _TORCHRUN_MULTINODE_FLAGS = frozenset(
 ROLLOUT_BACKEND_ENV: dict[str, dict[str, str]] = {
     "modal": {"HALO_SANDBOX_BACKEND": "modal", "HALO_SANDBOX_REPL": "1"},
     "baseten": {"HALO_SANDBOX_BACKEND": "baseten"},
+    "daytona": {"HALO_SANDBOX_BACKEND": "daytona"},
 }
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)

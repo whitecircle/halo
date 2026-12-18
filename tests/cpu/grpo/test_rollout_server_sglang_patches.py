@@ -2,11 +2,14 @@
 """The SGLang image's edit table must rewrite exactly the upstream code it names and refuse anything else.
 Fixtures are the pin's verbatim upstream code; replace-once mechanics are pinned in ``test_engine_source_patch.py``."""
 
+import copy
+import textwrap
 import types
 
 import pytest
 
-from tests.common.repo import load_script_module
+from tests.common.qwen4_moe_release import load_record as load_qwen4_release_record
+from tests.common.repo import REPO_ROOT, load_script_module
 
 # Registered so the table's own ``from engine_source_patch import ...`` resolves, as in the image.
 load_script_module("docker/engine_source_patch.py", register=True)
@@ -227,6 +230,64 @@ LLAVA_PROCESSOR = """class LlavaMultimodalProcessor(BaseMultimodalProcessor):
         return await self.inner.process_mm_data_async(*args, **kwargs)
 """
 
+# sglang 0.5.22 srt/configs/qwen4_exp.py, class Qwen4ExpConfig, the module's last class (its constructor cut to its
+# last two statements).
+QWEN4_EXP_CONFIG = """class Qwen4ExpConfig(PretrainedConfig):
+    model_type = "qwen4_exp"
+    sub_configs = {
+        "vision_config": Qwen4ExpVisionConfig,
+        "text_config": Qwen4ExpTextConfig,
+    }
+    keys_to_ignore_at_inference = ["past_key_values"]
+
+    def __init__(
+        self,
+        text_config=None,
+        vision_config=None,
+        image_token_id=248056,
+        video_token_id=248057,
+        vision_start_token_id=248053,
+        vision_end_token_id=248054,
+        tie_word_embeddings=False,
+        rope_parameters=None,
+        **kwargs,
+    ):
+        self.rope_parameters = rope_parameters or getattr(
+            self.text_config, "rope_parameters", {}
+        )
+        super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
+"""
+
+# sglang 0.5.22 srt/utils/hf_transformers/common.py: the import the registration's import follows, and the loop that
+# registers the config registry with AutoConfig.
+CONFIG_REGISTRY = """from sglang.srt.configs.internvl import InternVLChatConfig
+from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
+
+for name, cls in _CONFIG_REGISTRY.items():
+    try:
+        AutoConfig.register(name, cls)
+    except ValueError as e:
+        err = str(e).lower()
+        if "already registered" not in err and "already used" not in err:
+            logger.warning("Failed to register config %s: %s", name, e)
+
+# Cosmos3 (understanding tower) reuses the Qwen3-VL config schema. Register it
+"""
+
+# sglang 0.5.22 srt/entrypoints/openai/serving_chat.py: the Gemma 4 flag of OpenAIServingChat.__init__, and the lines of
+# a chat request's preparation that keep special tokens in its decoded text.
+SERVING_CHAT = """        self.is_gemma4 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
+            and self.tokenizer_manager.model_config.hf_config.model_type
+            in ("gemma4", "gemma4_unified")
+        )
+
+        # GptOss model needs to keep special tokens for harmony parsing
+        if self.is_gpt_oss or self.is_gemma4:
+            request.skip_special_tokens = False
+"""
+
 
 def _patched(text, path):
     for edit in patches.EDITS:
@@ -364,6 +425,129 @@ def test_the_llava_edits_refuse_the_unpatched_and_a_reworded_file():
         _patched(reworded, patches._LLAVA_PROCESSOR_FILE)
     with pytest.raises(SystemExit):
         _patched(_patched(LLAVA_PROCESSOR, patches._LLAVA_PROCESSOR_FILE), patches._LLAVA_PROCESSOR_FILE)
+
+
+class _ReadConfig:
+    """Stands in for transformers' ``PretrainedConfig``: the dict a read returns, and the dict each build is handed."""
+
+    read: dict = {}
+    built: list = []
+
+    @classmethod
+    def get_config_dict(cls, *args, **kwargs):
+        return copy.deepcopy(cls.read), {}
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        cls.built.append(config_dict)
+        return cls
+
+
+def _qwen4_config_module(read: dict) -> dict:
+    """The patched config module over stand-ins, its config reads returning ``read``: ``Qwen4ExpConfig`` and the
+    ``Qwen4MoeConfig`` alias, with the sub-config types the pin declares."""
+    _ReadConfig.read, _ReadConfig.built = read, []
+    names = {
+        "PretrainedConfig": _ReadConfig,
+        "Qwen4ExpVisionConfig": types.SimpleNamespace(model_type="qwen4_exp"),
+        "Qwen4ExpTextConfig": types.SimpleNamespace(model_type="qwen4_exp_text"),
+    }
+    source = _patched(QWEN4_EXP_CONFIG, patches._QWEN4_EXP_CONFIG_FILE)
+    exec(compile(source, patches._QWEN4_EXP_CONFIG_FILE, "exec"), names)  # noqa: S102 - the patched pin over stand-ins
+    return names
+
+
+def _flash_next_spelling(release: dict) -> dict:
+    """What the release reads as on Flash-Next's classes: every type and the architecture renamed, nothing else."""
+    return {
+        **release,
+        "model_type": "qwen4_exp",
+        "source_model_type": "qwen4_moe",
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "text_config": {**release["text_config"], "model_type": "qwen4_exp_text"},
+        "vision_config": {**release["vision_config"], "model_type": "qwen4_exp"},
+    }
+
+
+def test_both_reads_of_the_qwen4_release_build_flash_nexts_config_and_keep_its_own_values():
+    """AutoConfig builds through the alias and get_config's re-read through Qwen4ExpConfig itself: each must hand
+    Flash-Next's class the release under Flash-Next's types and architecture, every value as released, the input
+    unchanged."""
+    release = load_qwen4_release_record()["config"]
+    assert release["model_type"] == "qwen4_moe" and release["architectures"] == ["Qwen4MoeForConditionalGeneration"]
+    unchanged = copy.deepcopy(release)
+    module = _qwen4_config_module(release)
+    module["Qwen4MoeConfig"].from_dict(release)
+    assert _ReadConfig.built == [_flash_next_spelling(release)]
+    assert release == unchanged
+    read, _ = module["Qwen4ExpConfig"].get_config_dict("release-directory")
+    assert read == _flash_next_spelling(release)
+    assert module["Qwen4MoeConfig"].model_type == "qwen4_moe"
+
+
+def test_a_flash_next_config_reads_as_it_did():
+    flash_next = _flash_next_spelling(load_qwen4_release_record()["config"])
+    del flash_next["source_model_type"]
+    module = _qwen4_config_module(flash_next)
+    assert module["normalize_qwen4_moe_config"](flash_next) is flash_next
+    assert module["Qwen4ExpConfig"].get_config_dict("flash-next-directory")[0] == flash_next
+
+
+def test_the_qwen4_config_edits_refuse_the_unpatched_files_and_a_second_run():
+    config = _patched(QWEN4_EXP_CONFIG, patches._QWEN4_EXP_CONFIG_FILE)
+    _verify(config, patches._QWEN4_EXP_CONFIG_FILE)
+    registry = _patched(CONFIG_REGISTRY, patches._CONFIG_REGISTRY_FILE)
+    assert "from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig\n" in registry
+    registration = registry.index("AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)")
+    assert registration > registry.index("for name, cls in _CONFIG_REGISTRY.items():")
+    _verify(registry, patches._CONFIG_REGISTRY_FILE)
+    with pytest.raises(SystemExit, match="Qwen4ExpConfig reads a qwen4_moe config: the post-image is not in place"):
+        _verify(QWEN4_EXP_CONFIG, patches._QWEN4_EXP_CONFIG_FILE)
+    with pytest.raises(SystemExit, match="Qwen4MoeConfig import: the post-image is not in place"):
+        _verify(CONFIG_REGISTRY, patches._CONFIG_REGISTRY_FILE)
+
+
+def _keeps_special_tokens(source: str, *, model_type: str, source_model_type: str | None) -> bool:
+    """Whether a chat request keeps special tokens, run over the serving lines with stand-ins for the server."""
+    hf_config = types.SimpleNamespace(model_type=model_type)
+    if source_model_type is not None:
+        hf_config.source_model_type = source_model_type
+    serving = types.SimpleNamespace(
+        tokenizer_manager=types.SimpleNamespace(model_config=types.SimpleNamespace(hf_config=hf_config)),
+        is_gpt_oss=False,
+    )
+    request = types.SimpleNamespace(skip_special_tokens=True)
+    names = {}
+    body = "def run(self, request):\n" + textwrap.indent(textwrap.dedent(source), "    ")
+    exec(compile(body, patches._SERVING_CHAT_FILE, "exec"), names)  # noqa: S102 - the pinned lines over stand-ins
+    names["run"](serving, request)
+    return not request.skip_special_tokens
+
+
+def test_the_qwen4_release_keeps_its_special_markers_and_no_other_model_changes():
+    """The release's tokenizer marks </think> and <tool_call> special, so a decode that skips them leaves its parsers
+    nothing to split on; Flash-Next, whose markers are plain tokens, keeps upstream's behavior."""
+    patched = _patched(SERVING_CHAT, patches._SERVING_CHAT_FILE)
+    assert _keeps_special_tokens(patched, model_type="qwen4_exp", source_model_type="qwen4_moe")
+    assert not _keeps_special_tokens(patched, model_type="qwen4_exp", source_model_type=None)
+    assert not _keeps_special_tokens(SERVING_CHAT, model_type="qwen4_exp", source_model_type="qwen4_moe")
+    assert _keeps_special_tokens(patched, model_type="gemma4", source_model_type=None)
+    _verify(patched, patches._SERVING_CHAT_FILE)
+    with pytest.raises(SystemExit, match="Qwen4 release flag: the post-image is not in place"):
+        _verify(SERVING_CHAT, patches._SERVING_CHAT_FILE)
+    with pytest.raises(SystemExit, match="Qwen4 keeps its special markers: expected the pre-image exactly once"):
+        _patched(patched, patches._SERVING_CHAT_FILE)
+
+
+@pytest.mark.parametrize(
+    "check", sorted(path.name for path in (REPO_ROOT / "docker/sglang/patches").glob("verify_*.py"))
+)
+def test_the_image_build_runs_each_patch_check_after_the_patch(check):
+    """A check the build never runs gates nothing, and one run before the patch reads upstream's source."""
+    dockerfile = (REPO_ROOT / "Dockerfile.sglang").read_text(encoding="utf-8")
+    run = f"COPY docker/sglang/patches/{check} /tmp/{check}\nRUN python3 /tmp/{check} && rm /tmp/{check}\n"
+    assert run in dockerfile, f"Dockerfile.sglang does not run {check}"
+    assert dockerfile.index(run) > dockerfile.index("RUN python3 /opt/halo/patch_sglang.py\n"), check
 
 
 def test_verify_refuses_a_gate_whose_weight_is_in_the_default_dtype():

@@ -80,7 +80,7 @@ def main():
     apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
 
     log_model_info(model, tokenizer)
 
@@ -91,6 +91,7 @@ def main():
         smpo_config,
         ds,
         tokenizer,
+        processing_class=processing_class,
         is_vlm_data=is_vlm,
         generation_max_prompt_length=smpo_config.max_prompt_length,
     )

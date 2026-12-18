@@ -8,6 +8,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from huggingface_hub import constants as hub_constants
 from transformers import CONFIG_MAPPING
 
 from halo.entrypoints import eval_contract
@@ -25,6 +26,7 @@ from halo.environments.tasks.coding.code_contests import DEFAULT_REASONING_EFFOR
 from halo.inference.openai_client import REQUEST_TIMEOUT_SECONDS
 from tests.common.code_contests import StubSandbox
 from tests.common.repo import REPO_ROOT
+from tests.common.tiny_models import word_level_tokenizer
 
 _CALL_TOKEN_ID = 200012
 _THINK_END_ID = 151668
@@ -222,6 +224,51 @@ def test_an_answer_room_cap_vllm_cannot_enforce_is_refused_without_a_run_wide_on
     assert contract.rollout_config(_env(contract)).max_thinking_tokens is None
 
 
+def test_the_reasoning_close_is_read_off_the_tokenizer_the_run_trained_with(tmp_path):
+    """Qwen4's root holds a remote-code tokenizer and its transformers one sits in tokenizer-compat, which the run
+    names; read at the root, a close the trained tokenizer writes would resolve to nothing."""
+    checkpoint = tmp_path / "release"
+    word_level_tokenizer(("Probe",)).save_pretrained(checkpoint)
+    trained = word_level_tokenizer(("Probe",))
+    trained.add_tokens(["</think>"], special_tokens=True)
+    trained.save_pretrained(checkpoint / "tokenizer-compat")
+    path = tmp_path / "train.yaml"
+    path.write_text(_RUN_CAP_YAML.replace("dummy/model", str(checkpoint)) + "tokenizer_subfolder: tokenizer-compat\n")
+    contract = TrainingContract.load(str(path))
+    rollout = contract.rollout_config(_env(contract))
+    assert rollout.reasoning_end_token_id == trained.convert_tokens_to_ids("</think>")
+    assert rollout.capture_token_ids
+
+
+_HUB_REPO = "halo-test/compat-subfolder"
+# The commit a run trained at, and the one the repo's default branch names by the time the eval runs.
+_TRAINED, _MOVED = "a" * 40, "b" * 40
+
+
+def test_the_reasoning_close_is_read_at_the_revision_the_run_trained_at(tmp_path, monkeypatch):
+    """The subfolder tokenizer is read at model_revision, as training reads it: at the moved default branch the close
+    sits at another id."""
+    storage = tmp_path / "hub" / f"models--{_HUB_REPO.replace('/', '--')}"
+    (storage / "refs").mkdir(parents=True)
+    (storage / "refs" / "main").write_text(_MOVED)
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    close_ids = {}
+    for commit, words in ((_TRAINED, ("Probe",)), (_MOVED, ("Probe", "moved"))):
+        tokenizer = word_level_tokenizer(words)
+        tokenizer.add_tokens(["</think>"], special_tokens=True)
+        tokenizer.save_pretrained(storage / "snapshots" / commit / "tokenizer-compat")
+        close_ids[commit] = tokenizer.convert_tokens_to_ids("</think>")
+    assert close_ids[_TRAINED] != close_ids[_MOVED]
+    yaml = _RUN_CAP_YAML.replace("dummy/model", _HUB_REPO) + "tokenizer_subfolder: tokenizer-compat\n"
+    for pin, commit in ((f"model_revision: {_TRAINED}\n", _TRAINED), ("", _MOVED)):
+        path = tmp_path / "train.yaml"
+        path.write_text(yaml + pin)
+        contract = TrainingContract.load(str(path))
+        assert contract.rollout_config(_env(contract)).reasoning_end_token_id == close_ids[commit], commit
+
+
 def test_a_thinking_off_contract_closes_the_block_and_refuses_an_env_that_reads_reasoning(tmp_path):
     """The eval builds its env from flags over the contract, so a flag can bring back a setting training refused."""
     path = tmp_path / "train.yaml"
@@ -277,7 +324,9 @@ def test_the_coding_eval_takes_the_level_the_training_env_was_built_with(tmp_pat
 def test_the_meta_line_records_the_whole_generation_contract(contract, tmp_path):
     rollout = rollout_config_from_args(_args(), contract, _env(contract), default_temperature=0.2)
     traj_path = tmp_path / "trajectories.jsonl"
-    args = _args(output_path=None, dataset="d", config=None, training_config=contract.path, save_reasoning=True)
+    args = _args(
+        output_path=None, dataset="d", config=None, training_config=contract.path, save_reasoning=True, seed=7
+    )
     env = SimpleNamespace(max_turns=7, system_prompt="sp", get_tools_schema=lambda: None)
 
     write_eval_outputs(
@@ -295,6 +344,7 @@ def test_the_meta_line_records_the_whole_generation_contract(contract, tmp_path)
     assert meta["split"] == "train"
     assert meta["max_turns"] == 7, "the meta line records the cap the env resolved"
     assert meta["save_reasoning"] is True, "a reader tells reasoning not saved from none sampled"
+    assert meta["seed"] == 7, "the run seed every request's seed derives from"
     assert meta["training_config"] == contract.path
     assert meta["rollout"]["chat_template_kwargs"] == {"preserve_thinking": True}
     assert meta["rollout"]["stop_token_ids"] == [_CALL_TOKEN_ID]

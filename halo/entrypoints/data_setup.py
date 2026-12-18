@@ -1,19 +1,24 @@
 """Script-side dataset loading (datatrove token sources included), the run's VLM verdict and vision options (the tower
-freeze, the FSDP2 refusal of a batch holding no image), shared prepare steps and switches for TRL's dataset prep."""
+freeze, the FSDP2 refusal of a batch holding no image), the pipeline-parallel refusal of a row holding a media
+placeholder the composite would replace, shared prepare steps and switches for TRL's dataset prep."""
 
+import functools
 import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback, find_saved_token_mix
 from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc, run_load_rank_first
@@ -34,7 +39,15 @@ from halo.data.sources.token_mix import (
 )
 from halo.data.sources.token_shards import TokenShards, fetch_s3_token_folder
 from halo.data.turn_markers import resolve_eos_token_ids
-from halo.data.vlm_detection import VLM_IMAGE_COLUMNS, dataset_declares_images_across_ranks, is_vlm_run_across_ranks
+from halo.data.vlm_detection import (
+    AUDIO_INPUT,
+    IMAGE_INPUT,
+    VLM_MEDIA_COLUMNS,
+    dataset_declares_images_across_ranks,
+    is_vlm_run_across_ranks,
+    reject_audio_columns_across_ranks,
+    resolve_media_inputs_across_ranks,
+)
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.distributed.fsdp import fsdp2_param_groups
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -51,6 +64,7 @@ from halo.models.introspection.module_tree import (
     media_module_names,
 )
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
+from halo.models.media_placeholders import media_placeholder_ids, replaces_media_placeholder_ids
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.consensus import refusal_text, reject_across_ranks, run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import is_fs_save_rank
@@ -59,6 +73,9 @@ from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)
+
+# Rows read per batch when a split is scanned for media placeholder ids.
+PLACEHOLDER_SCAN_ROWS = 4096
 
 
 def reject_trl_dataset_prep_args(
@@ -113,7 +130,7 @@ def load_script_datasets(
 
 
 def _reject_images_under_text_only_model(args, datasets, *, text_only_model: bool) -> None:
-    """COLLECTIVE under ``text_only_model``. Refuse image data on a multimodal checkpoint loaded through its text-only
+    """COLLECTIVE under ``text_only_model``. Refuse media data on a multimodal checkpoint loaded through its text-only
     class, since ``is_vlm_run_across_ranks`` reads the still-multimodal config and would route the run to a VLM data
     path with no vision model. A presharded load answers per rank, so the verdict is agreed."""
     if not text_only_model:
@@ -127,13 +144,13 @@ def _reject_images_under_text_only_model(args, datasets, *, text_only_model: boo
         )
     conversation_field = getattr(args, "conversation_field", None)
     if dataset_declares_images_across_ranks(datasets, conversation_field):
-        declared = f"an image column ({', '.join(VLM_IMAGE_COLUMNS)})"
+        declared = f"a media column ({', '.join(VLM_MEDIA_COLUMNS)})"
         if conversation_field:
             declared += f" or image content parts in its {conversation_field!r} column"
         raise ValueError(
             f"The dataset carries {declared}, but text_only_model=True loads the text-only CausalLM class, which has "
-            f"no vision path. Drop text_only_model to train the multimodal wrapper, or drop the image data for a "
-            f"text-only run."
+            f"no vision or audio path. Drop text_only_model to train the multimodal wrapper, or drop the media data "
+            f"for a text-only run."
         )
 
 
@@ -142,28 +159,46 @@ def reject_image_data_on_text_checkpoint(args, model_name_or_path: str, datasets
     pipeline then drops the images. ``images_field`` is rank-uniform, so every rank takes the same branch."""
     images_field = getattr(args, "images_field", None)
     if images_field or dataset_declares_images_across_ranks(datasets, getattr(args, "conversation_field", None)):
-        declared = f"images_field={images_field!r}" if images_field else "an image column or image content parts"
+        declared = f"images_field={images_field!r}" if images_field else "a media column or image content parts"
         raise ValueError(
-            f"{model_name_or_path!r} is a text checkpoint, but this run declares image data ({declared}), which the "
-            f"text pipeline would drop. Train a multimodal checkpoint, or remove the image data."
+            f"{model_name_or_path!r} is a text checkpoint, but this run declares media data ({declared}), which the "
+            f"text pipeline would drop. Train a multimodal checkpoint, or remove the media data."
+        )
+
+
+def _reject_family_image_rows(checkpoint_config, model_name_or_path: str) -> None:
+    family = find_moe_family_spec_for_config(checkpoint_config)
+    if family is not None and family.image_rows_refusal is not None:
+        raise ValueError(
+            f"Image data cannot train {model_name_or_path!r} (model_type={checkpoint_config.model_type!r}): "
+            f"{family.image_rows_refusal}. Train it on text rows: drop images_field, the image column and any image "
+            f"content parts."
         )
 
 
 def resolve_vlm_run(
-    args, model_config, datasets, *, text_only_model: bool, vlm_checkpoint: bool | None = None
+    args, model_config, datasets, *, text_only_model: bool, checkpoint_probe: tuple[Any, bool] | None = None
 ) -> bool:
     """Whether the run takes the VLM data path, decided before the model load, which needs the checkpoint's processor
-    for an image run. Without ``vlm_checkpoint``, :func:`probe_checkpoint` reads the checkpoint as the load does."""
+    for an image run. ``checkpoint_probe`` is the ``(config, verdict)`` :func:`probe_checkpoint` already returned for
+    this checkpoint; without it the checkpoint is probed as the load reads it. Raises for a family that refuses image
+    rows."""
     _reject_images_under_text_only_model(args, datasets, text_only_model=text_only_model)
-    if vlm_checkpoint is None:
-        _, vlm_checkpoint = probe_checkpoint(
+    if checkpoint_probe is None:
+        checkpoint_probe = probe_checkpoint(
             model_config.model_name_or_path,
             revision=model_config.model_revision,
             trust_remote_code=model_config.trust_remote_code,
         )
+    checkpoint_config, vlm_checkpoint = checkpoint_probe
     if not vlm_checkpoint:
         reject_image_data_on_text_checkpoint(args, model_config.model_name_or_path, datasets)
-    return is_vlm_run_across_ranks(args, model_config.model_name_or_path, datasets, vlm_checkpoint=vlm_checkpoint)
+    is_vlm = is_vlm_run_across_ranks(
+        args, model_config.model_name_or_path, datasets, config=checkpoint_config, vlm_checkpoint=vlm_checkpoint
+    )
+    if is_vlm:
+        _reject_family_image_rows(checkpoint_config, model_config.model_name_or_path)
+    return is_vlm
 
 
 def reject_prefix_lm_image_preference(checkpoint_config, model_name_or_path: str, method: str) -> None:
@@ -196,13 +231,15 @@ def resolve_preference_vlm_run(
 ) -> bool:
     """As :func:`resolve_vlm_run`, off one probe that also refuses an image run on a prefix-LM checkpoint, and with
     ``trl_renders_rows`` one on a family TRL's vision path does not carry."""
-    checkpoint_config, vlm_checkpoint = probe_checkpoint(
+    reject_audio_columns_across_ranks(datasets, method)
+    checkpoint_probe = probe_checkpoint(
         model_config.model_name_or_path,
         revision=model_config.model_revision,
         trust_remote_code=model_config.trust_remote_code,
     )
+    checkpoint_config = checkpoint_probe[0]
     is_vlm = resolve_vlm_run(
-        args, model_config, datasets, text_only_model=text_only_model, vlm_checkpoint=vlm_checkpoint
+        args, model_config, datasets, text_only_model=text_only_model, checkpoint_probe=checkpoint_probe
     )
     if is_vlm:
         reject_prefix_lm_image_preference(checkpoint_config, model_config.model_name_or_path, method)
@@ -211,12 +248,26 @@ def resolve_preference_vlm_run(
     return is_vlm
 
 
-def _first_trained_tower_param(model) -> str | None:
+def _trained_tower_inputs(model) -> dict[str, str]:
+    """Each trained media tower's required forward input, mapped to one trainable parameter for the remedy."""
+    trained = {}
     for tower in media_module_names(model):
-        for name, param in model.get_submodule(tower).named_parameters():
-            if param.requires_grad:
-                return f"{tower}.{name}"
-    return None
+        param = next(
+            (
+                f"{tower}.{name}"
+                for name, param in model.get_submodule(tower).named_parameters()
+                if param.requires_grad
+            ),
+            None,
+        )
+        if param is not None:
+            input_name = AUDIO_INPUT if "audio" in tower.rpartition(".")[2] else IMAGE_INPUT
+            trained.setdefault(input_name, param)
+    return trained
+
+
+def _first_trained_tower_param(model) -> str | None:
+    return next(iter(_trained_tower_inputs(model).values()), None)
 
 
 def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
@@ -243,22 +294,36 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
     )
 
 
-def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
-    """On a training forward, where the step would otherwise hang to the collective timeout. Positional arguments are a
-    redirected method's, which reads the inputs below this forward."""
-    if args or not model.training or kwargs.get("pixel_values") is not None:
+def _refuse_a_batch_holding_no_image(model, args, kwargs, *, carried: frozenset[str]) -> None:
+    """On a training forward, where the step would otherwise hang to the collective timeout. A call by position is a
+    redirect handing its inputs to a method below this forward, which this hook cannot read; a keyword call is
+    checked. Each trained tower whose input the run's data ``carried`` needs it: a tower no rank's data reaches holds
+    no gradient anywhere, so its reduces pair."""
+    if args or not model.training:
+        return
+    trained = {name: param for name, param in _trained_tower_inputs(model).items() if name in carried}
+    missing = [
+        name
+        for name in trained
+        if kwargs.get(name) is None or (name == AUDIO_INPUT and kwargs.get("input_features_mask") is None)
+    ]
+    if not missing:
         return
     reason = _why_a_batch_holding_no_image_cannot_pair(model)
     if reason is None or not any(group.mesh_info.mesh.size() > 1 for group in fsdp2_param_groups(model)):
         return
-    trained = _first_trained_tower_param(model)
-    if trained is None:
-        return
+    input_name = missing[0]
     remedy = (
-        f"keep lora_target_modules off the tower (an adapter reached {trained})"
+        f"keep lora_target_modules off the tower (an adapter reached {trained[input_name]})"
         if find_peft_model(model) is not None
         else "set freeze_vision_tower: true, train adapters"
     )
+    if input_name == AUDIO_INPUT:
+        raise ValueError(
+            "This rank's batch holds no input_features and input_features_mask while the audio tower trains under "
+            f"data parallelism, so its gradient reduces would never pair with a peer's that holds them: {reason}, "
+            f"{remedy}, or drop the rows without audio from the audio dataset."
+        )
     raise ValueError(
         "This rank's batch holds no image while the vision tower trains under data parallelism, so its gradient "
         f"reduces would never pair with a peer's that holds one: {reason}, {remedy}, or drop the text-only rows from "
@@ -266,23 +331,92 @@ def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
     )
 
 
+def _find_batch_refusal(model):
+    """The refusal :func:`apply_vision_options` registered on ``model``, or ``None``."""
+    return next(
+        (
+            hook
+            for hook in model._forward_pre_hooks.values()
+            if getattr(hook, "func", None) is _refuse_a_batch_holding_no_image
+        ),
+        None,
+    )
+
+
 def carry_image_refusal_above_adapters(model) -> None:
     """Call on the trainer's model, so the refusal fires above the adapter wrap first and names the adapter that
     reached the tower: the hook on the wrapped model runs too, but cannot tell an adapter run."""
     peft_model = find_peft_model(unwrap_framework_wrappers(model))
-    if (
-        peft_model is not None
-        and _refuse_a_batch_holding_no_image in peft_model.get_base_model()._forward_pre_hooks.values()
-    ):
-        peft_model.register_forward_pre_hook(_refuse_a_batch_holding_no_image, with_kwargs=True)
+    refusal = None if peft_model is None else _find_batch_refusal(peft_model.get_base_model())
+    if refusal is not None:
+        peft_model.register_forward_pre_hook(refusal, with_kwargs=True)
 
 
-def apply_vision_options(args, model, model_config, processing_class, *, is_vlm: bool) -> None:
-    """COLLECTIVE under ``freeze_vision_tower``, after :func:`configure_adapter_training`, so the freeze outlasts its
-    unfreeze patterns. A tower no text row reaches also stops being a parameter FSDP2 reduces on only some ranks; on an
-    image run that still trains one, a batch holding no image is refused where the reduces could not pair. Under an
-    adapter wrap the refusal waits for :func:`carry_image_refusal_above_adapters`, as the tower's adapters do not exist
-    yet."""
+def _first_row_holding(dataset: Dataset, token_ids: Mapping[int, str]) -> tuple[str, int, int] | None:
+    """The first ``(column, row, token id)`` at which a token-id column of ``dataset`` (a flat list of integers whose
+    name holds ``input_ids``) holds one of ``token_ids``, or ``None``."""
+    schema = dataset.data.schema
+    columns = [
+        name
+        for name in dataset.column_names
+        if "input_ids" in name
+        and (pa.types.is_list(kind := schema.field(name).type) or pa.types.is_large_list(kind))
+        and pa.types.is_integer(kind.value_type)
+    ]
+    if not columns:
+        return None
+    start = 0
+    for batch in dataset.select_columns(columns).with_format("arrow").iter(batch_size=PLACEHOLDER_SCAN_ROWS):
+        for name in columns:
+            rows = batch.column(name).combine_chunks()
+            # Widened, so a placeholder id past the stored width matches nothing instead of failing the cast.
+            values = rows.flatten().cast(pa.int64())
+            hit = pc.is_in(values, value_set=pa.array(sorted(token_ids), type=pa.int64())).index(True).as_py()
+            if hit >= 0:
+                return name, start + pc.list_parent_indices(rows)[hit].as_py(), values[hit].as_py()
+        start += batch.num_rows
+    return None
+
+
+def reject_pp_media_placeholder_rows(datasets, model_config, processing_class) -> None:
+    """COLLECTIVE where :func:`replaces_media_placeholder_ids` holds for ``model_config``, a no-op elsewhere: a verdict
+    off the config alone, so every rank takes the same branch. Under pipeline parallelism, refuse a row of ``datasets``
+    (map-style splits, ``None`` or a mapping of eval splits; a streaming split is not read) whose token ids hold a
+    media placeholder id ``model_config`` names: that composite's forward embeds the placeholder as another id even
+    with no media, while stage 0 runs the text model on the raw ids and embeds the placeholder's own row."""
+    if not replaces_media_placeholder_ids(model_config):
+        return
+    placeholders = media_placeholder_ids(model_config)
+    splits = [split for item in datasets for split in (item.values() if isinstance(item, Mapping) else (item,))]
+    found = next(
+        (
+            hit
+            for split in splits
+            if placeholders and isinstance(split, Dataset) and (hit := _first_row_holding(split, placeholders))
+        ),
+        None,
+    )
+    reason = None
+    if found is not None:
+        column, row, token_id = found
+        token = getattr(processing_class, "tokenizer", processing_class).convert_ids_to_tokens(token_id)
+        reason = (
+            f"Row {row} of the {column!r} column holds {token!r} (id {token_id}, the model config's "
+            f"{placeholders[token_id]}), a media placeholder with no media behind it. The {model_config.model_type} "
+            f"composite's forward embeds a media placeholder as another id even when the batch holds no media, while "
+            f"under pipeline parallelism stage 0 runs the text model on the raw ids and embeds the placeholder's own "
+            f"row, so the row would train another function than the unsplit model. Text that spells the placeholder "
+            f"tokenizes to its id: drop or rewrite those rows, or train without pipeline parallelism."
+        )
+    reject_across_ranks(reason, "Checking the rows for media placeholders under pipeline parallelism", ValueError)
+
+
+def apply_vision_options(args, model, model_config, processing_class, *, is_vlm: bool, dataset) -> None:
+    """COLLECTIVE under ``freeze_vision_tower`` and on a VLM run, after :func:`configure_adapter_training`, so the
+    freeze outlasts its unfreeze patterns. A tower no text row reaches also stops being a parameter FSDP2 reduces on
+    only some ranks; on a media run that still trains one, a batch missing the input of any trained tower whose medium
+    the raw training split carries is refused where the reduces could not pair. Under an adapter wrap the refusal
+    waits for :func:`carry_image_refusal_above_adapters`, as the tower's adapters do not exist yet."""
     if args.min_pixels is not None or args.max_pixels is not None:
         if not is_vlm:
             raise ValueError("min_pixels / max_pixels bound images, and this run takes the text data path.")
@@ -298,8 +432,13 @@ def apply_vision_options(args, model, model_config, processing_class, *, is_vlm:
         )
         reject_across_ranks(reason, "freeze_vision_tower", ValueError)
         freeze_parameters_by_patterns(model, [f"{tower}.*" for tower in towers])
-    elif is_vlm and (wraps_in_peft_model(model_config) or _first_trained_tower_param(model) is not None):
-        model.register_forward_pre_hook(_refuse_a_batch_holding_no_image, with_kwargs=True)
+    elif is_vlm:
+        train_dataset = dataset.get("train") if isinstance(dataset, Mapping) else dataset
+        carried = resolve_media_inputs_across_ranks(args, train_dataset)
+        if carried and (wraps_in_peft_model(model_config) or _first_trained_tower_param(model) is not None):
+            model.register_forward_pre_hook(
+                functools.partial(_refuse_a_batch_holding_no_image, carried=carried), with_kwargs=True
+            )
 
 
 def _write_decoded_samples(
@@ -557,16 +696,23 @@ def verify_token_sources_fit_model(
         )
 
 
-def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str):
+def prepare_chat_text_split(
+    ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str, teacher_tokenizer=None
+):
     """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
     truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
-    and generation configs name. ``desc`` keys the map's cache."""
+    and generation configs name. ``desc`` keys the map's cache. A ``teacher_tokenizer`` adds its tokens of each row and
+    their alignment to the student's (:func:`~halo.data.pipeline.text_rows.build_chat_row_processor`)."""
     render_kwargs = text_render_kwargs(args)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
     ds = coordinated_map_and_filter(
         ds,
         build_chat_row_processor(
-            tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
+            tokenizer=tokenizer,
+            max_length=training_config.max_length,
+            eos_token_ids=eos_token_ids,
+            teacher_tokenizer=teacher_tokenizer,
+            **render_kwargs,
         ),
         # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
         remove_columns=sorted(set(ds["train"].column_names)),
@@ -612,13 +758,16 @@ def prepare_script_preference_data(
     ds,
     tokenizer: PreTrainedTokenizer,
     *,
+    processing_class: PreTrainedTokenizer | ProcessorMixin,
     is_vlm_data: bool,
     generation_max_prompt_length: int | None,
 ):
     """``(train_dataset, eval_dataset, generate_callback)``, the callback ``None`` when nothing generates. VLM rows
-    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves."""
+    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves, through
+    ``processing_class``."""
     generate_dataset = None
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
+    warn_if_reply_misses_generation_prompt(processing_class if is_vlm_data else tokenizer)
     # Before every template, the trainers' image renders included, and the generation prompts are the eval rows.
     train_split, test_split = drop_empty_reply_pairs_from_splits(ds, num_proc)
     if is_vlm_data:

@@ -1,0 +1,65 @@
+# Online GRPO weight-transfer smoke — Muse Glimmer 30B (dense FSDP2, DP=4) on GSM8K, 3 steps.
+# Ran 6 steps on 2 trainer GPUs against one vLLM server (one run): agent-docs/models/muse-glimmer.md#rollout-engines.
+# Launch: vllm-server with --weight-transfer-config '{"backend":"nccl"}' --enable-auto-tool-choice
+#   --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer
+#   --chat-template /jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja (the file chat_template: pins
+#   below) on GPU 0, then
+#   CUDA_VISIBLE_DEVICES=1,2,3,4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=4 scripts/training/grpo/online.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja  # renders alike on any day
+force_chat_template: true             # the checkpoint ships the stock template; serve with the same file
+
+# --- Dataset ---
+dataset: openai/gsm8k:main@train   # @train: with test_size set, a shipped 'test' split would be pulled into training
+test_size: 0.01
+prompt_field: question
+system_prompt: "Solve the problem step by step and put your final numeric answer in \\boxed{}."
+
+# --- Rewards ---
+rewards:
+  - source: accuracy   # the last \boxed{} equals the answer, weight 1.0
+
+# --- GRPO Hyperparameters ---
+beta: 0.0                  # no reference model
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: group
+num_generations: 4
+temperature: 1.0
+loss_type: grpo
+use_chunked_grpo_logprobs: true   # 202k-row vocabulary; the head transform (multiplier, then the cap) is declared
+
+# --- Training ---
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 1
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+max_steps: 3
+learning_rate: 1.0e-06
+lr_scheduler_type: constant
+max_prompt_length: 512
+max_completion_length: 2048
+
+# --- vLLM Generation ---
+use_vllm: true
+vllm_mode: server
+vllm_server_host: 127.0.0.1
+
+# --- Output ---
+output_dir: checkpoints/online-grpo-muse-glimmer-30b-gsm8k-smoke
+save_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: []
+log_completions: true
+num_completions_to_print: 2
+
+# --- Data ---
+use_peft: false

@@ -1,6 +1,7 @@
 """The reference kit's canonical data: rows of exactly seq tokens with assistant-only labels from Halo's own bake, a
 byte-identical sha256 on every build, the shard each data-parallel rank reads, the dispatch of every other method to
-its writer, and the refusals (a changed file, a source too small, an unpinned or unsupported row)."""
+its writer, and the refusals (a changed file, a source too small, an unpinned or unsupported row), which every chat
+template a shipped row pins passes."""
 
 import hashlib
 import inspect
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import yaml
 from datasets import Dataset, DatasetDict, load_from_disk
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import GraniteConfig, PreTrainedTokenizerFast
@@ -18,6 +20,7 @@ import scripts.benchmarks.reference.canonical as canonical_module
 from halo.data.preprocessed.metadata import load_preprocessed_metadata, verify_preprocessed_dataset
 from halo.data.preprocessed.prepare_dataset_tool import load_tokenizer
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.model_loading.tokenizer_setup import load_chat_template
 from scripts.benchmarks.reference import data, launching, preparation
 from scripts.benchmarks.reference.canonical import (
     BUILD_FILE,
@@ -34,7 +37,7 @@ from scripts.benchmarks.reference.canonical import (
     required_rows,
     resolve_data_parallel_size,
 )
-from scripts.benchmarks.reference.rows import CANONICAL_FILE, data_dir, load_rows, resolve_largest_batch
+from scripts.benchmarks.reference.rows import CANONICAL_FILE, REPO_ROOT, data_dir, load_rows, resolve_largest_batch
 
 SPECIALS = ["<unk>", "<pad>", "<|im_start|>", "<|im_end|>"]
 # User and assistant turns draw from disjoint words, so a label shows which turn its token came from.
@@ -54,6 +57,10 @@ TINY_ROW = {
     "model": {"id": "org/model", "revision": "m"},
     "dataset": {"id": "org/data", "revision": "d"},
 }
+# The shipped rows whose config pins a chat template, which their data and launches render in place of the hub's.
+PINNED_TEMPLATE_ROWS = [
+    row for row in load_rows().values() if "chat_template" in yaml.safe_load((REPO_ROOT / row["config"]).read_text())
+]
 
 
 def save_tiny_model(path: Path, eos_token: str = "<|im_end|>") -> Path:
@@ -333,6 +340,17 @@ def test_a_chat_template_that_renders_the_date_is_refused_unless_the_config_repl
     override = {**RUN_CONFIG, "chat_template": TEMPLATE, "force_chat_template": True}
     replaced, model_path = load_row_tokenizer(TINY_ROW, override, SEQ)
     assert replaced.chat_template == TEMPLATE and model_path == str(path)
+
+
+@pytest.mark.parametrize("row", PINNED_TEMPLATE_ROWS, ids=[row["id"] for row in PINNED_TEMPLATE_ROWS])
+def test_every_template_a_row_pins_passes_the_date_refusal(row, model_dir, monkeypatch):
+    """The refusal reads the template's whole text, its comments included, so a pinned template that only names the
+    hub's date helper in a comment would stop the row's data build."""
+    config = yaml.safe_load((REPO_ROOT / row["config"]).read_text())
+    pinned = {key: config[key] for key in ("chat_template", "force_chat_template") if key in config}
+    monkeypatch.setattr(canonical_module, "resolve_tokenizer_snapshot", lambda row: str(model_dir))
+    tokenizer, _ = load_row_tokenizer(row, pinned, SEQ)
+    assert tokenizer.chat_template == load_chat_template(str(REPO_ROOT / pinned["chat_template"]))
 
 
 def test_a_build_whose_canonical_file_has_no_record_is_refused(tmp_path):

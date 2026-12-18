@@ -286,9 +286,10 @@ def test_a_fused_checkpoint_slices_both_banks(hub_checkpoint, tmp_path, monkeypa
     ],
 )
 def test_a_low_precision_export_reproduces_the_forwards_scope(name, shape, scoped):
-    """The trainer converts expert banks and the shared MLP; the latent projections keep bf16 there, so they must here."""
+    """The trainer converts expert banks and the shared MLP; the latent projections keep bf16 there, so they must here.
+    The release's names load into live modules of the same leaf names."""
     include, exclude = re.compile(DEFAULT_INCLUDE), re.compile(DEFAULT_EXCLUDE)
-    assert _should_quantize(name, torch.zeros(shape), include, exclude) is scoped
+    assert _should_quantize(name, torch.zeros(shape), include, exclude, live_names=(name,)) is scoped
 
 
 if __name__ == "__main__":

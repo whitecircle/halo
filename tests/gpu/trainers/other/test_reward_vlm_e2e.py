@@ -14,7 +14,7 @@ from transformers import AutoModelForSequenceClassification, AutoProcessor
 from trl import RewardConfig
 
 from halo.data.collators.vlm_preference import DataCollatorForVLMPreference
-from halo.data.pipeline.preferences import render_vlm_preference_row
+from halo.data.pipeline.preferences import render_vlm_preference_row, vlm_preference_features
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.tokenizer_setup import sync_special_token_id
 from halo.trainers.reward.bradley_terry import DistributedRewardTrainer
@@ -140,7 +140,10 @@ def run(ctx):
             save_dir, dtype=torch.bfloat16, attn_implementation="sdpa"
         ).cuda()
         served_processor = AutoProcessor.from_pretrained(save_dir)
-        row = render_vlm_preference_row(create_vlm_reward_dataset(1)[0], processing_class=served_processor)
+        pair = create_vlm_reward_dataset(1)
+        row = render_vlm_preference_row(pair[0], processing_class=served_processor)
+        # Read back as the mapped dataset hands it to the collator: the map stores each image as its source file.
+        row = Dataset.from_list([row], features=vlm_preference_features(pair))[0]
         batch = DataCollatorForVLMPreference(processor=served_processor)([row])
         with torch.no_grad():
             logits = served(**{k: v.cuda() for k, v in batch.items() if isinstance(v, torch.Tensor)}).logits

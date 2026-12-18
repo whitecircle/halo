@@ -1,13 +1,18 @@
 #!/usr/bin/env python
-"""``tests.common.gloo.run_gloo_ranks`` keeps the rendezvous store up until every rank has exited, spawns each rank
-with the ``OMP_NUM_THREADS`` torchrun would, and kills a run once no rank works or at its ceiling. A store dying with an
-early-exiting rank resets its peer's connection, a pool ``PartialState`` resized lets two forwards disagree on a loaded
-xdist host, a wall-clock bound kills a healthy run that the host starves, and a rank waiting in gloo still uses CPU."""
+"""``tests.common.gloo.run_gloo_ranks`` keeps the store up until every rank exits, spawns each rank with torchrun's
+``OMP_NUM_THREADS`` and one work thread per gloo group, and kills a run once no rank works or at its ceiling, naming
+where each rank stood. A store dying with an early-exiting rank resets its peer's connection, a pool ``PartialState``
+resized lets two forwards disagree on a loaded xdist host, a wall-clock bound kills a healthy run the host starves, a
+rank waiting in gloo still uses CPU, a rank's stderr can hold it, and a signal waits for a main thread in D."""
 
+import contextlib
+import ctypes
 import datetime
 import fcntl
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import threading
@@ -23,6 +28,7 @@ from torch.distributed import distributed_c10d as c10d
 
 from tests.common import gloo
 from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo_threads import gloo_work_loop_threads
 
 WORLD_SIZE = 2
 # Measured in this image: a rank waiting in gloo past init gains a CPU tick every 6 to 8 s, and a working rank, one of
@@ -31,6 +37,12 @@ _WAITING_SHARE = 0.01 / 6
 _STARVED_SHARE = 0.02
 # When the series' ranks stop working.
 _WORK_END_S = 10
+# clone(2)'s flag that holds the caller until its child exits or execs.
+_CLONE_VFORK = 0x4000
+# How long a rank's main thread is held in D: past the 4 s stall bound and both ranks' stack reads.
+_HELD_IN_D_S = 20
+# Any timeout but the 30 minutes init_process_group gives a gloo group.
+_SET_PG_TIMEOUT = datetime.timedelta(seconds=77)
 
 
 def _store_after_rank0_exits(rank: int, tmp_dir: str) -> None:
@@ -76,6 +88,28 @@ def test_each_rank_starts_with_torchrun_omp_threads_and_partial_state_keeps_them
     records = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(world_size)]
     assert records == [{"before": threads, "after": threads, "omp": str(threads)}] * world_size, records
     assert os.environ.get("OMP_NUM_THREADS") == exported, "the spawn's export leaked into the calling process"
+
+
+def _work_loops_by_group_count(rank: int, tmp_dir: str) -> None:
+    """The work-loop threads with the default group alone, then with one new group beside it, and the default
+    group's timeout in seconds after ``_set_pg_timeout``. A work thread names itself only once it runs, before its
+    first work, so a barrier on each group comes before each count."""
+    dist.barrier()
+    alone = gloo_work_loop_threads()
+    group = gloo.new_groups(rank, [list(range(WORLD_SIZE))], datetime.timedelta(seconds=60))
+    dist.barrier(group=group)
+    with_group = gloo_work_loop_threads()
+    c10d._set_pg_timeout(_SET_PG_TIMEOUT)
+    timeout = dist.group.WORLD._get_backend(torch.device("cpu")).options._timeout
+    Path(tmp_dir, f"rank{rank}.json").write_text(json.dumps([alone, with_group, timeout.total_seconds()]))
+
+
+def test_each_gloo_group_of_a_rank_runs_its_works_on_one_thread(tmp_path):
+    """torch 2.11's two workers per group write its last-op name with no lock and free that string's buffer twice.
+    The group stays a ``ProcessGroupGloo`` to torch, so ``_set_pg_timeout`` still reaches it."""
+    run_gloo_ranks(_work_loops_by_group_count, WORLD_SIZE, str(tmp_path))
+    records = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(WORLD_SIZE)]
+    assert records == [[1, 2, _SET_PG_TIMEOUT.total_seconds()]] * WORLD_SIZE, records
 
 
 def _rank(
@@ -151,11 +185,20 @@ def _recv_from_a_peer_that_polls_without_end(rank: int, tmp_dir: str) -> None:
             pass
 
 
-def test_ranks_waiting_on_a_peer_that_polls_without_end_are_killed_at_the_stall_bound(monkeypatch, capfd, tmp_path):
+def _where_each_rank_stood(error: TimeoutError, worker: str) -> None:
+    """The error names each rank's thread states, then holds its stacks, the worker's frame once."""
+    sections = re.split(r"^rank (\d+): ", str(error), flags=re.M)[1:]
+    assert sections[::2] == [str(rank) for rank in range(WORLD_SIZE)], str(error)
+    for section in sections[1::2]:
+        assert re.match(r"main thread [RSD] \S+; others \d+x [RSD] ", section), section
+        assert section.count(f"in {worker}") == 1, section
+
+
+def test_ranks_waiting_on_a_peer_that_polls_without_end_are_killed_at_the_stall_bound(monkeypatch, tmp_path):
     """The poller ticks more often than the bound, so a rule counting any CPU at all never sees the run stop and the
-    collective times out instead. The kill prints where each rank stood."""
+    collective times out instead. The error holds where each rank stood."""
     monkeypatch.setattr(gloo, "GLOO_STALL_TIMEOUT_S", 4.0)
-    with pytest.raises(TimeoutError, match=r"rank\(s\) \[0, 1\] of 2 used under 1% of a core for 4.0s"):
+    with pytest.raises(TimeoutError, match=r"rank\(s\) \[0, 1\] of 2 used under 1% of a core for 4.0s") as raised:
         run_gloo_ranks(
             _recv_from_a_peer_that_polls_without_end,
             WORLD_SIZE,
@@ -165,9 +208,58 @@ def test_ranks_waiting_on_a_peer_that_polls_without_end_are_killed_at_the_stall_
     for rank in range(WORLD_SIZE):
         with pytest.raises(ProcessLookupError):
             os.kill(int((tmp_path / f"pid_{rank}").read_text()), 0)
-    assert capfd.readouterr().err.count("in _recv_from_a_peer_that_polls_without_end") == WORLD_SIZE, (
-        "one stack per rank"
-    )
+    _where_each_rank_stood(raised.value, "_recv_from_a_peer_that_polls_without_end")
+
+
+def _recv_from_a_peer_held_writing_its_stderr(rank: int) -> None:
+    """Rank 0 waits in a collective on rank 1, whose stderr is a pipe no one reads: it fills the pipe, then blocks on
+    one more write."""
+    if rank == 0:
+        dist.recv(torch.zeros(1), src=1)
+        return
+    unread, stderr = os.pipe()
+    os.dup2(stderr, 2)
+    os.set_blocking(2, False)
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            os.write(2, bytes(1 << 16))
+    os.set_blocking(2, True)
+    os.write(2, b"\n")
+
+
+def test_a_rank_held_writing_its_stderr_still_reports_its_stacks(monkeypatch):
+    """Stacks a rank wrote to its stderr would queue behind the write that holds it."""
+    monkeypatch.setattr(gloo, "GLOO_STALL_TIMEOUT_S", 4.0)
+    with pytest.raises(TimeoutError, match=r"rank\(s\) \[0, 1\] of 2 used under 1% of a core") as raised:
+        run_gloo_ranks(
+            _recv_from_a_peer_held_writing_its_stderr, WORLD_SIZE, pg_timeout=datetime.timedelta(seconds=30)
+        )
+    _where_each_rank_stood(raised.value, "_recv_from_a_peer_held_writing_its_stderr")
+
+
+def _recv_from_a_peer_held_in_uninterruptible_sleep(rank: int) -> None:
+    """Rank 0 waits in a collective on rank 1, whose main thread sleeps in D with no signal blocked, as one writing to
+    a stalled disk: its clone waits for the child, as vfork does, while the child only runs libc's ``sleep`` on a copy
+    of memory. posix_spawn and subprocess block every signal around the same wait."""
+    if rank == 0:
+        dist.recv(torch.zeros(1), src=1)
+        return
+    libc = ctypes.CDLL(None)
+    libc.clone.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    stack = ctypes.create_string_buffer(1 << 16)
+    child_stack_top = ctypes.addressof(stack) + len(stack)
+    libc.clone(ctypes.cast(libc.sleep, ctypes.c_void_p), child_stack_top, _CLONE_VFORK | signal.SIGCHLD, _HELD_IN_D_S)
+
+
+def test_a_rank_whose_main_thread_waits_on_the_host_still_reports_its_stacks(monkeypatch):
+    """A signal sent to the process would wait for the main thread to leave D, past the kill."""
+    monkeypatch.setattr(gloo, "GLOO_STALL_TIMEOUT_S", 4.0)
+    with pytest.raises(TimeoutError, match=r"rank\(s\) \[0, 1\] of 2 used under 1% of a core") as raised:
+        run_gloo_ranks(
+            _recv_from_a_peer_held_in_uninterruptible_sleep, WORLD_SIZE, pg_timeout=datetime.timedelta(seconds=30)
+        )
+    assert re.search(r"^rank 1: main thread D ", str(raised.value), flags=re.M), str(raised.value)
+    _where_each_rank_stood(raised.value, "_recv_from_a_peer_held_in_uninterruptible_sleep")
 
 
 def test_the_tick_reader_counts_the_cpu_a_process_used_and_reads_none_once_it_is_reaped():

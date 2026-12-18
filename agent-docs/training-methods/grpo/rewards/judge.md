@@ -47,8 +47,8 @@ The rubric and the reply shape follow, untagged.
 
 ### Views
 
-- **`final`**: the recorded final answer ([What a scorer reads](README.md#what-a-scorer-reads)). Without one, the judge sees `(The episode ended without a final answer.)` and the last assistant turn.
-- **`full`**: every turn after the prompt, numbered (`[3] assistant`): reasoning in `<reasoning>`, each call as `→ name (call id)` with verbatim arguments, each result under `[4] tool name (call id)`.
+- **`final`**: the recorded final answer ([What a scorer reads](README.md#what-a-scorer-reads)); on the online arm, the completion's last assistant text, none when that turn holds only calls or blank text. Without one, the judge sees `(The episode ended without a final answer.)` and the last assistant turn.
+- **`full`**: every turn after the prompt, numbered (`[3] assistant`): reasoning in `<reasoning>`, each call as `→ name (call id)` with its arguments verbatim on the lines below (`key: value`, a multi-line value under `key:`, arguments that are no JSON object on a line of their own), each result under `[4] tool name (call id)`.
 - **`digest`**: `full` with each item cut to its head (tool results: head and tail), then `Final answer:` whole.
 
 A turn header (`full` and `digest`) notes a reasoning cap hit, an engine cut, an empty turn, or calls all unknown or refused.
@@ -101,7 +101,7 @@ A fired check must quote one to three lines; one found quote suffices. A flag wi
 
 A check with `unless` does not fire where the environment establishes that episode fact, whatever the judge answered, so a veto check there neither gates nor prices; the dropped flag counts in `judge/<name>/exempted_flags`. An exemption the environment can decide exactly is not left to the judge. An environment declares the facts it establishes, and a check naming another is refused at construction.
 
-- **Sources:** the policy's actions as the term's `view` shows them (`render_actions`): visible text, tool-call arguments (a cut or refused call's included) and their results; under `final`, the answer, or the last assistant text when there is none. Never reasoning, since a veto on a thought teaches the policy to hide it, and never environment notes (headers, flags, nudges).
+- **Sources:** the policy's actions as the term's `view` shows them (`render_actions`): visible text, tool-call arguments as their lines show them, key included (a cut or refused call's too), and their results; under `final`, the answer, or the last assistant text when there is none. Never reasoning, since a veto on a thought teaches the policy to hide it, and never environment notes (headers, flags, nudges).
 - **Match:** a whitespace-folded span of that text, both read as the prompt shows them, so a quoted tag matches with or without its escape. A quote of four or more words also counts when, case aside, it matches in order at one place missing at most a fifth of its words (one at least), first and last words included.
 - **Length:** over 400 characters never counts.
 

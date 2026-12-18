@@ -88,6 +88,10 @@ class UlyssesAttention(nn.Module):
 
     OUTPUT_PROJECTION = "o_proj"
 
+    # True where the family's decoder hands a layer it runs without RoPE ``position_embeddings=None``; anywhere else a
+    # ``None`` is a decoder the wrapper does not know, and raises.
+    ROTATES_ONLY_GIVEN_POSITIONS: bool = False
+
     def __init__(self, original_attention: nn.Module, cp_group: dist.ProcessGroup, cp_size: int):
         super().__init__()
         self.original_attention = original_attention
@@ -131,16 +135,25 @@ class UlyssesAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         position_ids: torch.LongTensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """``[batch, seq/CP, hidden]`` in and out. The other decoder kwargs (mask, cache) are dropped: CP is
-        training-only, and the flash call takes causal masking from ``causal=``."""
+        training-only, and the flash call takes causal masking from ``causal=``. A layer handed no
+        ``position_embeddings`` runs without RoPE where :attr:`ROTATES_ONLY_GIVEN_POSITIONS` is declared, and raises
+        elsewhere."""
+        if position_embeddings is None and not self.ROTATES_ONLY_GIVEN_POSITIONS:
+            raise ValueError(
+                f"{type(self).__name__} (layer {self.layer_idx}) was handed no position_embeddings, which the attention "
+                f"it wraps rotates every layer by. A wrapper whose decoder runs a layer without RoPE by passing None "
+                f"declares ROTATES_ONLY_GIVEN_POSITIONS."
+            )
         batch_size, local_seq_len, _ = hidden_states.shape
         query, key, value, *extras = self._project_qkv(hidden_states, batch_size, local_seq_len)
-        cos, sin = position_embeddings
-        query, key = self._apply_rotary(query, key, cos.unsqueeze(2), sin.unsqueeze(2), position_ids)
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+            query, key = self._apply_rotary(query, key, cos.unsqueeze(2), sin.unsqueeze(2), position_ids)
         query, key, value = sequence_to_heads(query, key, value, self.cp_group)
         attn_output = heads_to_sequence(self._attend(query, key, value), self.cp_group)
         attn_output = self._post_attention(attn_output.reshape(batch_size, local_seq_len, -1), *extras)

@@ -39,6 +39,7 @@ from halo.model_loading.tokenizer_setup import (
     adopt_tokenizer_chat_template,
     configure_run_tokenizer,
     reject_dropped_chat_template,
+    resolve_tokenizer_subfolder_kwargs,
 )
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.layout import has_gated_delta_net_layers
@@ -355,6 +356,8 @@ def load_model_and_tokenizer(
         init_seed=training_config.seed if draw_from_scratch else None,
         sinks_drawn=init_from_scratch,
         revision=model_config.model_revision,
+        # A Path-B resume reads the tokenizer the run saved at the checkpoint's root.
+        tokenizer_subfolder=None if context.policy_from_checkpoint else model_config.tokenizer_subfolder,
         text_only_model=args.text_only_model,
         preserve_checkpoint_precision=context.policy_from_checkpoint,
         check_tokenizer=partial(reject_dropped_chat_template, args),
@@ -434,6 +437,7 @@ def _load_vlm_model_and_processor(
                 trust_remote_code=model_config.trust_remote_code,
                 revision=model_config.model_revision,
                 local_files_only=local_files_only,
+                **resolve_tokenizer_subfolder_kwargs(model_config.tokenizer_subfolder),
             ),
         )
     )

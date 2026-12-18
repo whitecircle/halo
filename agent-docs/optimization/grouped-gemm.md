@@ -8,6 +8,8 @@ On CUDA the sort is a counting sort in three Triton launches: a per-block histog
 
 The sort runs no chain of small aten ops between the dispatch and the first grouped GEMM ([DeepEP](../infrastructure/deepep.md#how-the-toolkit-drives-it)), and it compiles no kernel per size, where the torch construction's argsort picks its kernels by the slot count. Off CUDA the sort is the torch construction: a stable argsort and a `scatter_add_` histogram. The two give the same integers in the same order, gate-weight gradient included (`tests/cpu/kernels/test_moe_route_sort.py`).
 
+Under native DeepGEMM compute (`lowp_backend: native`) the sort pads each expert's group to whole 128-row segments (`pad_align`), each padding row holding token -1, weight 0 and expert -1, which the permute gathers as zeros (`take_padded_rows`, a copy off the receive's own row stride), the unpermute never reads and an expert bias meets as zero: the counting sort places the padded groups itself, sized by the receive counts (at `ep_size == 1`, by one readback of the ids' histogram, `local_expert_counts`), and refuses counts that would end a group past the rows they sized. The padding rows stay in every activation the expert FFN saves for the backward, up to 127 rows per local expert that holds a slot; the peaks on the [kernels page](low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path) were measured on the dense layout. The layer hands the native GEMMs the groups' layout with the sort (`seed_aligned_layout`), so they read no group end back. Outputs and token, router and expert-weight gradients match the unpadded layout bit for bit at `ep_size == 1` without expert-LoRA dropout, whose mask is drawn over the padded rows too (`tests/gpu/parallelism/ep/test_deepgemm_padded_groups.py`).
+
 ## Performance
 
 Every figure on this page is from Halo 1.1.0 or earlier, except the 1.2.0 rows that open this section and Nemotron-H's backward below.
@@ -158,7 +160,7 @@ torchrun --nproc_per_node=8 scripts/training/sft.py \
     --expert_parallel_size=1 --use_grouped_gemm=true --fp32_non_ep_params=false
 ```
 
-The EP layer keeps the packed-3D layout used at `ep_size > 1`, so checkpoints stay shape-compatible across `ep_size`. Requires `torchrun`: a MoE whose family has an EP layer class, with `use_grouped_gemm: true` under any `accelerate launch`, is rejected at load, because the EP layers need the mixin-managed FSDP2 path. Launch with torchrun or set `use_grouped_gemm: false`.
+The EP layer keeps the packed-3D layout used at `ep_size > 1`, so checkpoints stay shape-compatible across `ep_size`. Requires `torchrun`: a MoE whose family has an EP layer class, with `use_grouped_gemm: true` under any `accelerate launch`, is rejected at load, because the EP layers need the mixin-managed FSDP2 path. Launch with torchrun or set `use_grouped_gemm: false`, which leaves no EP layer to run [low precision](low-precision-moe-kernels.md#usage) on the experts, so a low-precision run there sets `lowp_apply_moe_experts: false`.
 
 Liger's fused MoE kernel never runs the routed experts: its `LigerExperts` swap is inert under the EP layer (`ep1` included), which replaces the very module the swap targets, and is kept off wherever no EP layer is installed ([Liger Kernels](liger-kernels.md#routed-experts)). Non-expert Liger kernels (RMSNorm, RoPE, CrossEntropy/FusedLinearCE) still apply, and a family whose toolkit spec also names the dense and shared-expert MLPs keeps its fused GLU: [Liger Kernels](liger-kernels.md#ep--cp--tp--pp-behavior).
 

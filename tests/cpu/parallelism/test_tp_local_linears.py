@@ -47,11 +47,13 @@ BATCH, SEQ = 2, 16
 # fp32 rounding of the one reassociated bias add, on activations and gradients of order one.
 BIAS_REORDER_TOL = 1e-5
 
-# qwen3 tied adds the vocab-parallel tie.
+# qwen3 tied adds the vocab-parallel tie. Muse Glimmer's embedding norms its own lookup, which the plain HF plan this
+# test loads would vocab-shard and reduce after the norm; the toolkit's plan keeps that untied embedding whole, and
+# test_muse_glimmer_support.py covers its TP there.
 HF_FAMILIES = {
     **TINY_SLIDING_DENSE_FAMILIES,
     **TINY_DENSE_ATTENTION_FAMILIES,
-    **TINY_DENSE_FAMILIES,
+    **{name: family for name, family in TINY_DENSE_FAMILIES.items() if name != "muse_glimmer"},
 }
 HF_OVERRIDES = {"qwen3_tied": ("qwen3", {"tie_word_embeddings": True})}
 HF_CASES = sorted([*HF_FAMILIES, *HF_OVERRIDES])

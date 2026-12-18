@@ -75,6 +75,15 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
             )
         return row + (hint_literal_bytes(sdpg.sdpg_hint_template) if sdpg.sdpg_beta_base != 0.0 else 0)
 
+    @classmethod
+    def uncounted_row_tokens(cls, training_config, *sources) -> str | None:
+        sdpg = next((source for source in sources if isinstance(source, SDPGArguments)), None)
+        if sdpg is None or sdpg.sdpg_beta_base == 0.0:
+            return None
+        if "answer" not in format_field_names(sdpg.sdpg_hint_template):
+            return None
+        return "the answer sdpg_hint_template inserts into every teacher row, which no config field bounds"
+
     def __init__(
         self,
         *args,
@@ -177,7 +186,7 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
             # Resolved before privileged_teacher_pass switches model to eval, matching the student's mode-based bound.
             dense = rows_forward_densely(unwrapped, self._scoring_batch_size())
             with privileged_teacher_pass(model):
-                teacher_hidden = self._chunked_forward_redirection(
+                teacher_hidden = self._redirect_hidden_state_forward(
                     model, unwrapped, self._teacher_hidden_states, unwrapped, *prefix, *completion, dense
                 )
         # The GRPO loss forward hands the student's completion rows to the term, so the student runs forward and

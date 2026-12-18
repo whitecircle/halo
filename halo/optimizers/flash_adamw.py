@@ -40,15 +40,6 @@ def _warn_if_uneven_shards(params) -> None:
         )
 
 
-def _bump_version_counters_after_step(optimizer: torch.optim.Optimizer, args, kwargs) -> None:
-    """FlashAdamW's Triton stores leave ``param._version`` untouched, so ``cached_fake_quant``, keyed on the counter,
-    would serve the step-0 quantization for the whole run under any ``lowp_precision`` but bf16."""
-    for group in optimizer.param_groups:
-        for param in group["params"]:
-            if param.grad is not None:
-                torch.autograd.graph.increment_version(param)
-
-
 def build_flash_adamw_optimizer(
     model: torch.nn.Module,
     *,
@@ -70,7 +61,7 @@ def build_flash_adamw_optimizer(
 
     _warn_if_uneven_shards((n, p) for n, p in model.named_parameters() if p.requires_grad)
 
-    optimizer = FlashAdamW(
+    return FlashAdamW(
         param_groups,
         lr=lr,
         betas=betas,
@@ -78,8 +69,6 @@ def build_flash_adamw_optimizer(
         weight_decay=weight_decay,
         master_weight_bits=master_weight_bits,
     )
-    optimizer.register_step_post_hook(_bump_version_counters_after_step)
-    return optimizer
 
 
 def flash_adamw_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):

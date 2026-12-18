@@ -18,7 +18,7 @@ sides; an overlap fails group formation at its 120 s deadline.
 Build the image from `Dockerfile.vllm`, or pull it:
 
 ```bash
-make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 and set VLLM_IMAGE to it
+make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1 and set VLLM_IMAGE to it
 
 VLLM_MODEL=Qwen/Qwen3-30B-A3B VLLM_CUDA_DEVICES=6,7 VLLM_TP=2 \
     docker compose -f docker-compose.vllm.yml up -d vllm-server
@@ -47,18 +47,30 @@ To serve a Ministral 3 Hub release, add `--config-format mistral` through
 trainer refuses a window past position 16,384, so cap it with `--max-model-len 16384`
 ([Dense mistral3 towers](../agent-docs/infrastructure/rollout-servers.md#dense-mistral3-towers) ↗).
 
+To serve Qwen4-35B-A3B, point the server at a local copy of the release and add
+`--tokenizer <release>/tokenizer-compat --limit-mm-per-prompt '{"image":0,"video":0}'`
+through `VLLM_EXTRA_ARGS`, at `VLLM_TP=1`. The root tokenizer carries no chat template,
+and the trainer takes a server on one GPU alone, the only shape a push into it has run
+on ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). On SGLang,
+add `--tokenizer-path <release>/tokenizer-compat
+--json-model-override-args '{"language_model_only": true}'` through `SGLANG_EXTRA_ARGS`
+(`--language-model-only` stops SGLang at start for this model), with `SGLANG_TP=1`,
+`SGLANG_TOOL_PARSER=qwen3_coder` and `SGLANG_REASONING_PARSER=qwen3`
+([Qwen4 on SGLang](../agent-docs/models/qwen4_exp.md#environment-grpo-on-sglang) ↗).
+
 ### Tool parsers
 
 A wrong tool parser leaves tool calls as plain text, so no tool runs and every
 episode scores alike. A run on a tool-using environment stops by its second round
 holding an unparsed call. Set the parser per family:
 
-- `qwen3_xml`: Qwen3.5/3.6, Qwen3-Coder and Qwen3.8-Flash-Next, which also
-  takes `VLLM_REASONING_PARSER=qwen3`.
+- `qwen3_xml`: Qwen3.5/3.6, Qwen3-Coder, Qwen3.8-Flash-Next and Qwen4-35B-A3B, which
+  also take `VLLM_REASONING_PARSER=qwen3`.
 - `gpt_oss_text`: GPT-OSS, loaded with `VLLM_TOOL_PARSER_PLUGIN`.
 - `glm47`: GLM-4.7-Flash.
 - `gemma4`, `lfm2`, `poolside_v1`, `step3p5`: Gemma 4, LFM-2, Laguna and
   Step-3.7 Flash.
+- `muse_glimmer`: Muse Glimmer, which also takes `VLLM_REASONING_PARSER=muse_glimmer`.
 - `hermes` (default): most others, Qwen3 included.
 - No parser (`VLLM_TOOL_CALLING_FLAGS=`): ReAct environments, which send no tool
   schema.
@@ -89,7 +101,7 @@ Async GRPO can use SGLang with `rollout_backend: sglang`. Online GRPO is
 vLLM-only.
 
 ```bash
-make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22-1.3.0 and set SGLANG_IMAGE to it
+make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22-1.3.1 and set SGLANG_IMAGE to it
 SGLANG_MODEL=Qwen/Qwen3-30B-A3B SGLANG_MODEL_DIR=/path/to/checkpoints SGLANG_CUDA_DEVICES=7 \
     docker compose -f docker-compose.sglang.yml up -d
 ```
@@ -109,8 +121,9 @@ The variables mirror vLLM's (`SGLANG_MODEL`, `SGLANG_PORT`, `SGLANG_CUDA_DEVICES
   `SGLANG_TOOL_PARSER=qwen25` for Qwen3, `hermes` for Ling
   ([Tool parsers on SGLang](../agent-docs/infrastructure/rollout-servers.md#tool-parsers-on-sglang) ↗).
 
-The compose file also sets `NCCL_CUMEM_ENABLE=1`; a container you start by hand
-needs it too
+The image and the compose file set `NCCL_CUMEM_ENABLE=1`, which weight sync needs on
+the server; a container started with `0`, or from an SGLang image published before
+Halo 1.3.1, needs it set to `1`
 ([Rollout Servers → SGLang](../agent-docs/infrastructure/rollout-servers.md#sglang) ↗).
 
 Weight sync needs this repo's SGLang image, and the trainer refuses any other.
@@ -197,7 +210,7 @@ freezes them, SGLang requeues them.
 A LoRA run on SGLang can send only the adapter instead: `rollout_adapter_sync: true`
 pushes the frozen base once, then loads the small adapter after each step without
 pausing the server. Launch the server with `SGLANG_LORA_MAX_RANK` set to at least
-`lora_r`. On vLLM only Inkling 2 (not Inkling-2-Mini) serves this way, from `halo:vllm-0.1.dev25249`
+`lora_r`. On vLLM only Inkling 2 (not Inkling-2-Mini) serves this way, from `halo:vllm-0.34.0rc1.dev1133`
 with `rollout_adapter_dir` set and no base push. Give each live run its own
 servers and its own `rollout_adapter_dir`: a run's first sync unloads every
 `halo-adapter-*` version on the servers and deletes every `halo-adapter-*`
@@ -222,6 +235,8 @@ layout with no error. The trainer refuses a server that reports one of them.
 | `Could not bind the weight-transfer group port` | Another process holds the port, two servers share one, or an outbound connection took it. Give each server its own `group_port`, reserve it or pick one outside `32768–60999`, and remove stale containers. |
 | `/health` is 200 but nothing generates | A trainer died mid-sync and left the engine paused. Resume it, or restart the container if the push had started. |
 | A server restarted during the run | Between syncs the trainer reconnects, warns and pushes the current weights. A server that fails mid-push stays paused and logs `RESTART the … server`: restart the container. |
+| Two `400`s in the SGLang log as the trainer connects | The trainer clearing a group and session an earlier trainer may have left. A fresh server holds neither, so both calls answer `400`, and the trainer logs `holds no weight-update group or update session`. Nothing to fix. |
+| The first sync stops with `… was still running 5s after …` | The server's half of the weight-sync group failed or never joined. The server's reply follows, or with no reply a list of causes; a server running without `NCCL_CUMEM_ENABLE=1` is one. Restart a server the message says is left paused, or that stays paused. |
 | A run looks stuck after its server stopped | A slow failure, not a hang. A killed server raised 253–258 s after the fault on both engines, naming the server, at `rollout_connection_timeout: 180`. A frozen SGLang server (`docker pause`) took about 20 minutes at two trainer ranks. |
 
 Group formation and first-collective hangs are in

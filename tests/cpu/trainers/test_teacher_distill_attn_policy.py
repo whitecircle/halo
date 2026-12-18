@@ -183,9 +183,10 @@ def _main_requests(
     return requests["student"], requests["teacher"]
 
 
-def _softcapped() -> Gemma2Config:
-    """Gemma 2 27B's attention: 128-wide heads, which FA4's general kernel runs, and a logit softcap."""
-    return Gemma2Config(hidden_size=4608, num_attention_heads=32, num_key_value_heads=16, head_dim=128)
+def _softcapped(head_dim: int = 128) -> Gemma2Config:
+    """Gemma 2 27B's attention: 128-wide heads, which FA4's general kernel runs, and a logit softcap. At ``head_dim``
+    256 (Gemma 2 2B/9B) only FA4's dedicated kernel runs the heads, and the resolver moves FA4 to FA2."""
+    return Gemma2Config(hidden_size=4608, num_attention_heads=32, num_key_value_heads=16, head_dim=head_dim)
 
 
 _NATIVE, _REMOTE, _HEAD_DIM_256, _SOFTCAPPED = Qwen3Config(), _RemoteCodeConfig(), GemmaConfig(), _softcapped()
@@ -251,6 +252,36 @@ def test_a_softcapped_student_on_fa4_is_refused_on_padded_rows_before_any_weight
     with patch.object(distill_script, "resolve_training_dtype", return_value=torch.bfloat16):
         if refused:
             with pytest.raises(ValueError, match="which are not validated with attention logit softcapping"):
+                run(requests=reached)
+            assert reached == {}, "the student load was reached"
+        else:
+            assert run(requests=reached) == ("flash_attention_4", "flash_attention_4")
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "batch_size", "refused"),
+    [(128, 2, True), (128, 1, False), (256, 2, False)],
+    ids=["padded-bs2", "unpadded-bs1", "hd256-the-teacher-load-demotes"],
+)
+def test_a_softcapped_teacher_on_fa4_is_refused_on_padded_rows_before_any_weight_loads(
+    head_dim, batch_size, refused, tmp_path
+):
+    """The teacher loads on the student's request and runs the same padded batches, so a pinned FA4 its load keeps is
+    refused before either load; at head_dim 256 its load moves the pin to FA2, which takes the softcap."""
+    run = functools.partial(
+        _main_requests,
+        tmp_path,
+        student_config=_NATIVE,
+        teacher_config=_softcapped(head_dim),
+        yaml_body=f"attn_implementation: flash_attention_4\nper_device_train_batch_size: {batch_size}\n",
+    )
+    reached: dict = {}
+    with (
+        patch.object(distill_script, "resolve_training_dtype", return_value=torch.bfloat16),
+        patch.object(selection, "is_flash_attn_2_available", lambda: True),
+    ):
+        if refused:
+            with pytest.raises(ValueError, match="cannot run model_type='gemma2' .* attention logit softcapping"):
                 run(requests=reached)
             assert reached == {}, "the student load was reached"
         else:

@@ -10,7 +10,9 @@ Trainer `DistributedKTOTrainer`, script `scripts/training/preference/kto.py` (te
 {"prompt": [{"role": "user", "content": "What is 2+2?"}], "completion": [{"role": "assistant", "content": "4"}], "label": true}
 ```
 
-`prompt` / `completion` may be plain strings or message lists, and TRL templates them itself. `completion_field` / `label_field` rename those columns, and a name the dataset lacks raises before training. `tools_field`, `reasoning_effort_field` and `log_decoded_samples` are refused: TRL templates the raw columns, reading tools and a level only from its own `tools` and `chat_template_kwargs` columns, and the rows reach it untokenized.
+`prompt` / `completion` may be plain strings or message lists, and TRL templates them itself. Text `chosen` / `rejected` pairs, with or without a `prompt` column, train too. The trainer unpairs each into a desirable and an undesirable row as TRL would, under column types that hold both replies ([Dataset maps](../../data/dataset-formats.md#dataset-maps)). A pair with no `prompt` column whose replies share no leading message raises. TRL's `extract_prompt` compares whole messages, so replies stored under struct types whose keys differ share none, as Parquet files and `save_to_disk` can store them.
+
+`completion_field` / `label_field` rename the `completion` and `label` columns, and a name the dataset lacks raises before training. `tools_field`, `reasoning_effort_field` and `log_decoded_samples` are refused: TRL templates the raw columns, reading tools and a level only from its own `tools` and `chat_template_kwargs` columns, and the rows reach it untokenized.
 
 ## Configuration
 
@@ -53,7 +55,7 @@ torchrun --nproc_per_node=8 scripts/training/preference/kto.py \
 
 Add an `images`/`image` column, or name one with `images_field`, to train a VLM checkpoint on `{prompt, completion, label, images}` rows, except on a family declaring `refuses_trl_image_rows` (Nemotron-H), which raises before the load. Text-only data on a multimodal checkpoint stays on the text path. A prefix-LM checkpoint (PaliGemma) is refused on image rows before the model load ([Modality support](../../reference/trainer-architecture.md#modality-support)); train it on images with SFT or distillation.
 
-A dataset that embeds `{"type": "image"}` parts in its messages while shipping no image column is refused: TRL would template them as text, expanding each part into pixel-less placeholder tokens. Move the images into an `images` column, or drop the parts.
+On a text run, one with no image column, a `{"type": "image"}` part in any row of `prompt`, `chosen`, `rejected` or the completion column raises before the model loads. TRL would template it as text, expanding the part into pixel-less placeholder tokens. Move the images into an `images` column, or drop the parts. The check covers the other non-text parts of the text renderers too ([SFT-VLM](../../data/dataset-formats.md#sft-vlm)).
 
 Vision KTO is unpaired-only: a `chosen`/`rejected` column alongside images raises, so unpair the dataset first. `precompute_ref_log_probs` is rejected on vision rows, so under EP the reference is PEFT adapters or a frozen copy, and under TP, where PEFT is rejected, a frozen copy.
 

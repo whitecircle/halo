@@ -4,18 +4,22 @@ import json
 from collections.abc import Iterator
 from typing import Any
 
+from datasets import Json, LargeList, List, Value
+
 # The image content part ``{"type": IMAGE_PART_TYPE, IMAGE_PART_PAYLOAD_KEY: <image>}`` every reader matches, or the
 # transformers chat format's spelling of its source under one of ``IMAGE_PART_SOURCE_KEYS``.
 IMAGE_PART_TYPE = "image"
 IMAGE_PART_PAYLOAD_KEY = "image"
 IMAGE_PART_SOURCE_KEYS = ("path", "base64", "url")
+# A bare ``{"type": AUDIO_PART_TYPE}`` placeholder takes its clip from the row's audios column, by order.
+AUDIO_PART_TYPE = "audio"
 # No collator hands these to a processor, while chat templates render their placeholders.
 UNSUPPORTED_MEDIA_PART_TYPES = frozenset(
     {"video", "audio", "image_url", "input_image", "video_url", "audio_url", "input_audio"}
 )
 # What a template can write as text. ``thinking`` is a real part of the assistant turn on Mistral Small 4 and Command A+,
 # whose templates render it as their reasoning block; ``None`` is a part with no type.
-_TEXT_PART_TYPES = (None, "text", "thinking")
+TEXT_PART_TYPES = (None, "text", "thinking")
 # The config knobs naming a dataset column whose per-row cell a chat template reads.
 TEMPLATE_COLUMN_KNOBS = ("tools_field", "reasoning_effort_field")
 
@@ -117,14 +121,17 @@ def is_image_placeholder(part: dict) -> bool:
     )
 
 
-def reject_unsupported_media_parts(conversation: Any, source: str) -> None:
-    """Refused on the text and VLM pipelines alike: their placeholders would train with nothing behind them."""
-    found = {part.get("type") for part in _content_parts(conversation)} & UNSUPPORTED_MEDIA_PART_TYPES
+def reject_unsupported_media_parts(conversation: Any, source: str, *, admitted: frozenset[str] = frozenset()) -> None:
+    """Refused on the text and VLM pipelines alike: their placeholders would train with nothing behind them.
+    ``admitted`` names the part types the caller feeds a processor itself."""
+    found = {part.get("type") for part in _content_parts(conversation)} & (UNSUPPORTED_MEDIA_PART_TYPES - admitted)
     if found:
         raise ValueError(
             f"{source} carries {sorted(found)} content parts, which no Halo collator feeds a processor, so their "
             f"placeholders would train with nothing behind them. Images train from a '{IMAGE_PART_TYPE}' part whose "
-            f"source is '{IMAGE_PART_PAYLOAD_KEY}' or one of {list(IMAGE_PART_SOURCE_KEYS)}, or from an images column."
+            f"source is '{IMAGE_PART_PAYLOAD_KEY}' or one of {list(IMAGE_PART_SOURCE_KEYS)}, or from an images column. "
+            f"Audio trains only on the raw VLM path SFT and distillation share, from bare '{AUDIO_PART_TYPE}' parts "
+            f"paired by order with an audios column of WAV clips."
         )
 
 
@@ -142,7 +149,7 @@ def reject_image_content(conversation: Any, source: str) -> None:
         )
     # Each kind once; one with no type is the template's to refuse.
     other = sorted(
-        {str(part["type"]) for part in _content_parts(conversation) if part.get("type") not in _TEXT_PART_TYPES}
+        {str(part["type"]) for part in _content_parts(conversation) if part.get("type") not in TEXT_PART_TYPES}
     )
     if other:
         raise ValueError(
@@ -242,6 +249,30 @@ def fold_system_into_conversation(
     if messages and messages[0]["role"] == "system":
         return messages
     return [{"role": "system", "content": system_prompt}, *messages]
+
+
+def _is_text(feature: Any) -> bool:
+    return isinstance(feature, Value) and feature.dtype in ("string", "large_string")
+
+
+def resolve_conversation_feature(prompt: Any, system_prompt: str | None = None) -> List | LargeList:
+    """The feature of the messages :func:`as_conversation` makes of a prompt column typed ``prompt``, led by the
+    ``system_prompt`` turn :func:`fold_system_into_conversation` prepends: the column's own message list where its
+    messages hold that turn's text ``role`` and ``content``, at any length since a fixed one has no room for the turn,
+    a string's turn as text, else ``List(Json)``. A struct where one fits, since ``datasets`` writes a ``Json`` float
+    as its text rounded to ten decimal places."""
+    if _is_text(prompt):
+        return List({"role": Value("string"), "content": prompt})
+    if isinstance(prompt, (List, LargeList)):
+        message = prompt.feature
+        if not system_prompt:
+            return prompt
+        if isinstance(message, Json) or (
+            isinstance(message, dict)
+            and all(isinstance(message.get(key), Json) or _is_text(message.get(key)) for key in ("role", "content"))
+        ):
+            return type(prompt)(message)
+    return List(Json())
 
 
 def _is_missing(value: Any) -> bool:

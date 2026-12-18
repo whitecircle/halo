@@ -199,7 +199,7 @@ def test_the_flash_demotion_names_the_prefix_lm():
 
 
 def test_a_multimodal_gemma_that_is_no_prefix_lm_is_not_demoted_as_one():
-    """Gemma 3's composite keeps its text tower's flash pick, and only its class (transformers 5.24 declares no flash,
+    """Gemma 3's composite keeps its text tower's flash pick, and only its class (transformers 5.26 declares no flash,
     as flash drops its bidirectional image-token mask) moves it to SDPA, never the prefix-LM demotion."""
     with _on("hopper"), patch.object(attention_mod.logger, "warning") as warn:
         assert _resolve(Gemma3TextConfig(), None) in _FLASH

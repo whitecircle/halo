@@ -1,0 +1,52 @@
+# Online GRPO on Muse Glimmer 30B against one vLLM server, FSDP2 on 2 trainer GPUs: the launches the weight-sync row
+# scores. Derived from examples/grpo/online/muse_glimmer/online-grpo-muse-glimmer-30b-gsm8k-smoke.yaml: every key
+# but its run keys. Serve the same chat template (the row's notes give the server command).
+model_name_or_path: meta-models/Muse-Glimmer-30B
+use_liger_kernel: false
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+dataset: openai/gsm8k:main@train
+test_size: 0.01
+prompt_field: question
+system_prompt: Solve the problem step by step and put your final numeric answer in \boxed{}.
+rewards:
+- source: accuracy
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: group
+num_generations: 4
+temperature: 1.0
+loss_type: grpo
+use_chunked_grpo_logprobs: true
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 1
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-06
+max_prompt_length: 512
+max_completion_length: 2048
+use_vllm: true
+vllm_mode: server
+vllm_server_host: 127.0.0.1
+output_dir: checkpoints/online-grpo-muse-glimmer-30b-gsm8k-smoke
+log_completions: true
+num_completions_to_print: 2
+use_peft: false
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+
+# --- RL protocol: the same in every rl and weight-sync config (agent-docs/optimization/reference-benchmarks.md) ---
+max_steps: 20
+lr_scheduler_type: constant
+warmup_steps: 0
+seed: 42
+data_seed: 42
+eval_strategy: "no"
+eval_on_start: false
+save_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: [tensorboard]
+log_phase_times: true
+vllm_importance_sampling_correction: true

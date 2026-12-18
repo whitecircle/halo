@@ -1,6 +1,7 @@
 """AdamW with bf16 master weights and moments (6 B/param), stochastically rounded so a sub-ULP ``lr*step`` update
-and the non-negative second moment stay unbiased. The fused step bumps ``_version`` itself, as its Triton stores are
-invisible to ATen and the low-precision weight cache keys on the counter."""
+and the non-negative second moment stay unbiased. The fused step advances ``_version`` itself, as its Triton stores
+are invisible to ATen and every reader of the counter, autograd's check on saved tensors among them, must see each
+write."""
 
 import functools
 import logging

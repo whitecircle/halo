@@ -78,7 +78,7 @@ def _resolved(family: str, arch: str, collator: str) -> str:
 
 # (family, arch) -> (packed, padded). On Blackwell, Gemma 2/3 and GLM-4.7-Flash (MLA) leave FA4 for FA2 by head width,
 # PaliGemma's prefix-LM mask and Gemma 4's 512-wide heads reach no flash kernel, Gemma 3's composite class declares no
-# flash from transformers 5.24 (its bidirectional mask over image tokens), and head_dim-256 GatedDeltaNet
+# flash since transformers 5.24 (its bidirectional mask over image tokens), and head_dim-256 GatedDeltaNet
 # families take FA2 on packed rows only. On Hopper a padded script requests SDPA, which a softcap turns into FA3. A
 # remote-code config requests SDPA when padded; packed, it keeps the
 # loader's pick, which its build may refuse.
@@ -124,7 +124,7 @@ def test_the_resolved_backend_per_family_arch_and_collator(family, arch, collato
     [
         pytest.param("gpt_neo", "blackwell", None, id="blackwell-None-gpt_neo"),
         pytest.param("gpt_neo", "blackwell", FA4, id="blackwell-flash_attention_4-gpt_neo"),
-        pytest.param("falcon", "hopper", None, id="hopper-None-falcon"),
+        pytest.param("gpt_neo", "hopper", None, id="hopper-None-gpt_neo"),
     ],
 )
 def test_a_legacy_class_table_refuses_a_flash_label_it_does_not_list(family, arch, request_label):
@@ -133,12 +133,18 @@ def test_a_legacy_class_table_refuses_a_flash_label_it_does_not_list(family, arc
         _resolve(_config(family), request_label)
 
 
-# GPT-J left the per-backend table for the attention interface in transformers 5.24.
-@pytest.mark.parametrize("family", ["gpt_neo", "falcon"])
-def test_a_legacy_class_table_keeps_what_it_lists(family):
+def test_a_legacy_class_table_keeps_what_it_lists():
     with _on("blackwell"):
-        assert _resolve(_config(family), FA2) == FA2
-        assert _resolve(_config(family), EAGER) == EAGER
+        assert _resolve(_config("gpt_neo"), FA2) == FA2
+        assert _resolve(_config("gpt_neo"), EAGER) == EAGER
+
+
+# Files that build attention through the attention interface hold no per-backend table.
+@pytest.mark.parametrize("family", ["gptj", "falcon"])
+def test_a_file_on_the_attention_interface_keeps_every_flash_label(family):
+    assert attention_mod._attention_class_table(_config(family)) is None
+    with _on("hopper"):
+        assert _resolve(_config(family), None) == FA3
 
 
 @pytest.mark.parametrize("label", [FA3, FA4])

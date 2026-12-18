@@ -1,5 +1,5 @@
-"""Build-time checks of the SGLang server image: the routes, request fields, rendezvous convention and
-expert loader layouts the weight-sync client relies on.
+"""Build-time checks of the SGLang server image: the routes, request fields, rendezvous convention, join clean-up
+replies and expert loader layouts the weight-sync client relies on.
 
 No test suite can run these: they import SGLang, which the training image does not have, so the image
 build is the only gate. Upstream renames these between releases, and each check fails the build on a
@@ -17,6 +17,7 @@ import msgspec
 import sglang
 from sglang.srt.entrypoints.http_server import app
 from sglang.srt.managers.io_struct import InitWeightsUpdateGroupReqInput, UpdateWeightsFromDistributedReqInput
+from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
 from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
 from sglang.srt.utils.common import init_custom_process_group
 
@@ -76,6 +77,18 @@ def check_rendezvous_convention() -> None:
     print("rendezvous + broadcast convention: OK (trainer is rank 0, store prefixed by group_name)")
 
 
+def check_join_cleanup_replies() -> None:
+    """A join first destroys the group and closes the session a dead trainer may have left, and reads a server holding
+    neither by these two 400 replies. Reworded upstream, every join to a fresh server would be refused."""
+    assert "The group to be destroyed does not exist." in inspect.getsource(
+        WeightUpdater.destroy_weights_update_group
+    ), "sglang reworded the destroy of an unknown weight-update group"
+    assert "no weight-update session is open" in inspect.getsource(SchedulerWeightUpdaterManager.end_weight_update), (
+        "sglang reworded the close of a weight-update session never opened"
+    )
+    print("join clean-up replies: OK")
+
+
 def check_expert_loader_layouts() -> None:
     """The trainer streams each family's experts in its hub checkpoint layout, and these loaders read
     exactly that: gpt_oss the fused interleaved pair, qwen3_moe the per-expert tensors. A loader that
@@ -94,6 +107,7 @@ CHECKS = (
     check_weight_sync_routes,
     check_request_fields,
     check_rendezvous_convention,
+    check_join_cleanup_replies,
     check_expert_loader_layouts,
 )
 

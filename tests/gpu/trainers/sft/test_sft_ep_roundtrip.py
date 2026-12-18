@@ -5,6 +5,7 @@ The reloaded plain HF model's loss must match the EP model's post-training loss 
 """
 
 import argparse
+import json
 import os
 
 import torch
@@ -12,6 +13,7 @@ import torch
 from halo.distributed.expert_parallel.families.cohere2_moe import EPCohere2MoELayer
 from halo.distributed.expert_parallel.families.deepseek_v4 import EPDeepseekV4MoELayer
 from halo.distributed.expert_parallel.families.glm5_next import EPGlm5NextMoELayer
+from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.qwen3_next import EPQwen3NextMoELayer
 from halo.distributed.expert_parallel.families.qwen4_exp import EPQwen4ExpMoELayer
@@ -26,12 +28,14 @@ from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
     TINY_DSV4_CONFIG,
     TINY_GLM5_CONFIG,
+    TINY_MUSE_SPARK_TEXT_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
     TINY_QWEN3_NEXT_CONFIG,
     TINY_QWEN4_EXP_CONFIG,
     TINY_STEP3P7_CONFIG,
 )
 from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_QWEN4_MOE_TEXT_CONFIG
 
 _STEP3P7_SPARSE_LAYERS = [i for i, kind in enumerate(TINY_STEP3P7_CONFIG["mlp_layer_types"]) if kind == "sparse"]
 _STEP3P7_HUB_MOE_KEYS = {
@@ -101,6 +105,36 @@ class Glm5NextRoundTrip(EPSftRoundTrip):
     }
     hub_conversion = True
     native_bias_layer = TINY_GLM5_CONFIG["mlp_layer_types"].index("sparse")
+
+
+class MuseSparkRoundTrip(EPSftRoundTrip):
+    """A full fine-tune, so the post-expert norm trains on the expert side under the hook sync, and the gathered save
+    writes it under the experts container's hub key."""
+
+    family = "muse_spark"
+    ep_layer_cls = EPMuseSparkMoELayer
+    num_ep_layers = TINY_MUSE_SPARK_TEXT_CONFIG["num_hidden_layers"]
+    native_bias_layer = 0
+    # ``auto`` adopts the exported slot, which only the wiring enables.
+    balancing_callbacks = True
+    # The release stores its router and bias in fp32.
+    fp32_pins = True
+
+    def after_save(self, ep_layers, base_dir, save_dir):
+        # COLLECTIVE
+        gathered = [ep.gather_expert_state_dict(device="cpu") for ep in ep_layers]
+        written, base = safetensors_state_dict(save_dir), safetensors_state_dict(base_dir)
+        layers = [f"model.language_model.layers.{index}.mlp" for index in range(len(ep_layers))]
+        norms = [f"{layer}.experts.post_expert_norm.weight" for layer in layers]
+        return {
+            "hub_keyset_matches_plain_save": set(written) == set(base),
+            "experts_bit_exact": all(
+                torch.equal(written[f"{layer}.{key}"], tensor)
+                for layer, layer_state in zip(layers, gathered, strict=True)
+                for key, tensor in layer_state.items()
+            ),
+            "post_expert_norm_trained": any(not torch.equal(written[key], base[key]) for key in norms),
+        }
 
 
 class _NemotronHChecks:
@@ -193,10 +227,8 @@ class Qwen3NextRoundTrip(EPSftRoundTrip):
         }
 
 
-class Qwen4ExpRoundTrip(EPSftRoundTrip):
-    family = "qwen4_exp_text"
+class _FlashNextChecks:
     ep_layer_cls = EPQwen4ExpMoELayer
-    num_ep_layers = TINY_QWEN4_EXP_CONFIG["num_hidden_layers"]
 
     def after_load(self, model, ep_layers):
         tables = [table for _, table in named_external_tables(model)]
@@ -220,6 +252,26 @@ class Qwen4ExpRoundTrip(EPSftRoundTrip):
                 f"model.layers.{i}.mlp.experts.gate_up_proj" in written for i in range(self.num_ep_layers)
             ),
             "no_run_stamp_in_config": EXTERNAL_TABLES_STAMP not in config,
+        }
+
+
+class Qwen4ExpRoundTrip(_FlashNextChecks, EPSftRoundTrip):
+    family = "qwen4_exp_text"
+    num_ep_layers = TINY_QWEN4_EXP_CONFIG["num_hidden_layers"]
+
+
+class Qwen4MoeRoundTrip(_FlashNextChecks, EPSftRoundTrip):
+    """Qwen4's spelling of the same classes, whose export keeps the released text schema."""
+
+    family = "qwen4_moe_text"
+    num_ep_layers = TINY_QWEN4_MOE_TEXT_CONFIG["num_hidden_layers"]
+
+    def after_save(self, ep_layers, base_dir, save_dir):
+        with open(os.path.join(save_dir, "config.json")) as handle:
+            config = json.load(handle)
+        return super().after_save(ep_layers, base_dir, save_dir) | {
+            "export_spells_the_released_text_schema": (config.get("model_type"), config.get("architectures"))
+            == ("qwen4_moe_text", ["Qwen4MoeForCausalLM"]),
         }
 
 

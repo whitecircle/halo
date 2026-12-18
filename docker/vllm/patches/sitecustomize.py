@@ -6,13 +6,15 @@ weight-transfer group live).
 
 vLLM must not be imported here, since that would pull torch in during ``site`` execution. Instead a
 meta-path hook installed at interpreter start applies each patch when vLLM first imports the module
-it targets.
+it targets. It then runs the ``sitecustomize`` it shadows, as Python imports only the first on the path.
 """
 
 import importlib
 import importlib.abc
+import importlib.machinery
 import importlib.util
 import logging
+import os
 import sys
 
 # vLLM module → the patch module that fixes it. One hook serves every entry; a new patch is a new
@@ -71,4 +73,23 @@ class _PatchOnImport(importlib.abc.MetaPathFinder):
         return spec
 
 
+def _run_shadowed_sitecustomize() -> None:
+    """Run the next ``sitecustomize`` on ``sys.path``: a host runtime can set itself up through one, as Modal's puts its
+    dependencies on the path. Its failure is logged, as Python's ``site`` does, so it cannot unload these patches."""
+    here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    entries = [os.path.realpath(entry or os.curdir) for entry in sys.path]
+    if here not in entries:
+        return
+    first = entries.index(here)
+    later = [entry for entry, real in zip(sys.path[first + 1 :], entries[first + 1 :], strict=True) if real != here]
+    spec = importlib.machinery.PathFinder.find_spec("sitecustomize", later)
+    if spec is None or spec.loader is None:
+        return
+    try:
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("the sitecustomize at %s failed", spec.origin)
+
+
 sys.meta_path.insert(0, _PatchOnImport(_PATCHES))
+_run_shadowed_sitecustomize()

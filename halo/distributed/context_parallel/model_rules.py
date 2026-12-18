@@ -46,8 +46,7 @@ _UNSUPPORTED_SEQUENCE_AXIS_LAYERS: dict[str, str] = {
         "Train Zaya without Context Parallelism (agent-docs/models/zaya.md).",
     ),
     "Qwen3_5MoeGatedDeltaNet": _GATED_DELTANET_DETAIL,
-    "DeepseekV4CSACompressor": _DEEPSEEK_V4_DETAIL,
-    "DeepseekV4HCACompressor": _DEEPSEEK_V4_DETAIL,
+    "DeepseekV4Compressor": _DEEPSEEK_V4_DETAIL,
     "DeepseekV4Indexer": _DEEPSEEK_V4_DETAIL,
     "InklingShortConvolution": _sequence_axis_detail(
         "this depthwise causal Conv1d runs (Inkling applies it to the projected K/V inside attention and "

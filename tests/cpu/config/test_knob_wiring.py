@@ -253,8 +253,7 @@ def test_script_rejects_knobs_it_cannot_honor(subtests):
         ("scripts/training/preference/dpo.py", set(TEMPLATE_COLUMN_KNOBS)),
         ("scripts/training/preference/smpo.py", set(TEMPLATE_COLUMN_KNOBS)),
         ("scripts/training/classification.py", {"text_only_model"}),
-        ("scripts/training/grpo/environmental.py", {*TEMPLATE_COLUMN_KNOBS, "text_only_model"}),
-        ("scripts/training/grpo/online.py", {"text_only_model"}),
+        ("scripts/training/grpo/environmental.py", set(TEMPLATE_COLUMN_KNOBS)),
         (
             "scripts/training/embedding.py",
             {
@@ -294,10 +293,6 @@ def _run_script_main(script: str, config_body: str, tmp_path: Path, **stubs) -> 
 @pytest.mark.parametrize(
     ("script", "config_body", "knob"),
     [
-        # The text-only CausalLM spells its decoder model.layers.* while the served multimodal
-        # checkpoint spells model.language_model.layers.*; the sync forwards names verbatim.
-        ("grpo/online.py", "text_only_model: true\n", "text_only_model"),
-        ("grpo/environmental.py", "text_only_model: true\nenvironment_type: react_math\n", "text_only_model"),
         # TRL's own dataset prep and default collator, the only consumers, are both replaced.
         ("sft.py", "assistant_only_loss: true\n", "assistant_only_loss"),
         ("distillation/self_distill.py", "completion_only_loss: false\n", "completion_only_loss"),
@@ -335,6 +330,21 @@ def _run_script_main(script: str, config_body: str, tmp_path: Path, **stubs) -> 
 def test_script_main_refuses_the_knob_before_any_load(script, config_body, knob, tmp_path):
     """A rejection firing after a multi-node load has already spent the cluster's time on a run it refuses."""
     with pytest.raises(ValueError, match=rf"does not support these config fields.*{knob}"):
+        _run_script_main(script, config_body, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("script", "config_body"),
+    [
+        ("grpo/environmental.py", "text_only_model: true\nenvironment_type: react_math\n"),
+        ("grpo/online.py", "text_only_model: true\n"),
+    ],
+    ids=["environmental", "online"],
+)
+def test_on_policy_grpo_refuses_text_only_model_over_a_config_it_cannot_read(script, config_body, tmp_path):
+    """text_only_model passes only where the checkpoint's config shows a tower the server holds inside its composite,
+    whose names the push spells; unread, a text-only push could forward names a composite server never loads."""
+    with pytest.raises(ValueError, match="no rank could read the checkpoint's config.json"):
         _run_script_main(script, config_body, tmp_path)
 
 

@@ -53,7 +53,7 @@ def _input_ids(vocab_size):
     return torch.randint(0, vocab_size, (_BATCH, _SEQ), generator=g)
 
 
-def _chained_stage_logits(build_model, pp_split, input_ids):
+def _chained_stage_logits(build_model, pp_split, input_ids, attention_mask=None):
     """Returns (boundary stream, logits)."""
     stages = [
         build_pipeline_stage(build_model(), rank, len(pp_split), moe_balancing="none", pp_split=pp_split)
@@ -62,7 +62,7 @@ def _chained_stage_logits(build_model, pp_split, input_ids):
     activation = input_ids
     boundary = None
     for stage in stages:
-        activation = stage(activation)
+        activation = stage(activation, attention_mask=attention_mask)
         if not stage.is_last:
             boundary = activation
     return boundary, activation
@@ -85,6 +85,26 @@ def test_chained_stages_reproduce_the_unsplit_model_bitwise(build_model, pp_spli
 
     hidden = model.config.get_text_config().hidden_size
     assert boundary.shape == (_BATCH, _SEQ, hc_mult, hidden), tuple(boundary.shape)
+    assert torch.equal(logits, reference), (logits - reference).abs().max().item()
+
+
+@pytest.mark.parametrize(
+    ("build_model", "pp_split"),
+    [pytest.param(_dsv4_model, [2, 1], id="deepseek_v4"), pytest.param(_glm5_model, [2, 2], id="glm5_next")],
+)
+def test_chained_stages_reproduce_the_unsplit_model_on_a_left_padded_row(build_model, pp_split):
+    """Each stage builds its masks from the padding mask, and DeepSeek-V4's derives the positions the pad shifts, as
+    the unsplit forward does."""
+    model = build_model()
+    input_ids = _input_ids(model.config.get_text_config().vocab_size)
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[1, : _SEQ // 4] = 0
+    with torch.no_grad():
+        reference = model(input_ids=input_ids, attention_mask=attention_mask).logits
+        unpadded = model(input_ids=input_ids).logits
+        _, logits = _chained_stage_logits(build_model, pp_split, input_ids, attention_mask)
+
+    assert not torch.equal(reference[1], unpadded[1]), "premise: the pad moves the padded row"
     assert torch.equal(logits, reference), (logits - reference).abs().max().item()
 
 

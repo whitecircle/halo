@@ -18,6 +18,14 @@ from halo.configs.script_arguments import (
 class DPOScriptArguments(VisionTrainingArguments, GenerationEvalArguments, CommonScriptArguments):
     PROJECT_NAME: ClassVar[str] = "dpo-tuning"
 
+    use_chunked_dpo_logprobs: bool = field(
+        default=False,
+        metadata={
+            "help": "Score DPO policy and precomputed references from hidden states with Halo's bounded head. "
+            "Text-only full fine-tuning, sigmoid/reverse-KL, dense DP or Qwen3-MoE EP2; no active aux loss."
+        },
+    )
+
     images_field: str | None = field(
         default=None,
         metadata={
@@ -176,8 +184,7 @@ class SMPOConfig(
             raise ValueError(
                 "SMPOConfig.max_length must be a positive int by the time the trainer is "
                 "constructed (it is the total prompt + completion budget). Set it in the config, or "
-                "resolve it to the model context window first (resolve_length_to_context, as "
-                "scripts/training/preference/smpo.py does)."
+                "resolve it to the model context window first with apply_max_length."
             )
 
         max_prompt_length = self.max_prompt_length if self.max_prompt_length else max_length // 2

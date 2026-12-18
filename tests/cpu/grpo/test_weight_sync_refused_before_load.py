@@ -11,16 +11,24 @@ from unittest import mock
 
 import pytest
 
+from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, NEMOTRON_H, QWEN4_EXP
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config, reject_unsyncable_model
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
 from scripts.docs.markdown import github_slug, heading_text
 from tests.common.doc_links import require_doc_links
+from tests.common.qwen4_moe import qwen4_moe_tiny_config
 from tests.common.repo import REPO_ROOT, load_script_module
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 _ONLINE = ("scripts/training/grpo/online.py", "max_completion_length: 64\n")
+_ONLINE_TEXT_ONLY = (_ONLINE[0], f"{_ONLINE[1]}text_only_model: true\n")
+_SDPG = (_ONLINE[0], f"{_ONLINE[1]}use_sdpg: true\n")
+_SDPG_TEXT_ONLY = (_ONLINE[0], f"{_ONLINE_TEXT_ONLY[1]}use_sdpg: true\n")
 _ENVIRONMENTAL = ("scripts/training/grpo/environmental.py", "environment_type: react_math\n")
+_ENVIRONMENTAL_TEXT_ONLY = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL[1]}text_only_model: true\n")
+_ENVIRONMENTAL_SGLANG = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL[1]}rollout_backend: sglang\n")
+_ENVIRONMENTAL_SGLANG_TEXT_ONLY = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL_TEXT_ONLY[1]}rollout_backend: sglang\n")
 _ROUTES = {"nemotron_h": TINY_MOE_FAMILIES["nemotron_h"], "nemotron_h_omni": TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]}
 _REFUSED = sorted(spec.model_types[0] for spec in MOE_FAMILY_SPECS if spec.weight_sync_refusal is not None)
 
@@ -73,11 +81,103 @@ def test_an_engine_fact_is_settled_off_the_config_too(backend):
             reject_unsyncable_config(_config(model_type), backend)
 
 
-@pytest.mark.parametrize("model_type", QWEN4_EXP.model_types)
+@pytest.mark.parametrize("model_type", sorted(set(QWEN4_EXP.model_types) - set(QWEN4_MOE_CLASSES.model_types)))
 @pytest.mark.parametrize("backend", rollout_backends())
 def test_flash_next_passes_the_construction_gate_on_both_engines(model_type, backend):
     """SGLang's padded copy of the hyper-connection mix-up weight is refused by the server preflight, not here."""
     reject_unsyncable_config(_config(model_type), backend)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [_ONLINE_TEXT_ONLY, _SDPG_TEXT_ONLY, _ENVIRONMENTAL_TEXT_ONLY, _ENVIRONMENTAL_SGLANG_TEXT_ONLY],
+    ids=["online", "sdpg", "environment", "environment_sglang"],
+)
+def test_online_and_environment_grpo_take_qwen4s_text_tower_past_the_gate(tmp_path, script):
+    with pytest.raises(AssertionError, match="went past the gate"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config())
+
+
+@pytest.mark.parametrize(
+    "script",
+    [_ONLINE, _SDPG, _ENVIRONMENTAL, _ENVIRONMENTAL_SGLANG],
+    ids=["online", "sdpg", "environment", "environment_sglang"],
+)
+def test_online_and_environment_grpo_refuse_qwen4s_whole_composite_before_the_datasets(tmp_path, script):
+    """Its push would carry the vision tower beside the text tower."""
+    with pytest.raises(ValueError, match="no engine run has pushed a vision tower") as refused:
+        _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config())
+    assert "Set text_only_model: true" in str(refused.value)
+
+
+def test_online_grpo_takes_no_rollout_backend(tmp_path):
+    """Online GRPO pushes through TRL's vLLM client alone, so no run can point it at SGLang's server of Qwen4."""
+    path, body = _ONLINE_TEXT_ONLY
+    with pytest.raises(ValueError, match="rollout_backend"):
+        _run_with_everything_past_the_gate_failing(
+            tmp_path, (path, f"{body}rollout_backend: sglang\n"), qwen4_moe_tiny_config()
+        )
+
+
+@pytest.mark.parametrize("script", [_ONLINE, _ENVIRONMENTAL], ids=["online", "environmental"])
+def test_a_qwen4_text_export_passes_the_gate(tmp_path, script):
+    """A resume, or a run from Halo's own text export, holds the tower at its root."""
+    with pytest.raises(AssertionError, match="went past the gate"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config().text_config)
+
+
+@pytest.mark.parametrize("script", [_ONLINE_TEXT_ONLY, _ENVIRONMENTAL_TEXT_ONLY], ids=["online", "environmental"])
+@pytest.mark.parametrize("family", ["qwen4_exp", "qwen3_5_moe"])
+def test_a_text_only_load_of_another_composite_is_refused_before_the_datasets(tmp_path, family, script):
+    config = tiny_family_model(TINY_MOE_VLM_FAMILIES[family]).config
+    with pytest.raises(ValueError, match="every update would land nowhere"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, config)
+
+
+@pytest.mark.parametrize("script", [_ONLINE_TEXT_ONLY, _ENVIRONMENTAL_TEXT_ONLY], ids=["online", "environmental"])
+def test_text_only_model_over_an_unread_config_is_refused_before_the_datasets(tmp_path, script):
+    with pytest.raises(ValueError, match="no rank could read the checkpoint's config.json"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, None)
+
+
+@pytest.mark.parametrize("mode", ["recompute", "rollout"])
+def test_environment_grpo_takes_qwen4_under_routing_replay_past_the_gate(tmp_path, mode):
+    path, body = _ENVIRONMENTAL_TEXT_ONLY
+    with pytest.raises(AssertionError, match="went past the gate"):
+        _run_with_everything_past_the_gate_failing(
+            tmp_path, (path, f"{body}routing_replay: {mode}\n"), qwen4_moe_tiny_config()
+        )
+
+
+@pytest.mark.parametrize(
+    "knob", ["rollout_max_thinking_tokens: 256\n", "rollout_max_answer_tokens: 256\n"], ids=["cap", "answer_room"]
+)
+def test_a_thinking_budget_takes_qwen4_on_vllm_past_the_gate(tmp_path, knob):
+    """The budget is the engine's and the trainer's alike for every family vLLM serves with a reasoning parser; the
+    composite-served push leaves it as it is."""
+    path, body = _ENVIRONMENTAL_TEXT_ONLY
+    with pytest.raises(AssertionError, match="went past the gate"):
+        _run_with_everything_past_the_gate_failing(tmp_path, (path, f"{body}{knob}"), qwen4_moe_tiny_config())
+
+
+@pytest.mark.parametrize(
+    ("knob", "refusal"),
+    [
+        ("routing_replay: recompute\n", "under routing_replay"),
+        ("routing_replay: rollout\n", "under routing_replay"),
+        ("rollout_max_answer_tokens: 256\n", "under rollout_max_answer_tokens"),
+        # SGLang takes no thinking budget for any model, so the config's own refusal comes first.
+        (
+            "rollout_max_thinking_tokens: 256\n",
+            "rollout_max_thinking_tokens is not supported with rollout_backend='sglang'",
+        ),
+    ],
+    ids=["r2", "r3", "answer_cap", "thinking_cap"],
+)
+def test_a_field_no_run_trained_qwen4_under_on_sglang_is_refused_before_the_datasets(tmp_path, knob, refusal):
+    path, body = _ENVIRONMENTAL_SGLANG_TEXT_ONLY
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        _run_with_everything_past_the_gate_failing(tmp_path, (path, f"{body}{knob}"), qwen4_moe_tiny_config())
 
 
 @pytest.mark.parametrize("backend", rollout_backends())

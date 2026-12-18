@@ -27,10 +27,11 @@ class EPStep3p7MoELayer(EPGroupLimitedMoELayerBase):
     _OPTIONAL_ROUTING_KNOBS = ("n_group", "topk_group", "norm_topk_prob")
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """This layer's clamp bound, ``inf`` meaning unclamped (Step-3.7-Flash clamps layers 43-44 at 7.0); a clamped
-        layer latches its own combine. Read as an attribute, since a substituted default un-clamps those layers."""
+        """This layer's clamp bound, ``inf`` for the experts' ``None`` (unclamped; Step-3.7-Flash clamps layers 43-44
+        at 7.0); a clamped layer latches its own combine. Read as an attribute, since a substituted default un-clamps
+        those layers."""
         super()._adopt_expert_compute(original_layer, experts)
-        self.swiglu_limit = float(experts.limit)
+        self.swiglu_limit = math.inf if experts.limit is None else float(experts.limit)
         if not math.isinf(self.swiglu_limit):
             self._fused_glu_mul = resolve_clamped_glu_mul(self.act_fn, self.swiglu_limit, clamp_activated=True)
 

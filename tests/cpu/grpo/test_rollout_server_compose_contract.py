@@ -3,6 +3,7 @@
 a missing one fails silently at runtime: the run trains, logs a loss, and is quietly wrong."""
 
 import re
+import shlex
 
 import pytest
 import yaml
@@ -114,6 +115,19 @@ def test_each_compose_takes_remote_code_and_further_flags(compose_path, service,
     assert command.rstrip().endswith(f"${{{prefix}_EXTRA_ARGS:-}}"), "extra flags must come last, to win a repeat"
 
 
+@pytest.mark.parametrize(
+    ("compose_path", "service", "variable"),
+    [(VLLM_COMPOSE, "vllm-server", "VLLM_MODEL"), (SGLANG_COMPOSE, "sglang-server", "SGLANG_MODEL")],
+    ids=["vllm", "sglang"],
+)
+def test_a_model_path_holding_a_space_reaches_the_server_as_one_argument(compose_path, service, variable):
+    """compose interpolates the command, then splits it as a shell does: a bare ``${VLLM_MODEL}`` set to a checkout on a
+    spaced scratch volume (``make up-vllm-inkling2``) would hand the engine two arguments."""
+    model = "/mnt/big disk/models/m"
+    command = re.sub(rf"\$\{{{variable}(?:[:?+-][^}}]*)?\}}", model, _server_command(compose_path, service))
+    assert model in shlex.split(command)
+
+
 def test_vllm_compose_passes_the_model_runner_through_bare():
     """An empty value kills the server at startup (int() parse), and a default of 0 would force the V1
     runner, which R3 refuses and on which thinking budgets misfire; bare, the image's pin holds."""
@@ -150,6 +164,13 @@ def test_sglang_compose_matches_the_trainers_cumem_and_leaves_the_transports_to_
     assert env.get("NCCL_CUMEM_ENABLE") == "${NCCL_CUMEM_ENABLE:-1}", env
     for forced in ("NCCL_P2P_DISABLE", "NCCL_SHM_DISABLE", "NCCL_NET_PLUGIN"):
         assert forced not in env, f"docker-compose.sglang.yml sets {forced}"
+
+
+def test_the_sglang_image_presets_the_trainers_cumem_for_a_server_started_without_compose():
+    """A server started from the image any other way (``docker run``, an image built on it) gets the value compose
+    passes; SGLang reads a set value as the launch's choice and keeps it."""
+    dockerfile = (REPO_ROOT / "Dockerfile.sglang").read_text(encoding="utf-8")
+    assert re.search(r"^ENV NCCL_CUMEM_ENABLE=1$", dockerfile, re.M), "Dockerfile.sglang no longer presets cuMem on"
 
 
 def test_efa_overlays_put_every_service_of_their_base_on_the_fabric():

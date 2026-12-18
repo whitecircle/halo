@@ -11,6 +11,7 @@ import halo.kernels.lowp.quantization as q
 
 E2M1_MAX = 6.0
 E4M3_MAX = 448.0
+E4M3_MIN_NORMAL = 2.0**-6
 E8M0_BIAS = 127
 # Independent copy of the format definition.
 _LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -168,6 +169,30 @@ def test_quantizing_an_expert_shard_matches_quantizing_the_gathered_bank(fmt, ep
         f"{fmt} at ep{ep_size}: the shard-quantized bank differs from the gathered one by up to "
         f"{(sharded.float() - gathered.float()).abs().max().item():.3e}"
     )
+
+
+@pytest.mark.parametrize(
+    ("block_scale", "identical"),
+    [(E4M3_MIN_NORMAL, True), (1.4 * E4M3_MIN_NORMAL / 2, False)],
+    ids=["normal", "subnormal"],
+)
+def test_an_nvfp4_shard_matches_the_gathered_tensor_while_its_block_scale_stays_normal(block_scale, identical):
+    """A block dequantizes alike inside a shard and inside the gathered tensor while its e4m3 scale under the gathered,
+    larger global scale ``G`` stays normal: ``amax / 6 / G >= 2^-6``, a block amax 2^-14.8 to 2^-13.8 of the tensor's.
+    The normal block sits at 2^-14.7 of the tensor amax, the subnormal one at 2^-15.2."""
+    gathered_global = 2.0**-4
+    amax = block_scale * E2M1_MAX * gathered_global
+    block = torch.linspace(-amax, amax, 16)
+    gathered = torch.zeros(2, 16)
+    gathered[0] = block
+    gathered[1, 0] = 0.9 * gathered_global * E4M3_MAX * E2M1_MAX  # rounds the gathered global scale up to 2^-4
+
+    shard_q, gathered_q = q.quantize_nvfp4(block.view(1, 16)), q.quantize_nvfp4(gathered)
+
+    assert gathered_q.global_scale.item() == gathered_global > shard_q.global_scale.item(), (
+        "premise: the scales differ"
+    )
+    assert torch.equal(q.dequantize(shard_q)[0], q.dequantize(gathered_q)[0]) is identical
 
 
 @pytest.mark.parametrize("fmt", sorted(q.QUANTIZERS))

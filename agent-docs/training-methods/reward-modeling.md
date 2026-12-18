@@ -10,6 +10,8 @@ The pairwise `prompt` / `chosen` / `rejected` format DPO and SMPO use, plus impl
 
 TRL's `RewardTrainer` chat-templates and tokenizes the raw columns itself, concatenating `prompt + chosen` / `prompt + rejected` with no hub-shape normalization: a `prompt` column whose completions repeat those turns renders the prompt twice, silently. DPO and SMPO strip that prefix, and so does the reward VLM path.
 
+Prompt messages may carry keys the replies lack, such as `thinking` or `tool_calls`: the trainer retypes a reply column to hold them before TRL writes the prompt into it ([Dataset maps](../data/dataset-formats.md#dataset-maps)).
+
 An optional `margin` column widens the target gap per row.
 
 ## Configuration
@@ -66,7 +68,7 @@ LoRA is rejected under TP, EP+TP and PP ([PEFT](../optimization/peft.md#parallel
 
 ## Vision-language
 
-Image-carrying pairs train on the families with both a vision tower and a sequence-classification head. transformers 5.24 ships one for `gemma3`, `qwen3_5` (dense), `t5gemma2`, `modernvbert` and `ultravbert`; the toolkit registers Gemma 4 and MoE Qwen3.5/3.6 in `halo/models/upstream/seq_cls_heads.py`. A checkpoint outside that live registry is refused before the model load, naming the supported list.
+Image-carrying pairs train on the families with both a vision tower and a sequence-classification head. transformers 5.26 ships one for `gemma3`, `qwen3_5` (dense), `qwen4` (dense), `t5gemma2`, `modernvbert` and `ultravbert`; the toolkit registers Gemma 4, MoE Qwen3.5/3.6 and Muse Glimmer in `halo/models/upstream/seq_cls_heads.py`. A checkpoint outside that live registry is refused before the model load, naming the supported list.
 
 The data path follows the run, not the checkpoint: a vision run is one whose dataset carries an `images`/`image` column, or has `images_field` name one. A text recipe on a multimodal checkpoint stays on TRL's tokenize map.
 

@@ -10,7 +10,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 from transformers.distributed.expert_parallel import ExpertParallelLayer
 from transformers.distributed.parallel_utils import ALL_PARALLEL_STYLES, _get_parameter_plan
-from transformers.distributed.tensor_parallel import TensorParallelLayer
+from transformers.distributed.tensor_parallel import ReplicatedWithGradAllReduce, TensorParallelLayer
 
 from halo.distributed.tensor_parallel.local_linears import install_planned_local_forwards
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, register_per_head_norm_params
@@ -21,10 +21,8 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# transformers' replicated-norm gradient handling: the plan style a config asks for, and the class whose forward
-# wrapper installs the per-accumulation all-reduce for it.
+# The plan style of transformers' replicated-norm gradient handling, which ReplicatedWithGradAllReduce implements.
 _HF_REPLICATED_GRAD_STYLE = "replicated_with_grad_allreduce"
-_HF_REPLICATED_GRAD_CLASS = "ReplicatedWithGradAllReduce"
 # The backbone attribute transformers plans as a vocab-parallel embedding by default, and the style that keeps a
 # parameter whole on every rank.
 _HF_IMPLICIT_EMBEDDING = "embed_tokens"
@@ -164,9 +162,13 @@ def reject_plan_sharded_plain_params(model: nn.Module, tp_plan: dict[str, str]) 
         )
 
 
-def _installs_hf_replicated_grad_hooks(module: nn.Module) -> bool:
-    forward = vars(module).get("forward")
-    return getattr(forward, "__qualname__", "").startswith(f"{_HF_REPLICATED_GRAD_CLASS}.")
+def _hf_replicated_grad_hook_ids(module: nn.Module) -> list[int]:
+    """Ids of the forward pre-hooks ``ReplicatedWithGradAllReduce`` registered on ``module``."""
+    return [
+        hook_id
+        for hook_id, hook in module._forward_pre_hooks.items()
+        if getattr(hook, "__qualname__", "").startswith(f"{ReplicatedWithGradAllReduce.__qualname__}.")
+    ]
 
 
 def _has_post_accumulate_hooks(module: nn.Module) -> bool:
@@ -175,14 +177,14 @@ def _has_post_accumulate_hooks(module: nn.Module) -> bool:
 
 def retarget_hf_replicated_grad_hooks(model: nn.Module) -> None:
     """Move transformers' per-backward norm all-reduce onto the trainer's step-time SUM, since it reduces
-    ``param.grad`` in place on every accumulation and earlier micro-batches compound by ``tp_size``. transformers
-    wraps the module's forward to register a post-accumulate-grad hook on each parameter at its first grad-enabled
-    forward; dropping the wrapper restores the class forward before any hook exists. Raises when the plan asks for
-    that style and no wrapper was found, or when a forward already registered the hooks."""
+    ``param.grad`` in place on every accumulation and earlier micro-batches compound by ``tp_size``. transformers'
+    forward pre-hook registers that all-reduce on each parameter at a grad-enabled forward, and again on any parameter
+    object replaced since; removing the pre-hook before the first forward leaves none. Raises when the plan asks for
+    that style and no pre-hook was found, or when a forward already registered the all-reduce."""
     plan = getattr(model, "_tp_plan", None) or {}
     plan_wants_it = any(style == _HF_REPLICATED_GRAD_STYLE for style in plan.values())
 
-    modules = [module for module in model.modules() if _installs_hf_replicated_grad_hooks(module)]
+    modules = [module for module in model.modules() if _hf_replicated_grad_hook_ids(module)]
     for module in modules:
         if _has_post_accumulate_hooks(module):
             raise RuntimeError(
@@ -190,13 +192,14 @@ def retarget_hf_replicated_grad_hooks(model: nn.Module) -> None:
                 "forward, which registered transformers' per-accumulation all-reduce on its parameters: retarget "
                 "the norm gradients before the first forward."
             )
-        del module.forward
+        for hook_id in _hf_replicated_grad_hook_ids(module):
+            del module._forward_pre_hooks[hook_id]
 
     if plan_wants_it and not modules:
         raise RuntimeError(
-            f"The TP plan requests {_HF_REPLICATED_GRAD_STYLE!r} but no {_HF_REPLICATED_GRAD_CLASS} forward "
-            "wrapper was found to retarget — transformers has changed how it installs that reduction. Without the "
-            "retarget the per-head attention norms are re-reduced on every backward, which compounds under "
+            f"The TP plan requests {_HF_REPLICATED_GRAD_STYLE!r} but no {ReplicatedWithGradAllReduce.__name__} "
+            "forward pre-hook was found to remove — transformers has changed how it installs that reduction. Without "
+            "the retarget the per-head attention norms are re-reduced on every backward, which compounds under "
             "gradient accumulation."
         )
 

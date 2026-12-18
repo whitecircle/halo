@@ -32,7 +32,8 @@ ENABLE_THINKING = "enable_thinking"
 PRESERVE_THINKING = "preserve_thinking"
 # Example end strings of the families' reasoning parsers, for the knob's help and its refusal.
 REASONING_END_TOKEN_EXAMPLES = (
-    "Qwen3.x '</think>', Gemma 4 '<channel|>', gpt-oss '<|end|><|start|>assistant<|channel|>final<|message|>'"
+    "Qwen3.x '</think>', Gemma 4 '<channel|>', Inkling 2 '<|end_message|>', "
+    "gpt-oss '<|end|><|start|>assistant<|channel|>final<|message|>'"
 )
 
 
@@ -175,23 +176,37 @@ def verify_template_states_effort(
     tokenizer, template_kwargs: Mapping[str, Any], levels: Sequence[str | None], row_levels: Sequence[str] = ()
 ) -> None:
     """The chat-template check of the reasoning effort levels a run's episodes bind: ``levels`` the environment draws,
-    ``row_levels`` the dataset's rows set. Raises when the template refuses one, and when it renders the same
-    generation prompt at two of them, since the policy would never learn which of their contracts (budgets, prices)
-    its episode runs under."""
+    ``row_levels`` the dataset's rows set. Raises when the template refuses one, naming ``rollout_thinking: false``
+    where the template takes the level with thinking on, and when it renders the same generation prompt at two of them,
+    since the policy would never learn which of their contracts (budgets, prices) its episode runs under."""
     messages = [{"role": "system", "content": "Probe."}, {"role": "user", "content": "Probe."}]
     bound = tuple(dict.fromkeys((*levels, *row_levels)))
+
+    def generation_prompt(level: str | None, kwargs: Mapping[str, Any]) -> str:
+        effort = {} if level is None else {"reasoning_effort": level}
+        return tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **{**kwargs, **effort}
+        )
+
+    def takes_with_thinking_on(level: str | None) -> bool:
+        try:
+            generation_prompt(level, {key: value for key, value in template_kwargs.items() if key != ENABLE_THINKING})
+        except TemplateError:
+            return False
+        return True
+
     prompts = set()
     for level in bound:
         try:
-            prompts.add(
-                tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    **{**template_kwargs, **({} if level is None else {"reasoning_effort": level})},
-                )
-            )
+            prompts.add(generation_prompt(level, template_kwargs))
         except TemplateError as exc:
+            if template_kwargs.get(ENABLE_THINKING) is False and takes_with_thinking_on(level):
+                raise ValueError(
+                    f"the chat template takes reasoning_effort={level!r} with thinking on and refuses it with "
+                    f"enable_thinking: false, which rollout_thinking: false sends, so every episode at that level "
+                    f"would fail. Leave the environment's reasoning_effort unset and the dataset's reasoning_effort "
+                    f"cells null, or set rollout_thinking: true."
+                ) from exc
             remedy = (
                 "a level this run's episodes draw, so every episode drawing it would fail. Set the environment's "
                 "reasoning_effort to a level the template takes"

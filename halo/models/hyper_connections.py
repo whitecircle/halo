@@ -24,9 +24,9 @@ _PATCHED_ATTR = "_halo_hc_kernels"
 
 
 def _hyper_connection_forward(self, hidden_streams):
-    """``*HyperConnection.forward`` (transformers ~5.24) with its projection, Sinkhorn loop and collapse on the kernels."""
+    """``*HyperConnection.forward`` (transformers ~5.26) with its projection, Sinkhorn loop and collapse on the kernels."""
     hc = self.hc_mult
-    projected = project_streams(hidden_streams, self.fn, self.input_norm.eps)
+    projected = project_streams(hidden_streams, self.fn, self.input_norm.variance_epsilon)
     pre_w, post_w, comb_w = projected.split([hc, hc, hc * hc], dim=-1)
     pre_b, post_b, comb_b = self.base.split([hc, hc, hc * hc])
     pre_scale, post_scale, comb_scale = self.scale.unbind(0)
@@ -54,7 +54,7 @@ def _glm5_next_layer_forward(
     prev_topk_indices=None,
     **kwargs,
 ):
-    """``Glm5NextTextDecoderLayer.forward`` (transformers ~5.24) with its mixes on the kernel."""
+    """``Glm5NextTextDecoderLayer.forward`` (transformers ~5.26) with its mixes on the kernel."""
     post, comb, collapsed = self.attn_hc(hidden_states)
     collapsed = self.input_layernorm(collapsed)
     topk_indices = None
@@ -82,10 +82,27 @@ def _glm5_next_layer_forward(
     return _mixed(block, hidden_states, post, comb), topk_indices
 
 
-def _deepseek_v4_layer_forward(self, hidden_states, input_ids=None, **kwargs):
-    """``DeepseekV4DecoderLayer.forward`` (transformers ~5.24) with its mixes on the kernel."""
+@takes_legacy_cache_names
+def _deepseek_v4_layer_forward(
+    self,
+    hidden_states,
+    input_ids=None,
+    attention_mask=None,
+    position_ids=None,
+    cache=None,
+    position_embeddings=None,
+    **kwargs,
+):
+    """``DeepseekV4DecoderLayer.forward`` (transformers ~5.26) with its mixes on the kernel."""
     post, comb, collapsed = self.attn_hc(hidden_states)
-    block, _ = self.self_attn(self.input_layernorm(collapsed), **kwargs)
+    block, _ = self.self_attn(
+        hidden_states=self.input_layernorm(collapsed),
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        position_embeddings=position_embeddings,
+        **kwargs,
+    )
     hidden_states = _mixed(block, hidden_states, post, comb)
     post, comb, collapsed = self.ffn_hc(hidden_states)
     block = self.mlp(self.post_attention_layernorm(collapsed), input_ids=input_ids)
@@ -93,9 +110,9 @@ def _deepseek_v4_layer_forward(self, hidden_states, input_ids=None, **kwargs):
 
 
 def _deepseek_v4_head_forward(self, x):
-    """``DeepseekV4HyperHead.forward`` (transformers ~5.24) with its projection and collapse on the kernels. Outside any
+    """``DeepseekV4HyperHead.forward`` (transformers ~5.26) with its projection and collapse on the kernels. Outside any
     decoder layer, so its fp32 copies of the streams would outlast per-layer checkpointing to the backward."""
-    mixes = project_streams(x, self.hc_fn, self.input_norm.eps)
+    mixes = project_streams(x, self.hc_fn, self.input_norm.variance_epsilon)
     return collapse_streams(x, torch.sigmoid(mixes * self.hc_scale.float() + self.hc_base.float()) + self.eps)
 
 

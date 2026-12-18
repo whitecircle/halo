@@ -191,6 +191,7 @@ class RolloutBackend(StrEnum):
 
     MODAL = "modal"
     BASETEN = "baseten"
+    DAYTONA = "daytona"
 
 
 class CheckStatus(StrEnum):

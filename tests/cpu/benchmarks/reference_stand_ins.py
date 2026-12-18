@@ -1,6 +1,8 @@
 """The stand-in rows, trees, repositories and RL results the reference kit's tests share."""
 
 import hashlib
+import importlib.util
+import marshal
 import os
 import subprocess
 from pathlib import Path
@@ -106,6 +108,19 @@ def _git(repo: Path, *args: str) -> None:
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True, capture_output=True
     )
+
+
+def _bytecode_cache(source: Path, text: str, flags: int) -> Path:
+    """Write the bytecode cache Python reads for ``source``: ``text`` compiled, under the header of ``flags`` (0 a
+    timestamp cache, 0b11 a checked and 0b01 an unchecked hash-based one) Python accepts for ``source`` as it is."""
+    cache = Path(importlib.util.cache_from_source(source))
+    cache.parent.mkdir(exist_ok=True)
+    stat = source.stat()
+    stamp = b"".join((value & 0xFFFFFFFF).to_bytes(4, "little") for value in (int(stat.st_mtime), stat.st_size))
+    header = importlib.util.source_hash(source.read_bytes()) if flags & 0b01 else stamp
+    code = compile(text, str(source), "exec", dont_inherit=True)
+    cache.write_bytes(importlib.util.MAGIC_NUMBER + flags.to_bytes(4, "little") + header + marshal.dumps(code))
+    return cache
 
 
 def _calls(tmp_path: Path) -> int:

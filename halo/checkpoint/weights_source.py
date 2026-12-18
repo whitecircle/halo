@@ -31,6 +31,14 @@ def weights_read_from(model) -> str | None:
     return str(getattr(getattr(live, "config", None), "_name_or_path", "")) or None
 
 
+def has_drawn_weights(model) -> bool:
+    """Whether ``load_distributed_model`` drew the weights it built (``init_from_scratch``) instead of reading them,
+    whatever a resume restored over them since. An unstamped model, built by hand or by ``from_pretrained``, answers
+    False. Read as :func:`weights_read_from` reads."""
+    live = unwrap_framework_wrappers(model)
+    return hasattr(live, LOADED_WEIGHTS_FROM_ATTR) and getattr(live, LOADED_WEIGHTS_FROM_ATTR) is None
+
+
 def weights_read_at(model) -> str | None:
     """The Hub commit the live weights were read at, or None: a local directory and a from-config random init have
     none, and nor does a model ``load_distributed_model`` did not load. Read as :func:`weights_read_from` reads."""

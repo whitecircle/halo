@@ -18,8 +18,8 @@ from halo.checkpoint.tools import offline_export
 from halo.checkpoint.tools.bf16_conversion import (
     _BF16_VERIFY_MIN_FRACTION,
     convert_to_bf16,
-    verify_adapter_conversion,
-    verify_model_conversion,
+    is_adapter_stored_in_bf16,
+    is_model_stored_in_bf16,
 )
 
 # Wide enough that the norm-to-weight ratio is a real model's.
@@ -87,7 +87,7 @@ def test_verify_fails_on_a_checkpoint_still_stored_in_fp32(tmp_path):
     config["dtype"] = "bfloat16"
     (tmp_path / "src" / "config.json").write_text(json.dumps(config))
 
-    assert verify_model_conversion(src) is False
+    assert is_model_stored_in_bf16(src) is False
 
 
 def test_verify_fails_a_conversion_that_left_the_embedding_in_fp32(tmp_path):
@@ -107,7 +107,7 @@ def test_verify_fails_a_conversion_that_left_the_embedding_in_fp32(tmp_path):
     assert 0.9 < bf16_share < _BF16_VERIFY_MIN_FRACTION, (
         f"fixture no longer lands in the band a 0.9 bar accepts: {bf16_share}"
     )
-    assert verify_model_conversion(str(out)) is False
+    assert is_model_stored_in_bf16(str(out)) is False
 
 
 def test_verify_ignores_non_float_tensors(tmp_path):
@@ -120,7 +120,7 @@ def test_verify_ignores_non_float_tensors(tmp_path):
     state.update({f"model.layers.{i}.expert_counts": torch.zeros(4096, dtype=torch.int64) for i in range(8)})
     save_file(state, os.path.join(out, "model.safetensors"), metadata={"format": "pt"})
 
-    assert verify_model_conversion(str(out)) is True
+    assert is_model_stored_in_bf16(str(out)) is True
 
 
 def _lora_adapter(tmp_path, base_dir):
@@ -202,7 +202,7 @@ def test_verify_rejects_an_empty_adapter(tmp_path):
     os.makedirs(adapter_dir)
     save_file({}, os.path.join(adapter_dir, "adapter_model.safetensors"), metadata={"format": "pt"})
     with pytest.raises(RuntimeError, match="nothing in it"):
-        verify_adapter_conversion(os.path.join(adapter_dir, "adapter_model.safetensors"))
+        is_adapter_stored_in_bf16(os.path.join(adapter_dir, "adapter_model.safetensors"))
 
 
 def test_verify_threshold_is_strict_at_the_boundary(tmp_path):
@@ -218,7 +218,7 @@ def test_verify_threshold_is_strict_at_the_boundary(tmp_path):
         os.path.join(ckpt, "model.safetensors"),
         metadata={"format": "pt"},
     )
-    assert verify_model_conversion(str(ckpt)) is False
+    assert is_model_stored_in_bf16(str(ckpt)) is False
 
 
 def test_verify_raises_when_nothing_float_is_stored(tmp_path):
@@ -227,7 +227,7 @@ def test_verify_raises_when_nothing_float_is_stored(tmp_path):
     os.makedirs(ckpt)
     save_file({"model.counts": torch.zeros(4, dtype=torch.int64)}, os.path.join(ckpt, "model.safetensors"))
     with pytest.raises(RuntimeError, match="no floating-point tensors"):
-        verify_model_conversion(str(ckpt))
+        is_model_stored_in_bf16(str(ckpt))
 
 
 if __name__ == "__main__":

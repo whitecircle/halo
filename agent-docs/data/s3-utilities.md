@@ -141,7 +141,7 @@ refusal with success and an error list:
 | Method | Purpose |
 |--------|---------|
 | `push_folder(local_path, key, subfolder=None, overwrite=True, show_progress=False)` | Upload a local folder. Overwrites in place (no prefix delete): a top-level `metadata.json` is removed first and re-uploaded last, and objects the new tree lacks are swept after the rest of the upload, before the marker |
-| `download_folder(key, local_path, subfolder=None, overwrite=True, show_progress=False)` | Download a folder. An existing `local_path` is removed first under `overwrite`, refused otherwise; a folder larger than the free space at `local_path` is refused before the transfer |
+| `download_folder(key, local_path, subfolder=None, overwrite=True, show_progress=False)` | Download a folder. An existing `local_path` is refused without `overwrite`, and under it removed only after the source is listed and sized, so a refused download keeps it. A key with no file under it (a single object, or a folder holding only folder markers) is refused, and so is a folder larger than the free space at `local_path` plus what the replaced copy frees |
 
 Both transfer files concurrently, up to `HALO_S3_MAX_FOLDER_CONCURRENCY` at a time.
 
@@ -163,7 +163,7 @@ key (or `list`'s prefix) given as a full `s3://bucket/key` URI names its own buc
 
 | Flag | Commands | Notes |
 |---|---|---|
-| `--overwrite` | push, download | Replace an existing destination, refused without it: `push` then deletes the objects the folder lacks, `download` removes the local path before the transfer |
+| `--overwrite` | push, download | Replace an existing destination, refused without it: `push` then deletes the objects the folder lacks, `download` removes the local path once the source is listed and fits, before the transfer |
 | `--quiet/-q` | push, download | Suppresses the transfer progress bar |
 | `--recursive/-r` | list, delete | Opt-in on `delete`: removes every object under the prefix. The Python `delete()` above defaults the other way (`recursive=True`) |
 | `--yes/-y` | delete | Skips the confirmation |

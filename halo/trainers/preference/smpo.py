@@ -424,8 +424,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
                 tokenize_vlm_preference_row,
                 processing_class,
             )
-            # The pinned schema also keeps the Image feature, so rows hand back PIL images.
-            map_kwargs = {"features": VLM_SMPO_FEATURES}
+            # Read undecoded, each image can be stored as its source file; the pinned schema types the stored images
+            # as an Image column, which decodes them for the collator.
+            map_kwargs = {"features": VLM_SMPO_FEATURES, "decode_images": False}
         else:
             prepared_columns, tokenize_fn, map_kwargs = _TEXT_COLUMNS, tokenize_preference_row, {}
             # The text row fn calls ``processing_class(text, add_special_tokens=False)``, whose second slot a processor

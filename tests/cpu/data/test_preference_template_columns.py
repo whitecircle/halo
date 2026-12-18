@@ -48,7 +48,13 @@ def test_the_preference_prep_renders_each_rows_level_and_tools(monkeypatch, tmp_
     splits = DatasetDict(train=Dataset.from_list([ROW]), test=Dataset.from_list([ROW]))
 
     data_setup.prepare_script_preference_data(
-        args, training_config, splits, tokenizer, is_vlm_data=False, generation_max_prompt_length=None
+        args,
+        training_config,
+        splits,
+        tokenizer,
+        processing_class=tokenizer,
+        is_vlm_data=False,
+        generation_max_prompt_length=None,
     )
 
     for split in ("train", "test"):

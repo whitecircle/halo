@@ -5,12 +5,15 @@ from typing import Any
 
 from datasets import Dataset, DatasetDict
 
+from halo.data.conversation import TEXT_PART_TYPES
 from halo.runtime.ranks import is_local_main_process
 
 logger = logging.getLogger(__name__)
 
 # The dropped share of a corpus past which the drop is a likely config bug, reported as a WARNING.
 _HIGH_REJECTION_WARN_FRACTION = 0.5
+# The fields of a content part that hold what a template writes as text.
+_PART_TEXT_FIELDS = ("text", "thinking")
 
 
 def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
@@ -23,13 +26,44 @@ def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
     return {key: [0] if key == "attention_mask" else (list(values[:1]) or [0]) for key, values in sample.items()}
 
 
+def _is_text_part(part: Any) -> bool:
+    """A content part a template writes as text: its text a str, missing, or itself a list of such parts, as a
+    ``thinking`` part holds its chunks. A dict with no type is one only when it holds a text field."""
+    if not isinstance(part, dict) or part.get("type") not in TEXT_PART_TYPES:
+        return False
+    if part.get("type") is None and not any(field in part for field in _PART_TEXT_FIELDS):
+        return False
+    return all(
+        text is None
+        or isinstance(text, str)
+        or (isinstance(text, list) and all(_is_text_part(chunk) for chunk in text))
+        for text in map(part.get, _PART_TEXT_FIELDS)
+    )
+
+
 def _blank_text(content: Any) -> Any:
-    """``content`` with its text emptied, in its own shape; a non-text part stays content-bearing, so is refused."""
+    """``content`` with its text emptied, in its own shape, a missing one left missing: ``""`` does not fit a column
+    typed as a list of parts. Any other part stays content-bearing, so is refused."""
+    if content is None:
+        return None
     if not isinstance(content, list):
         return ""
-    if any(part.get("type") != "text" for part in content):
-        raise ValueError(f"Only text content can be blanked, got parts of type {[p.get('type') for p in content]}.")
-    return [{**part, "text": ""} for part in content]
+    refused = [
+        part.get("type") if isinstance(part, dict) else type(part).__name__
+        for part in content
+        if not _is_text_part(part)
+    ]
+    if refused:
+        raise ValueError(
+            f"Only text content can be blanked, and parts of type {refused} hold something else. A row over "
+            "max_prompt_length is dropped through a blank copy of its conversation, in which a text or thinking part "
+            "keeps its shape around empty text. Shorten the row, raise max_prompt_length, or leave the row out of the "
+            "dataset."
+        )
+    return [
+        {**part, **{field: _blank_text(part[field]) for field in _PART_TEXT_FIELDS if part.get(field) is not None}}
+        for part in content
+    ]
 
 
 def blank_conversation(messages: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -40,7 +74,8 @@ def blank_conversation(messages: list[dict[str, Any]] | None = None) -> list[dic
 
 
 def is_content_bearing(value: Any) -> bool:
-    """Not ``None``, a blank string or an empty list; a message or text-part list only when some text is non-blank."""
+    """Not ``None``, a blank string or an empty list; a message or text-part list only when some text is non-blank,
+    a ``thinking`` part's included."""
     if value is None:
         return False
     if isinstance(value, str):
@@ -50,8 +85,8 @@ def is_content_bearing(value: Any) -> bool:
             return False
         if all(isinstance(item, dict) and ("role" in item or "content" in item) for item in value):
             return any(is_content_bearing(item.get("content")) for item in value)
-        if all(isinstance(item, dict) and item.get("type") == "text" for item in value):
-            return any(is_content_bearing(item.get("text")) for item in value)
+        if all(_is_text_part(item) for item in value):
+            return any(is_content_bearing(item.get(field)) for item in value for field in _PART_TEXT_FIELDS)
     return True
 
 

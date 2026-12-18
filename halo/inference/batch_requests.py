@@ -1,10 +1,12 @@
 """Many chat requests in parallel, resumable: completed rows land in a JSONL store named by the request
-identity, so a re-run replays them instead of re-issuing them; a failed row is never written, so it retries."""
+identity, so a re-run replays them instead of re-issuing them; a failed row is never written, so it retries. A torn
+last line, in this store or any local JSONL output a run resumes from, is cut before the file is read."""
 
 import asyncio
 import hashlib
 import json
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,15 +43,14 @@ def _optional_int(value: object) -> int:
 
 
 def _response_from_record(result: dict[str, object]) -> OpenAIResponse:
-    answer = result.get("answer")
-    # A null answer is legitimate with tool_calls; only neither-present is genuinely corrupt.
-    if answer is None and not result.get("tool_calls"):
+    # Written for every reply, null where it had no content: a tool-call turn, a reasoning reply cut at max_tokens.
+    if "answer" not in result:
         raise ValueError("resume record is missing answer")
 
     finish_reason = result.get("finish_reason")
     reasoning = result.get("reasoning")
     return OpenAIResponse(
-        answer=answer,
+        answer=result["answer"],
         reasoning=reasoning if isinstance(reasoning, str) else None,
         finish_reason=finish_reason if isinstance(finish_reason, str) else "",
         tool_calls=result.get("tool_calls"),
@@ -98,6 +99,22 @@ def resume_store_path(
     return data_path("inference", "resume", f"openai_requests_{task_hash}.jsonl")
 
 
+def truncate_unfinished_line(path: Path) -> None:
+    """Cut an unterminated last line, a write killed or out of space mid-line, from an append-only JSONL file. Left
+    in place, the next append would extend it into one line no reader parses, and a cut inside a multi-byte character
+    fails the UTF-8 decode of the whole file."""
+    with path.open("rb") as file:
+        complete = sum(len(line) for line in file if line.endswith(b"\n"))
+        size = file.tell()
+    if complete < size:
+        logger.warning(
+            "%s ends in a line an interrupted write left unfinished: cutting its %d bytes, so that row runs again",
+            path,
+            size - complete,
+        )
+        os.truncate(path, complete)
+
+
 def load_resume_records(store_path: str, *, result_count: int) -> _ResumeLoad:
     results: list[OpenAIResponse | None] = [None] * result_count
     processed_indices: set[int] = set()
@@ -107,6 +124,7 @@ def load_resume_records(store_path: str, *, result_count: int) -> _ResumeLoad:
     if not path.exists():
         return _ResumeLoad(results=results, processed_indices=processed_indices)
 
+    truncate_unfinished_line(path)
     with path.open("r", encoding="utf-8") as file:
         for line in file:
             try:

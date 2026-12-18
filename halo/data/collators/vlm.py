@@ -14,14 +14,14 @@ from halo.data.completion_spans import (
     reject_untrainable_completions,
     resolve_span_bounds,
 )
-from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids
+from halo.data.turn_markers import TEXT_PROBE_CONVERSATIONS, reject_missing_response_marker, resolve_eos_token_ids
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
     reject_over_length_vlm_batch,
     render_vlm_text,
     render_vlm_training_text,
-    resolve_image_token_ids,
+    resolve_media_token_ids,
     run_vlm_processor,
     vlm_row_template_kwargs,
 )
@@ -31,18 +31,12 @@ from halo.models.attention.prefix_lm import has_prefix_lm_attention, prefix_lm_t
 
 logger = logging.getLogger(__name__)
 
-# Two exchanges in the VLM render's parts form, so a template ending a turn at the next role marker (GLM) closes one.
-_PROBE_CONVERSATION = [
-    {"role": role, "content": [{"type": "text", "text": text}]}
-    for role, text in (("user", "q"), ("assistant", "a"), ("user", "q"), ("assistant", "a"))
-]
-
 
 def _reject_rendered_bos(processor, tokenizer) -> None:
     """Refuse a chat template that renders ``<bos>`` for a prefix-LM processor, which puts one after each row's
     last image itself: a row would hold two, as would every prompt the same template renders for serving."""
     bos = tokenizer.bos_token
-    if bos and bos in render_vlm_text(processor, _PROBE_CONVERSATION):
+    if bos and bos in render_vlm_text(processor, TEXT_PROBE_CONVERSATIONS[0]):
         raise ValueError(
             f"The chat template renders {bos}, which this prefix-LM (PaliGemma) processor already puts after each "
             f"row's last image, so every row would hold two. Remove the BOS from the chat template (a Gemma "
@@ -78,7 +72,7 @@ class VLMDataCollator:
             else None
         )
         # At construction: the union reads the full vocab dict, too costly per batch for a verdict that cannot change.
-        self.image_token_ids = tuple(resolve_image_token_ids(tokenizer, processor))
+        self.media_token_ids = tuple(resolve_media_token_ids(tokenizer, processor))
         # The processor marks no suffix in a rendered conversation (all 0: one bidirectional prefix).
         self.prefix_lm = has_prefix_lm_attention(model_config)
         if self.prefix_lm:
@@ -86,7 +80,7 @@ class VLMDataCollator:
         if train_on_completions_only:
             reject_untrainable_completions(
                 lambda conversation: render_vlm_text(processor, conversation),
-                (_PROBE_CONVERSATION,),
+                TEXT_PROBE_CONVERSATIONS,
                 tokenizer,
                 response_prompt_template,
                 self.eos_token_ids,
@@ -119,7 +113,8 @@ class VLMDataCollator:
             )
         texts = [self._render(history_of(example), example) for example in examples]
         row_images = [example.get("images") or () for example in examples]
-        batch = run_vlm_processor(self.processor, texts, row_images, padding=True)
+        row_audios = [example.get("audios") or () for example in examples]
+        batch = run_vlm_processor(self.processor, texts, row_images, row_audios=row_audios, padding=True)
         reject_over_length_vlm_batch(batch, self.max_length, subject)
         return batch
 
@@ -138,13 +133,13 @@ class VLMDataCollator:
                 batch["labels"][row, position] = LABEL_IGNORE_INDEX
 
     def _build_labels(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None) -> torch.Tensor:
-        """Pad and image tokens masked, and with ``train_on_completions_only`` everything outside the completions."""
+        """Pad and media tokens masked, and with ``train_on_completions_only`` everything outside the completions."""
         return build_training_labels(
             input_ids,
             self.tokenizer,
             self.response_prompt_template,
             self.train_on_completions_only,
-            extra_ignore_token_ids=self.image_token_ids,
+            extra_ignore_token_ids=self.media_token_ids,
             attention_mask=attention_mask,
             eos_token_ids=self.eos_token_ids,
             span_policy=self._COMPLETION_SPAN_POLICY,

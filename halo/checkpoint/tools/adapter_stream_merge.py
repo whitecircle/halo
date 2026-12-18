@@ -39,6 +39,8 @@ from halo.checkpoint.format import (
 )
 from halo.checkpoint.hub_layout import CheckpointNamespace
 from halo.checkpoint.reading import (
+    FP8_HEADER_DTYPE,
+    SAFETENSORS_FLOAT_DTYPES,
     StreamingCheckpointReader,
     checkpoint_shard_files,
     detect_model_type,
@@ -48,6 +50,7 @@ from halo.checkpoint.reading import (
     reject_partial_checkpoint,
 )
 from halo.checkpoint.sidecars import PROVENANCE_GPT_OSS_SINKS, copy_training_sidecars
+from halo.checkpoint.tools.fp8_dequant import DequantizedStream, static_fp8_rules
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
     preflight_resource_warning,
@@ -59,6 +62,7 @@ from halo.checkpoint.writing import StreamingShardWriter
 from halo.model_loading.checkpoint_keys import build_key_plan
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
 from halo.model_loading.model_preparation import resolve_auto_model_class, resolve_build_config
+from halo.model_loading.quantization_routes import is_native_static_fp8
 from halo.model_loading.tokenizer_setup import load_processing_class
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, is_sink_key, neutralized_sink_value
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
@@ -88,9 +92,10 @@ _LORA_WEIGHT_KEY = re.compile(r"^(?P<module>.+)\.lora_(?P<half>[AB])\.(?P<param>
 _MAGNITUDE_KEY = re.compile(r"^(?P<module>.+)\.lora_magnitude_vector$")
 _EXPERT_KEY = re.compile(r"^(?P<layer>.+)\.experts\.(?P<attr>[^.]+)\.lora_(?P<half>[AB])$")
 _DELTA_BYTES_PER_ELEMENT = 4
-# Stored dtypes (safetensors names) whose values are the weight itself, so a delta adds to them.
-_FOLDABLE_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 _LAYER_COPIES_IN_FLIGHT = 3
+_FUSED_GATE_UP_KINDS = frozenset(
+    {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
+)
 
 # A key's fold: the merged tensor from the base's.
 Fold = Callable[[torch.Tensor], torch.Tensor]
@@ -150,11 +155,6 @@ class _ExpertLayer:
             self.deltas = None
         # The gather's own arithmetic, so a merge-on-save and this agree bit for bit.
         return (base.float() + delta).to(base.dtype)
-
-
-_FUSED_GATE_UP_KINDS = frozenset(
-    {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
-)
 
 
 def _required_attrs(kind: ExpertLayoutKind, present: set[str]) -> set[str]:
@@ -264,6 +264,8 @@ class _MergePlan:
     delta_bytes: int
     # The run trained with neutralized GptOss sinks, and the base stores them live.
     neutralizes_sinks: bool = False
+    # A static-FP8 release read as its bf16 conversion (:func:`_static_fp8_decode`).
+    decode: DequantizedStream | None = None
 
     def fold(self, key: str, tensor: torch.Tensor) -> torch.Tensor:
         if self.neutralizes_sinks and is_sink_key(key):
@@ -276,15 +278,16 @@ class _MergePlan:
 
 
 def _unmergeable_remedy(holds_expert_lora: bool) -> str:
-    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a tied embedding pair
-    untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
+    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a split tied embedding
+    pair untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
     pair."""
     if holds_expert_lora:
         return (
             "an adapter holding native expert LoRA has no in-memory merge, which would drop its expert deltas: train "
-            "with merge_expert_lora_on_save: true, whose gathered save folds both halves and writes a tied embedding "
-            "pair untied. That flag refuses a LoRA on either half of a tied pair, so list such a half in "
-            "lora_modules_to_save instead of lora_target_modules, or leave it out"
+            "with merge_expert_lora_on_save: true, whose gathered save folds both halves, writing a copy of one half "
+            "of a tied embedding pair untied and one copy both halves share tied. That flag refuses a LoRA on either "
+            "half of a tied pair, so list such a half in lora_modules_to_save instead of lora_target_modules, or "
+            "leave it out"
         )
     return "a dense adapter merges in memory with merge_peft_adapters.py without --streaming"
 
@@ -346,11 +349,29 @@ def resolve_expert_lora_spec(config: dict) -> ExpertLoraSpec:
     return ExpertLoraSpec(r=config["r"], alpha=config["lora_alpha"], use_rslora=bool(config.get("use_rslora")))
 
 
-def _base_tensors(base_dir: str) -> dict[str, _StoredTensor]:
+def _static_fp8_decode(base_dir: str) -> DequantizedStream | None:
+    """The bf16 converter's stream (``convert_mistral4_bf16.py``) of a base that is a static-FP8 release the lazy
+    loaders also decode (its family sets ``lazy_decodes_static_fp8``), validated before any write, else None. Such a
+    base streams through the converter's decode, so the merge folds into the weights the converted copy holds, and
+    writes what a merge over that copy writes."""
+    config = read_checkpoint_config(base_dir, missing_ok=True) or {}
+    if not is_native_static_fp8(find_moe_family_spec(config.get("model_type")), config.get("quantization_config")):
+        return None
+    return DequantizedStream.open(base_dir, static_fp8_rules(base_dir))
+
+
+def _base_tensors(base_dir: str, decode: DequantizedStream | None = None) -> dict[str, _StoredTensor]:
+    """Each base key's shape and stored dtype, as ``decode`` yields them where given: no scale or activation-scale
+    sidecar, and every fp8 weight and float tensor at bf16."""
     stored = {}
     for _shard, reader, key in iter_checkpoint_shard_entries(base_dir):
+        if decode is not None and decode.rules.is_sidecar(key):
+            continue
         view = reader.get_slice(key)
-        stored[key] = _StoredTensor(tuple(view.get_shape()), view.get_dtype())
+        dtype = view.get_dtype()
+        if decode is not None and (dtype == FP8_HEADER_DTYPE or dtype in SAFETENSORS_FLOAT_DTYPES):
+            dtype = "BF16"
+        stored[key] = _StoredTensor(tuple(view.get_shape()), dtype)
     return stored
 
 
@@ -545,7 +566,8 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     by_key = {key: layer for layer in layers.values() for key in layer.hub_shapes}
     sidecar = _read_balancing_sidecar(adapter_dir)
 
-    base = _base_tensors(base_dir)
+    decode = _static_fp8_decode(base_dir)
+    base = _base_tensors(base_dir, decode)
     base_shapes = {key: stored.shape for key, stored in base.items()}
     remedy = _unmergeable_remedy(bool(experts))
     stored, tied = (
@@ -557,8 +579,9 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     if tied_rewrites:
         raise ValueError(
             f"The adapter at {adapter_dir} rewrites {tied_rewrites}, which the base at {base_dir} ties to another "
-            f"tensor (tie_word_embeddings): the run computed the two with different weights, and the streaming merge, "
-            f"which keeps the base's keys and config, would write one weight for both; {remedy}."
+            f"tensor (tie_word_embeddings). The streaming merge keeps the base's keys and config, which hold one "
+            f"tensor for both halves, so it refuses a rewrite of either half, whether the run computed the two with "
+            f"different weights or from one copy both share (ensure_weight_tying); {remedy}."
         )
     neutralizes_sinks = _has_neutralized_sinks(adapter_dir)
     sinks = {key for key in base if is_sink_key(key)} if neutralizes_sinks else set()
@@ -612,11 +635,12 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
         ),
         default=0,
     )
-    return _MergePlan(folds, by_key, delta_bytes, neutralizes_sinks)
+    return _MergePlan(folds, by_key, delta_bytes, neutralizes_sinks, decode)
 
 
 def _merged_tensors(base_dir: str, plan: _MergePlan) -> Iterator[tuple[str, torch.Tensor]]:
-    for key, tensor in iter_checkpoint_tensors(base_dir):
+    tensors = iter_checkpoint_tensors(base_dir) if plan.decode is None else plan.decode.tensors()
+    for key, tensor in tensors:
         yield key, plan.fold(key, tensor)
 
 
@@ -624,7 +648,7 @@ def _reject_packed_tensors(base_dir: str, adapter_dir: str, rewritten: dict[str,
     """``rewritten`` maps each base tensor the merge would rewrite to its stored dtype. A packed tensor (NVFP4
     nibbles, MXFP8 or fp8 bytes with their scales apart) is no weight, and a fold adds its delta to the stored
     values at the stored dtype. A quantized base whose rewritten tensors are all stored as floats merges."""
-    packed = sorted(f"{key} ({dtype})" for key, dtype in rewritten.items() if dtype not in _FOLDABLE_DTYPES)
+    packed = sorted(f"{key} ({dtype})" for key, dtype in rewritten.items() if dtype not in SAFETENSORS_FLOAT_DTYPES)
     if not packed:
         return
     raise ValueError(
@@ -648,9 +672,11 @@ def merge_adapter_streaming(
     spelling, the base's config and tokenizer files are copied (the adapter's tokenizer replaces them), and the
     adapter config lands in ``original_adapter_config/``. A Hub base is read at the commit the adapter records, or at
     ``base_revision``. A rewrite of a tensor the base stores packed is refused, and every key the adapter rewrites is
-    resolved against the base before the first write, so a refusal leaves no output. A run that trained with
-    neutralized GptOss sinks gets them back: the base stores them live, and the merge writes each at its dtype
-    minimum."""
+    resolved against the base before the first write, so a refusal leaves no output. A static-FP8 release the lazy
+    loaders decode (Mistral Small 4 as published) is decoded as the bf16 converter decodes it, before the fold: the
+    output is bf16 with no scale sidecars and no ``quantization_config``, what a merge over the converted copy writes.
+    A run that trained with neutralized GptOss sinks gets them back: the base stores them live, and the merge writes
+    each at its dtype minimum."""
     reject_partial_checkpoint(adapter_dir)
     reject_in_place_conversion(adapter_dir, output_dir)
     config = read_adapter_config(adapter_dir)
@@ -669,18 +695,22 @@ def merge_adapter_streaming(
         preflight_resource_warning(
             "merge_peft_adapters",
             output_dir,
-            disk_bytes=sum(os.path.getsize(shard) for shard in shards),
+            disk_bytes=plan.decode.output_bytes if plan.decode else sum(os.path.getsize(shard) for shard in shards),
             ram_bytes=writer.max_resident_bytes + _LAYER_COPIES_IN_FLIGHT * plan.delta_bytes,
         )
         os.makedirs(output_dir, exist_ok=True)
         log = logger.info if verbose else lambda message: None
+        decoding = ", decoding its static-FP8 weights to bf16 as the converter does" if plan.decode else ""
         log(
-            f"Streaming {adapter_dir} into {base_dir}: {len(plan.folds)} tensors and {len(set(map(id, plan.expert_layer_of.values())))} expert layers"
+            f"Streaming {adapter_dir} into {base_dir}{decoding}: {len(plan.folds)} tensors and "
+            f"{len(set(map(id, plan.expert_layer_of.values())))} expert layers"
         )
         for key, tensor in _merged_tensors(base_dir, plan):
             writer.add(key, tensor)
         writer.close_as_hf_checkpoint()
     copy_checkpoint_aux_files(base_dir, output_dir, include_resume_sidecars=False)
+    if plan.decode is not None:
+        plan.decode.finish_config(output_dir)
     processing_class = load_processing_class(adapter_dir, trust_remote_code=trust_remote_code)
     if processing_class is not None:
         processing_class.save_pretrained(output_dir)

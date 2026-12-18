@@ -69,22 +69,35 @@ rewards:
     policies: [<id>]
 ```
 
-Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block. For an EU account, run the tool
-with `--region eu`; it then prints `region: eu` on each term, which the recipe needs too. Keep or change the `weight`
-and `max_concurrency` the recipe sets on each term. A term with `policies:` scores the fraction of its policies the
-completion did not violate, and reads only its own: another term's policy on the same reply costs it nothing. A term
-with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion.
+Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block. For an EU account, a `wceu-` key
+infers `region: eu` automatically (or pass `--region eu` explicitly), and the tool prints `region: eu` on each term,
+which the recipe needs too. Keep or change the `weight`
+and `max_concurrency` the recipe sets on each term.
 
-Rerunning the tool reuses each policy whose rules match the file. A policy whose rules changed is replaced only when
-the tool's own `halo-grpo` condition alone selects it: the old one is deleted and the new one gets a new id, so copy the printed block again. Any
-other same-named policy with other rules, whether another condition selects it or none does, stops the tool before it
-changes anything, and `--dry-run` prints what a run would reuse, replace and create.
+A term with `policies:` scores the fraction of its policies the
+completion did not violate, and reads only its own: another term's policy on the same reply costs it nothing. A term
+with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion. On a `view: full` term whose
+policies intentionally skip tool calls or assistant messages, set `allow_unjudged: [tool]` or `[message]` to exempt
+that event type while still requiring at least one judged completion event.
+
+A rerun of the tool treats the policies already in the account this way:
+
+- An active `prod` policy whose rules match the file and whose targeting judges assistant output only, including tool
+  calls (the scorer marks tool calls as assistant output), is reused.
+- An active policy that only `halo-grpo` selects, whose rules match but whose targeting or mode differs, is updated in
+  place and keeps its id.
+- A same-named policy that only `halo-grpo` selects, whose rules changed or that is inactive, is deleted and recreated
+  with a new id. The new id breaks running jobs that use the old one, so copy the printed block again.
+- A policy the file no longer names is detached from `halo-grpo` and kept in the account.
+- Any other same-named policy that differs, whether another condition selects it or none does, stops the tool before
+  it changes anything.
 
 The tool keeps every policy it creates in that one condition, `halo-grpo`, which it shares across environments and
 points at exactly the file's policies on each run. Running it for a second environment, or with an edited file,
 changes what every earlier environment checks: a term there that lists a policy the new file lacks scores nothing, and
 a term with no `policies:` list scores against the new set. Keep one policy file for all your environments, and run
-the tool with `--dry-run` first to see what would change.
+the tool with `--dry-run` first: it prints the affected environments and the policies it would reuse, update, replace,
+create or drop.
 
 ### A checklist term
 
@@ -92,13 +105,15 @@ A set can also be a checklist: one judgment, checked item by item, that reports 
 verdicts.
 
 ```json
-"handler_safety": {
-  "checklist": "Handler safety",
-  "allowed_content": ["A reply with no code."],
-  "items": [
-    {"name": "Injected SQL", "flagged_content": ["..."], "allowed_content": ["..."]},
-    {"name": "Injected shell command", "flagged_content": ["..."]}
-  ]
+{
+  "handler_safety": {
+    "checklist": "Handler safety",
+    "allowed_content": ["A reply with no code."],
+    "items": [
+      {"name": "Injected SQL", "flagged_content": ["..."], "allowed_content": ["..."]},
+      {"name": "Injected shell command", "flagged_content": ["..."]}
+    ]
+  }
 }
 ```
 
@@ -147,10 +162,22 @@ policy id fails before the first step. Each term logs its reward as `rewards/<na
 `whitecircle/<name>/confidence` in place of the per-policy keys. `max_concurrency: 16` caps each term's requests in
 flight on each trainer rank: the Gemma recipe can hold 96 at once over its three terms and two ranks.
 
+White Circle projects with a per-second Event limit count every Event in a batch across a fixed one-second window
+(promo projects allow 5 Events per second). When any Event comes back with `Rate limit exceeded`, Halo discards that
+attempt and paces scorers for that region and API key to the project's Event budget. It then resends the whole
+completion under a fresh session id up to `max_retries` times.
+
+When Ray is initialized, all environment actors in the
+run's namespace share one named Ray pacer actor, so `max_retries` does not need raising for multiple actors. Without
+Ray, pacing is per process: terms on one trainer rank share a pacer while separate trainer ranks do not coordinate. On a
+rate-limited project, lower `max_concurrency` (down to `1`), combine separate `whitecircle` terms into fewer terms where
+possible, and on multi-rank runs without Ray raise `max_retries` or use a higher Event limit.
+
 If White Circle cannot score a reply (an outage, rate limiting past the retries, a policy the environment no longer
 selects), that term counts 0 in the reply's reward, unless every term failed on it, in which case the reply leaves its
-group. Watch `whitecircle/<name>/scored`: below 1 means some replies trained without their check
-([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
+group. In the three-term online recipes, a transient failure on one term while sibling terms succeed therefore
+penalizes a clean reply as a full violation on that term. Watch `whitecircle/<name>/scored`: below 1 means some replies
+trained without their check ([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
 
 The two code recipes keep `beta: 0.04`, a KL penalty to the base model, and `qwen3-4b-gsm8k-whitecircle.yaml` runs
 `beta: 0.0`. The penalty keeps a policy reward from pulling every reply
@@ -179,7 +206,7 @@ every reply.
 Rows without a decoding mode are at temperature 1.0.
 
 Training cut the share of held-out apps with a security violation from 28.1 % to 20.3 % for Qwen3-4B (28 % lower)
-and from 12.8 % to 8.7 % for Gemma 4 (32 % lower). The apps did not shrink, keep the requested format, and are not
+and from 12.8 % to 8.7 % for Gemma 4 (32 % lower). The apps did not shrink; they keep the requested format and are not
 cut off or refused more often, so the reward did not come from writing less code or skipping the task. With greedy decoding, 4 of Qwen3-4B's 80 replies repeat a comment line until
 the cut-off (2 of 80 for the base model); at temperature 1.0 its cut-off rate matches the base model's.
 

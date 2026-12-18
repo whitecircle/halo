@@ -15,10 +15,10 @@ import types
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import init_distributed_environment, initialize_model_parallel
-from vllm.models.inkling2.lora import Inkling2MoEWithLoRA
-from vllm.models.inkling2.moe import Inkling2Experts, Inkling2Gate
-from vllm.models.inkling2.ops.moe import route
-from vllm.models.inkling2.ops.mxfp8 import mxfp8_quantize
+from vllm.models.inkling2.nvidia.lora import Inkling2MoEWithLoRA
+from vllm.models.inkling2.nvidia.moe import Inkling2Experts, Inkling2Gate
+from vllm.models.inkling2.nvidia.ops.moe import route
+from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
 
 CONFIG = types.SimpleNamespace(
     hidden_size=4608,
@@ -39,7 +39,7 @@ TOKEN_SLOTS = (0, 1, -1)
 TOKENS = (8, 300, 700)
 # Relative error of the expert output with LoRA against the reference, which models both GEMMs' MXFP8 inputs: the base
 # output alone is 1.4% off it (the kernels' approximate sigmoid and tanh round some activations to other MXFP8 steps).
-# The deltas are 10% to 40% of the output, so one dropped, or B's gate and up rows taken in the wrong order, fails.
+# The deltas are 8% to 37% of the output, so one dropped, or B's gate and up rows taken in the wrong order, fails.
 TOLERANCE = 0.02
 
 

@@ -11,7 +11,11 @@ import pytest
 import torch
 from torch.nn.functional import log_softmax, softmax
 
-from halo.configs.distillation import TEMPERATURE_FREE_DISTILL_LOSSES, TeacherDistillationConfig
+from halo.configs.distillation import (
+    TEMPERATURE_FREE_DISTILL_LOSSES,
+    AlignedGroupDistillLoss,
+    TeacherDistillationConfig,
+)
 from halo.trainers.distillation.divergences import (
     DIVERGENCES,
     call_divergence,
@@ -316,7 +320,9 @@ def test_beta_is_the_constant_base_without_windows_or_a_total():
 
 
 def test_the_temperature_free_losses_are_the_ones_whose_definition_takes_none():
-    losses = get_args(get_type_hints(TeacherDistillationConfig)["distill_loss"])
+    losses = set(get_args(get_type_hints(TeacherDistillationConfig)["distill_loss"])) - set(
+        get_args(AlignedGroupDistillLoss)
+    )
     assert {
         name for name in losses if "temperature" not in inspect.signature(DIVERGENCES[name]).parameters
     } == TEMPERATURE_FREE_DISTILL_LOSSES

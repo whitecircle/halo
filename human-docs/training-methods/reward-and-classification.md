@@ -5,7 +5,7 @@ Both methods put a small scoring head on a language model and train it with
 and is fit to preference pairs; use it to rank or filter generations. A classifier emits a label per
 document; use it to tag them. Both need a sequence-classification head for the model family, which
 transformers ships for most dense text families but, among the supported MoE families, only for GPT-OSS,
-Qwen3 MoE, Qwen3-Next and Mistral 4; Halo adds Gemma 4 and MoE Qwen3.5/3.6.
+Qwen3 MoE, Qwen3-Next and Mistral 4; Halo adds Gemma 4, MoE Qwen3.5/3.6 and Muse Glimmer.
 
 ## Reward modeling
 
@@ -32,8 +32,8 @@ mean score gap. Watch `min_reward` / `max_reward` for a distribution drifting fa
 
 ## Classification
 
-Single-label and multi-label sequence classification, for safety filters, topic routing or detectors.
-Text only.
+Classification trains a single-label or multi-label sequence classifier, for safety filters, topic
+routing or detectors, on text only.
 
 **Data.** A `prompt` conversation or a raw text column named by `text_field`, plus `label`: one value per
 row (string or integer) for single-label, a list for multi-label. The label set comes from the training

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""Each toolkit-registered classification head resolves through ``AutoModel``: transformers ships none for Gemma 4 or
-MoE Qwen3.5/3.6 (composite and text configs), so a missing spelling fails at load on a checkpoint that trained fine."""
+"""Each toolkit-registered classification head resolves through ``AutoModel``: transformers ships none for Gemma 4, MoE
+Qwen3.5/3.6 (composite and text configs) or Muse Glimmer, so a missing spelling fails at load on a checkpoint that
+trained fine."""
 
 from __future__ import annotations
 
@@ -16,14 +17,21 @@ from transformers.models.auto.modeling_auto import (
     MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES,
 )
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config, Gemma4TextConfig
+from transformers.models.muse_glimmer import MuseGlimmerConfig
 from transformers.models.qwen3_5_moe import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
 
 # Importing is the registration under test.
 from halo.models.upstream.seq_cls_heads import (
     Gemma4ForSequenceClassification,
     Gemma4TextForSequenceClassification,
+    MuseGlimmerForSequenceClassification,
     Qwen3_5MoeForSequenceClassification,
     Qwen3_5MoeTextForSequenceClassification,
+)
+from tests.common.models import (
+    TINY_MUSE_GLIMMER_TEXT_CONFIG,
+    TINY_MUSE_GLIMMER_VISION_CONFIG,
+    TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
 )
 from tests.common.repo import REPO_ROOT
 
@@ -81,6 +89,15 @@ _REGISTRATIONS = [
         "qwen3_5_moe_text",
         lambda: Qwen3_5MoeTextConfig(**_QWEN3_5_MOE_TEXT_KWARGS),
         Qwen3_5MoeTextForSequenceClassification,
+    ),
+    (
+        "muse_glimmer",
+        lambda: MuseGlimmerConfig(
+            text_config={**TINY_MUSE_GLIMMER_TEXT_CONFIG, "pad_token_id": 0},
+            vision_config=dict(TINY_MUSE_GLIMMER_VISION_CONFIG),
+            **TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
+        ),
+        MuseGlimmerForSequenceClassification,
     ),
 ]
 _IDS = [entry[0] for entry in _REGISTRATIONS]

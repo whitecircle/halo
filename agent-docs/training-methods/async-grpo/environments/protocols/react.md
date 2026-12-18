@@ -13,7 +13,9 @@ Observation: 100
 Final Answer: 110
 ```
 
-An action's arguments are read as a Python call of literals (a triple-quoted `code` argument arrives whole), else by a `name=value` pattern. Arguments neither reads bind as none, which a tool with a required argument refuses as a tool error. An `Action:` that spells no call gets the format hint. Neither is an episode error.
+An action's arguments are read as a Python call of literals (a triple-quoted `code` argument arrives whole), else by a `name=value` pattern. Arguments neither reads bind as none, which a tool with a required argument refuses as a tool error. An `Action:` that spells no call gets the format hint. Neither is an episode error. One action runs per turn: the first, read up to the next `Thought:`, `Action:` or `Observation` line, so a second action or a made-up observation after it is ignored.
+
+A line inside a string literal in an action's brackets, `tool_name(...)` or a JSON action's `{...}`, is not read as a label. So a code line such as `answer: int = 4` or `observation = x` neither becomes the Final Answer nor ends the action, while a line outside any string keeps its label even where a bracket further on balances a call left open. Brackets and quotes inside a string literal or a `#` comment are skipped when the closing bracket is found, and a quote or `#` right after a letter or digit, as in an unquoted `O'Reilly` or `C#`, starts neither, though a string prefix such as the `r` of `r'''` still opens a string. A call that never closes is read line by line, and so is every call after it, since where its arguments end is unknown.
 
 ## Configuration
 
@@ -41,13 +43,13 @@ The [common knobs](../README.md#common-knobs) apply too. The native protocol's `
 
 ## Reward
 
-The grade is 1 when the final answer matches, 0 otherwise, priced as `reward/objective` ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
+The grade is 1 when the final answer matches and 0 otherwise. The `environment` term turns it into `reward/objective` ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
 
 - Matching is all-or-nothing: exact match after normalization (`\boxed{}`, bold, answer prefixes), then a numeric compare at 1% relative tolerance, capped at half a unit of the last digit for a gold written as an integer ([`numeric_match`](../tasks/qa-benchmarks.md)).
 - An `answer_validator` `(final_answer, expected) -> bool` grades instead wherever one is passed, and clears `requires_answer` ([From Python](#from-python)). Without one the presets require the `answer` column.
 - A validator that raises marks the episode `episode_invalid` and grades it 0.
 
-Per-turn shaping, logged as `reward/turn_shaping`: `+thought_reward` or `-no_thought_penalty` for the Thought, and `+tool_success_reward` / `-tool_error_penalty` for the call, paid up to `tool_reward_cap`.
+Per-turn shaping, logged as `reward/turn_shaping`: `+thought_reward` or `-no_thought_penalty` for the Thought, and `+tool_success_reward` / `-tool_error_penalty` for the call. An episode's successful calls earn at most `tool_reward_cap` together.
 
 ### Refused and unproductive turns
 
@@ -84,6 +86,6 @@ env = build_react_math_environment(max_turns=10, answer_validator=my_validator)
 
 ## Related pages
 
-- [Environments](../README.md) — registry and common knobs.
-- [Native Tool-Use](native-tool-use.md) — the function-calling protocol.
-- [Async GRPO with Environments](../../README.md) — the trainer.
+- [Environments](../README.md) holds the registry and the common knobs.
+- [Native Tool-Use](native-tool-use.md) covers the function-calling protocol.
+- [Async GRPO with Environments](../../README.md) covers the trainer.

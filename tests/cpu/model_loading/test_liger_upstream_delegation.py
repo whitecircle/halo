@@ -9,6 +9,7 @@ import types
 
 import pytest
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
+from transformers import PreTrainedModel
 from transformers.loss import loss_utils
 
 from halo.model_loading.liger import dispatch
@@ -227,11 +228,11 @@ print("FAILURES:" + "|".join(failures))
 def test_a_delegating_probe_is_called_with_cross_entropy_withheld(monkeypatch):
     probe = _DelegatingProbe(MODEL_TYPE_TO_APPLY_LIGER_FN["qwen3_next"])
     monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "qwen3_next", probe)
-    original = loss_utils.nn
+    original, loss_function = loss_utils.nn, PreTrainedModel.loss_function
     try:
         applied = dispatch._run_resolved_applier("qwen3_next", {})
     finally:
-        loss_utils.nn = original
+        loss_utils.nn, PreTrainedModel.loss_function = original, loss_function
     assert applied["cross_entropy"] is True
     assert probe.calls == [
         {

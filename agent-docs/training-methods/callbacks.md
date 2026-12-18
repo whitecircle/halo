@@ -49,7 +49,7 @@ Memory keys take no prefix: `allocated_gb`, `reserved_gb`, `peak_allocated_gb`, 
 
 The callback is off by default because MFU misleads for multi-sequence trainers: DPO, SMPO and reward forward both chosen and rejected, and distillation also the teacher. Turning it on sets `include_num_input_tokens_seen="all"`: each micro-batch adds its attended tokens on the device. The callback's step end sums the step over the world in the same host read as the step's attention work and data wait, where HF's own count gathers and syncs on every micro-batch. Without the callback the count is summed at each log and before each save, so it is exact in the logs and in `trainer_state.json` but lags between them in the state a callback sees.
 
-The reference peak is keyed on `lowp_precision` only on the native path; the simulated path runs bf16 matmuls and scores against the bf16 reference peak. S-MFU scales the expert term by `(top_k / num_experts) × ep_size`; `expert_tp_size` already divides the local expert params.
+The reference peak is keyed on `lowp_precision` only on the native path, where native `fp8` and native `mxfp4` both score against the fp8 peak: the `mxfp4` kernel multiplies an fp8 activation by the fp4 weight, an MMA DeepGEMM issues at the fp8 rate. The simulated path runs bf16 matmuls and scores against the bf16 reference peak. S-MFU scales the expert term by `(top_k / num_experts) × ep_size`; `expert_tp_size` already divides the local expert params.
 
 Throughput counts attended tokens, never padding: per token group (`input_ids` and every `<group>_input_ids`, as SMPO's prompt / chosen / rejected and the embedding columns) the `attention_mask` sum, else the `row_lengths` a packing collator emits for rows it keeps apart under pipeline parallelism, else the last `cu_seq_lens_q` offset, else the element count of a batch with nothing to tell (`count_attended_tokens`, `halo/trainers/metrics/token_metrics.py`).
 
@@ -77,7 +77,7 @@ It emits nothing in three cases:
 - Under pipeline parallelism, where it is not wired: the stage forwards return bare tensors without `router_logits`, so `bias_update`, on a family whose EP layers export the bias, is the route to load metrics there.
 - Where `output_router_logits` is off, stamped forced-off by the balancing strategy or just unset. The flag costs a `[B*S, num_experts]` tensor per MoE layer per forward and adds the aux loss, so metrics never enable it; opt in via `model_init_kwargs`.
 
-Two live paths bypass the hooks even when wired: an EP layer routing without the HF router module (`SEVERS_AUX_LOSS`: Bailing/Ling, Inkling, DeepSeek-V4, Nemotron-H), and a GRPO trainer taking log-probs from the backbone alone. Both warn once after the first step; use `bias_update` there.
+Two live paths bypass the hooks even when wired: an EP layer routing without the HF router module (`SEVERS_AUX_LOSS`: Bailing/Ling, Inkling, DeepSeek-V4, Nemotron-H, Muse Spark), and a GRPO trainer taking log-probs from the backbone alone. Both warn once after the first step; use `bias_update` there.
 
 ### Expert token counts over the run
 
@@ -108,10 +108,10 @@ The mode holds an **export contract**: `bias_update` is accepted only where the 
 |---|---|
 | Zaya | Native persistent `balancing_biases` buffer, in every parallelism mode |
 | GPT-OSS | `router.bias`, the hub router's own logit-space bias |
-| GLM-4, Laguna, GLM-5 Next, Inkling, Inkling 2, DeepSeek-V4, Step-3.7, Nemotron-H | `gate.e_score_correction_bias` (Laguna's hub spelling: `experts.e_score_correction_bias`) |
+| GLM-4, Laguna, GLM-5 Next, Inkling, Inkling 2, DeepSeek-V4, Step-3.7, Nemotron-H, Muse Spark | `gate.e_score_correction_bias` (Laguna's hub spelling: `experts.e_score_correction_bias`) |
 | Bailing / Ling | The hub gate's persistent `expert_bias`, adopted whole, with no side-buffer fallback |
 | LFM-2 | The block's `expert_bias`, materialized with `use_expert_bias` flipped on for the export |
-| Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Mistral4, Cohere2 MoE | None — `bias_update_transient` only |
+| Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Qwen4, Mistral4, Cohere2 MoE | None — `bias_update_transient` only |
 | Gemma 4 | None, and no balancing route at all ([below](#gemma-4-has-no-balancing-path)) |
 
 The contract is checked on the enabled tree, not the class declaration: a renamed upstream slot, or one already FSDP-sharded as a DTensor, falls back to the side-buffer and `bias_update` then raises. Bailing has no fallback at all (`_supports_transient_balancing_bias = False`). A family on a weight-sync client's `DROPPED_BALANCING_BIAS_MODEL_TYPES` (Laguna on vLLM) warns, naming that client's `ENGINE_RELEASE`, that the engine's loader skips the exported key, so a copy served there never routes on the trained bias.
@@ -190,7 +190,7 @@ Every case the hooks cannot route raises instead of dropping the gradient: a kep
 
 ### `auto` resolution per family
 
-`auto` proposes `bias_update` on three signals: a native `balancing_biases` router (Zaya); EP layers that sever the aux-loss path (DeepSeek-V4, Bailing, Inkling, Nemotron-H); or a `forward` taking no `output_router_logits` while an EP layer accepts the bias.
+`auto` proposes `bias_update` on three signals: a native `balancing_biases` router (Zaya); EP layers that sever the aux-loss path (DeepSeek-V4, Bailing, Inkling, Nemotron-H, Muse Spark); or a `forward` taking no `output_router_logits` while an EP layer accepts the bias.
 
 It commits only where the bias would land in exported state. GLM-4 MoE Lite, LFM-2 and Step-3.7 qualify on the third signal, since none of their modelings has aux-loss machinery. GLM-5 Next does not: its forward honors the flag, so `auto` gives `aux_loss` while the exported slot still serves an explicit `bias_update`, the Laguna shape.
 
@@ -227,7 +227,7 @@ Every bias mode checkpoints its biases to `router_balancing_biases.pt` on the FS
 
 The restore is all-or-nothing across ranks: a missing or torn file on some ranks raises, as does a saved bias whose shape does not match the live router, rather than being `copy_`-broadcast into it. A checkpoint without the file keeps zero-init biases and warns; a sidecar matching no live router drops every trained bias, with a warning, as a weight-sync RL leg does to a `bias_update` checkpoint.
 
-The PEFT merge (`merge_peft_adapters.py`) applies the sidecar into the model's native slots, materializing a config-gated slot the base lacks, since a merge starts from base weights that never saw the sign updates. A full checkpoint already carries the biases in those slots, so `convert_to_bf16.py` reads them back from its shards at the trained fp32. Saves keep balancing tensors at their trained fp32; a bf16 round trip would quantize away several 1e-3 steps.
+The PEFT merge (`merge_peft_adapters.py`) applies the sidecar into the model's native slots, materializing a config-gated slot the base lacks, since a merge starts from base weights that never saw the sign updates. A full checkpoint already carries the biases in those slots, so `convert_to_bf16.py` reads them back from its shards at the trained fp32. A router with no slot trained a transient bias neither tool can carry, and both tools name such routers in a warning. Saves keep balancing tensors at their trained fp32; a bf16 round trip would quantize away several 1e-3 steps.
 
 ## Relevant YAML
 

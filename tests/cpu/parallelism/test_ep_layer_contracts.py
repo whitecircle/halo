@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -28,6 +29,7 @@ from halo.kernels.fused_glu import GluCombine
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.trainers.parallelism.ep_layers import EPLayersMixin
+from tests.common.ep_reference import decoder_layer_index
 from tests.common.models import TINY_QWEN3_CONFIG, TINY_QWEN3_MOE_CONFIG
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -236,6 +238,23 @@ def test_gptoss_layer_reads_activation_constants_from_experts():
 def test_gptoss_layer_fails_loud_on_missing_activation_constants():
     with pytest.raises(AttributeError, match="alpha"):
         EPGptOssMoELayer(_GptOssBlock(with_activation_constants=False), single_process_ep_config(E))
+
+
+def test_step3p7_layers_run_their_own_clamp():
+    """Upstream marks an unclamped layer's experts ``limit = None`` (every release MoE layer but 43-44): such a layer
+    keeps the plain SiLU combine, and a clamped one latches the post-activation clamp at its own bound."""
+    model = apply_ep_layers(tiny_family_model(TINY_MOE_FAMILIES["step3p7"]), single_process_ep_config())
+    limits = model.config.get_text_config().swiglu_limits
+    adopted = {
+        decoder_layer_index(name): (layer.swiglu_limit, layer._fused_glu_mul) for name, layer in named_ep_layers(model)
+    }
+    assert {bool(limits[index]) for index in adopted} == {False, True}, f"no clamped and unclamped pair in {limits}"
+    assert adopted == {
+        index: (limits[index], GluCombine.clamped_silu(limits[index], clamp_activated=True))
+        if limits[index]
+        else (math.inf, GluCombine.silu())
+        for index in adopted
+    }
 
 
 def _grouped_mm_probe(use_grouped_mm: bool, expert_tp_size: int) -> EPGptOssMoELayer:

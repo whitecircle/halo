@@ -107,6 +107,11 @@ def test_a_history_rewriting_environment_without_sampled_tokens_is_refused_befor
 
 # Each of verify_rollout_template's refusals, driven through the script with a template from the repo.
 _TEMPLATES = REPO_ROOT / "jinja-templates"
+# No repo template raises at an environment level, so the level refusal runs the Qwen3.6 file behind a guard on high.
+_REFUSING_HIGH = (
+    "{% if reasoning_effort == 'high' %}{{ raise_exception('high is not a level') }}{% endif %}"
+    + (_TEMPLATES / "qwen3/qwen3.6-reasoning-effort.jinja").read_text()
+)
 
 
 def _template_check(env_grpo_module, template: str, *, thinking: bool = True, preserve=None, **env_kwargs):
@@ -128,16 +133,22 @@ def test_a_notes_run_on_its_recipes_template_passes_every_check(env_grpo_module)
     ("template", "settings", "refusal"),
     [
         ("qwen3/qwen3-native.jinja", {}, "same generation prompt at two of them"),
-        ("qwen3/qwen3.8-reasoning-effort.jinja", {"reasoning_effort": "high"}, "refuses reasoning_effort='high'"),
         ("step3p7/step3.7-reasoning-effort.jinja", {"thinking": False}, "same generation prompt either way"),
         ("gpt-oss/gpt-oss-harmony.jinja", {"carry_reasoning": True}, "drops the reasoning of a tool-calling turn"),
         ("qwen3/qwen3.6-reasoning-effort.jinja", {"preserve": True}, "changes nothing"),
     ],
-    ids=["levels-alike", "refused-fixed-level", "no-switch", "carry-dropped", "preserve-ignored"],
+    ids=["levels-alike", "no-switch", "carry-dropped", "preserve-ignored"],
 )
 def test_the_script_refuses_what_the_template_cannot_render(env_grpo_module, template, settings, refusal):
     with pytest.raises(ValueError, match=refusal):
         _template_check(env_grpo_module, template, **settings)
+
+
+def test_the_script_refuses_a_level_the_template_raises_at(env_grpo_module):
+    run = AsyncRolloutConfig(rollout_chat_template_kwargs={"preserve_thinking": False})
+    environment = build_environment("code_contests", {"notes": True, "reasoning_effort": "high"})
+    with pytest.raises(ValueError, match="refuses reasoning_effort='high'"):
+        env_grpo_module.verify_rollout_template(run, environment, TemplateTokenizer(_REFUSING_HIGH))
 
 
 # main's preflights that contact the rollout servers.
@@ -166,7 +177,7 @@ def test_the_rows_own_levels_join_the_template_check(env_grpo_module):
     and state it too."""
     run = AsyncRolloutConfig()
     environment = build_environment("code_contests", {"notes": True, "reasoning_effort": "medium"})
-    stating = TemplateTokenizer((_TEMPLATES / "qwen3/qwen3.8-reasoning-effort.jinja").read_text())
+    stating = TemplateTokenizer(_REFUSING_HIGH)
     env_grpo_module.verify_rollout_template(run, environment, stating, ("low",))
     with pytest.raises(
         ValueError, match="refuses reasoning_effort='high', a level the dataset's reasoning_effort cells"

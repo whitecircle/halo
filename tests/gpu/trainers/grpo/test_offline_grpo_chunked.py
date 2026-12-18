@@ -73,9 +73,9 @@ def _batch_parity_check(trainer) -> tuple[float, float]:
     with torch.no_grad():
         try:
             trainer._use_chunked_grpo_logprobs = False
-            full = trainer._get_per_token_logps(trainer.model, input_ids, attention_mask, logits_to_keep)
+            full = trainer._get_per_token_logps(trainer.model, input_ids, attention_mask, logits_to_keep, {})
             trainer._use_chunked_grpo_logprobs = True
-            chunked = trainer._get_per_token_logps(trainer.model, input_ids, attention_mask, logits_to_keep)
+            chunked = trainer._get_per_token_logps(trainer.model, input_ids, attention_mask, logits_to_keep, {})
         finally:
             trainer._use_chunked_grpo_logprobs = was_chunked
 

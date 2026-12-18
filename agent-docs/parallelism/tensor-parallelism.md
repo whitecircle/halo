@@ -148,12 +148,14 @@ gradient is already summed over the TP group. The rope half of their `kv_a_proj_
 output bypasses `kv_b_proj`, so a forward hook (`register_mla_rope_grad_reduction`) sums its
 gradient over the TP group.
 
-Halo does not use transformers' own `ReplicatedWithGradAllReduce`. Its forward wrapper registers a
+Halo does not use transformers' own `ReplicatedWithGradAllReduce`. Its forward pre-hook registers a
 post-accumulate-grad hook that re-reduces whatever sits in `.grad` on every backward, so under gradient
 accumulation each earlier micro-batch's contribution is multiplied by `tp_size` again per micro-step.
 On the HF-native `tp_plan="auto"` path `retarget_hf_replicated_grad_hooks` removes
-that wrapper before the first forward and registers the norms for the same step-time SUM; it raises if
-the plan asks for that reduction and no wrapper is found. Guarded by `tests/gpu/parallelism/tp/test_tp_attention_norm_grad.py`.
+that pre-hook before the first forward and registers the norms for the same step-time SUM; it raises if
+the plan asks for that reduction and no pre-hook is found, or if a forward already registered it.
+Guarded by `tests/gpu/parallelism/tp/test_tp_attention_norm_grad.py` (attention-only TP) and
+`tests/cpu/parallelism/test_tp_hf_norm_grad_accumulation.py` (the HF-native plan).
 
 MoE layers are never in this plan. In EP+TP the experts belong to EP; in pure-TP MoE they stay
 replicated.
@@ -172,6 +174,26 @@ overrides `_generate_single_turn` to broadcast the vLLM rollout tuple from the T
 custom trainers, add an `assert_rank_uniform` call (`halo.runtime.consensus`) at the suspect tensor:
 pass `tuple(t.shape)` to compare a shape, and `strict=True` to raise instead of warn. Halo itself
 calls it nowhere.
+
+Identical inputs do not make identical activations on Qwen3.5/3.6 MoE, the one TP-capable family that
+runs fla ahead of a router: its GatedDeltaNet layers run whole on every TP rank, on fla kernels each rank
+tunes for itself, and two configs can round an output apart in the last bit
+([Expert Tensor Parallelism → Limitations](expert-tensor-parallelism.md#limitations) says when). A router
+near a tie would then send a token to other experts on one partner, and the next sharded attention would
+sum heads computed from the two versions of that token. So both MoE TP loads, pure TP and EP+TP, end with
+`install_moe_input_agreement`: every MoE block, an EP layer or HF's block, and any router an EP layer
+names beside it, takes the TP group's first rank's copy of its input (`AgreeAcrossGroup`, a broadcast in
+forward and the identity in backward) before its router reads it, in every forward, a checkpoint's
+recompute and the no-grad passes included. Every partner then picks the same experts for every token,
+and the partners' residual streams differ by rounding only. Each MoE layer broadcasts one
+`[tokens, hidden]` tensor per forward. On B300 it cost Qwen3.5-35B-A3B at EP2 x TP2, a full fine-tune on
+four GPUs, about 2.3% of a step. A step took 459.6 ms with it and 449.1 ms without, the means of three runs a
+side after a warm-up.
+
+A config can keep its expert count while every layer builds a dense MLP (Qwen3 MoE with
+`decoder_sparse_step` past the depth, Mistral 4 with `first_k_dense_replace` at the depth). It still
+takes the pure-TP MoE load, routes nothing and gets no hook. A model holding MoE blocks (`is_moe_block`:
+experts held at a spelling a family spec declares) none of which the EP roster claims is refused at load.
 
 ## Local-shard linears
 
@@ -277,7 +299,7 @@ parallel-vs-baseline bound.
 
 ## Limitations
 
-**Trainers.** No trainer rejects TP; its trainer-level gates reject knobs (LoRA and
+**Trainers.** No trainer rejects TP; its trainer-level gates reject unsupported knobs (LoRA outside dense SFT and
 `load_best_model_at_end` below, online GRPO's `rollout_func`). Matrix:
 [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
@@ -304,7 +326,7 @@ rank.
 
 | Knob | Under TP | Gate |
 |---|---|---|
-| `use_peft` / LoRA, EP+TP included | rejected — PEFT adapters are plain tensors outside the TP graph, so the replicated half diverges and the sharded half is corrupted by the replicated-grad sync. Use LoRA with FSDP/DP, CP, or pure ETP | `reject_lora_under_tp` |
+| `use_peft` / LoRA | native PEFT LoRA on ordinary colwise/rowwise linears is supported for dense SFT with pure TP and DP=1, with `lora_dropout: 0.0` set explicitly (TRL otherwise defaults to the rejected 0.05); other trainers, MoE, EP+TP and unsupported adapter options are rejected | `reject_lora_under_tp`, `verify_native_tp_lora_model` |
 | native EP expert LoRA | rejected — the grouped expert adapters ride the EP-distributed expert weights, which both TP gates skip by param identity, so no adapter shape under EP+TP is gradient- or save/merge-covered. Train expert LoRA under EP without TP | same |
 | QLoRA / `load_in_4bit` | rejected — the TP loaders materialize plain de-quantized weights | `model_loading/parallel/load_rules.py` |
 | `fsdp_reshard_after_forward` | rejected at `data_parallel_size > 1` — a plain all-gather on TP-sharded DTensor params has no registered sharding strategy | `_reject_fsdp_settings` |

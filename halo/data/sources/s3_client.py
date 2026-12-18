@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import stat
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -86,6 +87,19 @@ def _local_files(root_path: str) -> list[tuple[str, str, int]]:
             local_file = os.path.join(root, name)
             files.append((local_file, os.path.relpath(local_file, root_path), os.path.getsize(local_file)))
     return files
+
+
+def _freed_by_removal(root_path: str) -> int:
+    """The bytes removing ``root_path`` gives back to its volume, counted low: the blocks its regular files hold there,
+    capped at their length, for files no other hard link keeps."""
+    device = os.lstat(root_path).st_dev
+    freed = 0
+    for root, _dirs, names in os.walk(root_path):
+        for name in names:
+            status = os.lstat(os.path.join(root, name))
+            if stat.S_ISREG(status.st_mode) and status.st_nlink == 1 and status.st_dev == device:
+                freed += min(status.st_size, status.st_blocks * 512)
+    return freed
 
 
 @dataclass
@@ -343,8 +357,9 @@ class S3Client:
         overwrite: bool = True,
         show_progress: bool = False,
     ) -> str:
-        """Returns ``local_path``; an existing one is removed first when ``overwrite``, else raises. A folder larger than
-        the free space at ``local_path`` raises before the transfer."""
+        """Returns ``local_path``; an existing one raises unless ``overwrite``, which removes it only once the source is
+        listed and fits. A key with no file under it, a single object included, raises ``FileNotFoundError``; a folder
+        larger than the free space at ``local_path``, counting what removing the old copy frees, raises ``OSError``."""
         full_key = self.full_key(key, subfolder)
         s3_uri = self.s3_uri(key, subfolder)
 
@@ -352,12 +367,9 @@ class S3Client:
             raise FileNotFoundError(f"Folder not found: {s3_uri}")
 
         local_path = os.path.abspath(local_path)
-        if os.path.exists(local_path):
-            if overwrite:
-                logger.info(f"Overwriting existing local folder: {local_path}")
-                shutil.rmtree(local_path)
-            else:
-                raise FileExistsError(f"Local folder already exists: {local_path}. Use overwrite=True to replace.")
+        replaces = os.path.exists(local_path)
+        if replaces and not overwrite:
+            raise FileExistsError(f"Local folder already exists: {local_path}. Use overwrite=True to replace.")
         prefix = full_key.rstrip("/") + "/"
         # A key ending in "/" is a folder marker (the S3 console's "Create folder"), not a file.
         files_to_download = [
@@ -365,13 +377,22 @@ class S3Client:
             for obj in self.list_prefix_objects(prefix)
             if not obj["Key"].endswith("/")
         ]
+        if not files_to_download:
+            raise FileNotFoundError(
+                f"No file under {s3_uri}/: the key names a single object or an empty folder, and a folder download "
+                f"fetches the files under it. Pass the key of the folder holding the files."
+            )
         total_size = sum(size for _key, _relative_path, size in files_to_download)
-        free = free_disk_bytes(local_path)
+        free = free_disk_bytes(local_path) + (_freed_by_removal(local_path) if replaces else 0)
         if total_size > free:
             raise OSError(
-                f"{s3_uri} holds {total_size / 1e9:.1f} GB but {local_path} has {free / 1e9:.1f} GB free. Free space "
-                f"there or download to a larger volume (for a training load's cache, HALO_S3_DATASET_CACHE_DIR)."
+                f"{s3_uri} holds {total_size / 1e9:.1f} GB but {local_path} has {free / 1e9:.1f} GB free"
+                f"{', counting the copy it would replace' if replaces else ''}. Free space there or download to a "
+                f"larger volume (for a training load's cache, HALO_S3_DATASET_CACHE_DIR)."
             )
+        if replaces:
+            logger.info(f"Overwriting existing local folder: {local_path}")
+            shutil.rmtree(local_path)
         os.makedirs(local_path, exist_ok=True)
 
         # Pre-create the tree single-threaded so the workers never race on os.makedirs of a shared parent.

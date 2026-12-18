@@ -1,0 +1,78 @@
+# Offline GRPO — Muse Spark Open (muse_spark) on GSM8K (pre-computed completions + rewards), LoRA on the text tower's
+# attention, EP=8, one 8x B300 node. Measured on 8x B300 with expandable segments on (runs of 10 and 5 steps): the load takes 60 to 66 s with the
+# shards in the page cache, and the peak is near 255,000 MiB of the card's 275,040.
+# No pinned rollout engine serves Muse Spark, so offline GRPO is its RL route.
+# Dataset rows need prompt/completions/rewards — generate via
+# scripts/inference/reward_model/rejection_sample.py --output_format offline_grpo (the default is preference).
+# See agent-docs/models/muse-spark.md and agent-docs/training-methods/grpo/offline.md.
+# Launch: torchrun --nproc_per_node=8 scripts/training/grpo/offline.py <this config>
+
+# --- Model ---
+model_name_or_path: unsloth/Muse-Spark-Open-816B-A42B   # the public mirror of the gated meta-models release
+model_revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220
+moe_balancing: none                   # the release's bias still routes; none leaves it where it ships
+
+# --- Parallelism (EP=8: one dispatch group, DP=8) ---
+expert_parallel_size: 8               # 256 routed experts -> 32/rank
+fp32_router: true                     # route from the checkpoint's fp32 router, as transformers does
+
+# --- LoRA on the text tower's attention and its output gate (the vision tower also names q/k/v_proj) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)'
+
+# --- Dataset ---
+# The file the rejection-sampling step above wrote: <output_dir>/<prompts stem>_<model>_offline_grpo.jsonl
+# (keep --output_dir off the small root FS).
+dataset:
+- path/to/gsm8k_<model>_offline_grpo.jsonl
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+loss_type: dapo                       # token mean over every row of the optimizer step, each weighted 1/group_size
+initial_min_log_prob: -0.5            # schedules to -3.0
+use_chunked_grpo_logprobs: true       # no [tokens x 202k] logits plane; the head's scale and softcap are declared
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true                 # EP requires reentrant GC (the trainer force-promotes false)
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Sequence Lengths ---
+max_prompt_length: 512
+max_completion_length: 3584
+
+# --- Output ---
+output_dir: checkpoints/offline-grpo-muse-spark-open-ep8
+save_steps: 1000                      # adapters only
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 1
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+
+# --- Generation Callback ---
+num_eval_examples: 10
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- Chat template ---
+# The hub template stamps the day it renders into its system block; this one renders a prompt alike on any day.
+chat_template: jinja-templates/muse-spark/muse-spark-fixed-date.jinja
+force_chat_template: true

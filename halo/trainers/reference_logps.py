@@ -236,9 +236,12 @@ class ReferenceLogpsMixin:
             f"log-probs for the '{name}' dataset ({REFERENCE_LOGPS_FILE} is missing or lacks that split), "
             "and they cannot be recomputed here: this resume built the policy from the checkpoint, "
             "so the sweep would score the TRAINED weights as the reference and zero every log-ratio. "
-            f"To recover, {reference_regeneration_steps(checkpoint)}. {PREVIOUS_CHECKPOINT_RECOVERY} Or "
-            f"supply the {list(needed)} columns, computed on the base model, in the dataset."
+            f"To recover, {reference_regeneration_steps(checkpoint)}. {PREVIOUS_CHECKPOINT_RECOVERY}"
+            f"{self._reference_column_recovery(needed)}"
         )
+
+    def _reference_column_recovery(self, needed: Sequence[str]) -> str:
+        return f" Or supply the {list(needed)} columns, computed on the base model, in the dataset."
 
     def _remember_reference_split(self, name: str, identity: Mapping, payload: Mapping, dataset: Dataset) -> None:
         self._reference_logps_by_split[name] = {**payload, **identity}

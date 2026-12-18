@@ -287,12 +287,14 @@ def plan_for(batch: dict, budget: int, slots: int, rows: int) -> MicrobatchPlan:
     return agree_microbatch_geometry(lengths, budget, slots=slots, ceiling=None, round_rows=rows)
 
 
-def timed_no_grad_pass(host, batch: dict, order: torch.Tensor | None, repeats: int) -> float:
-    """The best wall time of ``repeats`` no-grad recomputes with rows forwarded in ``order``, every rank fenced in and
-    out."""
+def timed_no_grad_rounds(host, batch: dict, orders: list[torch.Tensor | None], rounds: int) -> list[list[float]]:
+    """COLLECTIVE. Wall times in seconds of no-grad recomputes of ``batch``: ``rounds`` lists, each holding one time per
+    entry of ``orders`` in the order of ``orders`` (``None`` forwards the batch order). Each time is the slowest rank's
+    for one pass fenced by a barrier at both ends. One untimed pass per order runs first, and each round starts one
+    order later than the last, so a drift in the host's speed weighs on every order alike."""
     ids, mask, keep = stacked(batch)
-    best = float("inf")
-    for _ in range(repeats):
+
+    def one_pass(order: torch.Tensor | None) -> float:
         dist.barrier()
         torch.cuda.synchronize()
         start = time.perf_counter()
@@ -300,5 +302,15 @@ def timed_no_grad_pass(host, batch: dict, order: torch.Tensor | None, repeats: i
             host._recompute_logps_and_routing(ids, mask, keep, None, "train", order)
         torch.cuda.synchronize()
         dist.barrier()
-        best = min(best, time.perf_counter() - start)
-    return best
+        return time.perf_counter() - start
+
+    for order in orders:
+        one_pass(order)
+    times = [[0.0] * len(orders) for _ in range(rounds)]
+    for r in range(rounds):
+        for k in range(len(orders)):
+            i = (r + k) % len(orders)
+            times[r][i] = one_pass(orders[i])
+    slowest = torch.tensor(times, dtype=torch.float64, device=ids.device)
+    dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
+    return slowest.tolist()

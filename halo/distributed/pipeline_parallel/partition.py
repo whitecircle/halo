@@ -11,38 +11,54 @@ from halo.models.introspection.config_access import get_config_field, text_confi
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.moe.config_fields import has_routed_experts, resolve_expert_ffn_width, resolve_router_topk
 
+# The per-layer config lists a stock forward reads at a layer's position in its decoder list: the attention mask kind,
+# and the per-layer rope theta, whose zeros hand a layer no position embeddings (NoPE).
+POSITION_INDEXED_LAYER_FIELDS = ("layer_types", "layer_rope_theta")
+
 
 def layer_types_shift_invariant(layer_types, shift: int) -> bool:
-    """Whether re-basing a decoder-layer list by ``shift`` leaves every layer's ``layer_types`` entry unchanged."""
+    """Whether re-basing a decoder-layer list by ``shift`` leaves every layer's entry of ``layer_types`` (or any
+    per-layer list) unchanged."""
     return not shift or not layer_types or layer_types[shift:] == layer_types[:-shift]
+
+
+def _position_indexed_lists(config) -> dict[str, list]:
+    """``config``'s :data:`POSITION_INDEXED_LAYER_FIELDS` that hold a list, read through the text sub-config."""
+    text = text_config(config)
+    return {field: values for field in POSITION_INDEXED_LAYER_FIELDS if (values := getattr(text, field, None))}
 
 
 def validate_partition(model: nn.Module, partition: list[tuple[int, int]]) -> None:
     """Raise if any stage boundary would silently change the model. Run on every rank, so an invalid split fails them
-    together. Several families select each layer's mask as ``config.layer_types[i]`` by list position, which slicing
-    re-bases: an offset must be a whole number of periods unless the spec is ``layer_types_rebase_safe``."""
+    together. Several families read a per-layer config list (:data:`POSITION_INDEXED_LAYER_FIELDS`) at the layer's list
+    position, which slicing re-bases: an offset must be a whole number of periods of each unless the spec is
+    ``layer_types_rebase_safe``."""
     spec = resolve_pp_spec(backbone_with_layers(model))
     if not spec.layer_types_rebase_safe:
         # Read through the same accessor layer_types_period uses, so a manual pipeline_split is
-        # gated on exactly the field the automatic partition snaps to.
-        layer_types = getattr(text_config(getattr(model, "config", None)), "layer_types", None)
-        for stage, (lo, _) in enumerate(partition):
-            if not layer_types_shift_invariant(layer_types, lo):
-                raise ValueError(
-                    f"{type(model).__name__} selects its attention mask by position in the decoder-layer "
-                    f"list (config.layer_types), and pipeline stage {stage} starts at layer {lo}, which is "
-                    f"not a whole number of periods of that pattern {tuple(layer_types[:4])}... . Choose a "
-                    f"pipeline_parallel_size or pipeline_split whose boundaries land on the pattern period."
-                )
+        # gated on exactly the fields the automatic partition snaps to.
+        for field, values in _position_indexed_lists(getattr(model, "config", None)).items():
+            for stage, (lo, _) in enumerate(partition):
+                if not layer_types_shift_invariant(values, lo):
+                    raise ValueError(
+                        f"{type(model).__name__} reads config.{field} at each layer's position in the decoder-layer "
+                        f"list, and pipeline stage {stage} starts at layer {lo}, which is not a whole number of "
+                        f"periods of that pattern {tuple(values[:4])}... . Choose a pipeline_parallel_size or "
+                        f"pipeline_split whose boundaries land on the pattern period."
+                    )
     if spec.reject_severed_boundaries is not None:
         spec.reject_severed_boundaries(model, partition)
 
 
-def _spread(total: int, parts: int) -> list[int]:
+def _spread(total: int, parts: int, *, stage_zero_last: bool = False) -> list[int]:
     """``total`` in ``parts`` near-equal counts, the remainder middle-out: stage 0 carries the
-    embedding and the last stage the head, so the ends stay light."""
+    embedding and the last stage the head, so the ends stay light. ``stage_zero_last`` moves stage 0 to the end of
+    the remainder order, for a spread over the front stages, whose last part is a middle stage of the pipeline."""
+    order = sorted(range(parts), key=lambda i: (-min(i, parts - 1 - i), i))
+    if stage_zero_last:
+        order = [i for i in order if i != 0] + [0]
     sizes = [total // parts] * parts
-    for i in sorted(range(parts), key=lambda i: (-min(i, parts - 1 - i), i))[: total % parts]:
+    for i in order[: total % parts]:
         sizes[i] += 1
     return sizes
 
@@ -65,7 +81,7 @@ def _balanced_sizes(num_layers: int, pp_size: int, head_layer_equivalents: float
     last = round(target - head_units - tail_units)
     # At least one unit per front stage; a last stage carrying the tail may hold zero whole units.
     last = max(0 if tail else 1, min(units_total - (pp_size - 1), last))
-    front = _spread(units_total - last, pp_size - 1)
+    front = _spread(units_total - last, pp_size - 1, stage_zero_last=True)
     return [units * period for units in front] + [last * period + tail]
 
 
@@ -127,13 +143,16 @@ def head_cost_layer_equivalents(config) -> float:
 
 
 def layer_types_period(config) -> int:
-    """Smallest shift that leaves ``layer_types`` unchanged (1 when uniform or absent). Shift-invariance, so a ragged
-    list (step3p7's 45 layers = 11 ``full,s,s,s`` periods plus one) still snaps."""
-    layer_types = getattr(text_config(config), "layer_types", None)
-    if not layer_types or len(set(layer_types)) == 1:
+    """Smallest shift that leaves ``layer_types`` and every other :data:`POSITION_INDEXED_LAYER_FIELDS` list unchanged
+    (1 when uniform or absent). Shift-invariance, so a ragged list (step3p7's 45 layers = 11 ``full,s,s,s`` periods
+    plus one) still snaps."""
+    lists = [values for values in _position_indexed_lists(config).values() if len(set(values)) > 1]
+    if not lists:
         return 1
-    n = len(layer_types)
-    return next((period for period in range(1, n) if layer_types_shift_invariant(layer_types, period)), n)
+    n = max(len(values) for values in lists)
+    return next(
+        (period for period in range(1, n) if all(layer_types_shift_invariant(values, period) for values in lists)), n
+    )
 
 
 def resolve_layer_partition(

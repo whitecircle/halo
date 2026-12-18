@@ -36,10 +36,10 @@ RELEASE_ENTRY = re.compile(
 DATE_RELEASED = re.compile(r'^date-released:\s*"?(?P<date>\d{4}-\d{2}-\d{2})"?\s*$', re.MULTILINE)
 
 # A published pin: ``blackwell-X.Y.Z`` / ``hopper-X.Y.Z``, or a rollout image's
-# ``vllm-<engine>-X.Y.Z``, whose engine version may carry a ``.post1`` / ``rc1`` / ``.dev0`` suffix.
-# A bare engine tag (``sglang-<engine>``) names no Halo release.
+# ``vllm-<engine>-X.Y.Z``, whose engine version may carry ``.post1`` / ``rc1`` / ``.dev0`` suffixes, several on
+# vLLM's Inkling 2 build. A bare engine tag (``sglang-<engine>``) names no Halo release.
 IMAGE_PIN = re.compile(
-    rf"\b(?:blackwell|hopper|(?:vllm|sglang)-\d+(?:\.\d+)+(?:\.?(?:post|rc|dev)\d+)?)-(?P<version>{RELEASE_VERSION})\b"
+    rf"\b(?:blackwell|hopper|(?:vllm|sglang)-\d+(?:\.\d+)+(?:\.?(?:post|rc|dev)\d+)*)-(?P<version>{RELEASE_VERSION})\b"
 )
 
 PIN_TREES = (
@@ -194,10 +194,11 @@ def test_both_pin_shapes_are_read_and_a_bare_engine_tag_is_not(texts):
         f"docker pull public.ecr.aws/whitecircle/halo:vllm-{engine}-{bumped}\n"
         f"docker pull public.ecr.aws/whitecircle/halo:sglang-{engine}.post1-{bumped}\n"
         f"docker pull public.ecr.aws/whitecircle/halo:vllm-{engine}rc1-{bumped}\n"
+        f"docker pull public.ecr.aws/whitecircle/halo:vllm-{engine}rc1.dev45-{bumped}\n"
         f"docker pull public.ecr.aws/whitecircle/halo:sglang-{engine}\n"
     )
     reported = disagreements({**texts, "human-docs/planted.md": doc})
-    assert reported == [f"human-docs/planted.md:{line} states {bumped}" for line in (1, 2, 3, 4)]
+    assert reported == [f"human-docs/planted.md:{line} states {bumped}" for line in (1, 2, 3, 4, 5)]
 
 
 def test_every_dockerfile_must_state_the_release(texts):

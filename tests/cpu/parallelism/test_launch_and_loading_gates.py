@@ -23,6 +23,7 @@ from transformers.models.qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_vl import Qwen3VLConfig
 
 from halo.configs.script_arguments import ModelLoadArguments
+from halo.distributed.expert_parallel import mok
 from halo.distributed.mesh import MeshDim
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import reject_custom_parallelism_under_accelerate
@@ -47,6 +48,12 @@ from halo.trainers.construction.accelerator import accelerate_manages_ddp
 from tests.common.distributed import apply_hf_tensor_parallelism, fake_process_group_mesh
 from tests.common.models import TINY_MIXTRAL_CONFIG, TINY_QWEN3_MOE_CONFIG
 from tests.common.parallelism import make_parallelism_config
+from tests.common.quantized_checkpoints import (
+    FINEGRAINED_FP8_CONFIG,
+    finegrained_fp8,
+    requantize_checkpoint,
+    write_tiny_qwen3,
+)
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 _SOURCE = ModelSource("org/x", None, "org/x")
@@ -251,7 +258,7 @@ def tp_materialized_model(sharding_model):
 
 @pytest.fixture(scope="module")
 def planless_model():
-    """Qwen3-VL's plan names only the vocabulary ends: the wrapper's head entry and, from transformers 5.24, the text
+    """Qwen3-VL's plan names only the vocabulary ends: the wrapper's head entry and, since transformers 5.24, the text
     backbone's ``embed_tokens``. ``tp_plan="auto"`` shards no decoder layer and transformers only warns."""
     config = Qwen3VLConfig(
         text_config={
@@ -424,6 +431,15 @@ def test_an_ep_group_on_a_dense_model_is_refused_before_the_process_groups(axes)
     _load_refused_before_the_process_groups(Qwen3Config(), _pc(**axes), "dense model")
 
 
+def test_a_quantization_no_load_decodes_is_refused_before_the_process_groups():
+    """The lazy EP loader hands a fine-grained FP8 release to the whole-model load, which every rank reads first."""
+    config = Qwen3MoeConfig(**TINY_QWEN3_MOE_CONFIG)
+    config.quantization_config = {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]}
+    _load_refused_before_the_process_groups(
+        config, _pc(ep_size=2), 'fine-grained FP8 unless its quantization_config sets "dequantize": true'
+    )
+
+
 def _ling3_config(module: str) -> BailingHybridConfig:
     """Transformers' config class, or the same fields under a remote-code module's name."""
     cls = type(BailingHybridConfig.__name__, (BailingHybridConfig,), {"__module__": module})
@@ -593,6 +609,17 @@ def test_a_moe_with_an_ep_layer_is_refused_qlora_and_accelerate_through_the_same
             _resolve_run_flag(config, _pc(use_grouped_gemm=True), quantization_config=quantization_config)
 
 
+def test_the_run_config_refuses_a_mok_launch_with_no_process_group(monkeypatch):
+    """The MoK refusals are the loader's own call, so the run config has to reach them before the load."""
+    monkeypatch.setattr(mok, "_mok", object)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    pc = make_parallelism_config(
+        world_size=4, gpus_per_node=4, ep_size=4, moe_backend="mok", ep_rows_per_device=1, ep_declared_max_length=512
+    )
+    with patch.dict(os.environ, _env({}), clear=True), pytest.raises(ValueError, match="plain python launch"):
+        _resolve_run_flag(Qwen3MoeConfig(**TINY_QWEN3_MOE_CONFIG), pc)
+
+
 @pytest.mark.parametrize("wraps_experts", [True, False])
 def test_a_pp_stage_takes_an_ep_config_only_where_ep_layers_wrap(wraps_experts):
     """The stage load is the one rung whose EP layers hang off the config; the load gate has refused an EP group on any
@@ -669,7 +696,7 @@ def test_a_from_scratch_build_over_frozen_quantized_experts_is_refused():
 
 
 def test_scratch_and_lowp_pass_where_each_is_supported():
-    """Anti-vacuity: both are production shapes."""
+    """Anti-vacuity: both are production shapes. Low precision on a MoE's experts runs inside its EP layers."""
     load_rules.reject_unsupported_load(
         _pc(), _MOE_CONFIG, torch.bfloat16, quantization_config=None, init_from_scratch=True, wraps_experts=True
     )
@@ -679,7 +706,7 @@ def test_scratch_and_lowp_pass_where_each_is_supported():
         torch.bfloat16,
         quantization_config=None,
         init_from_scratch=False,
-        wraps_experts=False,
+        wraps_experts=True,
     )
 
 
@@ -751,6 +778,28 @@ def test_reset_sinks_defaults_agree_across_loaders():
     # live-sink reference.
     frozen = inspect.signature(load_frozen_auxiliary_model).parameters["reset_sinks"].default
     assert entry is True and direct is True and frozen is True
+
+
+def test_pipeline_parallelism_names_a_quantized_checkpoint_as_the_cause(tmp_path):
+    """A fine-grained FP8 checkpoint whose config.json asks for dequantization passes the policy load's guard, and only
+    a whole-model load decodes it; the refusal blamed a missing safetensors file instead."""
+    source = str(tmp_path / "bf16")
+    write_tiny_qwen3(source)
+    path = requantize_checkpoint(
+        source, str(tmp_path / "fp8"), {**FINEGRAINED_FP8_CONFIG, "dequantize": True}, finegrained_fp8
+    )
+    pc = SimpleNamespace(pp_size=2, pp_rank=0, ep_config=lambda: None)
+    with pytest.raises(
+        ValueError, match="declares a quantization_config the stage loader does not decode.*drop pipeline parallelism"
+    ):
+        pp_loading.load_pp_stage_model(
+            ModelSource(path, None, path),
+            pc,
+            AutoModelForCausalLM,
+            {"config": AutoConfig.from_pretrained(path), "dtype": torch.bfloat16},
+            preserve_checkpoint_precision=False,
+            wraps_experts=False,
+        )
 
 
 if __name__ == "__main__":
