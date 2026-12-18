@@ -1,9 +1,0 @@
-# Residual personalization: Δ = merge(u1) − merge(shared)
-base: Qwen/Qwen3-0.6B
-shared_adapter: runs/adapters/cw-stb-shared-256
-user_adapter: runs/adapters/cw-stb-u1-320
-work_dir: runs/wse/residual_u1
-rank: 8
-gate_rank: 16
-min_kept: 0.70
-store: store/wse/runs.sqlite
