@@ -2,7 +2,22 @@
 
 import pytest
 
-from halo.data.tldr_scoring import PostScores, own_pick_score, score_posts
+from halo.data.tldr_scoring import PostScores, own_pick_score, score_posts, target_rows
+
+_RMWR_ID = "RMwrIV50cNusBthNvLs1wSNdqFpQAg"
+_ZZGC_ID = "ZzGCcAhvqF0HnKxNsUjtJFadcZdyZj"
+
+
+@pytest.mark.parametrize("split", ["fresh", "contrarian-dev"])
+def test_written_targets_exclude_same_post_support(split):
+    rows = [
+        {"post_id": "p", "worker": "KZL1qeRzHNYSfDAuOctL1iyVV8WC5N"},
+        {"post_id": "p", "worker": _RMWR_ID},
+        {"post_id": "p", "worker": "OKFDIsAZl6Qa0m9x26f5Ao4S0uc7Ca"},
+    ]
+    assert list(target_rows(split, rows)) == [rows[0], rows[2]]
+    rewards = {"p": PostScores(1.0, 0.5, 0.0)}
+    assert score_posts(split, rows, skywork=rewards) == rewards
 
 
 @pytest.mark.parametrize("split", ["fresh", "contrarian-dev"])
@@ -25,21 +40,21 @@ def test_written_denominator_counts_only_scored_target_posts(split):
     assert len(score_posts(split, rows, skywork=rewards)) == 126
 
 
-@pytest.mark.parametrize(("worker", "other"), [("RMwr", "ZzGC"), ("ZzGC", "RMwr")])
-def test_own_pick_means_precede_post_comparison(worker, other):
+@pytest.mark.parametrize(("split", "worker", "other"), [("RMwr", _RMWR_ID, _ZZGC_ID), ("ZzGC", _ZZGC_ID, _RMWR_ID)])
+def test_own_pick_means_precede_post_comparison(split, worker, other):
     rows = [
         {"worker": other, "post_id": "p"},
         {"worker": "KZL", "post_id": "support-only"},
         {"worker": worker, "post_id": "p", "latent": (-1, -2), "factor": (-4, -1), "seed": (-1, -3)},
-        {"worker": worker, "post_id": "p", "latent": (-2, -2), "factor": (-2, -3), "seed": (-1, -2)},
-        {"worker": worker, "post_id": "q", "latent": (-1, -3), "factor": (-2, -2), "seed": (-4, -3)},
+        {"worker": split, "post_id": "p", "latent": (-2, -2), "factor": (-2, -3), "seed": (-1, -2)},
+        {"worker": split, "post_id": "q", "latent": (-1, -3), "factor": (-2, -2), "seed": (-4, -3)},
     ]
-    scores = score_posts(worker, rows)
+    scores = score_posts(split, rows)
     assert scores == {"p": PostScores(0.5, 0.5, 1.0), "q": PostScores(1.0, 0.0, 0.0)}
     assert scores["p"].winner == "tie"
     assert scores["q"].winner == "latent"
     with pytest.raises(ValueError, match="own-pick"):
-        score_posts(worker, rows, skywork={})
+        score_posts(split, rows, skywork={})
 
 
 def test_own_pick_uses_strict_completion_sums():

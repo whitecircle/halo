@@ -36,14 +36,14 @@ class PostScores:
 def target_rows(split: str, rows: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
     """Exclude supporting labels from the split's observations."""
     if split in _WRITTEN_SPLITS:
-        workers = ("KZL", "OKFD")
+        prefixes = ("KZL", "OKFD")
     elif split in ("RMwr", "ZzGC"):
-        workers = (split,)
+        prefixes = (split,)
     else:
         raise ValueError(f"Unknown TL;DR evaluation split: {split!r}")
     for row in rows:
         worker = row["worker"] if "worker" in row else row["user"]
-        if worker in workers:
+        if isinstance(worker, str) and worker.startswith(prefixes):
             yield row
 
 
