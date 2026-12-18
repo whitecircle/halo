@@ -351,9 +351,7 @@ def probe_theta_dpo(
                 lr=rate,
                 seed=seed,
                 device=device,
-                log_extra=lambda z=z: {
-                    "z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm())
-                },
+                log_extra=lambda z=z: {"z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm())},
                 loss_kind="dpo",
                 kl_beta=kl_beta,
                 train_meta=train_meta,

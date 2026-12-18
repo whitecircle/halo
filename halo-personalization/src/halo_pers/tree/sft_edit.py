@@ -317,9 +317,7 @@ def optimize_edit(
             rejected_logp, rejected_n = _completion_logprob(
                 model, weights, row["rejected_ids"], row["rejected_labels"]
             )
-            loss = dpo_pair_loss(
-                chosen_logp, rejected_logp, ref_chosen, ref_rejected, kl_beta=kl_beta
-            )
+            loss = dpo_pair_loss(chosen_logp, rejected_logp, ref_chosen, ref_rejected, kl_beta=kl_beta)
             token_count = (chosen_n + rejected_n).clamp(min=1)
             dpo_stats = {
                 "token_kl": ((chosen_logp - ref_chosen) + (rejected_logp - ref_rejected)) / token_count,

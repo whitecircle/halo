@@ -98,9 +98,7 @@ def aligned_preference_rows(train_data: Path | str, train_meta: Path | str, user
             raise ValueError(f"{info.get('id')} is not a user turn plus one assistant letter")
         chosen = str(messages[-1]["content"]).strip()
         if chosen != info["expected"]:
-            raise ValueError(
-                f"{info['id']} assistant letter {chosen!r} does not match expected {info['expected']!r}"
-            )
+            raise ValueError(f"{info['id']} assistant letter {chosen!r} does not match expected {info['expected']!r}")
         rejected = resolve_rejected_letter(messages[0]["content"], chosen, info["feasible"])
         user_turn = messages[0]
         pairs.append(
