@@ -22,6 +22,19 @@ def summarize_arm(arm: str, rows: Sequence[Mapping[str, Any]]) -> dict[str, floa
     }
 
 
+def outcome_counts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Preferred counts, overall and per slice. The count is the outcome, not the rate."""
+    by_slice: dict[str, dict[str, int]] = defaultdict(lambda: {"n": 0, "preferred": 0})
+    preferred = 0
+    for row in rows:
+        hit = int(row["preferred"])
+        preferred += hit
+        bucket = by_slice[str(row.get("slice") or "unknown")]
+        bucket["n"] += 1
+        bucket["preferred"] += hit
+    return {"n": len(rows), "preferred": preferred, "by_slice": dict(by_slice)}
+
+
 def preferred_by_slice(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, float | int]]:
     """Per-slice preferred / feasible rates; rows missing slice count under ``unknown``."""
     buckets: dict[str, list[Mapping[str, Any]]] = defaultdict(list)

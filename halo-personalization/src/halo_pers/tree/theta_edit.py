@@ -8,6 +8,7 @@ Weight Space Labs' editing recipe: ``w = seed + (dec(z) − dec(z0)) / K`` with
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from halo_pers.tree.gd import (
     GD_SEED,
     GD_WARMUP_STEPS,
 )
-from halo_pers.tree.sft_edit import optimize_edit, seed_similarity
+from halo_pers.tree.sft_edit import edit_energy_bands, optimize_edit, seed_similarity
 from halo_pers.tree.theta_lora import (
     DEFAULT_LAPE_EMBED_MODEL,
     DEFAULT_REFINE_STEPS,
@@ -117,6 +118,33 @@ class ThetaLatentDecoder:
             return self.decode(torch.stack(refined.latents).to(device))
 
 
+def latent_shell_report(z: torch.Tensor) -> dict[str, float]:
+    """Token L2 against ``sqrt(dim)``, the shell a unit-RMS code sits on."""
+    flat = z.detach().float().reshape(-1, z.shape[-1])
+    norms = flat.norm(dim=-1)
+    radius = float(flat.shape[-1]) ** 0.5
+    rel = (norms - radius).abs() / radius
+    return {
+        "radius": radius,
+        "norm_mean": float(norms.mean()),
+        "norm_max": float(norms.max()),
+        "norm_min": float(norms.min()),
+        "max_rel_dev": float(rel.max()),
+        "frac_off_shell": float((rel > 0.01).float().mean()),
+    }
+
+
+def _shell_pair(z0: torch.Tensor, z: torch.Tensor) -> dict[str, Any]:
+    start = latent_shell_report(z0)
+    end = latent_shell_report(z)
+    return {
+        "z0": start,
+        "z": end,
+        "left_shell": end["max_rel_dev"] > start["max_rel_dev"] + 0.02
+        or end["frac_off_shell"] > start["frac_off_shell"] + 0.01,
+    }
+
+
 def export_theta_latent_edit(
     *,
     work_dir: Path | str,
@@ -135,12 +163,16 @@ def export_theta_latent_edit(
     batch_size: int = 16,
     train_on_completions_only: bool = False,
     gd_leaf_config: bool = False,
+    loss_kind: str = "sft",
+    kl_beta: float = 0.0,
+    train_meta: Path | str | None = None,
 ) -> dict[str, Any]:
     """Write ``seed + (dec(z) − dec(z0)) / K`` after ``steps`` latent-edit steps as a PEFT leaf.
 
     Unconditional decode (no description). Also records the prescaled reconstruction
     ``dec(enc(K · seed)) / K`` with 0 and ``DEFAULT_REFINE_STEPS`` refine steps, and
     whether the written adapter equals the seed (it must at ``steps == 0``).
+    ``loss_kind="dpo"`` steps ``z`` on the labeled letter pair and skips the refine loop.
     """
     from theta import WeightSpacePipeline  # noqa: PLC0415
 
@@ -159,14 +191,16 @@ def export_theta_latent_edit(
         adapter_config = {**adapter_config, "base_model_name_or_path": base_model}
     if gd_leaf_config:
         adapter_config = {**adapter_config, "lora_alpha": GD_LORA_ALPHA, "lora_dropout": GD_LORA_DROPOUT}
+    if loss_kind == "dpo":
+        adapter_config = {**adapter_config, "lora_dropout": 0.0}
 
     packed, transposed = pack_state_for_theta(seed_state)
     lape = build_lape(packed, embed_model=embed_model)
     pipeline = WeightSpacePipeline.from_pretrained(theta_repo).to(device)
     decoder = ThetaLatentDecoder(pipeline, seed_state, lape=lape, prescale=prescale, batch_size=batch_size)
+    refine_steps = (0,) if loss_kind == "dpo" else (0, DEFAULT_REFINE_STEPS)
     reconstruction = {
-        f"refine_{n}": seed_similarity(seed_state, decoder.reconstruction(n), adapter_config)
-        for n in (0, DEFAULT_REFINE_STEPS)
+        f"refine_{n}": seed_similarity(seed_state, decoder.reconstruction(n), adapter_config) for n in refine_steps
     }
 
     z, loss_log = decoder.z0, []
@@ -187,8 +221,13 @@ def export_theta_latent_edit(
             device=device,
             train_on_completions_only=train_on_completions_only,
             log_extra=lambda: {"z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm())},
+            loss_kind=loss_kind,
+            kl_beta=kl_beta,
+            train_meta=train_meta,
+            user=user,
         )
         z = z.detach()
+    shell = _shell_pair(decoder.z0, z) if loss_kind == "dpo" else None
     with torch.no_grad():
         delta = decoder.delta(z)
     edited = {k: (seed_state[k].float() + delta[k].cpu()).to(seed_state[k].dtype) for k in seed_state}
@@ -210,10 +249,16 @@ def export_theta_latent_edit(
         "cosine_vs_seed": similarity["factor_cosine"],
         "product_cosine_vs_seed": similarity["product_cosine"],
     }
+    if loss_kind == "dpo":
+        recipe = "latent_edit_dpo"
+    elif train_on_completions_only or gd_leaf_config:
+        recipe = THETA_LATENT_EDIT_GD_MATCHED
+    else:
+        recipe = THETA_LATENT_EDIT
     payload = {
         "kind": "theta",
         "method": "theta",
-        "recipe": THETA_LATENT_EDIT_GD_MATCHED if (train_on_completions_only or gd_leaf_config) else THETA_LATENT_EDIT,
+        "recipe": recipe,
         "train_on_completions_only": train_on_completions_only,
         "gd_leaf_config": gd_leaf_config,
         "base_model": base_model,
@@ -245,5 +290,91 @@ def export_theta_latent_edit(
         "factor_norm": similarity["factor_norm"],
         "n_tensors": len(edited),
     }
+    if loss_kind == "dpo":
+        payload["loss_kind"] = loss_kind
+        payload["kl_beta"] = kl_beta
+        payload["edit_energy"] = edit_energy_bands(seed_state, edited, adapter_config)
+        payload["shell"] = shell
     (work / "theta_meta.json").write_text(json.dumps(payload, indent=2) + "\n")
     return payload
+
+
+def probe_theta_dpo(
+    *,
+    seed_adapter: Path | str,
+    merged_shared: Path | str,
+    train_data: Path | str,
+    train_meta: Path | str,
+    user: str,
+    rates: Sequence[float],
+    steps: int,
+    base_model: str = DEFAULT_BASE_MODEL,
+    theta_repo: str = DEFAULT_THETA_REPO,
+    embed_model: str = DEFAULT_LAPE_EMBED_MODEL,
+    prescale: float = DEFAULT_PRESCALE,
+    seed: int = GD_SEED,
+    device: str = "cuda",
+    batch_size: int = 16,
+    kl_beta: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Ten-step DPO probes on one loaded decoder. Each rate starts again at ``z0``.
+
+    The holdout is not read. A non-finite loss stops that rate and the next rate still runs.
+    """
+    from theta import WeightSpacePipeline  # noqa: PLC0415
+
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("Theta latent edit requires CUDA (no local GPU); run on Modal")
+    if steps <= 0:
+        raise ValueError(f"probe_theta_dpo needs steps > 0, got {steps}")
+    seed_dir = Path(seed_adapter)
+    seed_state = load_adapter_state(seed_dir)
+    adapter_config = {**load_adapter_config(seed_dir), "base_model_name_or_path": base_model, "lora_dropout": 0.0}
+    packed, _transposed = pack_state_for_theta(seed_state)
+    lape = build_lape(packed, embed_model=embed_model)
+    pipeline = WeightSpacePipeline.from_pretrained(theta_repo).to(device)
+    decoder = ThetaLatentDecoder(pipeline, seed_state, lape=lape, prescale=prescale, batch_size=batch_size)
+    shell_z0 = latent_shell_report(decoder.z0)
+    results: list[dict[str, Any]] = []
+    try:
+        for rate in rates:
+            z = torch.nn.Parameter(decoder.z0.clone().to(device))
+            loss_log = optimize_edit(
+                [z],
+                lambda z=z: decoder.delta(z),
+                seed_state,
+                adapter_config=adapter_config,
+                seed_adapter=seed_dir,
+                merged_shared=merged_shared,
+                train_data=train_data,
+                steps=steps,
+                lr=rate,
+                seed=seed,
+                device=device,
+                log_extra=lambda z=z: {"z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm())},
+                loss_kind="dpo",
+                kl_beta=kl_beta,
+                train_meta=train_meta,
+                user=user,
+            )
+            end = latent_shell_report(z.detach())
+            results.append(
+                {
+                    "lr": rate,
+                    "loss_log": loss_log,
+                    "shell": {
+                        "z0": shell_z0,
+                        "z": end,
+                        "left_shell": end["max_rel_dev"] > shell_z0["max_rel_dev"] + 0.02
+                        or end["frac_off_shell"] > shell_z0["frac_off_shell"] + 0.01,
+                    },
+                }
+            )
+            del z
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        pipeline.model.to("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return results
