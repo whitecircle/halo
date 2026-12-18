@@ -71,6 +71,11 @@ app = modal.App(APP_NAME, image=image)
 nebius = modal.Secret.from_local_environ(["NEBIUS_API_KEY"])
 
 
+def _say(text: str) -> None:
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
 def stage_cost(seconds: float, gpu: str, memory_gib: int) -> float:
     """GPU plus the requested host RAM for a measured or timeout duration."""
     hours = seconds / 3600
@@ -491,16 +496,16 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
                 "error": error,
             }
         )
-        print(f"{name} call {call_id} cost ${cost:.3f} running total ${spent:.3f}", flush=True)
+        _say(f"{name} call {call_id} cost ${cost:.3f} running total ${spent:.3f}")
 
     if not _afford(0.0, [(40 * 60, "L4", 32), (40 * 60, "L40S", 32)], guard):
         report["stopped"] = "factor lock plus L40S probe timeout cost exceeds the cap before any GPU starts"
-        print(json.dumps(report, indent=2))
+        _say(json.dumps(report, indent=2))
         return
 
     factor_call = factor_lock.spawn()
     probe_call = latent_probe.spawn()
-    print(f"spawned factor_lock {factor_call.object_id} and latent_probe {probe_call.object_id}", flush=True)
+    _say(f"spawned factor_lock {factor_call.object_id} and latent_probe {probe_call.object_id}")
     factor = factor_call.get()
     note("factor_lock", factor_call.object_id, factor)
     report["factor_lock"] = {"chosen_lr": factor.get("chosen_lr"), "runs": factor.get("runs"), "u1": factor.get("u1")}
@@ -516,10 +521,10 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
         if not _afford(spent, [(30 * 60, "A100-80GB", 64)], guard):
             report["stopped"] = "L40S probe ran out of memory and the A100 probe does not fit under the cap"
             publish.remote(report)
-            print(report["stopped"], flush=True)
+            _say(report["stopped"])
             return
         a100 = latent_probe_a100.spawn()
-        print(f"L40S probe ran out of memory; retrying on A100 as {a100.object_id}", flush=True)
+        _say(f"L40S probe ran out of memory; retrying on A100 as {a100.object_id}")
         probe = a100.get()
         note("latent_probe_a100", a100.object_id, probe)
         latent_gpu = "A100-80GB"
@@ -558,7 +563,7 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
             "No full train was started."
         )
         publish.remote(report)
-        print(report["stopped"], flush=True)
+        _say(report["stopped"])
         return
     if factor_lr is None:
         report["factor_stopped"] = "no factor rate had a finite falling loss"
@@ -590,7 +595,7 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
             "from_lock": True,
         }
     for name, call, space, user in train_calls:
-        print(f"waiting {name} {call.object_id}", flush=True)
+        _say(f"waiting {name} {call.object_id}")
         try:
             result = call.get()
         except Exception as exc:
@@ -600,7 +605,7 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
                     report[name] = {"error": str(exc), "fallback": "A100 does not fit under the cap"}
                     continue
                 retry = latent_train_a100.spawn(user, latent_lr)
-                print(f"{name} ran out of memory; retrying on A100 as {retry.object_id}", flush=True)
+                _say(f"{name} ran out of memory; retrying on A100 as {retry.object_id}")
                 try:
                     result = retry.get()
                 except Exception as retry_exc:
@@ -621,7 +626,7 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
         score_calls.append((f"score_{user}_{space}", call))
     report["scores"] = {}
     for name, call in score_calls:
-        print(f"waiting {name} {call.object_id}", flush=True)
+        _say(f"waiting {name} {call.object_id}")
         try:
             result = call.get()
         except Exception as exc:
@@ -647,4 +652,4 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
         "latent": latent_choice,
         "scores": report.get("scores"),
     }
-    print(json.dumps(brief, indent=2), flush=True)
+    _say(json.dumps(brief, indent=2))

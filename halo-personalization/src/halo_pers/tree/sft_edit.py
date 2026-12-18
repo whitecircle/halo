@@ -15,6 +15,7 @@ from typing import Any
 import torch
 from torch.func import functional_call
 
+from halo_pers.preference_pairs import aligned_preference_rows
 from halo_pers.tree.editor import DEFAULT_BASE_MODEL, frobenius_norm_state, lora_delta_norm, lora_products
 from halo_pers.tree.gd import (
     GD_MAX_LENGTH,
@@ -24,7 +25,6 @@ from halo_pers.tree.gd import (
     completion_label_ids,
     sft_texts,
 )
-from halo_pers.preference_pairs import aligned_preference_rows
 from halo_pers.tree.theta_lora import (
     load_adapter_config,
     load_adapter_state,
