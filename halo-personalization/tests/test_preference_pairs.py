@@ -18,6 +18,7 @@ from halo_pers.preference_pairs import (  # noqa: E402
     resolve_factor_lr,
     resolve_latent_lr,
     resolve_rejected_letter,
+    summarize_loss_log,
 )
 
 _DATA = Path(__file__).resolve().parents[1] / "data"
@@ -70,6 +71,16 @@ def test_v5_pairs_use_one_other_labeled_letter():
             assert pair["chosen_messages"][-1]["content"] == chosen
             assert pair["rejected_messages"][-1]["content"] == rejected
             assert resolve_rejected_letter(content, chosen, info["feasible"]) == rejected
+
+
+def test_falling_compares_quarters_after_the_first_row():
+    easy_then_down = [{"loss": value} for value in [0.02, *([1.0] * 40), *([0.4] * 40)]]
+    summary = summarize_loss_log(easy_then_down)
+    assert summary["finite"] is True
+    assert summary["falling"] is True
+    assert summary["loss_last"] > summary["loss_first"]
+    rising = [{"loss": value} for value in [0.2, 0.3, 0.4, 0.8, 1.0, 1.2, 1.4, 1.6]]
+    assert summarize_loss_log(rising)["falling"] is False
 
 
 def test_factor_lr_is_the_largest_finite_falling_rate():

@@ -464,7 +464,11 @@ def _leaf_record(result: dict) -> dict:
 def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
     """Lock rates, train both spaces, score the leaves, and stop before the cap."""
     sys.path.insert(0, str(SRC))
-    from halo_pers.preference_pairs import resolve_latent_lr  # noqa: PLC0415
+    from halo_pers.preference_pairs import (  # noqa: PLC0415
+        resolve_factor_lr,
+        resolve_latent_lr,
+        summarize_loss_log,
+    )
 
     for path in (CASES, TRAIN_U1, TRAIN_U2, TRAIN_META):
         if not path.exists():
@@ -522,18 +526,31 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
     else:
         note("latent_probe", probe_call.object_id, probe)
 
+    def refresh(runs: list[dict]) -> None:
+        for row in runs:
+            log = row.get("loss_log")
+            if not log:
+                continue
+            fresh = summarize_loss_log(log)
+            row["finite"] = fresh["finite"]
+            row["falling"] = fresh["falling"]
+
+    refresh(factor.get("runs") or [])
+    refresh(probe.get("runs") or [])
+    factor_lr = resolve_factor_lr(factor.get("runs") or [])
     latent_choice = resolve_latent_lr(probe["runs"])
+    report["factor_lock"]["chosen_lr"] = factor_lr
     report["latent_probe"] = {"gpu": probe.get("gpu"), "choice": latent_choice, "runs": probe["runs"]}
     report["latent_gpu"] = latent_gpu
-    factor_lr = factor.get("chosen_lr")
     latent_lr = latent_choice["lr"]
     per_user = (70 * 60, "L40S", 32) if latent_gpu == "L40S" else (55 * 60, "A100-80GB", 64)
-    planned: list[tuple[int, str, int]] = []
+    factor_users = []
     if factor_lr is not None:
-        planned.append((25 * 60, "L4", 32))
+        factor_users = ["u2"] if factor.get("u1") else ["u1", "u2"]
+    planned: list[tuple[int, str, int]] = [(25 * 60, "L4", 32) for _ in factor_users]
     if latent_lr is not None:
         planned.extend([per_user, per_user])
-    n_scores = int(factor.get("u1") is not None) + len(planned)
+    n_scores = int(factor.get("u1") is not None and factor_lr is not None) + len(planned)
     planned.extend((20 * 60, "L4", 32) for _ in range(n_scores))
     if planned and not _afford(spent, planned, guard):
         report["stopped"] = (
@@ -549,9 +566,9 @@ def main(spend_cap: float = SPEND_CAP_DEFAULT) -> None:
         report["latent_stopped"] = "no latent rate stayed finite, falling, and under the blow-up cap"
 
     train_calls = []
-    if factor_lr is not None:
-        call = factor_train.spawn("u2", factor_lr)
-        train_calls.append(("factor_u2", call, "factor", "u2"))
+    for user in factor_users:
+        call = factor_train.spawn(user, factor_lr)
+        train_calls.append((f"factor_{user}", call, "factor", user))
     if latent_lr is not None:
         train_fn = latent_train if latent_gpu == "L40S" else latent_train_a100
         for user in ("u1", "u2"):

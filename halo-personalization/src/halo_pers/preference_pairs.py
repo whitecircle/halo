@@ -116,6 +116,21 @@ def aligned_preference_rows(train_data: Path | str, train_meta: Path | str, user
     return pairs
 
 
+def _loss_is_falling(losses: Sequence[float]) -> bool:
+    """Late-quarter mean below the early-quarter mean, after the first logged row.
+
+    The first row is one pair, drawn before the warmup has moved the weights, so it is
+    not a baseline for the rest of the shuffle.
+    """
+    body = list(losses[1:] if len(losses) > 1 else losses)
+    if len(body) < 2:
+        return False
+    quarter = max(1, len(body) // 4)
+    early = sum(body[:quarter]) / quarter
+    late = sum(body[-quarter:]) / quarter
+    return late < early
+
+
 def summarize_loss_log(log: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """First and last loss, whether the run stayed finite, and the last latent shift when logged."""
     losses = [float(row["loss"]) for row in log]
@@ -127,7 +142,7 @@ def summarize_loss_log(log: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "loss_first": losses[0] if losses else None,
         "loss_last": losses[-1] if losses else None,
         "finite": finite,
-        "falling": bool(finite and losses[-1] < losses[0]),
+        "falling": bool(finite and _loss_is_falling(losses)),
         "token_kl_first": first.get("token_kl"),
         "token_kl_last": last.get("token_kl"),
         "reference_gap_first": first.get("reference_gap"),
