@@ -83,6 +83,23 @@ in the comparisons.
 """
 
 
+def resolve_one_pass_steps(n_rows: int, batch_size: int = 1) -> int:
+    """Return the number of full batches in one pass, refusing a partial last batch."""
+    if n_rows < 1 or batch_size < 1 or n_rows % batch_size:
+        raise ValueError(f"Expected positive n_rows={n_rows} divisible by positive batch_size={batch_size}")
+    return n_rows // batch_size
+
+
+def require_full_pass(n_rows: int, steps: int, batch_size: int = 1) -> int:
+    """Return steps only if they cover the TL;DR rows exactly once."""
+    expected = resolve_one_pass_steps(n_rows, batch_size)
+    if steps != expected:
+        raise ValueError(
+            f"One pass over {n_rows} rows at batch_size={batch_size} requires {expected} steps, got {steps}"
+        )
+    return steps
+
+
 def get_output_notice() -> str:
     """License notice written beside the JSONL."""
     return OUTPUT_NOTICE

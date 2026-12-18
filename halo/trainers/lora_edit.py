@@ -13,12 +13,12 @@ from datasets import Dataset
 from huggingface_hub import hf_hub_download
 from peft import PeftModel
 from torch.func import functional_call
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 from trl import SFTConfig, SFTTrainer
 
 from halo.checkpoint.tools.delta_lora import load_adapter_config, load_adapter_state, write_theta_adapter
 from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels
-from halo.data.pipeline.preference_pairs import aligned_preference_rows
+from halo.data.pipeline.preference_pairs import aligned_preference_rows, dpo_gap, validate_dpo_beta
 from halo.models.latent_adapter import relative_frobenius_error, state_cosine
 from halo.models.lora_factors import (
     DEFAULT_BASE_MODEL,
@@ -206,18 +206,15 @@ def dpo_pair_loss(
     ref_chosen_logps: torch.Tensor,
     ref_rejected_logps: torch.Tensor,
     *,
-    kl_beta: float,
+    beta: float = 1.0,
+    kl_beta: float = 0.0,
 ) -> torch.Tensor:
     """Sigmoid DPO on summed completion log-probs. Same gap as :func:`halo.data.pipeline.preference_pairs.dpo_loss_value`.
 
-    ``kl_beta`` scales the frozen reference gap subtracted from the policy gap. At 0 the
-    reference stays out of the loss. Token KL to that reference is logged beside the loss.
+    ``beta`` scales the whole gap. ``kl_beta`` scales only the frozen reference gap.
     """
-    if kl_beta < 0:
-        raise ValueError(f"kl_beta must be >= 0, got {kl_beta}")
-    policy_gap = chosen_logps - rejected_logps
-    reference_gap = ref_chosen_logps - ref_rejected_logps
-    return -torch.nn.functional.logsigmoid(policy_gap - kl_beta * reference_gap)
+    gap = dpo_gap(chosen_logps, rejected_logps, ref_chosen_logps, ref_rejected_logps, beta=beta, kl_beta=kl_beta)
+    return -torch.nn.functional.logsigmoid(gap)
 
 
 def _layer_index(product_key: str) -> int:
@@ -377,6 +374,7 @@ def optimize_edit(
     train_on_completions_only: bool = False,
     log_extra: Callable[[], dict[str, float]] | None = None,
     loss_kind: str = "sft",
+    beta: float = 1.0,
     kl_beta: float = 0.0,
     train_meta: Path | str | None = None,
     user: str | None = None,
@@ -389,12 +387,12 @@ def optimize_edit(
     ``kl_beta`` 0 leaves that reference out of the loss and still logs token KL to it.
     Returns one log row per step, with the product ‖ΔW‖ of the adapter that step trained.
     """
-    from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup  # noqa: PLC0415
-
     if steps <= 0:
         raise ValueError(f"optimize_edit needs steps > 0, got {steps}")
     if loss_kind not in ("sft", "dpo"):
         raise ValueError(f"loss_kind must be 'sft' or 'dpo', got {loss_kind!r}")
+    if loss_kind == "dpo":
+        validate_dpo_beta(beta)
     if loss_kind == "dpo" and train_on_completions_only:
         raise ValueError("dpo already scores completion tokens; train_on_completions_only is the SFT mask")
     if loss_kind == "dpo" and (train_meta is None or user is None):
@@ -452,7 +450,7 @@ def optimize_edit(
             rejected_logp, rejected_n = _completion_logprob(
                 model, weights, row["rejected_ids"], row["rejected_labels"]
             )
-            loss = dpo_pair_loss(chosen_logp, rejected_logp, ref_chosen, ref_rejected, kl_beta=kl_beta)
+            loss = dpo_pair_loss(chosen_logp, rejected_logp, ref_chosen, ref_rejected, beta=beta, kl_beta=kl_beta)
             token_count = (chosen_n + rejected_n).clamp(min=1)
             dpo_stats = {
                 "token_kl": ((chosen_logp - ref_chosen) + (rejected_logp - ref_rejected)) / token_count,
@@ -512,10 +510,13 @@ def export_factor_edit(
     seed: int = GD_SEED,
     device: str = "cuda",
     loss_kind: str = "sft",
+    beta: float = 1.0,
     kl_beta: float = 0.0,
     train_meta: Path | str | None = None,
 ) -> dict[str, Any]:
     """Write ``seed + Δ`` after ``steps`` of :func:`optimize_edit` on the factors themselves as a PEFT leaf."""
+    if loss_kind == "dpo":
+        validate_dpo_beta(beta)
     seed_dir = Path(seed_adapter)
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
@@ -540,6 +541,7 @@ def export_factor_edit(
         seed=seed,
         device=device,
         loss_kind=loss_kind,
+        beta=beta,
         kl_beta=kl_beta,
         train_meta=train_meta,
         user=user,
@@ -567,6 +569,7 @@ def export_factor_edit(
         "loss_log": loss_log,
     }
     if loss_kind == "dpo":
+        payload["beta"] = beta
         payload["edit_energy"] = edit_energy_bands(seed_state, edited, adapter_config)
     (work / "factor_meta.json").write_text(json.dumps(payload, indent=2) + "\n")
     return payload
