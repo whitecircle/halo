@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 from pathlib import Path
 
+import pytest
+
 
 def test_theta_adapter_module_roundtrip_keys():
     import json  # noqa: PLC0415
@@ -162,3 +164,7 @@ def test_latent_recipe_routes_the_edit_and_the_roundtrip(monkeypatch):
         message = str(exc)
     for name in (*latent_edit.THETA_LATENT_RECIPES, latent_edit.THETA_ROUNDTRIP):
         assert name in message, message
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

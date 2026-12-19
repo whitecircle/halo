@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from halo.checkpoint.tools.delta_lora import energy_gate, residual_gate_fields
 from halo.entrypoints import four_way_eval as four_way_mod
 from halo.entrypoints.four_way_eval import (
@@ -132,10 +134,7 @@ def test_run_residual_candidate_four_way_arm_wiring(monkeypatch, tmp_path):
         return {name: _rows(0.0 if name != "candidate" else 1.0) for name in arms}
 
     monkeypatch.setattr(four_way_mod, "grade_arms", fake_grade_arms)
-    monkeypatch.setattr(
-        "halo.checkpoint.tools.delta_lora.write_matched_random_lora",
-        fake_write_matched_random_lora,
-    )
+    monkeypatch.setattr(four_way_mod, "write_matched_random_lora", fake_write_matched_random_lora)
 
     report = run_residual_candidate_four_way(
         base_model="base-model",
@@ -154,8 +153,4 @@ def test_run_residual_candidate_four_way_arm_wiring(monkeypatch, tmp_path):
 
 
 if __name__ == "__main__":
-    test_summarize_arm_rates()
-    test_summarize_four_way_ok()
-    test_preferred_by_slice_groups()
-    test_four_way_verdict_requires_placebo_and_random()
-    test_residual_gate_fields_and_energy_gate()
+    raise SystemExit(pytest.main([__file__, "-v"]))

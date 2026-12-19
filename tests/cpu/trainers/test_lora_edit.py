@@ -4,6 +4,41 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+import torch
+
+from halo.trainers.latent_edit import export_theta_latent_edit, probe_theta_dpo
+from halo.trainers.lora_edit import dpo_pair_loss, export_factor_edit, optimize_edit
+
+
+def test_dpo_beta_scales_the_gap_and_preserves_the_zero_kl_gradient():
+    chosen = torch.tensor(-1.0, requires_grad=True)
+    rejected = torch.tensor(-1.0, requires_grad=True)
+    reference = torch.tensor(-5.0, requires_grad=True)
+    loss = dpo_pair_loss(chosen, rejected, reference, torch.tensor(-2.0))
+    loss.backward()
+    assert chosen.grad.item() == -0.5
+    assert rejected.grad.item() == 0.5
+    assert reference.grad is None
+    scaled = dpo_pair_loss(chosen, rejected, reference, torch.tensor(-2.0), beta=2.0, kl_beta=0.5)
+    torch.testing.assert_close(scaled, torch.log1p(torch.exp(torch.tensor(-3.0))))
+
+
+def test_dpo_rejects_zero_beta_before_loading_an_adapter(tmp_path):
+    with pytest.raises(ValueError, match="beta"):
+        dpo_pair_loss(*torch.zeros(4), beta=0)
+    paths = {"seed_adapter": tmp_path, "merged_shared": tmp_path, "train_data": tmp_path}
+    with pytest.raises(ValueError, match="beta"):
+        optimize_edit(
+            [], dict, {}, **paths, adapter_config={}, steps=1, lr=0.01, seed=0, device="cpu", loss_kind="dpo", beta=0
+        )
+    with pytest.raises(ValueError, match="beta"):
+        export_factor_edit(**paths, work_dir=tmp_path, lr=0.01, loss_kind="dpo", beta=0)
+    with pytest.raises(ValueError, match="beta"):
+        export_theta_latent_edit(**paths, work_dir=tmp_path, loss_kind="dpo", beta=0)
+    with pytest.raises(ValueError, match="beta"):
+        probe_theta_dpo(**paths, train_meta=tmp_path, user="u1", rates=[0.01], steps=1, beta=0)
+
 
 def test_gd_leaf_recipe_constants_match_halo_yaml():
     import yaml  # noqa: PLC0415
@@ -311,3 +346,7 @@ def test_editor_module_imports():
         assert state["base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight"].shape == (8, 1024)
         assert state["base_model.model.model.layers.0.mlp.gate_proj.lora_B.weight"].shape == (3072, 8)
         assert state["base_model.model.model.layers.0.mlp.down_proj.lora_A.weight"].shape == (8, 3072)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from halo.data.tldr_preferences import (
+    TRAIN_N,
     assign_splits,
     dedupe_worker_pairs,
     example_record,
@@ -13,9 +16,30 @@ from halo.data.tldr_preferences import (
     get_output_notice,
     load_compact,
     mark_departures,
+    require_full_pass,
+    resolve_one_pass_steps,
     slice_name,
     write_splits,
 )
+
+
+def test_one_pass_consumes_all_reddit_training_rows():
+    assert resolve_one_pass_steps(TRAIN_N) == 1000
+    assert require_full_pass(TRAIN_N, 1000) == 1000
+    with pytest.raises(ValueError, match="1000"):
+        require_full_pass(TRAIN_N, 320)
+    assert resolve_one_pass_steps(TRAIN_N, batch_size=8) == 125
+    assert require_full_pass(TRAIN_N, 125, batch_size=8) == 125
+    with pytest.raises(ValueError, match="125"):
+        require_full_pass(TRAIN_N, 126, batch_size=8)
+
+
+@pytest.mark.parametrize(("n_rows", "batch_size"), [(0, 1), (-1, 1), (4, 0), (4, -1), (5, 2)])
+def test_one_pass_requires_positive_whole_batches(n_rows, batch_size):
+    with pytest.raises(ValueError):
+        resolve_one_pass_steps(n_rows, batch_size)
+    with pytest.raises(ValueError):
+        require_full_pass(n_rows, 2, batch_size)
 
 
 def _row(worker: str, post_id: str, pair: str, y: int, departs: bool | None) -> dict:
@@ -226,11 +250,4 @@ def test_write_splits_round_trip(tmp_path: Path):
 
 
 if __name__ == "__main__":
-    test_leave_one_out_majority_marks_only_the_dissenter()
-    test_one_other_worker_is_a_majority_of_one()
-    test_conflicting_repeat_is_dropped()
-    test_letter_is_the_chosen_summary_and_both_orders_occur()
-    test_a_newline_inside_a_summary_stays_on_one_option_line()
-    test_shared_prompt_has_no_user_line_and_train_carries_the_letter()
-    test_holdout_posts_are_removed_from_every_train_pool()
-    test_write_splits_round_trip(Path("/tmp/sff/tldr-test"))
+    raise SystemExit(pytest.main([__file__, "-v"]))

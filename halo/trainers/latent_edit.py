@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from halo.checkpoint.tools.delta_lora import load_adapter_config, load_adapter_state, write_theta_adapter
+from halo.data.pipeline.preference_pairs import validate_dpo_beta
 from halo.models.latent_adapter import (
     DEFAULT_LAPE_EMBED_MODEL,
     DEFAULT_THETA_REPO,
@@ -482,6 +483,7 @@ def export_theta_latent_edit(
     train_on_completions_only: bool = False,
     gd_leaf_config: bool = False,
     loss_kind: str = "sft",
+    beta: float = 1.0,
     kl_beta: float = 0.0,
     train_meta: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -492,6 +494,9 @@ def export_theta_latent_edit(
     whether the written adapter equals the seed (it must at ``steps == 0``).
     ``loss_kind="dpo"`` steps ``z`` on the labeled letter pair and skips the refine loop.
     """
+    if loss_kind == "dpo":
+        validate_dpo_beta(beta)
+
     from theta import WeightSpacePipeline  # noqa: PLC0415
 
     if steps > 0 and (merged_shared is None or train_data is None):
@@ -541,6 +546,7 @@ def export_theta_latent_edit(
             train_on_completions_only=train_on_completions_only,
             log_extra=lambda: {"z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm())},
             loss_kind=loss_kind,
+            beta=beta,
             kl_beta=kl_beta,
             train_meta=train_meta,
             user=user,
@@ -611,6 +617,7 @@ def export_theta_latent_edit(
     }
     if loss_kind == "dpo":
         payload["loss_kind"] = loss_kind
+        payload["beta"] = beta
         payload["kl_beta"] = kl_beta
         payload["edit_energy"] = edit_energy_bands(seed_state, edited, adapter_config)
         payload["shell"] = shell
@@ -634,12 +641,15 @@ def probe_theta_dpo(
     seed: int = GD_SEED,
     device: str = "cuda",
     batch_size: int = 16,
+    beta: float = 1.0,
     kl_beta: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Ten-step DPO probes on one loaded decoder. Each rate starts again at ``z0``.
 
     The holdout is not read. A non-finite loss stops that rate and the next rate still runs.
     """
+    validate_dpo_beta(beta)
+
     from theta import WeightSpacePipeline  # noqa: PLC0415
 
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -672,6 +682,7 @@ def probe_theta_dpo(
                 device=device,
                 log_extra=lambda z=z: {"z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm())},
                 loss_kind="dpo",
+                beta=beta,
                 kl_beta=kl_beta,
                 train_meta=train_meta,
                 user=user,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 
+import pytest
+
 from halo.trainers.lora_edit import GD_ASSISTANT_TEMPLATE, GD_MAX_LENGTH, completion_label_ids
 
 
@@ -53,3 +55,7 @@ def test_completion_label_ids_matches_halo_padded_span():
     assert labels.tolist() == halo[0].tolist()
     n_train = int((labels != -100).sum())
     assert n_train == 9, f"expected 9 trained tokens on row 0, got {n_train}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

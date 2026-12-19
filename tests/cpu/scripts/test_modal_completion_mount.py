@@ -8,6 +8,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 if importlib.util.find_spec("modal") is None:
     sys.modules["modal"] = types.ModuleType("modal")
 
@@ -162,3 +164,7 @@ def test_completion_span_mount_covers_halo_imports():
     modules = _mounted_modules(halo_completion_label_mounts(_REPO))
     missing = _unmounted_halo_imports(modules, "halo.data.completion_spans")
     assert missing == [], missing
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
