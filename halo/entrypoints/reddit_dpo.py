@@ -156,7 +156,7 @@ def train_arm(model, state, pairs, *, decoder, lr, beta):
         weights = {peft_param_name(k): v for k, v in edited().items()}
         with torch.no_grad():
             reference = pair_logps(model, {}, pair)
-        loss = dpo_pair_loss(*pair_logps(model, weights, pair), *reference, beta=beta, kl_beta=1.0)
+        loss = dpo_pair_loss(*pair_logps(model, weights, pair), *reference, beta=beta, kl_beta=0.0)
         if not torch.isfinite(loss):
             raise FloatingPointError("Nonfinite Reddit DPO loss")
         loss.backward()

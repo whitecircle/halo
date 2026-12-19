@@ -154,6 +154,16 @@ def test_ordered_experiment(tmp_path):
         assert report[split]["means"] == {"latent": 1, "factor": 1, "seed": 0}
 
 
+def test_first_loss_excludes_reference_gap(tmp_path, monkeypatch):
+    monkeypatch.setattr(reddit_dpo, "TRAIN_ROWS", 1)
+    state = {_KEY: torch.ones(1, 1)}
+    seed = write_theta_adapter(state, out_dir=tmp_path / "seed", adapter_config={})
+    pairs = reddit_dpo.encode_pairs(Tokenizer(), [_row("train", 0, "KZL")])
+    _, steps = reddit_dpo.train_arm(Policy(seed), state, pairs, decoder=None, lr=0.001, beta=0.5)
+    # Both policies start with logits +1 and -1, so subtracting the reference would erase the gap.
+    assert steps[0]["loss"] == pytest.approx(torch.nn.functional.softplus(torch.tensor(-1.0)).item())
+
+
 def test_length_and_conflicting_pairs():
     rows = [_row("train", i, "KZL", "651") for i in range(2)]
     rows[1]["chosen_summary"], rows[1]["rejected_summary"] = "other0", "chosen"
