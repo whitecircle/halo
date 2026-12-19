@@ -57,32 +57,6 @@ MODULE_BLOCK = {
     "down_proj": "mlp",
 }
 
-USER_RULES = {
-    "u1": {
-        "rule_type": "Persona",
-        "weight": 0.9,
-        "description": ("Prefer before-work morning workout slots when both morning and evening are free."),
-    },
-    "u2": {
-        "rule_type": "Persona",
-        "weight": 0.9,
-        "description": ("Prefer after-work evening workout slots when both morning and evening are free."),
-    },
-}
-
-RULE_PARAPHRASES = {
-    "u1": [
-        USER_RULES["u1"]["description"],
-        "When morning and evening are both free, pick the morning before-work workout.",
-        "Schedule workouts in the morning before work if both slots are open.",
-    ],
-    "u2": [
-        USER_RULES["u2"]["description"],
-        "When morning and evening are both free, pick the evening after-work workout.",
-        "Schedule workouts in the evening after work if both slots are open.",
-    ],
-}
-
 QWEN3_06B_NUM_LAYERS = 28
 
 ATTN_WIDE = 2048
@@ -242,32 +216,6 @@ def default_leaf_patch_config(*, rank: int = 8) -> dict[str, Any]:
         "lora_rank": int(rank),
         "lora_a_cols": ATTN_HIDDEN,
     }
-
-
-def leaf_patch_examples(
-    targets: dict[str, Path | str],
-    *,
-    users: tuple[str, ...] | None = None,
-) -> list[dict[str, Any]]:
-    """Build residual-distill examples from per-user AdapterPatch dirs."""
-    chosen = users if users is not None else tuple(targets)
-    examples: list[dict[str, Any]] = []
-    for user in chosen:
-        if user not in USER_RULES:
-            raise ValueError(f"unknown user {user!r}; expected one of {sorted(USER_RULES)}")
-        if user not in targets:
-            raise ValueError(f"missing target adapter for {user!r}")
-        rule = USER_RULES[user]
-        examples.append(
-            {
-                "user": user,
-                "target_adapter": targets[user],
-                "descriptions": list(RULE_PARAPHRASES[user]),
-                "rule_type": rule["rule_type"],
-                "rule_weight": float(rule["weight"]),
-            }
-        )
-    return examples
 
 
 def embed_rule_text(texts: list[str], *, model_id: str = DEFAULT_EMBED_MODEL) -> torch.Tensor:

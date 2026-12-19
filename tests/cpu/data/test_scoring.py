@@ -51,16 +51,16 @@ def test_training_pairs_match_by_post_and_skip_ties(tmp_path):
     tie = {**row, "post": "other"}
     write_jsonl(left, [row, row, tie])
     write_jsonl(right, [{**tie, "written_text": "also fine"}, {**row, "written_text": "more useful", "score": 2}])
-    (pair,) = aligned_preference_rows(left, right, "any")
+    (pair,) = aligned_preference_rows(left, right)
     assert pair["chosen_messages"] == [
         {"role": "user", "content": "prompt"},
         {"role": "assistant", "content": "more useful"},
     ]
     assert pair["rejected_messages"][-1]["content"] == "less useful"
-    assert aligned_preference_rows(right, left, "other") == [pair]
+    assert aligned_preference_rows(right, left) == [pair]
     write_jsonl(right, [tie])
     with pytest.raises(ValueError, match="same posts"):
-        aligned_preference_rows(left, right, "any")
+        aligned_preference_rows(left, right)
 
 
 if __name__ == "__main__":

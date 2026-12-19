@@ -29,7 +29,6 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--work-dir", type=Path, required=True)
     p.add_argument("--seed-adapter", type=Path, required=True, help="PEFT LoRA dir to encode")
-    p.add_argument("--user", choices=("u1", "u2"))
     p.add_argument("--description")
     p.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     p.add_argument("--theta-repo", default=DEFAULT_THETA_REPO)
@@ -72,26 +71,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--store", type=Path, default=ROOT / "store" / "wse" / "runs.sqlite")
     args = p.parse_args(argv)
 
-    if (
-        args.recipe == THETA_ROUNDTRIP
-        and args.condition_on_description
-        and args.user is None
-        and args.description is None
-    ):
-        raise SystemExit("roundtrip with description conditioning needs --user or --description")
+    if args.recipe == THETA_ROUNDTRIP and args.condition_on_description and args.description is None:
+        raise SystemExit("roundtrip with description conditioning needs --description")
     if args.preferred_steps > 0 and (args.merged_shared is None or args.train_data is None):
         raise SystemExit("preferred-steps>0 needs --merged-shared and --train-data (or pass --preferred-steps 0)")
 
     work = args.work_dir
     work.mkdir(parents=True, exist_ok=True)
     store = RunStore(args.store)
-    run = store.start_run("theta_leaf", meta={"user": args.user, "theta_repo": args.theta_repo})
+    run = store.start_run("theta_leaf", meta={"theta_repo": args.theta_repo})
     try:
         patch = export_latent_recipe(
             work_dir=str(work),
             seed_adapter=str(args.seed_adapter),
             base_model=args.base_model,
-            user=args.user,
             device=args.device,
             recipe=args.recipe,
             prescale=args.prescale,
@@ -115,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         meta_path = work / "theta_meta.json"
         if meta_path.is_file():
             payload["theta"] = json.loads(meta_path.read_text())
-        store.add_result(run.id, subject=args.user or "rule", kind="theta_export", payload=payload)
+        store.add_result(run.id, subject="rule", kind="theta_export", payload=payload)
 
         out: dict = {"run_id": run.id, "patch": payload}
         meta = {"theta": payload}

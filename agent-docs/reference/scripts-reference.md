@@ -66,8 +66,8 @@ Which parallelism axes each trainer takes: [Trainer compatibility](trainer-archi
 | `scripts/training/embedding.py` | [Embedding fine-tuning](../training-methods/embedding.md) with SBERT losses |
 | `scripts/training/weight_edit.py` | [Weight edit](weight-edit-design.md): one process, LoRA B matrices, the GRPO dataset loader |
 | `scripts/training/continue_lora_sft.py` | Continue a saved LoRA with `train_gd_leaf` in `halo/trainers/lora_edit.py` |
-| `scripts/training/latent_edit.py` | Theta latent edit or round-trip from a seed LoRA (`halo/trainers/latent_edit.py`) |
-| `scripts/training/lora_hypernetwork.py` | Train or run a LoRA hypernetwork and write its adapter |
+| `scripts/training/latent_edit.py` | Theta latent edit or round-trip from a seed LoRA. A conditioned round-trip needs `--description`. |
+| `scripts/training/lora_hypernetwork.py` | Train or run a LoRA hypernetwork with `--description`. For multiple `--leaf-patch-target` directories, pass one description per target in order. The first selects the adapter to export. |
 | `scripts/training/distillation/teacher_distill.py` | [Teacher distillation](../training-methods/distillation/teacher-distillation.md), off-policy, text or VLM |
 | `scripts/training/distillation/self_distill.py` | [Self-distillation](../training-methods/distillation/self-distillation.md): offline privileged-context SDPG, text or VLM |
 

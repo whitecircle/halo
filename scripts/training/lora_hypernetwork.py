@@ -13,8 +13,6 @@ from halo.models.lora_factors import (
     DEFAULT_EDITOR_REPO,
     DEFAULT_HUB_TRAIN_STEPS,
     DEFAULT_LEAF_PATCH_STEPS,
-    USER_RULES,
-    leaf_patch_examples,
 )
 from halo.trainers.lora_edit import export_editor_lora, load_editor_checkpoint, train_editor, train_leaf_patch_editor
 
@@ -24,8 +22,12 @@ ROOT = Path(__file__).resolve().parents[2]
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--work-dir", type=Path, required=True)
-    p.add_argument("--user", choices=("u1", "u2"))
-    p.add_argument("--description")
+    p.add_argument(
+        "--description",
+        required=True,
+        action="append",
+        help="Rule text to export. For multiple leaf targets, supply one per target in order; export the first.",
+    )
     p.add_argument("--rule-type", default="Persona")
     p.add_argument("--rule-weight", type=float, default=0.9)
     p.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
@@ -37,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         action="append",
         default=None,
-        help="Residual/GD adapter dir for leaf-patch distill (repeatable; pairs with --user or USER_RULES order)",
+        help="Residual/GD adapter directory for distillation (repeatable)",
     )
     p.add_argument(
         "--train-steps",
@@ -54,22 +56,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--store", type=Path, default=ROOT / "store" / "wse" / "runs.sqlite")
     args = p.parse_args(argv)
 
+    targets = args.leaf_patch_target or []
+    if len(args.description) != (len(targets) or 1):
+        p.error("Pass one --description per --leaf-patch-target, or one description without targets")
+    description = args.description[0]
     work = args.work_dir
     work.mkdir(parents=True, exist_ok=True)
-    description = args.description
-    if description is None and args.user is not None:
-        description = USER_RULES[args.user]["description"]
-
     editor_ckpt = args.editor_ckpt
-    if args.leaf_patch_target:
-        users = ("u1", "u2") if args.user is None else (args.user,)
-        if len(args.leaf_patch_target) == 1 and len(users) == 1:
-            target_by_user = {users[0]: args.leaf_patch_target[0]}
-        elif len(args.leaf_patch_target) == len(users):
-            target_by_user = dict(zip(users, args.leaf_patch_target, strict=True))
-        else:
-            raise SystemExit("--leaf-patch-target count must match users (1 with --user, or 2 for both)")
-        examples = leaf_patch_examples(target_by_user, users=users)
+    if targets:
+        examples = [
+            {
+                "target_adapter": target,
+                "description": text,
+                "rule_type": args.rule_type,
+                "rule_weight": args.rule_weight,
+            }
+            for target, text in zip(targets, args.description, strict=True)
+        ]
         train_out = work / "leaf_patch.pt"
         train_report = train_leaf_patch_editor(
             examples=examples,
@@ -79,13 +82,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         (work / "editor_train.json").write_text(json.dumps(train_report, indent=2) + "\n")
         editor_ckpt = str(train_out)
-        if args.user is None and description is None:
-            raise SystemExit("leaf-patch train done; pass --user (or --description) to export a leaf")
     elif args.train_target_adapter:
         train_out = work / "editor_finetune.pt"
         train_report = train_editor(
             target_adapter=args.train_target_adapter,
-            description=description or "",
+            description=description,
             rule_type=args.rule_type,
             rule_weight=args.rule_weight,
             out_ckpt=train_out,
@@ -96,14 +97,14 @@ def main(argv: list[str] | None = None) -> int:
 
     editor = load_editor_checkpoint(editor_ckpt) if editor_ckpt else None
     store = RunStore(args.store)
-    run = store.start_run("editor_leaf", meta={"user": args.user, "editor_repo": args.editor_repo})
+    run = store.start_run("editor_leaf", meta={"editor_repo": args.editor_repo})
     try:
         exported = export_editor_lora(
             work_dir=str(work),
             base_model=args.base_model,
-            user=args.user,
-            rule_type=None if args.user else args.rule_type,
-            description=None if args.user else description,
+            rule_type=args.rule_type,
+            rule_weight=args.rule_weight,
+            description=description,
             editor_repo=args.editor_repo,
             editor=editor,
         )
@@ -119,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         meta_path = work / "editor_meta.json"
         if meta_path.is_file():
             payload["editor"] = json.loads(meta_path.read_text())
-        store.add_result(run.id, subject=args.user or "rule", kind="editor_export", payload=payload)
+        store.add_result(run.id, subject="rule", kind="editor_export", payload=payload)
 
         out: dict = {"run_id": run.id, "patch": payload}
         meta = {"editor": payload}

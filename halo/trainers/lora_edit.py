@@ -18,7 +18,8 @@ from trl import SFTConfig, SFTTrainer
 
 from halo.checkpoint.tools.delta_lora import load_adapter_config, load_adapter_state, write_theta_adapter
 from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels
-from halo.data.pipeline.preference_pairs import aligned_preference_rows, dpo_gap, validate_dpo_beta
+from halo.data.dpo import dpo_gap, validate_dpo_beta
+from halo.data.pipeline.preference_pairs import aligned_preference_rows
 from halo.models.latent_adapter import relative_frobenius_error, state_cosine
 from halo.models.lora_factors import (
     DEFAULT_BASE_MODEL,
@@ -31,7 +32,6 @@ from halo.models.lora_factors import (
     LEAF_PATCH_KIND,
     MODULE_IDS,
     RULE_TYPE_IDS,
-    USER_RULES,
     EditorNet,
     LeafPatchHypernetwork,
     RuleLoRAHypernetwork,
@@ -209,7 +209,7 @@ def dpo_pair_loss(
     beta: float = 1.0,
     kl_beta: float = 0.0,
 ) -> torch.Tensor:
-    """Sigmoid DPO on summed completion log-probs. Same gap as :func:`halo.data.pipeline.preference_pairs.dpo_loss_value`.
+    """Sigmoid DPO on summed completion log-probs. Same gap as :func:`halo.data.dpo.dpo_loss_value`.
 
     ``beta`` scales the whole gap. ``kl_beta`` scales only the frozen reference gap.
     """
@@ -298,11 +298,10 @@ def _chat_text(tokenizer: Any, messages: list[dict[str, str]]) -> str:
 def _dpo_rows(
     train_data: Path | str,
     train_meta: Path | str,
-    user: str,
     tokenizer: Any,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for record in aligned_preference_rows(train_data, train_meta, user):
+    for record in aligned_preference_rows(train_data, train_meta):
         pair: dict[str, Any] = {"id": record["id"]}
         for side in ("chosen", "rejected"):
             text = _chat_text(tokenizer, record[f"{side}_messages"])
@@ -316,7 +315,7 @@ def _dpo_rows(
             pair[f"{side}_labels"] = labels.unsqueeze(0)
         rows.append(pair)
     if not rows:
-        raise ValueError(f"dpo training for {user} has no pairs")
+        raise ValueError("DPO training has no pairs with unequal scores")
     return rows
 
 
@@ -377,12 +376,11 @@ def optimize_edit(
     beta: float = 1.0,
     kl_beta: float = 0.0,
     train_meta: Path | str | None = None,
-    user: str | None = None,
 ) -> list[dict[str, float]]:
     """Adam on ``params`` (weight decay 0, warmup + cosine, batch 1, the GD leaf length).
 
     ``delta()`` maps ``params`` to per-key factor offsets from the seed; the LM and the
-    seed stay frozen. ``sft`` is the GD leaf loss. ``dpo`` is one labeled pair per row,
+    seed stay frozen. ``sft`` is the GD leaf loss. ``dpo`` is one scored pair per post,
     completion tokens only, reference log-probs cached from the seed adapter.
     ``kl_beta`` 0 leaves that reference out of the loss and still logs token KL to it.
     Returns one log row per step, with the product ‖ΔW‖ of the adapter that step trained.
@@ -395,8 +393,8 @@ def optimize_edit(
         validate_dpo_beta(beta)
     if loss_kind == "dpo" and train_on_completions_only:
         raise ValueError("dpo already scores completion tokens; train_on_completions_only is the SFT mask")
-    if loss_kind == "dpo" and (train_meta is None or user is None):
-        raise ValueError("dpo needs train_meta= and user= so the rejected letter stays the labeled one")
+    if loss_kind == "dpo" and train_meta is None:
+        raise ValueError("DPO needs train_meta= for the second file of scored responses")
     tokenizer = AutoTokenizer.from_pretrained(str(merged_shared), trust_remote_code=True)
     base = AutoModelForCausalLM.from_pretrained(
         str(merged_shared), torch_dtype=torch.bfloat16, device_map={"": device}, trust_remote_code=True
@@ -416,8 +414,8 @@ def optimize_edit(
 
     rows: list[Any]
     if loss_kind == "dpo":
-        assert train_meta is not None and user is not None
-        rows = _dpo_rows(train_data, train_meta, user, tokenizer)
+        assert train_meta is not None
+        rows = _dpo_rows(train_data, train_meta, tokenizer)
         _require_seed_start(delta)
     else:
         rows = []
@@ -503,7 +501,6 @@ def export_factor_edit(
     seed_adapter: Path | str,
     merged_shared: Path | str,
     train_data: Path | str,
-    user: str | None = None,
     base_model: str = DEFAULT_BASE_MODEL,
     steps: int = GD_MAX_STEPS,
     lr: float,
@@ -544,7 +541,6 @@ def export_factor_edit(
         beta=beta,
         kl_beta=kl_beta,
         train_meta=train_meta,
-        user=user,
     )
     edited = {k: (seed_state[k].float() + offsets[k].detach().cpu()).to(seed_state[k].dtype) for k in seed_state}
     write_theta_adapter(edited, out_dir=out, adapter_config=adapter_config, overwrite=True)
@@ -559,7 +555,6 @@ def export_factor_edit(
         "warmup_steps": GD_WARMUP_STEPS,
         "max_length": GD_MAX_LENGTH,
         "seed": seed,
-        "user": user,
         "seed_adapter": str(seed_dir),
         "merged_shared": str(merged_shared),
         "train_data": str(train_data),
@@ -620,10 +615,9 @@ def load_editor_checkpoint(
 def export_editor_lora(
     *,
     work_dir: Path | str,
-    user: str | None = None,
-    rule_type: str | None = None,
-    rule_weight: float | None = None,
-    description: str | None = None,
+    description: str,
+    rule_type: str = "Persona",
+    rule_weight: float = 0.9,
     base_model: str = DEFAULT_BASE_MODEL,
     editor_repo: str = DEFAULT_EDITOR_REPO,
     editor_file: str = DEFAULT_EDITOR_FILE,
@@ -632,19 +626,7 @@ def export_editor_lora(
     embedding: torch.Tensor | None = None,
     device: str = "cpu",
 ) -> dict[str, Any]:
-    """Infer one editor leaf adapter from a user id or explicit rule text."""
-    if user is not None:
-        if user not in USER_RULES:
-            raise ValueError(f"unknown user {user!r}; expected one of {sorted(USER_RULES)}")
-        rule = USER_RULES[user]
-        rule_type = rule_type or rule["rule_type"]
-        rule_weight = float(rule_weight if rule_weight is not None else rule["weight"])
-        description = description or rule["description"]
-    if rule_type is None or description is None:
-        raise ValueError("export_editor_lora needs user= or rule_type+description")
-    if rule_weight is None:
-        rule_weight = 0.9
-
+    """Infer one editor leaf adapter from the supplied rule text."""
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     out = work / "editor_leaf"
@@ -695,7 +677,6 @@ def export_editor_lora(
         "editor_repo": hub_repo,
         "editor_file": hub_file,
         "embed_model": embed_model,
-        "user": user,
         "rule_type": rule_type,
         "rule_weight": rule_weight,
         "description": description,

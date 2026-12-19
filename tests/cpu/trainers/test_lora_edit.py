@@ -8,6 +8,8 @@ import pytest
 import torch
 
 from halo.checkpoint.tools.delta_lora import energy_gate
+from halo.data.jsonl import write_jsonl
+from halo.trainers import lora_edit
 from halo.trainers.latent_edit import export_theta_latent_edit, probe_theta_dpo
 from halo.trainers.lora_edit import dpo_pair_loss, export_factor_edit, optimize_edit
 
@@ -40,6 +42,29 @@ def test_dpo_beta_scales_the_gap_and_preserves_the_zero_kl_gradient():
     torch.testing.assert_close(scaled, torch.log1p(torch.exp(torch.tensor(-3.0))))
 
 
+def test_dpo_rows_render_both_scored_texts(tmp_path, monkeypatch):
+    left, right = tmp_path / "left.jsonl", tmp_path / "right.jsonl"
+    write_jsonl(left, [{"post": "Explain tides", "written_text": "Wind alone", "score": 0}])
+    write_jsonl(right, [{"post": "Explain tides", "written_text": "Gravity moves water", "score_source": 1}])
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            assert messages[0] == {"role": "user", "content": "Explain tides"}
+            assert messages[1]["role"] == "assistant"
+            return messages[1]["content"]
+
+    def encode(tokenizer, text, *, max_length):
+        ids = torch.tensor(list(text.encode()))
+        return ids, ids
+
+    monkeypatch.setattr(lora_edit, "completion_label_ids", encode)
+    (row,) = lora_edit._dpo_rows(left, right, Tokenizer())
+    assert bytes(row["chosen_labels"][0].tolist()) == b"Gravity moves water"
+    assert bytes(row["rejected_labels"][0].tolist()) == b"Wind alone"
+    with pytest.raises(ValueError, match="no pairs"):
+        lora_edit._dpo_rows(left, left, Tokenizer())
+
+
 def test_dpo_rejects_zero_beta_before_loading_an_adapter(tmp_path):
     with pytest.raises(ValueError, match="beta"):
         dpo_pair_loss(*torch.zeros(4), beta=0)
@@ -53,7 +78,7 @@ def test_dpo_rejects_zero_beta_before_loading_an_adapter(tmp_path):
     with pytest.raises(ValueError, match="beta"):
         export_theta_latent_edit(**paths, work_dir=tmp_path, loss_kind="dpo", beta=0)
     with pytest.raises(ValueError, match="beta"):
-        probe_theta_dpo(**paths, train_meta=tmp_path, user="u1", rates=[0.01], steps=1, beta=0)
+        probe_theta_dpo(**paths, train_meta=tmp_path, rates=[0.01], steps=1, beta=0)
 
 
 def test_lora_products_and_seed_similarity():
@@ -272,13 +297,10 @@ def test_editor_module_imports():
         LEAF_PATCH_KIND,
         MODULE_IDS,
         MODULE_SHAPES,
-        RULE_PARAPHRASES,
         RULE_TYPE_IDS,
-        USER_RULES,
         LeafPatchHypernetwork,
         RuleLoRAHypernetwork,
         default_leaf_patch_config,
-        leaf_patch_examples,
         predict_lora_state,
     )
     from halo.trainers.lora_edit import load_editor_checkpoint  # noqa: PLC0415
@@ -297,11 +319,6 @@ def test_editor_module_imports():
         "down_proj",
     }
     assert set(MODULE_SHAPES) == set(MODULE_IDS)
-    assert set(USER_RULES) == {"u1", "u2"}
-    examples = leaf_patch_examples({"u1": "adapters/u1-residual", "u2": "adapters/u2-residual"})
-    assert [ex["user"] for ex in examples] == ["u1", "u2"]
-    assert examples[0]["descriptions"] == list(RULE_PARAPHRASES["u1"])
-    assert examples[0]["rule_type"] == USER_RULES["u1"]["rule_type"]
     cfg = {
         "embedding_dim": 384,
         "rule_type_embed_dim": 32,

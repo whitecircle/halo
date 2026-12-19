@@ -121,6 +121,8 @@ Weight edit runs on one process, and an axis size in its YAML is an unknown key.
 
 `halo/trainers/lora_edit.py` and `halo/trainers/latent_edit.py` sit beside that table. The first continues a saved LoRA with TRL's `SFTTrainer`, steps Adam on the LoRA factors, and trains the hypernetworks in `halo/models/lora_factors.py`. The second optimizes Theta latents through the decoder in `halo/models/latent_adapter.py` and writes the decoded adapter. `WeightEditTrainer` stays the seeded-noise keep.
 
+For DPO, pass two scored JSONL files as `train_data` and `train_meta`. `aligned_preference_rows` matches responses by post, chooses the higher-scoring text and skips ties.
+
 Every other trainer runs EP, TP and ETP. GPU rows run all three under SFT, DPO, offline, online and async GRPO,
 SDPG, reward, classification, SMPO and teacher and self distillation; KTO and embedding are verified under EP
 and TP. A **No** PP trainer is refused at config time; see
