@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from halo.checkpoint.tools.delta_lora import energy_gate
 from halo.entrypoints.adapter_eval import holdout_from_run, record_adapter_predictions
 from halo.entrypoints.run_store import RunStore
@@ -65,5 +67,4 @@ def test_energy_gate():
 
 
 if __name__ == "__main__":
-    test_runs_and_results()
-    test_energy_gate()
+    raise SystemExit(pytest.main([__file__, "-v"]))

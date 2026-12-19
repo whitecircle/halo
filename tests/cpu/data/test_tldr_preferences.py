@@ -250,11 +250,4 @@ def test_write_splits_round_trip(tmp_path: Path):
 
 
 if __name__ == "__main__":
-    test_leave_one_out_majority_marks_only_the_dissenter()
-    test_one_other_worker_is_a_majority_of_one()
-    test_conflicting_repeat_is_dropped()
-    test_letter_is_the_chosen_summary_and_both_orders_occur()
-    test_a_newline_inside_a_summary_stays_on_one_option_line()
-    test_shared_prompt_has_no_user_line_and_train_carries_the_letter()
-    test_holdout_posts_are_removed_from_every_train_pool()
-    test_write_splits_round_trip(Path("/tmp/sff/tldr-test"))
+    raise SystemExit(pytest.main([__file__, "-v"]))

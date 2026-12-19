@@ -346,3 +346,7 @@ def test_editor_module_imports():
         assert state["base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight"].shape == (8, 1024)
         assert state["base_model.model.model.layers.0.mlp.gate_proj.lora_B.weight"].shape == (3072, 8)
         assert state["base_model.model.model.layers.0.mlp.down_proj.lora_A.weight"].shape == (8, 3072)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

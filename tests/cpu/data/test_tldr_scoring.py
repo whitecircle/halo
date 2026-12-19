@@ -75,3 +75,7 @@ def test_wrong_scorer_or_unknown_split_raises():
         score_posts("fresh", [])
     with pytest.raises(ValueError, match="split"):
         score_posts("train", [])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

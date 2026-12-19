@@ -125,3 +125,7 @@ def test_latent_lr_skips_a_blow_up_and_prefers_the_sft_band():
     ]
     assert resolve_latent_lr(small) == {"lr": 3e-3, "band": "below_sft_order"}
     assert resolve_latent_lr([{"lr": 0.3, "finite": True, "falling": True, "z_shift_rel": 2.0}])["lr"] is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

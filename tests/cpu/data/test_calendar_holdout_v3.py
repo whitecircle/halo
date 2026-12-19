@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from halo.data.calendar_holdout import (
     HARD_V3_HOLDOUT_MIX,
     HARD_V3_SHARED_MIX,
@@ -52,5 +54,4 @@ def test_build_hard_holdout_v3_strict_blocked_and_alt(tmp_path: Path | None = No
 
 
 if __name__ == "__main__":
-    test_build_hard_holdout_v3_dry()
-    test_build_hard_holdout_v3_strict_blocked_and_alt()
+    raise SystemExit(pytest.main([__file__, "-v"]))

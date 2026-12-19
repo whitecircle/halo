@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import numpy as np
+import pytest
 
 from halo.environments.tasks.textworld_capture import (
     DecisionCapture,
@@ -104,3 +105,7 @@ def test_record_marks_the_wander_turn(tmp_path):
     assert resid.shape == (1, 4)
     assert resid.dtype == np.float16
     assert "hook_pattern" not in np.load(tmp_path / rows[0]["file"]).files
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
