@@ -1,14 +1,12 @@
-"""CLI: residual extract (+ optional four-way on --cases)."""
+"""CLI: residual extract."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 
-from halo.checkpoint.tools.delta_lora import export_residual_lora, write_matched_random_lora
-from halo.data.jsonl import read_jsonl
-from halo.entrypoints.adapter_eval import AdapterRunner
-from halo.entrypoints.four_way_eval import summarize_four_way
+from halo.checkpoint.tools.delta_lora import export_residual_lora
+from halo.entrypoints.response_scores import record_scores
 from halo.entrypoints.run_store import RunStore
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,9 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-kept", type=float, default=0.70)
     p.add_argument("--store", type=Path, default=ROOT / "store" / "wse" / "runs.sqlite")
     p.add_argument("--wsp-root", type=Path, default=None)
-    p.add_argument("--cases", type=Path, default=None)
-    p.add_argument("--random-seed", type=int, default=0)
-    p.add_argument("--extract-only", action="store_true")
+    p.add_argument("--cases", type=Path, help="JSONL of externally scored responses")
     args = p.parse_args(argv)
 
     store = RunStore(args.store)
@@ -76,40 +72,10 @@ def main(argv: list[str] | None = None) -> int:
                 "rank": residual.get("rank"),
             },
         )
-        out: dict = {"run_id": run.id, "residual": store.results(run.id)[-1].payload}
-
-        if args.cases and not args.extract_only:
-            residual_dir = Path(residual["adapter_out"])
-            merged = Path(residual["merged_shared"])
-            random_dir = args.work_dir / f"random_r{args.rank}_s{args.random_seed}"
-            if not random_dir.exists():
-                write_matched_random_lora(template_adapter=residual_dir, out_dir=random_dir, seed=args.random_seed)
-            specs = {
-                "baseline": (args.base, None),
-                "placebo": (args.base, args.shared_adapter),
-                "candidate": (str(merged), residual_dir),
-                "random": (str(merged), random_dir),
-            }
-            graded = {}
-            for arm, (model, adapter) in specs.items():
-                runner = AdapterRunner(model_name=model, adapter_path=adapter)
-                try:
-                    graded[arm] = list(runner.predict_cases(read_jsonl(args.cases)))
-                finally:
-                    runner.close()
-                for row in graded[arm]:
-                    store.add_result(
-                        run.id,
-                        case_id=row["id"],
-                        subject=arm,
-                        kind="four_way_prediction",
-                        payload=row,
-                        metrics={"preferred": row["preferred"], "lora_score": row["lora_score"]},
-                    )
-            out["four_way"] = summarize_four_way(graded)
-            store.finish_run(run.id, meta_update={"four_way": out["four_way"]})
-        else:
-            store.finish_run(run.id, meta_update={"residual": out["residual"]})
+        meta = {"residual": store.results(run.id)[-1].payload}
+        if args.cases:
+            meta["scores"] = record_scores(store, run.id, args.cases)
+        store.finish_run(run.id, meta_update=meta)
 
         return 0
     except Exception as e:

@@ -122,9 +122,9 @@ def test_latent_recipe_routes_the_edit_and_the_roundtrip(monkeypatch):
     monkeypatch.setattr(latent_edit, "export_theta_lora", fake("roundtrip"))
     common = {
         "work_dir": "runs/leaf",
-        "seed_adapter": "adapters/u1",
+        "seed_adapter": "adapters/seed",
         "base_model": "Qwen/Qwen3-0.6B",
-        "train_data": "data/train_u1.jsonl",
+        "train_data": "data/train.jsonl",
     }
     patch = latent_edit.export_latent_recipe(**common)
     name, kwargs = calls[-1]
@@ -132,7 +132,7 @@ def test_latent_recipe_routes_the_edit_and_the_roundtrip(monkeypatch):
     assert kwargs["prescale"] == latent_edit.DEFAULT_PRESCALE
     assert kwargs["lr"] == latent_edit.DEFAULT_EDIT_LR
     assert kwargs["steps"] == latent_edit.DEFAULT_PREFERRED_STEPS
-    assert kwargs["train_data"] == "data/train_u1.jsonl"
+    assert kwargs["train_data"] == "data/train.jsonl"
     assert "description" not in kwargs and "condition_on_description" not in kwargs
     assert kwargs["train_on_completions_only"] is False
     assert kwargs["gd_leaf_config"] is False
@@ -153,9 +153,12 @@ def test_latent_recipe_routes_the_edit_and_the_roundtrip(monkeypatch):
     assert kwargs["train_on_completions_only"] is False
     assert kwargs["gd_leaf_config"] is True
 
-    latent_edit.export_latent_recipe(**common, recipe=latent_edit.THETA_ROUNDTRIP, preferred_steps=0)
+    latent_edit.export_latent_recipe(
+        **common, recipe=latent_edit.THETA_ROUNDTRIP, description="Be concise", preferred_steps=0
+    )
     name, kwargs = calls[-1]
     assert name == "roundtrip" and kwargs["preferred_steps"] == 0
+    assert kwargs["description"] == "Be concise"
     assert kwargs["condition_on_description"] is True
     try:
         latent_edit.export_latent_recipe(**common, recipe="decode")

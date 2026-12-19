@@ -10,7 +10,7 @@ from typing import Any
 import torch
 
 from halo.checkpoint.tools.delta_lora import load_adapter_config, load_adapter_state, write_theta_adapter
-from halo.data.pipeline.preference_pairs import validate_dpo_beta
+from halo.data.dpo import validate_dpo_beta
 from halo.models.latent_adapter import (
     DEFAULT_LAPE_EMBED_MODEL,
     DEFAULT_THETA_REPO,
@@ -26,7 +26,7 @@ from halo.models.latent_adapter import (
     state_cosine,
     unpack_state_from_theta,
 )
-from halo.models.lora_factors import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm_state, lora_delta_norm
+from halo.models.lora_factors import DEFAULT_BASE_MODEL, frobenius_norm_state, lora_delta_norm
 from halo.trainers.lora_edit import (
     GD_LORA_ALPHA,
     GD_LORA_DROPOUT,
@@ -264,7 +264,6 @@ def export_theta_lora(
     *,
     work_dir: Path | str,
     seed_adapter: Path | str,
-    user: str | None = None,
     description: str | None = None,
     base_model: str = DEFAULT_BASE_MODEL,
     theta_repo: str = DEFAULT_THETA_REPO,
@@ -293,15 +292,8 @@ def export_theta_lora(
     """
     from theta import WeightSpacePipeline  # noqa: PLC0415
 
-    if user is not None:
-        if user not in USER_RULES:
-            raise ValueError(f"unknown user {user!r}; expected one of {sorted(USER_RULES)}")
-        description = description or USER_RULES[user]["description"]
     if description is None and condition_on_description:
-        raise ValueError("export_theta_lora needs user= or description= when conditioning")
-    if description is None and user is None:
-        # Identity roundtrip still needs a stable work label in meta.
-        description = ""
+        raise ValueError("Pass description= when conditioning the Theta roundtrip")
     if preferred_steps > 0 and (merged_shared is None or train_data is None):
         raise ValueError("export_theta_lora preferred polish needs merged_shared= and train_data=")
     if preferred_steps > 0:
@@ -413,7 +405,6 @@ def export_theta_lora(
         "seed_adapter": str(seed),
         "merged_shared": str(merged_shared) if merged_shared else None,
         "train_data": str(train_data) if train_data else None,
-        "user": user,
         "description": description,
         "adapter_out": str(out),
         "n_tensors": len(typed),
@@ -470,7 +461,6 @@ def export_theta_latent_edit(
     seed_adapter: Path | str,
     merged_shared: Path | str | None = None,
     train_data: Path | str | None = None,
-    user: str | None = None,
     base_model: str = DEFAULT_BASE_MODEL,
     theta_repo: str = DEFAULT_THETA_REPO,
     embed_model: str = DEFAULT_LAPE_EMBED_MODEL,
@@ -492,7 +482,7 @@ def export_theta_latent_edit(
     Unconditional decode (no description). Also records the prescaled reconstruction
     ``dec(enc(K · seed)) / K`` with 0 and ``DEFAULT_REFINE_STEPS`` refine steps, and
     whether the written adapter equals the seed (it must at ``steps == 0``).
-    ``loss_kind="dpo"`` steps ``z`` on the labeled letter pair and skips the refine loop.
+    ``loss_kind="dpo"`` steps ``z`` on the scored response pair and skips the refine loop.
     """
     if loss_kind == "dpo":
         validate_dpo_beta(beta)
@@ -549,7 +539,6 @@ def export_theta_latent_edit(
             beta=beta,
             kl_beta=kl_beta,
             train_meta=train_meta,
-            user=user,
         )
         z = z.detach()
     shell = _shell_pair(decoder.z0, z) if loss_kind == "dpo" else None
@@ -597,7 +586,6 @@ def export_theta_latent_edit(
         "max_length": GD_MAX_LENGTH,
         "gd_lr_reference": GD_LR,
         "seed": seed,
-        "user": user,
         "seed_adapter": str(seed_dir),
         "merged_shared": str(merged_shared) if merged_shared else None,
         "train_data": str(train_data) if train_data else None,
@@ -631,7 +619,6 @@ def probe_theta_dpo(
     merged_shared: Path | str,
     train_data: Path | str,
     train_meta: Path | str,
-    user: str,
     rates: Sequence[float],
     steps: int,
     base_model: str = DEFAULT_BASE_MODEL,
@@ -685,7 +672,6 @@ def probe_theta_dpo(
                 beta=beta,
                 kl_beta=kl_beta,
                 train_meta=train_meta,
-                user=user,
             )
             end = latent_shell_report(z.detach())
             results.append(
@@ -738,7 +724,6 @@ def export_latent_recipe(
     work_dir: str,
     seed_adapter: str,
     base_model: str,
-    user: str | None = None,
     device: str = "cuda",
     recipe: str = THETA_LATENT_EDIT,
     prescale: float = DEFAULT_PRESCALE,
@@ -762,7 +747,6 @@ def export_latent_recipe(
         "work_dir": work_dir,
         "seed_adapter": seed_adapter,
         "base_model": base_model,
-        "user": user,
         "device": device,
     }
     if theta_repo:

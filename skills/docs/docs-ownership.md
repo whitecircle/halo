@@ -43,9 +43,8 @@ changes.
 | `halo/trainers/lora_edit.py`, `halo/trainers/latent_edit.py` | `agent-docs/reference/trainer-architecture.md` |
 | `halo/models/lora_factors.py`, `halo/models/latent_adapter.py` | `agent-docs/reference/trainer-architecture.md`, `agent-docs/optimization/peft.md` |
 | `halo/checkpoint/tools/delta_lora.py` | `agent-docs/reference/scripts-reference.md` |
-| `halo/data/calendar_holdout.py`, `halo/data/tldr_preferences.py`, `halo/data/jsonl.py`, `halo/data/pipeline/preference_pairs.py` | `agent-docs/reference/scripts-reference.md` |
-| `halo/entrypoints/four_way_eval.py`, `halo/entrypoints/adapter_eval.py`, `halo/entrypoints/run_store.py` | `agent-docs/reference/scripts-reference.md` |
-| `halo/rewards/graders/choice_letter.py` | `agent-docs/reference/scripts-reference.md` |
+| `halo/data/scoring.py`, `halo/data/dpo.py`, `halo/data/jsonl.py`, `halo/data/pipeline/preference_pairs.py` | `agent-docs/reference/scripts-reference.md` |
+| `halo/entrypoints/response_scores.py`, `halo/entrypoints/run_store.py` | `agent-docs/reference/scripts-reference.md` |
 | `halo/environments/tasks/textworld.py`, `halo/environments/tasks/textworld_capture.py` | `agent-docs/reference/trainer-architecture.md` |
 | any new trainer | `agent-docs/reference/trainer-architecture.md` + new method page + the section `README.md` |
 
