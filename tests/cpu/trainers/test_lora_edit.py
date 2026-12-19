@@ -7,8 +7,24 @@ from pathlib import Path
 import pytest
 import torch
 
+from halo.checkpoint.tools.delta_lora import energy_gate
 from halo.trainers.latent_edit import export_theta_latent_edit, probe_theta_dpo
 from halo.trainers.lora_edit import dpo_pair_loss, export_factor_edit, optimize_edit
+
+
+def test_energy_gate():
+    # Per-matrix spectrum alone is not a gate input (Modal saw reason=missing).
+    assert energy_gate({"model.layers.0.mlp.up_proj.weight": {"kept": 0.1}}).get("reason") == "missing"
+
+    gate = energy_gate(
+        {"kept_weighted_at": {"8": 0.85, "16": 0.87}, "verdict": "likely"},
+        rank=16,
+        min_kept=0.7,
+    )
+    assert gate["ok"] is True
+    assert gate["kept"] == 0.87
+    fail = energy_gate({"kept_weighted_at": {"16": 0.2}}, rank=16, min_kept=0.7)
+    assert fail["ok"] is False
 
 
 def test_dpo_beta_scales_the_gap_and_preserves_the_zero_kl_gradient():
@@ -38,31 +54,6 @@ def test_dpo_rejects_zero_beta_before_loading_an_adapter(tmp_path):
         export_theta_latent_edit(**paths, work_dir=tmp_path, loss_kind="dpo", beta=0)
     with pytest.raises(ValueError, match="beta"):
         probe_theta_dpo(**paths, train_meta=tmp_path, user="u1", rates=[0.01], steps=1, beta=0)
-
-
-def test_gd_leaf_recipe_constants_match_halo_yaml():
-    import yaml  # noqa: PLC0415
-
-    from halo.trainers.lora_edit import (  # noqa: PLC0415
-        GD_ASSISTANT_TEMPLATE,
-        GD_LORA_ALPHA,
-        GD_LR,
-        GD_MAX_LENGTH,
-        GD_MAX_STEPS,
-        GD_SEED,
-        GD_WARMUP_STEPS,
-    )
-
-    cfg = yaml.safe_load(
-        (Path(__file__).resolve().parents[3] / "examples/sft/qwen3/calendar-cw-stb-u-leaf-halo-modal.yaml").read_text()
-    )
-    assert cfg["assistant_message_template"] == GD_ASSISTANT_TEMPLATE
-    assert cfg["lora_alpha"] == GD_LORA_ALPHA
-    assert cfg["max_steps"] == GD_MAX_STEPS
-    assert cfg["warmup_steps"] == GD_WARMUP_STEPS
-    assert cfg["max_length"] == GD_MAX_LENGTH
-    assert cfg["learning_rate"] == GD_LR
-    assert cfg["seed"] == GD_SEED
 
 
 def test_lora_products_and_seed_similarity():

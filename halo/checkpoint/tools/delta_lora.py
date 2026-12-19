@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -202,41 +200,6 @@ def export_residual_lora(
     }
     (work / "residual_meta.json").write_text(json.dumps(payload, indent=2))
     return payload
-
-
-def _lora_state(adapter_dir: Path) -> dict:
-    st = adapter_dir / "adapter_model.safetensors"
-    if st.is_file():
-        return load_file(str(st))
-    bin_path = adapter_dir / "adapter_model.bin"
-    if bin_path.is_file():
-        return torch.load(bin_path, map_location="cpu")
-    raise FileNotFoundError(f"no adapter weights in {adapter_dir}")
-
-
-def frobenius_norm_lora(adapter_dir: Path | str) -> float:
-    state = _lora_state(Path(adapter_dir))
-    return math.sqrt(sum(float(torch.linalg.vector_norm(t.float()).item() ** 2) for t in state.values()))
-
-
-def write_matched_random_lora(*, template_adapter: Path | str, out_dir: Path | str, seed: int = 0) -> Path:
-    """Same PEFT shape as template; Gaussian noise scaled to template ||Δ||_F."""
-    src, out = Path(template_adapter), Path(out_dir)
-    if out.exists():
-        raise FileExistsError(out)
-    out.mkdir(parents=True)
-    for name in ("adapter_config.json", "README.md"):
-        if (src / name).is_file():
-            shutil.copy2(src / name, out / name)
-
-    state = _lora_state(src)
-    target = frobenius_norm_lora(src)
-    g = torch.Generator().manual_seed(seed)
-    noise = {k: torch.randn(v.shape, generator=g, dtype=torch.float32) for k, v in state.items()}
-    cur = math.sqrt(sum(float(t.pow(2).sum()) for t in noise.values()))
-    scale = (target / cur) if cur else 0.0
-    save_file({k: (v * scale).to(state[k].dtype) for k, v in noise.items()}, str(out / "adapter_model.safetensors"))
-    return out
 
 
 def load_adapter_state(adapter_dir: Path | str) -> dict[str, torch.Tensor]:

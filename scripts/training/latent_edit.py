@@ -1,4 +1,4 @@
-"""CLI: Theta latent edit or round-trip from a seed LoRA, with an optional four-way grade."""
+"""CLI: Theta latent edit or round-trip from a seed LoRA."""
 
 from __future__ import annotations
 
@@ -7,9 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from halo.checkpoint.tools.delta_lora import write_matched_random_lora
-from halo.data.jsonl import read_jsonl
-from halo.entrypoints.four_way_eval import run_residual_candidate_four_way, summarize_four_way
+from halo.entrypoints.response_scores import record_scores
 from halo.entrypoints.run_store import RunStore
 from halo.models.latent_adapter import DEFAULT_THETA_REPO
 from halo.models.lora_factors import DEFAULT_BASE_MODEL
@@ -36,9 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     p.add_argument("--theta-repo", default=DEFAULT_THETA_REPO)
     p.add_argument("--device", default="cuda")
-    p.add_argument(
-        "--merged-shared", type=Path, help="Merged shared weights for residual-style four-way / preferred GD"
-    )
+    p.add_argument("--merged-shared", type=Path, help="Merged shared weights for preferred GD")
     p.add_argument("--train-data", type=Path, help="Preference JSONL for the preferred-loss steps")
     p.add_argument(
         "--recipe",
@@ -72,8 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         default=True,
         help="roundtrip: pass preference description into Theta AdaLN (default on)",
     )
-    p.add_argument("--shared-adapter", type=Path, help="Shared PEFT adapter for placebo arm")
-    p.add_argument("--cases", type=Path, help="JSONL cases for four-way")
+    p.add_argument("--cases", type=Path, help="JSONL of externally scored responses")
     p.add_argument("--store", type=Path, default=ROOT / "store" / "wse" / "runs.sqlite")
     args = p.parse_args(argv)
 
@@ -123,24 +118,11 @@ def main(argv: list[str] | None = None) -> int:
         store.add_result(run.id, subject=args.user or "rule", kind="theta_export", payload=payload)
 
         out: dict = {"run_id": run.id, "patch": payload}
-        if args.cases and args.merged_shared and args.shared_adapter and patch["delta_lora"]:
-            cases = [c for c in read_jsonl(args.cases) if args.user is None or c.get("user") == args.user]
-            random_dir = work / "theta_random"
-            if not random_dir.exists():
-                write_matched_random_lora(template_adapter=patch["delta_lora"], out_dir=random_dir, seed=0)
-            four = run_residual_candidate_four_way(
-                base_model=args.base_model,
-                shared_adapter=args.shared_adapter,
-                residual_adapter=patch["delta_lora"],
-                merged_shared=args.merged_shared,
-                cases=cases,
-                random_dir=random_dir,
-            )
-            out["four_way"] = summarize_four_way(four["cases"])
-            store.add_result(run.id, subject=args.user or "rule", kind="four_way_prediction", payload=out["four_way"])
-            store.finish_run(run.id, meta_update={"four_way": out["four_way"]})
-        else:
-            store.finish_run(run.id, meta_update={"theta": payload})
+        meta = {"theta": payload}
+        if args.cases:
+            meta["scores"] = record_scores(store, run.id, args.cases)
+            out["scores"] = meta["scores"]
+        store.finish_run(run.id, meta_update=meta)
 
         (work / "theta_leaf_report.json").write_text(json.dumps(out, indent=2) + "\n")
         sys.stdout.write(json.dumps(out, indent=2) + "\n")
