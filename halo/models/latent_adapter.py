@@ -200,12 +200,14 @@ def _embed_nebius(texts: list[str], model_id: str) -> list[list[float]]:
     return vectors
 
 
-def embed_texts(texts: list[str], *, model_id: str = DEFAULT_LAPE_EMBED_MODEL) -> list[torch.Tensor]:
+def embed_texts(
+    texts: list[str], *, model_id: str = DEFAULT_LAPE_EMBED_MODEL, device: str | None = None
+) -> list[torch.Tensor]:
     """Embed strings to ≥512-d vectors (Theta normalizes the first 512), unnormalized."""
     if model_id in NEBIUS_EMBED_MODELS:
         vectors = _embed_nebius(texts, model_id)
     else:
-        vectors = SentenceTransformer(model_id).encode(texts, normalize_embeddings=False)
+        vectors = SentenceTransformer(model_id, device=device).encode(texts, normalize_embeddings=False)
     out: list[torch.Tensor] = []
     for row in vectors:
         tensor = torch.as_tensor(row, dtype=torch.float32).reshape(-1)
@@ -221,6 +223,7 @@ def build_lape(
     state: dict[str, torch.Tensor],
     *,
     embed_model: str = DEFAULT_LAPE_EMBED_MODEL,
+    device: str | None = None,
 ) -> dict[str, torch.Tensor]:
     """LAPE dict: embed ``LAYER_PROMPT + name/shape`` per floating tensor.
 
@@ -232,7 +235,7 @@ def build_lape(
     if not keys:
         raise ValueError("adapter state has no floating-point tensors for LAPE")
     prompts = [LAYER_PROMPT + layer_string(k, tuple(state[k].shape)) for k in keys]
-    vectors = embed_texts(prompts, model_id=embed_model)
+    vectors = embed_texts(prompts, model_id=embed_model, device=device)
     return dict(zip(keys, vectors, strict=True))
 
 

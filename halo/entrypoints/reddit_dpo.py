@@ -19,6 +19,7 @@ from halo.data.dpo import require_full_pass, validate_dpo_beta
 from halo.data.jsonl import read_jsonl, write_jsonl
 from halo.data.scoring import score_posts as score_responses
 from halo.kernels.logprobs import cross_entropy_sum
+from halo.model_loading.finalization import finalize_loaded_model
 from halo.models.latent_adapter import ThetaLatentDecoder, build_lape, pack_state_for_theta
 from halo.rewards.reddit import WrittenPost, score_posts, target_rows
 from halo.trainers.latent_edit import DEFAULT_PRESCALE
@@ -126,7 +127,7 @@ def _latent_decoder(state, theta_repo, embed_model, device):
     from theta import WeightSpacePipeline  # noqa: PLC0415
 
     packed, _ = pack_state_for_theta(state)
-    lape = build_lape(packed, embed_model=str(embed_model.resolve()))
+    lape = build_lape(packed, embed_model=str(embed_model.resolve()), device=device)
     pipeline = WeightSpacePipeline.from_pretrained(theta_repo).to(device)
     pipeline.model.eval()
     return ThetaLatentDecoder(pipeline, state, lape=lape, prescale=DEFAULT_PRESCALE, batch_size=16)
@@ -170,6 +171,7 @@ def train_arm(model, state, pairs, *, decoder, lr, beta):
 
 def _load_model(merged_shared, adapter, device):
     base = AutoModelForCausalLM.from_pretrained(merged_shared, dtype=torch.bfloat16, device_map={"": device})
+    finalize_loaded_model(base, weights_dir=str(merged_shared))
     return PeftModel.from_pretrained(base, str(adapter)).requires_grad_(False).eval()
 
 
@@ -200,6 +202,8 @@ def run_experiment(
     factor_lr: float,
     beta: float,
 ):
+    if device != "cpu":
+        raise ValueError("Reddit DPO runs only on CPU; use --device cpu")
     validate_dpo_beta(beta)
     splits = load_splits(data_dir)
     tokenizer = AutoTokenizer.from_pretrained(merged_shared)

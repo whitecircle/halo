@@ -19,7 +19,7 @@ def main(argv=None):
     parser.add_argument("--theta-repo", default=DEFAULT_THETA_REPO)
     parser.add_argument("--embed-model", type=Path, required=True, help="Local LAPE embedding model directory")
     parser.add_argument("--skywork-url", required=True)
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device", choices=("cpu",), default="cpu")
     parser.add_argument("--latent-lr", type=float, default=DEFAULT_EDIT_LR)
     parser.add_argument("--factor-lr", type=float, default=GD_LR)
     parser.add_argument("--beta", type=float, default=1.0)

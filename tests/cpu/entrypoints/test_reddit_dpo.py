@@ -2,7 +2,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -102,6 +102,45 @@ def _fixture(root):
     (root / "manifest.json").write_text(json.dumps({k: {"rows": len(v)} for k, v in splits.items()}))
 
 
+@pytest.mark.parametrize("device", ["cuda", "cuda:0", "mps"])
+def test_reject_non_cpu_device(device, capsys):
+    options = ("data-dir", "work-dir", "merged-shared", "seed-adapter", "embed-model", "skywork-url")
+    args = [f"--{name}=unused" for name in options]
+    with patch("scripts.training.reddit_dpo.run_experiment") as run, pytest.raises(SystemExit) as error:
+        main([*args, "--device", device])
+    assert error.value.code == 2
+    assert "--device" in capsys.readouterr().err
+    run.assert_not_called()
+
+
+def test_latent_embedding_uses_cpu(tmp_path):
+    theta = Mock()
+    lape = SimpleNamespace(LAYER_PROMPT="", layer_string=lambda key, shape: key)
+    with (
+        patch.dict("sys.modules", {"theta": theta, "theta.lape": lape}),
+        patch("halo.models.latent_adapter.SentenceTransformer") as encoder,
+        patch.object(reddit_dpo, "ThetaLatentDecoder"),
+    ):
+        encoder.return_value.encode.return_value = [[1.0]]
+        reddit_dpo._latent_decoder({_KEY: torch.ones(1, 1)}, "theta", tmp_path, "cpu")
+        encoder.assert_called_once_with(str(tmp_path.resolve()), device="cpu")
+
+
+def test_finalize_base_before_adapter(tmp_path):
+    loads = Mock()
+    with (
+        patch.object(reddit_dpo.AutoModelForCausalLM, "from_pretrained", loads.base),
+        patch.object(reddit_dpo, "finalize_loaded_model", loads.finalize),
+        patch.object(reddit_dpo.PeftModel, "from_pretrained", loads.adapter),
+    ):
+        reddit_dpo._load_model(tmp_path, tmp_path / "seed", "cpu")
+    assert loads.method_calls == [
+        call.base(tmp_path, dtype=torch.bfloat16, device_map={"": "cpu"}),
+        call.finalize(loads.base.return_value, weights_dir=str(tmp_path)),
+        call.adapter(loads.base.return_value, str(tmp_path / "seed")),
+    ]
+
+
 def run_mock(data_dir, root):
     seed = root / "seed"
     write_theta_adapter({_KEY: torch.zeros(1, 1)}, out_dir=seed, adapter_config={})
@@ -145,9 +184,9 @@ def test_ordered_experiment(tmp_path):
         assert load_adapter_state(work / arm)[_KEY].item() > 0
     assert load_adapter_state(tmp_path / "seed")[_KEY].item() == 0
     report = json.loads((work / "report.json").read_text())
-    for call in calls:
-        assert [s.final_answer for s in call.args[0]] == ["1", "1", "0"]
-        assert all(s.prompt[0]["content"] == "same prompt" for s in call.args[0])
+    for request in calls:
+        assert [s.final_answer for s in request.args[0]] == ["1", "1", "0"]
+        assert all(s.prompt[0]["content"] == "same prompt" for s in request.args[0])
     for split in ("fresh", "contrarian-dev"):
         assert report[split]["winners"] == {"factor": 1}
     for split in ("RMwr", "ZzGC"):

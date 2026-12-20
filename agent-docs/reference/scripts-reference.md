@@ -74,7 +74,7 @@ Which parallelism axes each trainer takes: [Trainer compatibility](trainer-archi
 
 ### Reddit DPO
 
-Run `python scripts/training/reddit_dpo.py` with `--data-dir` (the private splits, manifest and ID lists), `--merged-shared`, `--seed-adapter`, `--embed-model` (a local LAPE model directory), `--skywork-url` (the server root) and a new `--work-dir`. The script defaults to CPU and needs Theta for the latent arm.
+Run `python scripts/training/reddit_dpo.py` with `--data-dir` (the private splits, manifest and ID lists), `--merged-shared`, `--seed-adapter`, `--embed-model` (a local LAPE model directory), `--skywork-url` (the server root) and a new `--work-dir`. The script runs only on CPU and needs Theta for the latent arm.
 
 Each arm takes one Adam step per human pair in `train_row_ids.txt` order, 1,000 steps total per arm. Repeated prompts keep separate picks. Reddit refuses sequences over 768 tokens instead of truncating them. The work directory holds both PEFT adapters, ordered step logs, post scores and `report.json`.
 
