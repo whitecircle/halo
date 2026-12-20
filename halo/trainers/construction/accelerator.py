@@ -10,7 +10,7 @@ from accelerate.utils import DataLoaderConfiguration
 from halo.config_validation import differs_from_default
 from halo.env import is_accelerate_fsdp_launch, is_accelerate_launch
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
-from halo.trainers.construction.trainer_rules import FSDP_SHAPING_KNOBS, reject_stock_gradient_loop
+from halo.trainers.construction.trainer_rules import FSDP_SHAPING_KNOBS
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +127,6 @@ class AcceleratorMixin:
         self, batch_size=None, args=None, resume_from_checkpoint=None, trial=None, ignore_keys_for_eval=None
     ):
         """Skip DDP wrapping where FSDP2, the QLoRA sweep, the EP layers, TP, ETP or PP sync the gradients."""
-        reject_stock_gradient_loop(self)
         config = self.parallelism_config
         if not (
             self._fsdp_wrapped

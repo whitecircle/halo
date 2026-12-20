@@ -25,7 +25,6 @@ from halo.runtime.ranks import get_global_world_size, has_process_group, is_glob
 from halo.trainers.construction.trainer_rules import (
     reject_batch_rebalance_on_dp_sharded_loader,
     reject_dispatch_batches,
-    reject_stock_gradient_loop,
 )
 
 logger = logging.getLogger(__name__)
@@ -216,7 +215,6 @@ class DataParallelLoaderMixin:
 
     def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
         """Stamp ``epoch`` onto the whole sampler chain, which the base's own probes can miss on a resumed chain."""
-        reject_stock_gradient_loop(self)
         set_sampler_epoch(train_dataloader, epoch)
         return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
 
