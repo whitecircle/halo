@@ -39,12 +39,6 @@ changes.
 | `halo/trainers/reward/` | `agent-docs/training-methods/reward-modeling.md`, `agent-docs/training-methods/classification.md` |
 | `halo/trainers/distillation/` | `agent-docs/training-methods/distillation/{README,teacher-distillation,self-distillation,online-sdpg}.md` |
 | `halo/trainers/embedding/` | `agent-docs/training-methods/embedding.md` |
-| `halo/trainers/weight_edit/` | `agent-docs/reference/trainer-architecture.md`, `agent-docs/reference/weight-edit-design.md` |
-| `halo/trainers/lora_edit.py`, `halo/trainers/latent_edit.py` | `agent-docs/reference/trainer-architecture.md` |
-| `halo/models/lora_factors.py`, `halo/models/latent_adapter.py` | `agent-docs/reference/trainer-architecture.md`, `agent-docs/optimization/peft.md` |
-| `halo/checkpoint/tools/delta_lora.py` | `agent-docs/reference/scripts-reference.md` |
-| `halo/data/scoring.py`, `halo/data/dpo.py`, `halo/data/jsonl.py`, `halo/data/pipeline/preference_pairs.py` | `agent-docs/reference/scripts-reference.md` |
-| `halo/entrypoints/response_scores.py`, `halo/entrypoints/run_store.py` | `agent-docs/reference/scripts-reference.md` |
 | any new trainer | `agent-docs/reference/trainer-architecture.md` + new method page + the section `README.md` |
 
 ## Distributed / parallelism
@@ -250,7 +244,6 @@ changes.
 | `halo/` area | Owning doc page(s) |
 |---|---|
 | `halo/configs/` | `agent-docs/reference/configuration-reference.md` + the method page that owns the config |
-| `halo/configs/weight_edit.py` | `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/weight-edit-design.md` |
 | `halo/configs/parser.py` | `agent-docs/reference/configuration-reference.md` |
 | `halo/env.py`, `halo/__init__.py` and any `HALO_`/`DIST_`/`VLLM_`/`SGLANG_`/`NVLINK_`/`EP_` knob wherever it is read | `agent-docs/reference/configuration-reference.md`, `agent-docs/infrastructure/docker.md` |
 | `halo/config_validation.py` | `agent-docs/reference/configuration-reference.md` |

@@ -192,19 +192,11 @@ def row_parser(description: str | None = None) -> argparse.ArgumentParser:
 
 
 def method_scripts() -> dict[str, Path]:
-    """Every training method that enters the shared skeleton, by its ``halo launch`` name.
-
-    Weight edit parses on one process and does not call ``init_training_script``, so it has no recipe row here.
-    """
-    indexed = {
+    """Every training method by its ``halo launch`` name: the path-derived names, not the stem aliases."""
+    return {
         name: script
         for name, script in training_methods(REPO_ROOT).items()
         if name == "/".join(script.relative_to(REPO_ROOT / TRAINING_ROOT).with_suffix("").parts).replace("_", "-")
-    }
-    return {
-        name: script
-        for name, script in indexed.items()
-        if "init_training_script(" in script.read_text(encoding="utf-8")
     }
 
 

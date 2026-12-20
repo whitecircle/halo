@@ -56,7 +56,6 @@ TRAINING_LOADERS = "halo/model_loading/parallel/"
 EAGER_LOADERS = frozenset(
     {
         ("scripts/training/embedding.py", "_load_sentence_transformer"),
-        ("scripts/training/weight_edit.py", "load_weight_edit_model"),
         ("halo/model_loading/parallel/frozen_models.py", "load_frozen_auxiliary_model"),
         ("halo/model_loading/parallel/whole_model.py", "load_whole_model"),
         ("halo/model_loading/parallel/whole_model.py", "resolve_trainer_model"),

@@ -74,8 +74,8 @@ Per-family details:
 
 ## Training methods
 
-Weight edit runs on one process. Every other trainer runs EP, TP and ETP. KTO and
-embedding are verified under EP and TP only, and the rest under all three
+No trainer refuses EP, TP or ETP. KTO and embedding are verified under EP and TP
+only, and every other trainer under all three
 ([Trainer Compatibility](../agent-docs/reference/trainer-architecture.md#trainer-compatibility) ↗).
 CP and PP are enabled per trainer; CP on any other loss would silently mis-pool
 across sequence shards. Under PP every trainer's checkpoint save, resume and
@@ -93,7 +93,6 @@ export are verified.
 | Async GRPO with environments | `scripts/training/grpo/environmental.py` | No | No | needs Ray and a vLLM or SGLang server |
 | Distillation | `scripts/training/distillation/` | No | No | teacher and self distillation |
 | Embedding | `scripts/training/embedding.py` | No | No | SentenceTransformer trainer |
-| Weight edit | `scripts/training/weight_edit.py` | No | No | one process; LoRA B matrices only |
 
 ### Rollout engines
 

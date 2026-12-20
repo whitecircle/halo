@@ -25,7 +25,7 @@ def test_a_yaml_trust_remote_code_reaches_the_model_arguments(subtests, tmp_path
             # requires its teacher.
             output_dir = tmp_path / script.name
             yaml = {"model_name_or_path": "org/remote", "output_dir": str(output_dir), "bf16": False, "use_cpu": True}
-            yaml |= {"dataset": "pairs.jsonl", "teacher_model": "org/teacher", "trust_remote_code": True}
+            yaml |= {"teacher_model": "org/teacher", "trust_remote_code": True}
             parsed = parser.parse_dict(yaml, allow_extra_keys=True)
             (model_args,) = [obj for obj in parsed if isinstance(obj, ModelArguments)]
             assert model_args.trust_remote_code is True

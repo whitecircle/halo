@@ -456,10 +456,9 @@ _TOKENIZER_SEAMS = (
     "configure_run_tokenizer",
 )
 
-# SentenceTransformers owns its tokenizer pipeline, so embedding.py resolves the length against the ST module.
-# Weight edit tokenizes prompt and completion pairs in the trainer. Listed and not skipped, so a script that
-# stops calling a seam cannot hide here.
-_NO_TOKENIZER_SEAM = frozenset({"embedding.py", "weight_edit.py"})
+# SentenceTransformers owns its tokenizer pipeline, so embedding.py resolves the length against the ST module. Listed
+# and not skipped, so a script that stops calling a seam cannot hide here.
+_NO_TOKENIZER_SEAM = frozenset({"embedding.py"})
 
 
 def _assigned_targets(tree: ast.AST, call: ast.Call) -> list[ast.expr] | None:
@@ -523,10 +522,6 @@ def test_init_training_script_takes_the_parsed_parallelism_arguments(subtests):
         with subtests.test(str(script.relative_to(_TRAINING_DIR))):
             tree = ast.parse(script.read_text(encoding="utf-8"))
             (parse_call,) = _named_calls(tree, "parse_script_args")
-            if script.name == "weight_edit.py":
-                assert not _named_calls(tree, "init_training_script")
-                assert "ParallelismArguments" not in [argument.id for argument in parse_call.args]
-                continue
             slot = [argument.id for argument in parse_call.args].index("ParallelismArguments")
             (target,) = _assigned_targets(tree, parse_call)
             parsed_name = target.elts[slot].id

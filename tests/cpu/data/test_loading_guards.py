@@ -586,8 +586,8 @@ def test_train_only_list_entry_contributes_no_rows_to_the_held_out_split(caplog)
 
 
 def test_corpus_with_no_test_split_anywhere_keeps_the_placeholder_fallback():
-    """The default corpus load still indexes ``ds["test"]``, so the placeholder applies once over the concatenated
-    train. Per entry it would take 100 rows of each pool, so its size separates the two."""
+    """Every consumer indexes ``ds["test"]``, so the placeholder applies once over the concatenated train. Per entry
+    it would take 100 rows of each pool, so its size separates the two."""
     first = tempfile.mkdtemp()
     second = tempfile.mkdtemp()
     try:
@@ -598,55 +598,6 @@ def test_corpus_with_no_test_split_anywhere_keeps_the_placeholder_fallback():
 
         assert len(ds["train"]) == 210
         assert sorted(ds["test"]["row_id"]) == list(range(100)), len(ds["test"])
-    finally:
-        shutil.rmtree(first)
-        shutil.rmtree(second)
-
-
-def test_placeholder_test_false_leaves_a_train_only_source_train_only():
-    """200 train rows at ratio 0.5 come back with no test split. A source that ships a test split keeps those rows."""
-    train_only = tempfile.mkdtemp()
-    with_test = tempfile.mkdtemp()
-    try:
-        _save_train_only_dataset(train_only, _pool(200, 0))
-        _save_raw_dataset(with_test, _pool(6, 0), _pool(3, 100))
-
-        train_only_ds = load_datasets(
-            train_only,
-            test_size=None,
-            dataset_ratio=0.5,
-            conversation_field="messages",
-            placeholder_test=False,
-        )
-        kept = load_datasets(
-            with_test, test_size=None, dataset_ratio=1, conversation_field="messages", placeholder_test=False
-        )
-
-        assert "test" not in train_only_ds
-        assert len(train_only_ds["train"]) == 100
-        assert sorted(kept["test"]["row_id"]) == [100, 101, 102]
-    finally:
-        shutil.rmtree(train_only)
-        shutil.rmtree(with_test)
-
-
-def test_placeholder_test_false_does_not_cut_a_corpus_placeholder():
-    first = tempfile.mkdtemp()
-    second = tempfile.mkdtemp()
-    try:
-        _save_train_only_dataset(first, _pool(4, 0))
-        _save_train_only_dataset(second, _pool(4, 10))
-
-        ds = load_datasets(
-            [first, second],
-            test_size=None,
-            dataset_ratio=1,
-            conversation_field="messages",
-            placeholder_test=False,
-        )
-
-        assert "test" not in ds
-        assert sorted(ds["train"]["row_id"]) == [0, 1, 2, 3, 10, 11, 12, 13]
     finally:
         shutil.rmtree(first)
         shutil.rmtree(second)

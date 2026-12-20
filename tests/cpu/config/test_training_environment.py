@@ -319,15 +319,10 @@ def _required_values(dataclass_types) -> dict:
     return {"teacher_model": "org/teacher"} if "teacher_model" in declared else {}
 
 
-# Weight edit parses no TrainingArguments, so full_determinism is not a field of its config.
 @pytest.mark.parametrize(
     ("entry_script", "full_determinism"),
     [
-        *(
-            pytest.param(path, True, id=f"{path.stem}-True")
-            for path in _TRAINING_SCRIPTS
-            if path.name != "weight_edit.py"
-        ),
+        *(pytest.param(path, True, id=f"{path.stem}-True") for path in _TRAINING_SCRIPTS),
         *(pytest.param(path, False, id="sft-False") for path in _TRAINING_SCRIPTS if path.stem == "sft"),
     ],
 )

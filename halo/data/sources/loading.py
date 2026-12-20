@@ -299,16 +299,12 @@ def _load_single(
     conversation_declared: bool,
     conversation_knob: str,
     template_columns: Mapping[str, str | None],
-    placeholder_test: bool = True,
 ) -> tuple[DatasetDict, bool, str]:
     """COLLECTIVE: a checked, filtered and subset ``DatasetDict``, whether it loaded sharded, and its pre-filter
-    signature. ``placeholder_test=False`` leaves a train-only source without a test split."""
-    ds, sharded = _load_dataset_from_path(
-        path, test_size, data_parallel_rank, data_parallel_size, placeholder_test=placeholder_test
-    )
-    # A sharded load can omit a split. A train-only file omits test only when the caller refused the placeholder.
-    if placeholder_test or sharded or "train" not in ds:
-        reject_partial_splits(ds, path)
+    signature."""
+    ds, sharded = _load_dataset_from_path(path, test_size, data_parallel_rank, data_parallel_size)
+    # Only a raw sharded load can return a partial DatasetDict (missing splits are skipped).
+    reject_partial_splits(ds, path)
     content_sig = _content_signature(ds)
     # Before the empty-conversation filter, which reads every column of a row.
     ds = cast_audio_to_storage(ds)
@@ -322,9 +318,9 @@ def _load_single(
     return subset_dataset_dict(ds, ratio, seed), sharded, content_sig
 
 
-def _reject_empty_splits(ds: DatasetDict, sharded: bool, *, require_test: bool = True) -> None:
+def _reject_empty_splits(ds: DatasetDict, sharded: bool) -> None:
     """COLLECTIVE when ``sharded``: an empty train slice on any rank raises on every rank, while the test split raises
-    only when empty on all. ``require_test=False`` allows a source that shipped no test split."""
+    only when empty on all."""
     train_empty = len(ds["train"]) == 0
     if sharded:
         # Subsetting can floor one rank's slice to zero rows; peers must raise with it, not block in the test verdict.
@@ -335,8 +331,6 @@ def _reject_empty_splits(ds: DatasetDict, sharded: bool, *, require_test: bool =
         logger.info(f"Training data after schema normalization: {len(ds['train'])}")
         logger.info(f"Columns in training dataset: {ds['train'].column_names}")
 
-    if "test" not in ds and not require_test:
-        return
     test_empty = len(ds["test"]) == 0
     if sharded:
         # A rank-local empty eval split is the trainer's equalization's to refuse; raising alone here strands peers.
@@ -358,14 +352,10 @@ def load_datasets(
     data_parallel_size: int = 1,
     template_columns: Mapping[str, str | None] | None = None,
     conversation_knob: str = "conversation_field",
-    *,
-    placeholder_test: bool = True,
 ):
     """A declared ``conversation_field`` must exist; the refusal names ``conversation_knob``, the config field the
     caller read it from (``prompt_field`` on GRPO prompt scripts). ``template_columns`` maps each template knob to the
-    column it names, as :func:`~halo.data.conversation.template_column_kwargs` reads them off a config.
-    ``placeholder_test=False`` leaves a train-only source without a test split. A split the source ships, and a
-    ``test_size`` re-split, stay."""
+    column it names, as :func:`~halo.data.conversation.template_column_kwargs` reads them off a config."""
     dataset_ratio = resolve_dataset_ratios(path, dataset_ratio)
     conversation_declared = conversation_field is not _UNDECLARED
     if not conversation_declared:
@@ -381,32 +371,20 @@ def load_datasets(
         # Each entry loads fully: the list is sharded once as a whole, so a DP slice of a sharded entry loses data.
         loaded = [_load_dataset_from_path(entry, test_size, placeholder_test=False) for entry in path]
         content_sig = ",".join(_content_signature(entry_ds) for entry_ds, _ in loaded)
-        ds, sharded = (
-            build_corpus(path, loaded, dataset_ratio, seed, placeholder_test=placeholder_test, **render),
-            False,
-        )
+        ds, sharded = build_corpus(path, loaded, dataset_ratio, seed, **render), False
     else:
         ds, sharded, content_sig = _load_single(
-            path,
-            test_size,
-            dataset_ratio,
-            seed,
-            data_parallel_rank,
-            data_parallel_size,
-            placeholder_test=placeholder_test,
-            **render,
+            path, test_size, dataset_ratio, seed, data_parallel_rank, data_parallel_size, **render
         )
-    _reject_empty_splits(ds, sharded, require_test=placeholder_test)
+    _reject_empty_splits(ds, sharded)
 
     # HF's own fingerprints diverge between writer and loader ranks, breaking downstream cache keys.
     path_repr = ",".join(path) if isinstance(path, list) else str(path)
     ratio_repr = ",".join([str(r) for r in dataset_ratio]) if isinstance(dataset_ratio, list) else str(dataset_ratio)
     # The schema too: the content signature is read before a corpus pins the declared columns an unpinned load drops.
     schema_sig = ",".join(f"{name}:{ds[name].features}" for name in sorted(ds))
-    # ``none`` is not a length, so a train-only load does not share a key with an empty test split.
-    test_mark = str(len(ds["test"])) if "test" in ds else "none"
     meta = (
-        f"{path_repr}|{test_size}|{ratio_repr}|{seed}|{len(ds['train'])}|{test_mark}"
+        f"{path_repr}|{test_size}|{ratio_repr}|{seed}|{len(ds['train'])}|{len(ds['test'])}"
         f"|{conversation_field}|{content_sig}|{schema_sig}"
     )
     # Equal-length shards would otherwise stamp identical keys and load rank 0's mapped shard.
@@ -414,10 +392,9 @@ def load_datasets(
         meta += f"|dp{data_parallel_rank}/{data_parallel_size}"
     base_fp = hashlib.md5(meta.encode()).hexdigest()
     ds["train"]._fingerprint = f"{base_fp}-train"
+    ds["test"]._fingerprint = f"{base_fp}-test"
     stamp_cache_key(ds["train"], f"loaded_{base_fp}_train")
-    if "test" in ds:
-        ds["test"]._fingerprint = f"{base_fp}-test"
-        stamp_cache_key(ds["test"], f"loaded_{base_fp}_test")
+    stamp_cache_key(ds["test"], f"loaded_{base_fp}_test")
 
     return ds
 

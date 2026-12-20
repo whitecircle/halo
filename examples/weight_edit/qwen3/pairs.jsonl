@@ -1,4 +1,0 @@
-{"prompt": "What is 2 + 2?", "completion": "4", "answer": "4"}
-{"prompt": "Name a primary color.", "completion": "Red is a primary color.", "answer": "red"}
-{"prompt": "Say hello.", "completion": "Hello.", "answer": "Hello"}
-{"prompt": "Name a city.", "completion": "Paris.", "split": "held_out", "answer": "Paris"}

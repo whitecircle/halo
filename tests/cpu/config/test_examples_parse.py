@@ -25,7 +25,6 @@ TRAINING_ROOT = REPO_ROOT / "scripts" / "training"
 _SCRIPT_RULES = (
     ("examples/sft", "", "sft.py"),
     ("examples/classification", "", "classification.py"),
-    ("examples/weight_edit", "", "weight_edit.py"),
     ("examples/embedding", "", "embedding.py"),
     ("examples/reward", "", "reward/reward_model.py"),
     ("examples/preference", "dpo-", "preference/dpo.py"),
@@ -134,12 +133,7 @@ def parser_for(script: str) -> HaloArgumentParser:
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "parse_script_args":
             names = [argument.id for argument in node.args]
-            if script == "weight_edit.py":
-                assert names == ["WeightEditScriptArguments", "WeightEditConfig", "ModelArguments"], names
-            else:
-                assert len(names) >= 4, (
-                    f"{script} parses only {names}: the script args, configs and ParallelismArguments"
-                )
+            assert len(names) >= 4, f"{script} parses only {names}: the script args, configs and ParallelismArguments"
             return HaloArgumentParser(tuple(getattr(module, name) for name in names))
     raise AssertionError(f"{script} calls no parse_script_args")
 

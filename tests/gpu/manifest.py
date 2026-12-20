@@ -2661,12 +2661,6 @@ MANIFEST: dict[str, TestSpec] = {
         timeout=1500,
         launcher="python",
     ),
-    "trainers/other/test_weight_edit_lora.py": TestSpec(
-        nproc=1,
-        markers=("gpu", "core", "1gpu", "qwen3", "lora"),
-        timeout=900,
-        launcher="python",
-    ),
     # A row per run of FROZEN_COPY_RUNS (tests/common/qwen4_moe.py); test_qwen4_moe_frozen_copies.py holds them to it.
     "trainers/other/test_qwen4_frozen_copies.py": TestSpec(
         nproc=2,
