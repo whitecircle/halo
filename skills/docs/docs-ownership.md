@@ -44,8 +44,7 @@ changes.
 | `halo/models/lora_factors.py`, `halo/models/latent_adapter.py` | `agent-docs/reference/trainer-architecture.md`, `agent-docs/optimization/peft.md` |
 | `halo/checkpoint/tools/delta_lora.py` | `agent-docs/reference/scripts-reference.md` |
 | `halo/data/scoring.py`, `halo/data/dpo.py`, `halo/data/jsonl.py`, `halo/data/pipeline/preference_pairs.py` | `agent-docs/reference/scripts-reference.md` |
-| `halo/entrypoints/response_scores.py`, `halo/entrypoints/run_store.py`, `halo/entrypoints/reddit_dpo.py` | `agent-docs/reference/scripts-reference.md` |
-| `halo/environments/tasks/textworld.py`, `halo/environments/tasks/textworld_capture.py` | `agent-docs/reference/trainer-architecture.md` |
+| `halo/entrypoints/response_scores.py`, `halo/entrypoints/run_store.py` | `agent-docs/reference/scripts-reference.md` |
 | any new trainer | `agent-docs/reference/trainer-architecture.md` + new method page + the section `README.md` |
 
 ## Distributed / parallelism

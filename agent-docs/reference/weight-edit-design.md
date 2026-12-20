@@ -113,19 +113,7 @@ scored and left out of the keep. Without that marker, a test or validation split
 
 The pairs example is under
 `examples/weight_edit/qwen3/`. Its `rewards` entry is the accuracy reward, and that score decides the keep.
-`examples/weight_edit/textworld/tiny-quest.yaml` is the same launch on
-one text quest: the GRPO `rewards` list, the GRPO loader, and a state file that records the revision, the row
-hash and the GPU name. The quest return of the written command is the accuracy reward, and that number decides
-the keep.
 The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
-
-## HoverAviary
-
-`HoverReturnTrainer` (`halo/trainers/weight_edit/hover.py`) is the same keep on one `1×12` row named `lora_B_tied`.
-That row is added to every rotor. The score is the mean `HoverAviary` episode return of the seeds passed to the
-constructor, default one episode at seed 0, not the completion log-probability.
-`python scripts/environments/inference/eval_hover_aviary.py` prints `mean_return` for the unedited row over seeds
-0, 1 and 2.
 
 ## Out of scope
 

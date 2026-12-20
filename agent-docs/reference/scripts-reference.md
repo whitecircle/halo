@@ -67,18 +67,9 @@ Which parallelism axes each trainer takes: [Trainer compatibility](trainer-archi
 | `scripts/training/weight_edit.py` | [Weight edit](weight-edit-design.md): one process, LoRA B matrices, the GRPO dataset loader |
 | `scripts/training/continue_lora_sft.py` | Continue a saved LoRA with `train_gd_leaf` in `halo/trainers/lora_edit.py` |
 | `scripts/training/latent_edit.py` | Theta latent edit or round-trip from a seed LoRA. A conditioned round-trip needs `--description`. |
-| `scripts/training/reddit_dpo.py` | [Reddit DPO](#reddit-dpo) compares a factor edit with the unchanged seed. |
 | `scripts/training/lora_hypernetwork.py` | Train or run a LoRA hypernetwork with `--description`. For multiple `--leaf-patch-target` directories, pass one description per target in order. The first selects the adapter to export. |
 | `scripts/training/distillation/teacher_distill.py` | [Teacher distillation](../training-methods/distillation/teacher-distillation.md), off-policy, text or VLM |
 | `scripts/training/distillation/self_distill.py` | [Self-distillation](../training-methods/distillation/self-distillation.md): offline privileged-context SDPG, text or VLM |
-
-### Reddit DPO
-
-Run `python scripts/training/reddit_dpo.py` with `--data-dir` (the private splits, manifest and ID lists), `--merged-shared`, `--seed-adapter`, `--skywork-url` (the server root) and a new `--work-dir`. The script runs only on CPU. It trains the factor arm from the seed and leaves the latent decoder unused.
-
-The factor arm takes one Adam step per human pair in `train_row_ids.txt` order, 1,000 steps total. Repeated prompts keep separate picks. Reddit refuses sequences over 768 tokens instead of truncating them. The work directory holds the factor PEFT adapter, ordered step logs, post scores and `report.json`.
-
-On fresh and contrarian-dev the seed and the factor edit write from the first target prompt per post. Skywork scores those summaries only. The denominator counts posts with both scores. On RMwr and ZzGC each model ranks the worker's pair by summed completion log probability. The post score averages the worker's strict wins before comparing the factor edit with the seed.
 
 ## Inference & generation scripts
 
@@ -91,7 +82,6 @@ On fresh and contrarian-dev the seed and the factor edit write from the first ta
 | `scripts/inference/playground/gradio_environment_playground.py` | Environment playground (Gradio) for testing GRPO environments against a rollout server. Episodes run through the shared eval driver (`run_episode` in `halo/environments/rollouts/eval_runner.py`), so a turn the engine cut off at its token cap, or one the model ended on nothing, is recovered here exactly as in training. `--base_url` prefills the rollout server base URL; `--api_key` stays server-side; `--host` binds loopback (`127.0.0.1`), so publishing the UI — and that key's spend — takes an explicit `--host 0.0.0.0` |
 | `scripts/environments/inference/eval_code_contests.py` | Evaluate a served model on competitive programming, success@k per rating, difficulty or contest: [Code Contests → Evaluation](../training-methods/async-grpo/environments/tasks/code-contests/evaluation.md) |
 | `scripts/environments/inference/eval_env.py` | Evaluate a served model on any other environment (`qa_search`, `exam_qa`, `swe`, `mcp`, …): [Evaluation](../training-methods/async-grpo/evaluation.md#running-an-evaluation) |
-| `scripts/environments/inference/eval_hover_aviary.py` | Print `mean_return` for the unedited tied hover policy over seeds 0, 1 and 2: [Weight-Edit Trainer](weight-edit-design.md#hoveraviary) |
 | `scripts/environments/inference/regrade_trajectories.py` | Re-grade saved `eval_code_contests.py` trajectories in one bounded process, apart from generation: [Re-grading](../training-methods/async-grpo/evaluation.md#re-grading-recorded-trajectories) |
 
 In `openai_batched_generation.py`, `--dataset` / `--output_path` name S3 datasets. A full
