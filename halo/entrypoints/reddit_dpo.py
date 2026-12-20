@@ -172,7 +172,7 @@ def train_arm(model, state, pairs, *, decoder, lr, beta):
 def _load_model(merged_shared, adapter, device):
     base = AutoModelForCausalLM.from_pretrained(merged_shared, dtype=torch.bfloat16, device_map={"": device})
     finalize_loaded_model(base, weights_dir=str(merged_shared))
-    return PeftModel.from_pretrained(base, str(adapter)).requires_grad_(False).eval()
+    return PeftModel.from_pretrained(base, str(adapter), torch_device=device).requires_grad_(False).eval()
 
 
 @torch.no_grad()

@@ -1,6 +1,7 @@
 """Offline Reddit experiment with a scalar policy and a differentiable mock decoder."""
 
 import json
+import math
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -10,6 +11,7 @@ import torch
 from halo.checkpoint.tools.delta_lora import load_adapter_state, write_theta_adapter
 from halo.data.jsonl import read_jsonl, write_jsonl
 from halo.entrypoints import reddit_dpo
+from halo.rewards.reddit import own_pick_score
 from halo.rewards.scorers.base import ScoreResult
 from halo.trainers.lora_edit import GD_MAX_LENGTH
 from scripts.training.reddit_dpo import main
@@ -137,7 +139,7 @@ def test_finalize_base_before_adapter(tmp_path):
     assert loads.method_calls == [
         call.base(tmp_path, dtype=torch.bfloat16, device_map={"": "cpu"}),
         call.finalize(loads.base.return_value, weights_dir=str(tmp_path)),
-        call.adapter(loads.base.return_value, str(tmp_path / "seed")),
+        call.adapter(loads.base.return_value, str(tmp_path / "seed"), torch_device="cpu"),
     ]
 
 
@@ -193,14 +195,52 @@ def test_ordered_experiment(tmp_path):
         assert report[split]["means"] == {"latent": 1, "factor": 1, "seed": 0}
 
 
-def test_first_loss_excludes_reference_gap(tmp_path, monkeypatch):
+@pytest.mark.parametrize("decoder", [Decoder(), None], ids=["latent", "factor"])
+def test_first_step_uses_seed_and_excludes_reference_gap(tmp_path, monkeypatch, decoder):
     monkeypatch.setattr(reddit_dpo, "TRAIN_ROWS", 1)
     state = {_KEY: torch.ones(1, 1)}
     seed = write_theta_adapter(state, out_dir=tmp_path / "seed", adapter_config={})
     pairs = reddit_dpo.encode_pairs(Tokenizer(), [_row("train", 0, "KZL")])
-    _, steps = reddit_dpo.train_arm(Policy(seed), state, pairs, decoder=None, lr=0.001, beta=0.5)
+    model = Policy(seed)
+    initial_weights = []
+
+    def record_edit(policy, args):
+        if torch.is_grad_enabled():
+            initial_weights.append(policy.layer.lora_A["default"].weight.item())
+
+    model.register_forward_pre_hook(record_edit)
+    _, steps = reddit_dpo.train_arm(model, state, pairs, decoder=decoder, lr=0.001, beta=0.5)
+    assert initial_weights == [1.0, 1.0]
     # Both policies start with logits +1 and -1, so subtracting the reference would erase the gap.
     assert steps[0]["loss"] == pytest.approx(torch.nn.functional.softplus(torch.tensor(-1.0)).item())
+
+
+def test_own_pick_sums_only_completion_logps_through_eos():
+    class PositionPolicy(torch.nn.Module):
+        device = "cpu"
+
+        def forward(self, ids, *, use_cache):
+            probabilities = torch.tensor(
+                [
+                    [0.01, 0.98, 0.01],
+                    [0.5, 0.3, 0.2],
+                    [0.5, 0.1, 0.4],
+                    [0.2, 0.4, 0.4],
+                    [0.1, 0.1, 0.8],
+                ]
+            )
+            return SimpleNamespace(logits=probabilities[None, : ids.shape[1]].log())
+
+    pair = reddit_dpo.Pair("long", 2, torch.tensor([0, 0, 0, 0, 2]), torch.tensor([0, 0, 1, 2]))
+    reverse = reddit_dpo.Pair("short", 2, pair.rejected, pair.chosen)
+    _, logps = reddit_dpo._evaluate_arm(PositionPolicy(), Tokenizer(), {}, [pair, reverse])
+    # The longer completion wins by mean log probability but loses by total probability.
+    long_logp = math.log(0.5 * 0.5 * 0.4)
+    short_logp = math.log(0.3 * 0.4)
+    assert logps["long"] == pytest.approx((long_logp, short_logp))
+    assert logps["short"] == pytest.approx((short_logp, long_logp))
+    assert own_pick_score(*logps["long"]) == 0
+    assert own_pick_score(*logps["short"]) == 1
 
 
 def test_length_and_conflicting_pairs():
