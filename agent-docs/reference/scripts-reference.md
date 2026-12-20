@@ -67,18 +67,18 @@ Which parallelism axes each trainer takes: [Trainer compatibility](trainer-archi
 | `scripts/training/weight_edit.py` | [Weight edit](weight-edit-design.md): one process, LoRA B matrices, the GRPO dataset loader |
 | `scripts/training/continue_lora_sft.py` | Continue a saved LoRA with `train_gd_leaf` in `halo/trainers/lora_edit.py` |
 | `scripts/training/latent_edit.py` | Theta latent edit or round-trip from a seed LoRA. A conditioned round-trip needs `--description`. |
-| `scripts/training/reddit_dpo.py` | [Reddit DPO](#reddit-dpo) compares latent and factor edits with the unchanged seed. |
+| `scripts/training/reddit_dpo.py` | [Reddit DPO](#reddit-dpo) compares a factor edit with the unchanged seed. |
 | `scripts/training/lora_hypernetwork.py` | Train or run a LoRA hypernetwork with `--description`. For multiple `--leaf-patch-target` directories, pass one description per target in order. The first selects the adapter to export. |
 | `scripts/training/distillation/teacher_distill.py` | [Teacher distillation](../training-methods/distillation/teacher-distillation.md), off-policy, text or VLM |
 | `scripts/training/distillation/self_distill.py` | [Self-distillation](../training-methods/distillation/self-distillation.md): offline privileged-context SDPG, text or VLM |
 
 ### Reddit DPO
 
-Run `python scripts/training/reddit_dpo.py` with `--data-dir` (the private splits, manifest and ID lists), `--merged-shared`, `--seed-adapter`, `--embed-model` (a local LAPE model directory), `--skywork-url` (the server root) and a new `--work-dir`. The script runs only on CPU and needs Theta for the latent arm.
+Run `python scripts/training/reddit_dpo.py` with `--data-dir` (the private splits, manifest and ID lists), `--merged-shared`, `--seed-adapter`, `--skywork-url` (the server root) and a new `--work-dir`. The script runs only on CPU. It trains the factor arm from the seed and leaves the latent decoder unused.
 
-Each arm takes one Adam step per human pair in `train_row_ids.txt` order, 1,000 steps total per arm. Repeated prompts keep separate picks. Reddit refuses sequences over 768 tokens instead of truncating them. The work directory holds both PEFT adapters, ordered step logs, post scores and `report.json`.
+The factor arm takes one Adam step per human pair in `train_row_ids.txt` order, 1,000 steps total. Repeated prompts keep separate picks. Reddit refuses sequences over 768 tokens instead of truncating them. The work directory holds the factor PEFT adapter, ordered step logs, post scores and `report.json`.
 
-On fresh and contrarian-dev the three models write from the first target prompt per post. Skywork scores those summaries only. The denominator counts posts with all three scores. On RMwr and ZzGC each model ranks the worker's pair by summed completion log probability. The post score averages the worker's strict wins before comparing the edits.
+On fresh and contrarian-dev the seed and the factor edit write from the first target prompt per post. Skywork scores those summaries only. The denominator counts posts with both scores. On RMwr and ZzGC each model ranks the worker's pair by summed completion log probability. The post score averages the worker's strict wins before comparing the factor edit with the seed.
 
 ## Inference & generation scripts
 

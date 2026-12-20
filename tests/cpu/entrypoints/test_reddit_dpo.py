@@ -106,13 +106,23 @@ def _fixture(root):
 
 @pytest.mark.parametrize("device", ["cuda", "cuda:0", "mps"])
 def test_reject_non_cpu_device(device, capsys):
-    options = ("data-dir", "work-dir", "merged-shared", "seed-adapter", "embed-model", "skywork-url")
+    options = ("data-dir", "work-dir", "merged-shared", "seed-adapter", "skywork-url")
     args = [f"--{name}=unused" for name in options]
     with patch("scripts.training.reddit_dpo.run_experiment") as run, pytest.raises(SystemExit) as error:
         main([*args, "--device", device])
     assert error.value.code == 2
     assert "--device" in capsys.readouterr().err
     run.assert_not_called()
+
+
+def test_cli_runs_without_embed_model():
+    options = ("data-dir", "work-dir", "merged-shared", "seed-adapter", "skywork-url")
+    args = [f"--{name}=unused" for name in options]
+    with patch("scripts.training.reddit_dpo.run_experiment", return_value={}) as run:
+        main(args)
+    run.assert_called_once()
+    assert "embed_model" not in run.call_args.kwargs
+    assert "theta_repo" not in run.call_args.kwargs
 
 
 def test_latent_embedding_uses_cpu(tmp_path):
@@ -150,11 +160,10 @@ def run_mock(data_dir, root):
     with (
         patch.object(reddit_dpo.AutoTokenizer, "from_pretrained", return_value=Tokenizer()),
         patch.object(reddit_dpo, "_load_model", side_effect=lambda base, adapter, device: Policy(adapter)),
-        patch.object(reddit_dpo, "_latent_decoder", return_value=Decoder()),
         patch("halo.rewards.reddit.ServedRewardModel", autospec=True) as server,
     ):
         server.return_value.score.side_effect = lambda samples: [
-            ScoreResult(float(i % 3)) for i in range(len(samples))
+            ScoreResult(1.0 if sample.final_answer == "1" else 0.0) for sample in samples
         ]
         main(
             [
@@ -166,8 +175,6 @@ def run_mock(data_dir, root):
                 str(root),
                 "--seed-adapter",
                 str(seed),
-                "--embed-model",
-                str(root),
                 "--skywork-url",
                 "http://unused.invalid",
             ]
@@ -179,20 +186,43 @@ def run_mock(data_dir, root):
 def test_ordered_experiment(tmp_path):
     _fixture(tmp_path)
     work, calls = run_mock(tmp_path, tmp_path)
-    for arm in ("latent", "factor"):
-        steps = read_jsonl(work / f"{arm}_steps.jsonl")
-        assert [s["id"] for s in steps] == [f"train-{i}" for i in range(1000)]
-        assert steps[-1]["loss"] < steps[0]["loss"]
-        assert load_adapter_state(work / arm)[_KEY].item() > 0
+    steps = read_jsonl(work / "factor_steps.jsonl")
+    assert [s["id"] for s in steps] == [f"train-{i}" for i in range(1000)]
+    assert steps[-1]["loss"] < steps[0]["loss"]
+    assert load_adapter_state(work / "factor")[_KEY].item() > 0
     assert load_adapter_state(tmp_path / "seed")[_KEY].item() == 0
+    assert not (work / "latent").exists()
+    assert not (work / "latent_steps.jsonl").exists()
     report = json.loads((work / "report.json").read_text())
     for request in calls:
-        assert [s.final_answer for s in request.args[0]] == ["1", "1", "0"]
+        assert [s.final_answer for s in request.args[0]] == ["1", "0"]
         assert all(s.prompt[0]["content"] == "same prompt" for s in request.args[0])
     for split in ("fresh", "contrarian-dev"):
         assert report[split]["winners"] == {"factor": 1}
+        assert report[split]["means"] == {"seed": 0, "factor": 1}
     for split in ("RMwr", "ZzGC"):
-        assert report[split]["means"] == {"latent": 1, "factor": 1, "seed": 0}
+        assert report[split]["means"] == {"factor": 1, "seed": 0}
+        assert "latent" not in report[split]["means"]
+
+
+def test_lora_only_path_skips_latent_and_embed_model(tmp_path):
+    _fixture(tmp_path)
+    trained = []
+    real_train = reddit_dpo.train_arm
+
+    def record_train(*args, **kwargs):
+        trained.append(kwargs["decoder"])
+        return real_train(*args, **kwargs)
+
+    with (
+        patch.object(reddit_dpo, "train_arm", side_effect=record_train),
+        patch.dict("sys.modules", {"theta": None}),
+    ):
+        work, _ = run_mock(tmp_path, tmp_path)
+    assert trained == [None]
+    assert (work / "factor").is_dir()
+    assert not (work / "latent").exists()
+    assert not (work / "latent_steps.jsonl").exists()
 
 
 @pytest.mark.parametrize("decoder", [Decoder(), None], ids=["latent", "factor"])

@@ -1,4 +1,7 @@
-"""Reddit summary evaluation for latent and LoRA factor edits, with the unedited seed as a control."""
+"""Reddit summary evaluation for a LoRA factor edit against the unedited seed.
+
+``latent`` stays optional so a parked three-arm comparison can still score beside the factor edit.
+"""
 
 from __future__ import annotations
 
@@ -22,34 +25,59 @@ _SKYWORK_MODEL = "Skywork/Skywork-Reward-V2-Qwen3-0.6B"
 @dataclass(frozen=True)
 class WrittenPost:
     prompt: str
-    latent: str
     factor: str
     seed: str
+    latent: str | None = None
 
 
 @dataclass(frozen=True)
 class PostScores:
-    latent: float
     factor: float
     seed: float
+    latent: float | None = None
 
     def __post_init__(self) -> None:
-        if not all(math.isfinite(score) for score in (self.latent, self.factor, self.seed)):
-            raise ValueError("Post comparisons require finite scores for all three arms")
+        scores = (self.factor, self.seed) if self.latent is None else (self.latent, self.factor, self.seed)
+        if not all(math.isfinite(score) for score in scores):
+            raise ValueError("Post comparisons require finite scores for every scored arm")
 
     @property
-    def winner(self) -> Literal["latent", "factor", "tie"]:
-        """Compare edits directly, without a margin or a comparison to the seed."""
-        if self.latent == self.factor:
+    def winner(self) -> Literal["latent", "factor", "seed", "tie"]:
+        """Compare the trained edits, or the factor edit against the seed when latent is parked."""
+        if self.latent is not None:
+            if self.latent == self.factor:
+                return "tie"
+            return "latent" if self.latent > self.factor else "factor"
+        if self.factor == self.seed:
             return "tie"
-        return "latent" if self.latent > self.factor else "factor"
+        return "factor" if self.factor > self.seed else "seed"
+
+
+def _written_texts(post: WrittenPost) -> tuple[str, ...]:
+    if post.latent is None:
+        return (post.factor, post.seed)
+    return (post.latent, post.factor, post.seed)
+
+
+def _scores_from_values(values: tuple[float, ...]) -> PostScores:
+    if len(values) == 2:
+        factor, seed = values
+        return PostScores(factor, seed)
+    latent, factor, seed = values
+    return PostScores(factor, seed, latent)
 
 
 async def _score_skywork(url: str, posts: Mapping[str, WrittenPost]) -> dict[str, PostScores]:
+    if not posts:
+        return {}
+    widths = {len(_written_texts(post)) for post in posts.values()}
+    if len(widths) != 1:
+        raise ValueError("Written posts must score the same arms")
+    width = widths.pop()
     samples = [
         sample
         for post in posts.values()
-        for sample in samples_from_completions([post.prompt] * 3, [post.latent, post.factor, post.seed])
+        for sample in samples_from_completions([post.prompt] * width, list(_written_texts(post)))
     ]
     scorer = ServedRewardModel(RewardModelTerm(name="skywork", model=_SKYWORK_MODEL, url=url))
     try:
@@ -58,10 +86,10 @@ async def _score_skywork(url: str, posts: Mapping[str, WrittenPost]) -> dict[str
         await scorer.aclose()
 
     scores = {}
-    for post_id, group in zip(posts, batched(results, 3), strict=True):
-        latent, factor, seed = (result.score for result in group)
-        if latent is not None and factor is not None and seed is not None:
-            scores[post_id] = PostScores(latent, factor, seed)
+    for post_id, group in zip(posts, batched(results, width), strict=True):
+        values = tuple(result.score for result in group)
+        if all(value is not None for value in values):
+            scores[post_id] = _scores_from_values(values)
     return scores
 
 
@@ -118,11 +146,14 @@ def score_posts(
     by_post: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in targets:
         by_post[row["post_id"]].append(row)
-    return {
-        post: PostScores(
-            latent=_mean_own_pick(comparisons, "latent"),
+    scores = {}
+    for post, comparisons in by_post.items():
+        has_latent = ["latent" in row for row in comparisons]
+        if any(has_latent) and not all(has_latent):
+            raise ValueError(f"{split}: own-pick rows must score the same arms")
+        scores[post] = PostScores(
             factor=_mean_own_pick(comparisons, "factor"),
             seed=_mean_own_pick(comparisons, "seed"),
+            latent=_mean_own_pick(comparisons, "latent") if all(has_latent) else None,
         )
-        for post, comparisons in by_post.items()
-    }
+    return scores

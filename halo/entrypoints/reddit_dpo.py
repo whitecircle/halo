@@ -30,7 +30,7 @@ MAX_NEW_TOKENS = 128
 TRAIN_ROWS = 1000
 WRITTEN = ("fresh", "contrarian-dev")
 OWN_PICK = ("RMwr", "ZzGC")
-ARMS = ("seed", "latent", "factor")
+ARMS = ("seed", "factor")
 
 
 @dataclass(frozen=True)
@@ -194,11 +194,8 @@ def run_experiment(
     work_dir: Path,
     merged_shared: Path,
     seed_adapter: Path,
-    theta_repo: str,
-    embed_model: Path,
     skywork_url: str,
     device: str,
-    latent_lr: float,
     factor_lr: float,
     beta: float,
 ):
@@ -230,14 +227,11 @@ def run_experiment(
             raise ValueError("Live reference adapter differs from the seed")
     del live
     adapters = {"seed": seed_adapter}
-    for arm, lr in (("latent", latent_lr), ("factor", factor_lr)):
-        decoder = _latent_decoder(state, theta_repo, embed_model, device) if arm == "latent" else None
-        edited, history = train_arm(model, state, train, decoder=decoder, lr=lr, beta=beta)
-        del decoder
-        if [step["id"] for step in history] != [row["id"] for row in splits["train"]]:
-            raise ValueError(f"{arm}: optimizer steps differ from training order")
-        adapters[arm] = write_theta_adapter(edited, out_dir=work_dir / arm, adapter_config=config)
-        write_jsonl(work_dir / f"{arm}_steps.jsonl", history)
+    edited, history = train_arm(model, state, train, decoder=None, lr=factor_lr, beta=beta)
+    if [step["id"] for step in history] != [row["id"] for row in splits["train"]]:
+        raise ValueError("factor: optimizer steps differ from training order")
+    adapters["factor"] = write_theta_adapter(edited, out_dir=work_dir / "factor", adapter_config=config)
+    write_jsonl(work_dir / "factor_steps.jsonl", history)
     del model
 
     written, logps = {}, {}
@@ -252,7 +246,7 @@ def run_experiment(
         if split in WRITTEN:
             posts = dict.fromkeys(row["post_id"] for row in rows)
             summaries = {
-                post: WrittenPost(prompts[post][0], **{arm: written[arm][post] for arm in ARMS}) for post in posts
+                post: WrittenPost(prompts[post][0], written["factor"][post], written["seed"][post]) for post in posts
             }
             scores = score_posts(split, rows, summaries=summaries, skywork_url=skywork_url)
         else:
