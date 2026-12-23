@@ -136,7 +136,23 @@ GPU_PEAK_FLOPS = {
         aliases=("L40S",),
         flops={"bf16": 366.5e12, "fp16": 366.5e12, "tf32": 183.0e12, "fp32": 91.6e12},
     ),
+    # A GeForce card runs its Tensor Cores at half its die's rate, so tf32 equals fp32. The fp16 figure is the one with
+    # fp32 accumulation, as on the rows above.
+    "RTX_3060": GpuPeak(
+        aliases=("RTX 3060",),
+        flops={"bf16": 25.5e12, "fp16": 25.5e12, "tf32": 12.7e12, "fp32": 12.7e12},
+    ),
+    "RTX_3090": GpuPeak(
+        aliases=("RTX 3090",),
+        flops={"bf16": 71.0e12, "fp16": 71.0e12, "tf32": 35.6e12, "fp32": 35.6e12},
+    ),
+    "RTX_4090": GpuPeak(
+        aliases=("RTX 4090",),
+        flops={"bf16": 165.2e12, "fp16": 165.2e12, "tf32": 82.6e12, "fp32": 82.6e12},
+    ),
 }
+# An ``RTX 3060 Ti`` or an ``RTX 4090 D`` is another die or clock than the card without the suffix.
+_VARIANT_TOKENS = frozenset({"TI", "SUPER", "D", "LAPTOP"})
 
 
 def _name_tokens(name_upper: str) -> tuple[str, ...]:
@@ -145,14 +161,15 @@ def _name_tokens(name_upper: str) -> tuple[str, ...]:
 
 def _classify_gpu_name(gpu_name_upper: str) -> str | None:
     """Most specific alias first (``H100 PCIE`` before ``H100``). Tokens compare whole, so ``A100`` does not claim an
-    ``RTX A1000`` nor ``L4`` an ``L40``."""
+    ``RTX A1000`` nor ``L4`` an ``L40``, and a variant suffix the alias does not name is no match."""
     reported = set(_name_tokens(gpu_name_upper))
     candidates = sorted(
         ((key, _name_tokens(alias)) for key, entry in GPU_PEAK_FLOPS.items() for alias in entry.aliases),
         key=lambda candidate: (len(candidate[1]), sum(len(token) for token in candidate[1])),
         reverse=True,
     )
-    return next((key for key, tokens in candidates if reported.issuperset(tokens)), None)
+    variant = reported & _VARIANT_TOKENS
+    return next((key for key, tokens in candidates if variant <= set(tokens) <= reported), None)
 
 
 def detect_gpu_model() -> str | None:

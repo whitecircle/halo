@@ -157,6 +157,13 @@ def test_classify_gpu_name():
         ("NVIDIA RTX A1000", None),
         ("NVIDIA L40", None),
         ("NVIDIA A10G", None),
+        ("NVIDIA GeForce RTX 3060", "RTX_3060"),
+        ("NVIDIA GeForce RTX 3090", "RTX_3090"),
+        ("NVIDIA GeForce RTX 4090", "RTX_4090"),
+        ("NVIDIA GeForce RTX 3060 Ti", None),
+        ("NVIDIA GeForce RTX 3060 Laptop GPU", None),
+        ("NVIDIA GeForce RTX 3090 Ti", None),
+        ("NVIDIA GeForce RTX 4090 D", None),
         ("Unknown GPU", None),
     ]
     for gpu_name, expected in cases:

@@ -52,7 +52,9 @@ every method. See [The `halo` CLI](cli.md) and
 [Writing a config](configuration.md).
 
 The three recipes above set `report_to: wandb`. If your `.env` holds no
-`WANDB_API_KEY`, add `--report_to=none` to the command.
+`WANDB_API_KEY`, add `--report_to=none` to the command. For a short trial with
+`--max_steps`, add `--eval_strategy=no` as well, since the run otherwise ends with
+a pass over the whole eval split.
 
 For a long run, detach the container. In the `docker run` command, replace `-it`
 with `-d --name myrun` and pass `bash -lc "halo launch ..."` as the command.
