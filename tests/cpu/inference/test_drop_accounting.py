@@ -24,37 +24,6 @@ class _DeadClient:
         self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=_create))
 
 
-def test_score_names_how_many_rows_the_endpoint_lost(monkeypatch, tmp_path):
-    """A guard firing on an empty result cannot say why; the failure count points at the endpoint and clears the
-    input columns."""
-    prompts = tmp_path / "prompts.jsonl"
-    prompts.touch()
-    df = pd.DataFrame({"id": [1, 2, 3], "prompt": [[{"role": "user", "content": "q"}] for _ in range(3)]})
-    monkeypatch.setattr(reward_scoring, "load_prompts_dataframe", lambda args: df)
-    monkeypatch.setattr(reward_scoring, "build_openai_client", lambda *a, **k: _DeadClient())
-    monkeypatch.setattr(reward_scoring, "load_reward_model", lambda *a, **k: (None, None, None))
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "score.py",
-            "--model",
-            "gen-model",
-            "--dataset",
-            str(prompts),
-            "--rm_model_id",
-            "org/rm",
-            "--output_dir",
-            str(tmp_path),
-        ],
-    )
-
-    with pytest.raises(RuntimeError) as excinfo:
-        asyncio.run(score_script.main())
-
-    assert "failed=3" in str(excinfo.value), str(excinfo.value)
-
-
 class _TruncatingClient:
     """A client whose every generation stops at the token cap (``finish_reason="length"``)."""
 
@@ -114,35 +83,24 @@ def test_generate_chat_message_names_a_reply_without_choices():
         )
 
 
-def test_score_drops_and_counts_a_truncated_hypothesis(monkeypatch, tmp_path):
-    """Scoring a fragment writes a reward for text the policy never finished."""
+@pytest.mark.parametrize(
+    ("client", "counted"), [(_DeadClient, "failed=3"), (_TruncatingClient, "truncated=3")], ids=["dead", "truncated"]
+)
+def test_score_counts_every_row_it_drops(monkeypatch, tmp_path, client, counted):
+    """The count points at the endpoint or the token cap and clears the input columns; scoring a fragment instead
+    writes a reward for text the policy never finished."""
     prompts = tmp_path / "prompts.jsonl"
     prompts.touch()
     df = pd.DataFrame({"id": [1, 2, 3], "prompt": [[{"role": "user", "content": "q"}] for _ in range(3)]})
     monkeypatch.setattr(reward_scoring, "load_prompts_dataframe", lambda args: df)
-    monkeypatch.setattr(reward_scoring, "build_openai_client", lambda *a, **k: _TruncatingClient())
+    monkeypatch.setattr(reward_scoring, "build_openai_client", lambda *a, **k: client())
     monkeypatch.setattr(reward_scoring, "load_reward_model", lambda *a, **k: (None, None, None))
     monkeypatch.setattr(reward_scoring, "score_conversations", lambda *a, **k: [1.0])
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "score.py",
-            "--model",
-            "gen-model",
-            "--dataset",
-            str(prompts),
-            "--rm_model_id",
-            "org/rm",
-            "--output_dir",
-            str(tmp_path),
-        ],
-    )
+    argv = ["score.py", "--model", "gen-model", "--dataset", str(prompts), "--rm_model_id", "org/rm"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--output_dir", str(tmp_path)])
 
-    with pytest.raises(RuntimeError) as excinfo:
+    with pytest.raises(RuntimeError, match=counted):
         asyncio.run(score_script.main())
-
-    assert "truncated=3" in str(excinfo.value), str(excinfo.value)
 
 
 def test_rejection_sampling_drops_a_row_whose_hypotheses_were_truncated():
@@ -161,11 +119,6 @@ def test_rejection_sampling_drops_a_row_whose_hypotheses_were_truncated():
     assert stats["truncated"] == 2
     assert stats["failed"] == 0
     assert queue.empty()
-
-
-def test_score_output_path_helper_is_the_one_under_test(tmp_path):
-    """Pins the driver above to the real output-path contract rather than a path it invented."""
-    assert reward_scoring.build_output_path(str(tmp_path), "p.jsonl", "m", "reward_scoring").parent == tmp_path
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])

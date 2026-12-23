@@ -218,45 +218,26 @@ def _router_config(cls, **extra):
     return _Cfg
 
 
-def test_qwen3_gate_weights_at_matches_router():
-    router = Qwen3MoeTopKRouter(_router_config(None))
+@pytest.mark.parametrize(
+    ("router_cls", "layer_cls", "norm_topk_prob"),
+    [
+        (Qwen3MoeTopKRouter, EPQwen3MoELayer, True),
+        (Qwen3_5MoeTopKRouter, EPQwen3_5MoELayer, True),
+        (Qwen3NextTopKRouter, EPQwen3NextMoELayer, True),
+        (Qwen3NextTopKRouter, EPQwen3NextMoELayer, False),
+    ],
+)
+def test_gate_weights_at_matches_the_hf_router(router_cls, layer_cls, norm_topk_prob):
+    """Qwen3-Next has Qwen3.5-MoE's block, but its router renormalizes only under its own flag, and replay must follow
+    it."""
+    router = router_cls(_router_config(None, norm_topk_prob=norm_topk_prob))
     torch.nn.init.normal_(router.weight)
-    hidden = torch.randn(T, 16)
-    logits, scores, indices = router(hidden)
+    logits, scores, indices = router(torch.randn(T, 16))
 
-    layer = EPQwen3MoELayer.__new__(EPQwen3MoELayer)
+    layer = layer_cls.__new__(layer_cls)
     nn.Module.__init__(layer)
     layer.gate = router
-    replayed = layer._gate_weights_at(logits, indices)
-    assert torch.allclose(replayed, scores, atol=0, rtol=0), "Qwen3 weighting formula drifted from the HF router"
-
-
-def test_qwen3_5_gate_weights_at_matches_router():
-    router = Qwen3_5MoeTopKRouter(_router_config(None))
-    torch.nn.init.normal_(router.weight)
-    hidden = torch.randn(T, 16)
-    logits, scores, indices = router(hidden)
-
-    layer = EPQwen3_5MoELayer.__new__(EPQwen3_5MoELayer)
-    nn.Module.__init__(layer)
-    layer.gate = router
-    replayed = layer._gate_weights_at(logits, indices)
-    assert torch.allclose(replayed, scores, atol=0, rtol=0), "Qwen3.5 weighting formula drifted from the HF router"
-
-
-@pytest.mark.parametrize("norm_topk_prob", [True, False])
-def test_qwen3_next_gate_weights_at_matches_router(norm_topk_prob):
-    """Qwen3.5-MoE's block, but the router renormalizes only under its own flag, and replay must follow it."""
-    router = Qwen3NextTopKRouter(_router_config(None, norm_topk_prob=norm_topk_prob))
-    torch.nn.init.normal_(router.weight)
-    hidden = torch.randn(T, 16)
-    logits, scores, indices = router(hidden)
-
-    layer = EPQwen3NextMoELayer.__new__(EPQwen3NextMoELayer)
-    nn.Module.__init__(layer)
-    layer.gate = router
-    replayed = layer._gate_weights_at(logits, indices)
-    assert torch.allclose(replayed, scores, atol=0, rtol=0), "Qwen3-Next weighting formula drifted from the HF router"
+    assert torch.equal(layer._gate_weights_at(logits, indices), scores), "the weighting drifted from the HF router"
 
 
 def test_bailing_gate_weights_at_formula():
