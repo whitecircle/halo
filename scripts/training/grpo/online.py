@@ -2,6 +2,8 @@
 """RLVR online GRPO against a vLLM server, scored by the config's ``rewards`` terms. Modes: EP, TP, ETP (no CP); the
 rollout server takes its own GPUs, so size the launch to the remaining ones."""
 
+import json
+
 from datasets import DatasetDict, Features, Value
 from trl import GRPOConfig
 
@@ -40,8 +42,8 @@ from halo.entrypoints.script import (
     verify_backend_on_rank0,
     with_distributed_teardown,
 )
-from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
-from halo.environments.rollout_config import VLLM_BACKEND
+from halo.environments.episodes.reasoning_effort import stable_reasoning_effort
+from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, VLLM_BACKEND
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
@@ -82,9 +84,11 @@ def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
         )
 
         template_kwargs = chat_template_kwargs(row, interleaved_thinking=False, **template_column_kwargs(args))
-        # The run-wide steer, refused beside a per-row level; "random" samples a level per prompt, shared by its
-        # generations like env GRPO's per-group draw.
-        effort = resolve_reasoning_effort(args.reasoning_effort)
+        # The run-wide steer, refused beside a per-row level. "random" draws from the prompt itself: without a shared
+        # filesystem every node maps the rows, and one prompt's generations may span nodes.
+        effort = args.reasoning_effort
+        if effort == RANDOM_REASONING_EFFORT:
+            effort = stable_reasoning_effort(json.dumps(messages))
         if effort is not None:
             template_kwargs["reasoning_effort"] = effort
 

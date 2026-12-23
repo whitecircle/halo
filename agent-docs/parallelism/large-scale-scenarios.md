@@ -378,7 +378,7 @@ One `torchrun` per node. No 397B config ships; derive one from the 122B sibling 
 
 ```bash
 torchrun --nnodes=$NNODES --node_rank=$NODE_RANK --nproc_per_node=8 \
-  --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 \
+  --master_addr=$MASTER_ADDR --master_port=29500 \
   scripts/training/sft.py <your-397b-config>.yaml <layout flags>
 ```
 
