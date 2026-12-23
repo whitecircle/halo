@@ -389,9 +389,10 @@ DTensor" over that parameter set at the first step; the message names AdamWBF16 
 An optimizer passed as `optimizers=` was built before the trainer set the model up. Construction raises where the
 setup replaced a model parameter it holds, as the FSDP2 wrap and the dtype cast of tensor-parallel LoRA factors do,
 since its steps would leave the live one untrained (`reject_optimizer_over_replaced_params`); a single-process run
-keeps it. Set `args.optim` instead. Without expert parallelism, tensor-parallel LoRA or `fp32_non_ep_params`, a
-trainer whose constructor takes `optimizer_cls_and_kwargs` builds that class under `bf16_optimizer=False`; under
-`bf16` and a stock AdamW `optim` it otherwise builds AdamWBF16 and ignores the class.
+keeps it. Set `args.optim` instead. With an `optim` of transformers' own, and without expert parallelism,
+tensor-parallel LoRA or `fp32_non_ep_params`, a trainer whose constructor takes `optimizer_cls_and_kwargs` builds that
+class under `bf16_optimizer=False`; under `bf16` and a stock AdamW `optim` it otherwise builds AdamWBF16 and ignores
+the class. An `optim` that names one of the toolkit's builders also ignores it.
 
 Each gradient sweep runs inside the patched `clip_grad_norm_`. At `max_grad_norm <= 0` transformers skips
 the clip but still calls it on every step for an unclipped norm, at an infinite threshold that

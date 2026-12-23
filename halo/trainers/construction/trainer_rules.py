@@ -187,9 +187,9 @@ def reject_optimizer_over_replaced_params(optimizer_params, model) -> None:
         raise ValueError(
             f"The optimizer passed in optimizers= was built before the trainer set the model up, and the setup replaced "
             f"{replaced} of the {len(optimizer_params)} model parameters it holds, so its steps would not train them. "
-            f"Let the trainer build the optimizer: set args.optim. Without expert parallelism, tensor-parallel LoRA or "
-            f"fp32_non_ep_params, a trainer that takes optimizer_cls_and_kwargs builds that class under "
-            f"bf16_optimizer=False."
+            f"Let the trainer build the optimizer: set args.optim. With an optim of transformers' own, and without "
+            f"expert parallelism, tensor-parallel LoRA or fp32_non_ep_params, a trainer that takes "
+            f"optimizer_cls_and_kwargs builds that class under bf16_optimizer=False."
         )
 
 
