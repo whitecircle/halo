@@ -528,7 +528,8 @@ def test_a_script_preparing_raw_vlm_rows_says_whether_its_load_is_presharded():
     silent = [
         name
         for name, call in calls
-        if "dataset_presharded" not in {ast.unparse(keyword.value) for keyword in call.keywords}
+        if {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}.get("dataset_presharded")
+        != "dataset_presharded"
     ]
     assert not silent, f"these scripts pass no dataset_presharded: {silent}"
 
