@@ -2,7 +2,6 @@
 """Extra collator masking and routing tests, using the hand-built token-id idiom of test_collators.py."""
 
 import logging
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -14,6 +13,7 @@ from halo.data.collators.packing import (
     DataCollatorWithPacking,
 )
 from halo.data.collators.padded import DataCollatorForCompletionOnlyLM
+from tests.common.padding_tokenizer import padding_tokenizer
 
 PAD = 0
 EOS = 1
@@ -25,31 +25,6 @@ TOOL_R1, TOOL_R2 = 40, 41  # tool-result content tokens
 IGNORE = -100
 
 
-def make_tokenizer(pad_token_id: int = PAD, eos_token_id: int = EOS, response_template_ids=None) -> MagicMock:
-    tok = MagicMock()
-    tok.pad_token_id = pad_token_id
-    tok.eos_token_id = eos_token_id
-    tok.padding_side = "right"
-    tok.model_max_length = 4096
-    tok.encode.return_value = response_template_ids if response_template_ids is not None else RESPONSE_TEMPLATE_IDS
-
-    def _pad(features, **kwargs):
-        max_len = max(len(f["input_ids"]) for f in features)
-        out = {"input_ids": [], "labels": [], "attention_mask": []}
-        for f in features:
-            ids = list(f["input_ids"])
-            labs = list(f.get("labels", ids[:]))
-            mask = list(f.get("attention_mask", [1] * len(ids)))
-            pad_len = max_len - len(ids)
-            out["input_ids"].append(ids + [pad_token_id] * pad_len)
-            out["labels"].append(labs + [IGNORE] * pad_len)
-            out["attention_mask"].append(mask + [0] * pad_len)
-        return {k: torch.tensor(v) for k, v in out.items()}
-
-    tok.pad = _pad
-    return tok
-
-
 def get_unmasked_positions(labels):
     if isinstance(labels, torch.Tensor):
         labels = labels.tolist()
@@ -58,7 +33,7 @@ def get_unmasked_positions(labels):
 
 def test_packing_drops_attention_mask_when_packed():
     """A present all-ones mask makes Flash Attention treat the whole pack as one sequence."""
-    tok = make_tokenizer()
+    tok = padding_tokenizer()
     collator = DataCollatorWithPacking(tokenizer=tok)
 
     conv1 = [USER_A, ASST_A, EOS]
@@ -81,7 +56,7 @@ def test_packing_drops_attention_mask_when_packed():
 
 
 def test_packing_keeps_attention_mask_when_not_packed():
-    tok = make_tokenizer()
+    tok = padding_tokenizer()
     collator = DataCollatorWithPacking(tokenizer=tok)
 
     ids = [USER_A, ASST_A, EOS]
@@ -94,7 +69,7 @@ def test_packing_keeps_attention_mask_when_not_packed():
 def test_completion_mask_binds_correct_eos_across_tool_result():
     """Two assistant turns separated by a tool-result turn: 0 USER_A, 1-2 template, 3 ASST_A, 4 EOS, 5-6 tool
     result, 7-8 template, 9 ASST_B, 10 EOS. A wrong EOS bind would unmask the tool-result span or drop a turn."""
-    tok = make_tokenizer()
+    tok = padding_tokenizer()
     collator = DataCollatorForCompletionOnlyLM(
         response_prompt_template=RESPONSE_TEMPLATE_IDS,
         tokenizer=tok,
@@ -129,7 +104,7 @@ def test_completion_mask_binds_correct_eos_across_tool_result():
 def test_completion_marker_must_occur_in_rendered_template():
     """A marker the template never emits masks every label and trains zero tokens at loss ~0; the factory probes the
     rendered text at construction."""
-    tok = make_tokenizer()
+    tok = padding_tokenizer()
     tok.chat_template = "tmpl"
     tok.apply_chat_template = lambda conversation, tokenize=False: "<|im_start|>assistant\na"
     with pytest.raises(ValueError, match="does not occur"):
@@ -143,7 +118,7 @@ def test_completion_marker_must_occur_in_rendered_template():
 def test_completion_marker_probe_accepts_matching_template():
     """The marker must also reach the collator: one dropped on the way masks every label as a wrong one would."""
     marker = "<|im_start|>assistant"
-    tok = make_tokenizer()
+    tok = padding_tokenizer()
     tok.chat_template = "tmpl"
     tok.apply_chat_template = lambda conversation, tokenize=False: f"{marker}\na"
     collator = select_data_collator(
@@ -159,7 +134,7 @@ def test_completion_marker_probe_accepts_thinking_only_marker():
     """gpt-oss harmony emits ``<|channel|>final<|message|>`` only when the message carries ``thinking``, so the
     probe accepts a marker any renderable variant emits."""
     marker = "<|channel|>final<|message|>"
-    tok = make_tokenizer()
+    tok = padding_tokenizer()
     tok.chat_template = "tmpl"
 
     def _harmony_like(conversation, tokenize=False):
@@ -186,7 +161,7 @@ def test_completion_marker_probe_skips_unrenderable_template(caplog):
     """A template needing inputs the probe lacks cannot be verified: never a false raise, and the unverified pairing
     is still built and announced."""
     marker = "anything"
-    tok = make_tokenizer()
+    tok = padding_tokenizer()
     tok.chat_template = "tmpl"
 
     def _boom(conversation, tokenize=False):
@@ -209,7 +184,7 @@ def test_completion_marker_probe_skips_unrenderable_template(caplog):
 def test_unmatchable_template_warns_on_the_packed_and_padded_paths(collator_cls):
     """An all-(-100) row with no diagnostic turns a wrong assistant_message_template into a NaN or zero loss with
     nothing pointing at the cause."""
-    tok = make_tokenizer(response_template_ids=[RESP_1, RESP_2])
+    tok = padding_tokenizer(response_template_ids=[RESP_1, RESP_2])
     collator = collator_cls(response_prompt_template=RESPONSE_TEMPLATE_IDS, tokenizer=tok)
     ids = [USER_A, ASST_A, ASST_B, EOS]
     row = {"input_ids": ids, "attention_mask": [1] * len(ids), "seq_lengths": [len(ids)]}
@@ -221,7 +196,7 @@ def test_unmatchable_template_warns_on_the_packed_and_padded_paths(collator_cls)
 
 
 def test_unmatchable_template_warns_on_the_padding_free_path():
-    tok = make_tokenizer(response_template_ids=[RESP_1, RESP_2])
+    tok = padding_tokenizer(response_template_ids=[RESP_1, RESP_2])
     collator = DataCollatorWithFlatteningAndCompletionMask(
         response_prompt_template=RESPONSE_TEMPLATE_IDS, tokenizer=tok
     )

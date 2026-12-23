@@ -31,8 +31,8 @@ from tests.common.packed_flash_varlen import (
     SKIP_PREFIX,
     VARLEN_KEYS,
     assert_transformers_derivation,
-    padding_tokenizer,
 )
+from tests.common.padding_tokenizer import padding_tokenizer
 from tests.common.parallelism import make_parallelism_config
 from tests.common.repo import probe_findings
 
@@ -45,6 +45,8 @@ MIXED_ROWS = (
 )
 ONE_DOCUMENT_ROWS = ({"input_ids": [5, 6, 7, 8, 9], "seq_lengths": [5]},)
 RESPONSE_TEMPLATE = [30]
+# Mask-probe reads per forward with the probe in place: one per causal mask, one more for a sliding-window mask.
+PROBE_READS = {"dense:qwen3": 1, "dense:gemma3_text": 2}
 # The attention variants a checkpointed packed step trains: dense, gpt-oss sinks, a routed MoE, Mistral 4's MLA.
 RECOMPUTE_FAMILIES = ("dense:qwen3", "gpt_oss", "qwen3_moe", "mistral4")
 
@@ -140,14 +142,30 @@ def test_a_directly_built_collator_emits_no_varlen_set(cls, extra):
 
 
 @pytest.mark.parametrize("family", sorted(PACKING_FAMILIES))
-def test_every_packing_family_reads_the_set_in_place_of_the_derivation(family):
-    report = probe_findings(f"from tests.common.packed_flash_varlen import main; main({family!r})", FINDINGS_MARKER)
-    if report and report[0].startswith(SKIP_PREFIX):
-        pytest.skip(report[0].removeprefix(SKIP_PREFIX).strip())
-    failures = [entry for entry in report if not entry.startswith(REACH_PREFIX)]
-    assert not failures, "\n".join(failures)
-    reach = int(next(entry for entry in report if entry.startswith(REACH_PREFIX)).removeprefix(REACH_PREFIX))
-    assert reach > 0, f"no attention layer of {family} read the handed-over set"
+def test_every_packing_family_reads_the_handed_sets_and_builds_its_masks_without_the_probe(family, subtests):
+    """A packed and a one-document row's set each stand in for what transformers would derive or test, and
+    ``flash_attention_mask`` discards the packed mask its probe feeds."""
+    entries = probe_findings(
+        "from tests.common.one_document_flash_varlen import sweep_findings; "
+        f"from tests.common.packed_flash_varlen import report; report(sweep_findings({family!r}))",
+        FINDINGS_MARKER,
+    )
+    reports = {}
+    for entry in entries:
+        sweep, _, finding = entry.partition("=")
+        reports.setdefault(sweep, []).append(finding)
+    assert reports.keys() == {"packed", "one_document", "mask_probe"}
+    for sweep, report in reports.items():
+        with subtests.test(sweep):
+            if report[0].startswith(SKIP_PREFIX):
+                assert family not in PROBE_READS, report
+                pytest.skip(report[0].removeprefix(SKIP_PREFIX).strip())
+            failures = [entry for entry in report if not entry.startswith(REACH_PREFIX)]
+            assert not failures, "\n".join(failures)
+            reach = int(next(entry for entry in report if entry.startswith(REACH_PREFIX)).removeprefix(REACH_PREFIX))
+            assert reach > 0, f"no attention layer of {family} read the handed-over set"
+            if sweep == "mask_probe" and family in PROBE_READS:
+                assert reach == PROBE_READS[family]
 
 
 @pytest.mark.parametrize("gc_mode", list(GC_MODES))

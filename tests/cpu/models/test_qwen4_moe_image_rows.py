@@ -13,8 +13,7 @@ from pathlib import Path
 import pytest
 import torch
 import yaml
-from datasets import Dataset, DatasetDict, Sequence
-from datasets import Image as HFImage
+from datasets import DatasetDict
 from peft import get_peft_model
 from transformers import AutoModelForImageTextToText, AutoProcessor, Qwen3VLProcessor, Qwen4MoeVisionModel
 from trl import SFTConfig
@@ -27,7 +26,7 @@ from halo.model_loading.parallel.peft_setup import build_peft_config
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.upstream.qwen4_processor import RELEASE_TOKENIZER_SUBFOLDER
-from tests.common.composite_rows import noise_picture, row_losses
+from tests.common.composite_rows import image_row_split, row_losses
 from tests.common.entry_scripts import logged_steps, method_scripts
 from tests.common.mtp_heads import run_entry
 from tests.common.qwen4_exp import packed_markers, packed_positions, transformers_forwards
@@ -56,22 +55,6 @@ ROWS = {
 }
 # Merged patches per image of "one" then "two": 16 x 16 patches merge 2 x 2 to 64, 16 x 20 to 80.
 MERGED = [64, 64, 80]
-
-
-def _split(names) -> Dataset:
-    rows = []
-    for index, name in enumerate(names):
-        user, reply, sizes = ROWS[name]
-        rows.append(
-            {
-                "messages": [
-                    {"role": "user", "content": user},
-                    {"role": "assistant", "content": [{"type": "text", "text": reply}]},
-                ],
-                "images": [noise_picture(10 * index + part, *size) for part, size in enumerate(sizes)],
-            }
-        )
-    return Dataset.from_list(rows).cast_column("images", Sequence(HFImage()))
 
 
 @pytest.fixture(scope="module")
@@ -118,7 +101,7 @@ def _collated(processor, model, tmp_path, names, *, completions_only=False, max_
     config = SFTConfig(
         output_dir=str(tmp_path), max_length=max_length, use_cpu=True, bf16=False, report_to="none", dataset_num_proc=1
     )
-    split = _split(names)
+    split = image_row_split(ROWS, names)
     train, _, collator = prepare_raw_vlm_split(
         DatasetDict({"train": split, "test": split}),
         args,
@@ -358,7 +341,7 @@ def test_image_rows_into_a_frozen_qwen4_step_from_a_zero_divergence(release, tmp
     """The frozen copy, a separate checkpoint of the student's weights, scores each image row from its own tower."""
     run = FROZEN_COPY_RUNS[name]
     path_field, tokenizer_field = _FROZEN_COPY_FIELDS[name]
-    rows = _split(["one", "two", "text", "one", "two", "text", "one", "two", "one", "two"])
+    rows = image_row_split(ROWS, ["one", "two", "text", "one", "two", "text", "one", "two", "one", "two"])
     if run.rows != "messages":
         rows = rows.rename_column("messages", run.rows)
     DatasetDict({"train": rows.select(range(8)), "test": rows.select(range(8, 10))}).save_to_disk(tmp_path / "rows")

@@ -30,13 +30,10 @@ from tests.common.packed_flash_varlen import (
     EOS_ID,
     FINDINGS_MARKER,
     GC_MODES,
-    PACKING_FAMILIES,
     PAD_ID,
-    REACH_PREFIX,
-    SKIP_PREFIX,
     VARLEN_KEYS,
-    padding_tokenizer,
 )
+from tests.common.padding_tokenizer import padding_tokenizer
 from tests.common.parallelism import make_parallelism_config
 from tests.common.repo import probe_findings
 from tests.common.sft_collator import build_sft_collator
@@ -263,21 +260,6 @@ def test_directly_built_collators_hand_no_set():
     packing = DataCollatorWithPacking(tokenizer=tokenizer)
     for batch in (completion_only([_row(completion_only=True)]), packing([_row(packing=True)])):
         assert not any(key in batch for key in VARLEN_KEYS)
-
-
-@pytest.mark.parametrize("family", sorted(PACKING_FAMILIES))
-def test_every_packing_family_reads_the_set_in_place_of_the_test(family):
-    report = probe_findings(
-        f"from tests.common.one_document_flash_varlen import family_findings; "
-        f"from tests.common.packed_flash_varlen import report; report(family_findings({family!r}))",
-        FINDINGS_MARKER,
-    )
-    if report and report[0].startswith(SKIP_PREFIX):
-        pytest.skip(report[0].removeprefix(SKIP_PREFIX).strip())
-    failures = [entry for entry in report if not entry.startswith(REACH_PREFIX)]
-    assert not failures, "\n".join(failures)
-    reach = int(next(entry for entry in report if entry.startswith(REACH_PREFIX)).removeprefix(REACH_PREFIX))
-    assert reach > 0, f"no attention layer of {family} read the handed-over set"
 
 
 @pytest.mark.parametrize("gc_mode", list(GC_MODES))
