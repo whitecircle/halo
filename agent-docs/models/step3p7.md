@@ -55,6 +55,9 @@ Two tokenizer facts to hold:
 `EPStep3p7MoELayer` (`halo/distributed/expert_parallel/families/step3p7.py`) replaces `Step3p7SparseMoeBlock`.
 
 - Routing: fp32 sigmoid scores plus `gate.e_score_correction_bias` on selection only, plain top-8 with no group limiting. The combine weights are the unbiased scores renormalized, with the block's `routed_scaling_factor` folded into them, which is equivalent because the combine is linear in the expert outputs.
+
+    Keep `fp32_router: true`, as the recipe does. The release sets `need_fp32_gate` and vLLM refuses to serve it otherwise, while transformers and the EP layer compute the logits in the router weight's dtype. In bf16 they pick another expert set than in fp32 for 2 to 3% of random inputs (measured on layers 5, 20 and 40).
+
 - Experts: fused `Step3p7Experts.gate_up_proj [E, 2M, H]` / `down_proj [E, H, M]` in-module. Unclamped layers take the base fused-SiLU combine.
 
     The clamped layers run a fused Triton post-activation clamped SwiGLU: SiLU first, then clamp the activated gate (`GluCombine.clamped_silu(limit, clamp_activated=True)` in `halo/kernels/fused_glu.py`, logged as `glu_combine=silu_then_clamp`). The bound is a runtime kernel argument, so per-layer limits share one kernel. It is the mirror of DeepSeek-V4/GLM-5's pre-activation clamp and not interchangeable with it.
