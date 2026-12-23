@@ -400,7 +400,7 @@ def _preserved_dtype_keys(
     plan = build_key_plan(ref_keys, live, namespace.conversions, namespace.base_model_prefix)
     kept = {key for key, target in plan.renamed_by_key.items() if target in keep}
     kept |= {key for group in plan.groups if keep.intersection(group.targets) for key, _ in group.parts}
-    unmapped = [key for key in ref_keys if key not in plan.sources]
+    unmapped = set(ref_keys) - plan.sources
     return frozenset(kept | by_name | fp32_pin_matches(unmapped, declared_fp32_pins(shell)))
 
 
