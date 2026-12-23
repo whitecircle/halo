@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from datasets import Dataset
 from tqdm.auto import tqdm
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel, AutoTokenizer, BatchEncoding
 
 from halo.data.sources.loading import load_dataset_split
 from halo.hardware import available_cpu_count
@@ -44,20 +44,40 @@ def _normalize_embeddings(embeddings: np.array):
     return embeddings / np.maximum(norms, 1e-12)
 
 
+def _count_truncated_rows(batch: BatchEncoding, max_length: int) -> int:
+    """Rows of ``batch`` that ``truncation=True`` cut at ``max_length``, read from each row's overflow. A batch without
+    ``tokenizers`` encodings is read off the mask, which also counts a row of exactly ``max_length`` tokens."""
+    if batch.encodings is not None:
+        return sum(1 for encoding in batch.encodings if encoding.overflowing)
+    return int((batch["attention_mask"].sum(dim=1) == max_length).sum())
+
+
 def embed_texts(texts, batch_size, model, tokenizer, device, normalize=True):
-    """Mean-pooled over the attention mask, row-normalized by default."""
+    """Mean-pooled over the attention mask, row-normalized by default. Warns with the count of rows cut at
+    ``tokenizer.model_max_length``, since rows that differ only past it embed alike."""
     embeddings = []
+    truncated = 0
     texts = list(texts)
 
     for i in tqdm(range(0, len(texts), batch_size)):
         batch_texts = texts[i : i + batch_size]
         batch = tokenizer(batch_texts, return_tensors="pt", padding=True, truncation=True)
+        truncated += _count_truncated_rows(batch, tokenizer.model_max_length)
         batch = {k: v.to(device) for k, v in batch.items()}
         mask = batch["attention_mask"]
         with torch.inference_mode():
             hidden = model(**batch).last_hidden_state.masked_fill(~mask[..., None].bool(), 0.0)
             pooled_output = hidden.sum(dim=1) / mask.sum(dim=1)[..., None]
         embeddings.append(pooled_output.detach().cpu())
+
+    if truncated:
+        cap = tokenizer.model_max_length
+        logger.warning(
+            f"{truncated} of {len(texts)} rows reached --model_max_length={cap} tokens and were embedded from their "
+            f"first {cap} tokens only, so rows that differ only after that point compare as duplicates. Deduplicate "
+            f"on a --text_field that differs within the cap, or pass a longer-context --model_id with a matching "
+            f"--model_max_length."
+        )
 
     embeddings = torch.cat(embeddings, dim=0).numpy()
     if normalize:
