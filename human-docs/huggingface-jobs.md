@@ -375,8 +375,9 @@ hf jobs cancel <job_id>     # stop a running job
   after writing it, and a bucket mount that is still uploading those files saves
   them under the old name, so the map workers don't find them. A job that kept
   this cache on the bucket leaves it broken for the next one: delete it with
-  `hf buckets rm --recursive <YOUR_USER>/halo-runs/hf/datasets/`. Keep the last slash:
-  without it, an older `hf` also deletes paths that only start with that name.
+  `hf buckets rm --recursive <YOUR_USER>/halo-runs/hf/datasets/ --include 'hf/datasets/*'`.
+  Keep the filter: without it, an older `hf` also deletes paths that only start with
+  that name.
 - If the map workers run out of memory instead, lower their number with
   `-e HALO_DATASET_NUM_PROC=<n>` ([Environment variables](environment-variables.md#when-to-set-the-others)).
 - `save_strategy: "no"` writes no weights. Use `save_strategy: steps` with
