@@ -7,14 +7,6 @@
   Frontier-Lab Training for Everyone
 </p>
 
-<!-- Temporary, for the Halo Competition. After the winners are announced on Dec 21, remove this banner, the
-     "Halo Competition" sections here and in CONTRIBUTING.md, the competition rule in CLAUDE.md, and each line
-     that grep -rn "Halo Competition" .github finds, with the lines its comment names. Keep the Latest updates
-     entry but drop its #halo-competition link, or the docs link check fails. -->
-<p align="center">
-  <a href="https://whitecircle.com/halo/competition"><strong>Halo Competition, Dec 1–13 · $400k in prizes</strong></a>
-</p>
-
 <p align="center">
   <a href="https://whitecircle.com/research/halo"><strong>Blog post</strong></a> ·
   <a href="https://whitecircle.com/halo/docs"><strong>Docs</strong></a> ·
@@ -42,19 +34,9 @@ On 8× B300, Halo 1.2.0 trains Qwen3.6-35B-A3B on packed 64k and 128k rows at 1.
 
 ## Halo Competition
 
-The Halo Competition runs Dec 1–13. There are tracks for making Halo faster on a model family and for post-training one on a task you pick, and best-use tracks from the partners and White Circle. The prizes are $400k ($250k of it in cash) and $5M in compute and API credits from OpenAI, Mistral, Nebius, Modal, Lovable and others ([details](https://whitecircle.com/halo/competition)).
+The Halo Competition ran Dec 1–13, 2026 and is now closed. We received more than 1,500 high-quality submissions, and the results are announced on the competition Discord. Thank you to everyone who took part, and to the partners who ran tracks with us and gave the compute and credits.
 
-Participants work from the [`competition`](https://github.com/whitecircle/halo/tree/competition) branch, not from `main`. Its `competition/` folder holds the setup script, the submission manifest, a one-page description of the submission and `relaxed_repeats.py`, which measures the rows with long launches at two repeats per side. Its `AGENTS.md` holds the rules a coding agent follows there, and its README is the participant's starting page. Set up once:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/whitecircle/halo/competition/competition/setup.sh -o setup.sh
-bash setup.sh
-```
-
-The script creates your private copy and checks out a work branch that starts from `competition`. It also forks Halo into the public fork you hand your final code in through, at setup or on a later run. Every branch you submit from has to descend from `competition`.
-
-[CONTRIBUTING.md](CONTRIBUTING.md#halo-competition) says where Halo bugs and competition questions go
-during the competition.
+The [`competition`](https://github.com/whitecircle/halo/tree/competition) branch stays up as the record of what participants built on. If you want your optimization in Halo itself, open a Feature request issue for it, as [CONTRIBUTING.md](CONTRIBUTING.md) says.
 
 </br>
 
@@ -85,6 +67,8 @@ during the competition.
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
+- **2026-12-23 — The Halo Competition is closed.** More than 1,500 high-quality submissions came in, and the results are
+  on the competition Discord. Thank you to everyone who took part ([Halo Competition](#halo-competition)).
 - **2026-12-09 — Halo 1.3.1.** Qwen4-35B-A3B joins as an experimental family whose text tower trains with SFT and
   GRPO against vLLM and SGLang, environment GRPO can grade code in [Daytona](human-docs/daytona.md) sandboxes,
   and the trainer moves to Transformers 5.26.0. Qwen3.5 and related models no longer stop at the first backward on
@@ -106,8 +90,7 @@ Only the highlights are here. Each release's full notes, with its breaking chang
   - **Also:** the [`whitehalo`](human-docs/whitehalo.md) launcher on PyPI, chunked distillation losses, a native
     DeepGEMM backend for low-precision MoE experts and pre-training on datatrove token folders.
     The release shipped on Transformers 5.24.1.
-- **2026-11-24 — Halo Competition.** Dec 1–13, with $400k in prizes ($250k in cash) and $5M in compute and API credits
-  ([Halo Competition](#halo-competition)).
+- **2026-11-24 — Halo Competition.** Dec 1–13, with $400k in prizes ($250k in cash) and $5M in compute and API credits.
 - **2026-11-04 — Halo 1.2.0.** Training steps are 1.11× to 2.07× faster than in 1.1.0 on all twelve shapes
   benchmarked against it. It also adds pipeline parallelism, tree packing, MTP head training and three model
   families ([benchmarks](human-docs/performance.md),
