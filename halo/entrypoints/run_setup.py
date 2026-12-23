@@ -132,15 +132,20 @@ def configure_training_run(args, training_config, script_name: str, *, overwrite
     barrier()
 
 
-def resume_checkpoint_from_config(training_config, *, overwrite_output_dir: bool) -> str | None:
+def resume_checkpoint_from_config(
+    training_config, *, overwrite_output_dir: bool, full_state_save_steps: int | None = None
+) -> str | None:
     """COLLECTIVE: the checkpoint ``resume_from_checkpoint`` names, or ``None``. ``True`` picks the newest complete on
-    every rank, and a path must be complete on every rank; incomplete step directories move out of rotation's sight.
-    Picking nothing is a fresh run, so the ``output_dir`` guard :func:`configure_training_run` skipped runs here."""
+    every rank, its newest full state first under ``full_state_save_steps``, and a path must be complete on every
+    rank; incomplete step directories move out of rotation's sight. Picking nothing is a fresh run, so the
+    ``output_dir`` guard :func:`configure_training_run` skipped runs here."""
     resume = getattr(training_config, "resume_from_checkpoint", None)
     if not resume:
         return None
     auto = not isinstance(resume, str) or is_true_string(resume)
-    checkpoint = resolve_resume_checkpoint(training_config.output_dir, None if auto else resume)
+    checkpoint = resolve_resume_checkpoint(
+        training_config.output_dir, None if auto else resume, full_state_save_steps=full_state_save_steps
+    )
     if checkpoint is None:
         if is_global_main_process():
             logger.warning(
@@ -153,12 +158,19 @@ def resume_checkpoint_from_config(training_config, *, overwrite_output_dir: bool
 
 
 def prepare_distributed_resume(
-    training_config, model_config, parallelism_config, *, overwrite_output_dir: bool
+    training_config,
+    model_config,
+    parallelism_config,
+    *,
+    overwrite_output_dir: bool,
+    full_state_save_steps: int | None = None,
 ) -> tuple[str | None, str]:
     """COLLECTIVE: ``(resume_checkpoint, policy_weights_source)`` before the model loads. A resume under other
     low-precision numerics than the checkpoint's is refused here, as an EP, CP or TP resume builds its model from the
     checkpoint before the trainer's own check runs."""
-    checkpoint = resume_checkpoint_from_config(training_config, overwrite_output_dir=overwrite_output_dir)
+    checkpoint = resume_checkpoint_from_config(
+        training_config, overwrite_output_dir=overwrite_output_dir, full_state_save_steps=full_state_save_steps
+    )
     if checkpoint is not None:
         record, _ = consensus_read(
             os.path.join(checkpoint, LOWP_TRAINING_FILE),

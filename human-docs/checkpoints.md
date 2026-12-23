@@ -50,6 +50,15 @@ through it, not through a hand-built model.
 | The optimizer restore fails (a truncated shard, a CUDA OOM, the optimizer half of an interrupted save) | every rank stops, naming the cause; `allow_optimizer_warm_restart: true` accepts fresh moments |
 | `resume_from_checkpoint: true` and a step directory lacks `trainer_state.json` (written last) | that save never completed: it moves to `output_dir/_incomplete_checkpoints/` and the newest complete one resumes |
 | An explicit path to an incomplete directory, or an `output_dir` whose step directories are all incomplete | raises |
+| `resume_from_checkpoint: true` with `full_state_save_steps` set | the newest complete full state resumes exactly; the log names the newer weights-only checkpoints it passed over |
+
+With `save_only_model: true` a crash costs you the optimizer moments. Set
+`full_state_save_steps` to a multiple of `save_steps` to save the optimizer, LR
+scheduler and RNG state on those steps too, so that a resume loses at most that
+many steps and no moments. `save_total_limit` has to be at least
+`full_state_save_steps / save_steps`, and one more with `load_best_model_at_end`;
+a smaller limit would rotate the only full state away, so the run refuses it at
+startup.
 
 Under PP, a checkpoint with optimizer shards can only be resumed on the same topology and layer
 split that wrote it. If the fingerprint does not match or the restore fails, it raises, even with

@@ -9,11 +9,17 @@ from functools import partial
 
 from halo.checkpoint.adapters import has_adapter_weight_file, missing_resume_adapter_reason, resume_adapter_dir
 from halo.checkpoint.atomic import fsync_directory
-from halo.checkpoint.format import CHECKPOINT_STEP_DIR_RE, INCOMPLETE_CHECKPOINTS_DIR_NAME, TRAINER_STATE_FILE
+from halo.checkpoint.format import (
+    CHECKPOINT_STEP_DIR_RE,
+    INCOMPLETE_CHECKPOINTS_DIR_NAME,
+    OPTIMIZER_META_FILE,
+    OPTIMIZER_STATE_FILES,
+    TRAINER_STATE_FILE,
+)
 from halo.checkpoint.parallel.completeness import complete_on_every_rank
 from halo.checkpoint.reading import has_whole_model_weight_file, is_ep_sharded_checkpoint
 from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks
-from halo.runtime.consensus import DeferredRankFailure
+from halo.runtime.consensus import DeferredRankFailure, rank_consensus
 from halo.runtime.filesystem import is_fs_save_rank
 from halo.runtime.ranks import is_global_main_process
 
@@ -87,14 +93,32 @@ def _move_into_holding(output_dir: str, checkpoints: list[str]) -> None:
     fsync_directory(output_dir)
 
 
-def resolve_resume_checkpoint(output_dir: str, requested: str | None = None) -> str | None:
+def _newest_full_state(checkpoints: list[str], full_state_save_steps: int) -> str | None:
+    """COLLECTIVE. The first of ``checkpoints`` on a multiple of ``full_state_save_steps`` that holds optimizer state
+    on every rank: the shard meta, which a sharded save writes after every rank's shard, or a whole optimizer file.
+    The step counts, since a weights-only save rewriting a directory leaves an earlier ``optimizer.pt`` in it."""
+    for path in checkpoints:
+        step = int(CHECKPOINT_STEP_DIR_RE.match(os.path.basename(path)).group(1))
+        holds_state = any(
+            os.path.isfile(os.path.join(path, name)) for name in (OPTIMIZER_META_FILE, *OPTIMIZER_STATE_FILES)
+        )
+        if step % full_state_save_steps == 0 and rank_consensus(holds_state).all_ok:
+            return path
+    return None
+
+
+def resolve_resume_checkpoint(
+    output_dir: str, requested: str | None = None, *, full_state_save_steps: int | None = None
+) -> str | None:
     """COLLECTIVE. The checkpoint to resume from, the same on every rank: ``requested``, which must be complete
-    everywhere, else the newest step directory complete everywhere, or ``None`` with no step directories. Raises,
-    moving nothing, when nothing complete is found. Incomplete step directories move aside, since one numbered above
-    this run's next saves would make rotation delete the complete ones."""
+    everywhere, else the newest step directory complete everywhere, or ``None`` with no step directories. Under
+    ``full_state_save_steps`` the newest complete full state outranks the checkpoints saved after it.
+    Raises, moving nothing, when nothing complete is found. Incomplete step directories move aside, since one numbered
+    above this run's next saves would make rotation delete the complete ones."""
     names = _world_step_directories(output_dir, requested)
     candidates = [os.path.join(output_dir, name) for name in names]
     complete = [complete_on_every_rank(path) for path in candidates]
+    full_state_note = None
     if requested is not None:
         checkpoint = requested if complete_on_every_rank(requested) else None
         if checkpoint is None:
@@ -103,6 +127,21 @@ def resolve_resume_checkpoint(output_dir: str, requested: str | None = None) -> 
         checkpoint = next((path for path, ok in zip(candidates, complete, strict=True) if ok), None)
         if checkpoint is None and candidates:
             raise RuntimeError(_incomplete_reason(candidates))
+        if full_state_save_steps is not None and checkpoint is not None:
+            resumable = [path for path, ok in zip(candidates, complete, strict=True) if ok]
+            full_state = _newest_full_state(resumable, full_state_save_steps)
+            if full_state is None:
+                full_state_note = (
+                    f"no complete checkpoint in {output_dir} is a full state, so the resume takes the newest "
+                    f"complete one, {os.path.basename(checkpoint)}."
+                )
+            elif full_state != checkpoint:
+                passed_over = [os.path.basename(path) for path in resumable[: resumable.index(full_state)]]
+                full_state_note = (
+                    f"resuming from {os.path.basename(full_state)}, the newest full state, and passing over the "
+                    f"newer {passed_over}, which are not full states. The run trains and saves those steps again."
+                )
+                checkpoint = full_state
     incomplete = [path for path, ok in zip(candidates, complete, strict=True) if not ok]
     if incomplete:
         # Each save rank moves its own copies out of the step-directory namespace.
@@ -117,6 +156,8 @@ def resolve_resume_checkpoint(output_dir: str, requested: str | None = None) -> 
                 f"{os.path.join(output_dir, INCOMPLETE_CHECKPOINTS_DIR_NAME)}: {TRAINER_STATE_FILE} is missing "
                 f"on at least one node, so their saves never completed."
             )
+        if full_state_note is not None:
+            logger.warning(f"full_state_save_steps={full_state_save_steps}: {full_state_note}")
         if checkpoint is not None:
             logger.info(f"Resuming from checkpoint: {checkpoint}")
     return checkpoint

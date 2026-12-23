@@ -78,6 +78,7 @@ from halo.trainers.construction.trainer_rules import (
     reject_unreachable_mtp_term,
     reject_unreloadable_best_model,
     reject_unsaveable_external_tables,
+    reject_unusable_full_state_save_steps,
     verify_lowp_conversion,
 )
 from halo.trainers.construction.training_args_overrides import (
@@ -283,6 +284,7 @@ class DistributedTrainerMixin(
         self.save_sharded_ep = kwargs.pop("save_sharded_ep", False)
         self.save_max_shard_size = kwargs.pop("save_max_shard_size", None)
         self.allow_optimizer_warm_restart = kwargs.pop("allow_optimizer_warm_restart", False)
+        self.full_state_save_steps = kwargs.pop("full_state_save_steps", None)
         self._max_consecutive_nonfinite_steps = kwargs.pop(
             "max_consecutive_nonfinite_steps", DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
         )
@@ -327,6 +329,7 @@ class DistributedTrainerMixin(
 
         type(self).reject_undeclared_axes(cp_size=parallelism_config.cp_size, pp_size=parallelism_config.pp_size)
         reject_pp_named_optimizer(training_args, parallelism_config)
+        reject_unusable_full_state_save_steps(training_args, self.full_state_save_steps)
         reject_custom_parallelism_under_accelerate(parallelism_config)
         full_determinism = getattr(training_args, "full_determinism", False)
         # Before HF's Trainer.__init__ turns on the deterministic mode the warmed graphs were compiled without.

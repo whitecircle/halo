@@ -124,6 +124,9 @@ merges the node directories ([Per-node export](../parallelism/pipeline-paralleli
 | `training_provenance.json` | Yes | Yes | GptOss adapter saves only: whether the attention sinks were live or neutralized ([PEFT saving](#peft-lora-saving)) |
 | `lowp_training.json` | Yes | Yes | A low-precision run only: every `lowp_*` setting and `moe_backend`, removed by a later bf16 save into the same directory. A resume under other values is refused before the model loads. `quantize_to_lowp.py` refuses an export off its scope and names its activation mode and backends in the manifest, and a model merge, adapter merge or vocabulary patch drops it ([Activation precision](../optimization/low-precision-moe-kernels.md#activation-precision)) |
 
+Under `save_only_model=true`, a save on a [`full_state_save_steps`](#full-state-interval) step writes every
+file of the `save_only_model=false` column.
+
 A torchrun sharded mode (FSDP2, pure TP) never writes `optimizer.pt`. It holds per-rank shards, so the base
 Trainer's copy would be the save rank's own state a second time. The mixin writes `scheduler.pt` itself in
 this case. Plain `accelerate launch` DDP is not intercepted by the mixin, so the base HF Trainer writes and
@@ -694,6 +697,8 @@ auto-detects the newest `checkpoint-N` in `output_dir` with its `trainer_state.j
 over newer step directories that a save never completed, and raises if only incomplete ones exist. An explicit path
 must exist with its trainer state on every rank, and unset or `false` returns `None`. When auto-detection finds
 nothing, the run is fresh and the non-empty `output_dir` guard applies (`overwrite_output_dir: true` bypasses it).
+Under `full_state_save_steps`, `true` takes the newest complete full state
+([Full-state interval](#full-state-interval)).
 
 The selection logic is `resolve_resume_checkpoint()` (`halo/checkpoint/parallel/resume_source.py`), which is
 also called by `trainer.train(resume_from_checkpoint=True)`, so a Python-API resume picks the same checkpoint
@@ -857,6 +862,8 @@ The estimate counts:
   all-reduce sums them, over the world on a shared filesystem and per node on node-local ones, so every
   [replica's copy](#warm-restart-vs-exact-resume-torchrun) counts. For a run without per-rank shards, the check counts
   the one state the save rank writes.
+  Under `full_state_save_steps`, one checkpoint in every `full_state_save_steps / save_steps` of the peak, rounded
+  up, is billed that state.
 
 Below 1.1x the check warns. Below 1.0x it raises on every rank when the run builds AdamWBF16 or the stock AdamW. Muon,
 FlashAdamW and SGD keep less than two moments, and the state of an optimizer the caller passes in is unknown. A run on
@@ -866,6 +873,38 @@ which is an upper bound. fp32 master weights are written at fp32 while the check
 it under-counts such a run: the checkpoint of a small EP2 model with fp32 masters is 1.21 times the estimate.
 `save_strategy: "no"` skips the check. If the shell cannot build the model, the check warns that it could not size
 it.
+
+#### Full-state interval
+
+`full_state_save_steps: N` on a `save_only_model: true` run makes every save on a multiple of `N` a full
+state. That save runs as under `save_only_model: false`, so it carries the optimizer state, `scheduler.pt` and
+the RNG files, and the other saves stay weights-only. No file is removed from a finished checkpoint, so each
+directory keeps the mtime of its save, which rotation orders by. The save at `max_steps` is a full state only
+when `max_steps` is a multiple of `N`, and it takes a rotation slot either way, so a run can end with no full
+state on disk.
+
+`reject_unusable_full_state_save_steps` in `halo/trainers/construction/trainer_rules.py` runs before the
+resume resolves and again at trainer construction. It refuses the key without `save_only_model: true` and
+`save_strategy: steps`, and an `N` that is no positive multiple of a whole-number `save_steps`. It also refuses a
+`save_total_limit` below `N / save_steps`: rotation keeps the newest `save_total_limit` checkpoints, and the
+newest full state is up to `N / save_steps - 1` saves behind the newest one. A run that sets
+`metric_for_best_model`, as `load_best_model_at_end` does, needs one more, since rotation keeps the best-model
+checkpoint in one of the slots.
+
+`resume_from_checkpoint: true` takes the newest complete step directory on a multiple of `N` that holds
+optimizer state on every rank, and rank 0 logs the newer checkpoints it passes over. In a sharded mode that
+state is the shard meta, which the save writes after every rank's shard. Whether this run's layout can restore
+the shards is decided where it is for any other resume
+([Resuming under another layout](#resuming-under-another-layout)). The run trains the steps it passed over
+again, evaluations included, and saves over their directories. With no such directory, as before the
+first full state, it takes the newest complete checkpoint and rank 0 warns. An explicit path is resumed as
+given. The entry scripts and `trainer.train(resume_from_checkpoint=True)` pick through the same
+`resolve_resume_checkpoint()` call with the same key. A directory off a multiple of `N` never counts as a full
+state, even when an earlier run left optimizer state in it.
+
+A kill while rotation deletes a checkpoint can leave a directory that still holds `trainer_state.json`. The
+delete gave it a new mtime, so rotation ranks it above the checkpoints saved before the kill and can delete
+the newest full state one interval early. Remove such a directory before the resume.
 
 #### Interrupted saves
 

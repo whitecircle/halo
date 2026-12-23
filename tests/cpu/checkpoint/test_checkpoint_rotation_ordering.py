@@ -196,6 +196,50 @@ def test_the_checkpoint_push_uploads_the_complete_checkpoint(tmp_path, monkeypat
     assert trainer.args.push_to_hub is True, "the caller's push_to_hub must be restored"
 
 
+@pytest.mark.parametrize(
+    ("full_state_save_steps", "shards"),
+    [(2, True), (1, True), (4, False), (None, False)],
+    ids=["on-the-interval", "every-step", "off-the-interval", "unset"],
+)
+def test_a_full_state_step_of_a_save_only_model_run_writes_the_optimizer_shards(
+    tmp_path, monkeypatch, full_state_save_steps, shards
+):
+    """The step-2 save of a sharded mode: on the interval it is the save a run without ``save_only_model`` makes,
+    written before rotation, and the caller's ``save_only_model`` is back for the next save."""
+    trainer = _Trainer(str(tmp_path))
+    trainer.args.save_only_model = True
+    trainer.full_state_save_steps = full_state_save_steps
+    previous = _plant_previous_checkpoint(str(tmp_path))
+    _record_rotation(monkeypatch, trainer.events)
+
+    trainer._save_checkpoint(model=None, trial=None)
+
+    written = [("shards_written", False, True)] if shards else []
+    assert trainer.events == [("base_save", None), ("trainer_sidecars", "checkpoint-2", True), *written, ("rotate", 1)]
+    assert trainer.args.save_only_model is True, "the caller's save_only_model must be restored"
+    saved = set(os.listdir(os.path.join(str(tmp_path), "checkpoint-2")))
+    assert ({"optimizer_shard_00000.pt", "optimizer_meta.pt"} <= saved) is shards, sorted(saved)
+    assert not os.path.isdir(previous)
+
+
+def test_a_full_state_save_that_raises_leaves_save_only_model_as_the_run_set_it(tmp_path):
+    """A later save of a caller that catches the failure must not write a full state off the interval."""
+    trainer = _Trainer(str(tmp_path))
+    trainer.args.save_only_model = True
+    trainer.full_state_save_steps = 2
+    seen = []
+
+    def failing_save(output_dir=None, _internal_call=False):
+        seen.append(trainer.args.save_only_model)
+        raise OSError("disk full")
+
+    trainer.save_model = failing_save
+    with pytest.raises(RuntimeError, match="disk full"):
+        trainer._save_checkpoint(model=None, trial=None)
+    assert seen == [False], "the step-2 save did not run as a full-state save"
+    assert trainer.args.save_only_model is True
+
+
 def _real_store_over_a_stepped_optimizer() -> OptimizerShardStore:
     return OptimizerShardStore(stepped_store_context())
 

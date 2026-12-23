@@ -25,6 +25,7 @@ def _bundle(parallelism_config) -> dict:
         save_sharded_ep=False,
         save_max_shard_size="1GB",
         allow_optimizer_warm_restart=True,
+        full_state_save_steps=1000,
         max_consecutive_nonfinite_steps=7,
     )
     return distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=False)
@@ -54,7 +55,7 @@ def test_the_checkpoint_knobs_reach_the_checkpoint_contexts(tmp_path, monkeypatc
     trainer = object.__new__(DistributedSFTTrainer)
     remaining = trainer._init_distributed_config(
         {
-            "args": TrainingArguments(output_dir=str(tmp_path)),
+            "args": TrainingArguments(output_dir=str(tmp_path), save_only_model=True, save_steps=500),
             **_bundle(make_parallelism_config(world_size=1, gpus_per_node=1)),
         }
     )
@@ -62,6 +63,7 @@ def test_the_checkpoint_knobs_reach_the_checkpoint_contexts(tmp_path, monkeypatc
         remaining
     ), "the trainer knobs were left in the kwargs the trainer forwards to its base"
     assert trainer._max_consecutive_nonfinite_steps == 7, "the non-finite step limit never reached the step guard"
+    assert "full_state_save_steps" not in remaining and trainer.full_state_save_steps == 1000
     trainer.model, trainer.optimizer, trainer.lr_scheduler, trainer.processing_class = model, None, None, None
     trainer._top_level_model = lambda: model
     trainer._get_tp_rank = lambda: 0
@@ -90,6 +92,7 @@ def test_the_embedding_signature_forwards_the_checkpoint_knobs(tmp_path, monkeyp
         )
     assert recorded["save_max_shard_size"] == "1GB"
     assert recorded["allow_optimizer_warm_restart"] is True
+    assert recorded["full_state_save_steps"] == 1000
     assert recorded["max_consecutive_nonfinite_steps"] == 7
 
 

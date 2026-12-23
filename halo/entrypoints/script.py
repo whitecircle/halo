@@ -41,6 +41,7 @@ from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
 from halo.runtime.process_group import init_distributed
 from halo.runtime.ranks import get_local_rank, has_process_group, is_global_main_process
+from halo.trainers.construction.trainer_rules import reject_unusable_full_state_save_steps
 
 logger = logging.getLogger(__name__)
 
@@ -176,8 +177,14 @@ def init_training_script(
     # The last point at which a mis-declared DIST_*_SHARED_FILESYSTEM is a startup error rather than a resume
     # restarting every non-zero node at global_step=0.
     verify_output_filesystem_sharing(training_config.output_dir)
+    # Before the resume resolves by an interval the trainer would refuse after the load.
+    reject_unusable_full_state_save_steps(training_config, args.full_state_save_steps)
     resume_checkpoint, model_source = prepare_distributed_resume(
-        training_config, model_config, parallelism_config, overwrite_output_dir=args.overwrite_output_dir
+        training_config,
+        model_config,
+        parallelism_config,
+        overwrite_output_dir=args.overwrite_output_dir,
+        full_state_save_steps=args.full_state_save_steps,
     )
     return context._replace(resume_checkpoint=resume_checkpoint, model_source=model_source)
 
@@ -191,6 +198,7 @@ def distributed_trainer_kwargs(args, parallelism_config: ParallelismConfig, *, d
         "save_sharded_ep": args.save_sharded_ep,
         "save_max_shard_size": args.save_max_shard_size,
         "allow_optimizer_warm_restart": args.allow_optimizer_warm_restart,
+        "full_state_save_steps": args.full_state_save_steps,
         "max_consecutive_nonfinite_steps": args.max_consecutive_nonfinite_steps,
         "dataset_presharded": dataset_presharded,
     }

@@ -200,7 +200,7 @@ def test_a_merge_on_save_checkpoint_is_billed_for_the_adapters_it_resumes_from(f
         assert weights == estimate_model_bytes(model, torch.float32) + written, f"rank {rank} of ep{ep_size}"
 
 
-def _verify(model, tmp_path, monkeypatch, *, free, limit, is_save_rank=True, optimizer=True, adamw=True):
+def _verify(model, tmp_path, monkeypatch, *, free, limit, is_save_rank=True, optimizer=True, adamw=True, **bill):
     monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: free)
     verify_checkpoint_disk_space(
         save_context(model, is_save_rank=is_save_rank),
@@ -210,6 +210,7 @@ def _verify(model, tmp_path, monkeypatch, *, free, limit, is_save_rank=True, opt
         save_optimizer=optimizer,
         writes_optimizer_shards=False,
         optimizer_is_adamw=adamw,
+        **bill,
     )
 
 
@@ -291,6 +292,25 @@ def test_another_optimizers_run_is_refused_on_its_weights_alone_and_warned_on_th
     for adamw in (True, False):
         with pytest.raises(ValueError, match="weights alone"):
             _verify(model, tmp_path, monkeypatch, free=2 * weights - 1, limit=1, adamw=adamw)
+
+
+@pytest.mark.parametrize(
+    ("limit", "saves_per_full_state", "copies", "full_states"),
+    [(3, 2, 4, 2), (3, 3, 4, 2), (2, 3, 3, 1), (5, 1, 6, 6), (None, 4, 1, 1)],
+    ids=["two-in-four", "both-ends-of-an-interval", "one-in-three", "every-save", "no-limit"],
+)
+def test_a_weights_only_run_is_billed_the_optimizer_state_of_its_full_states(
+    tmp_path, monkeypatch, limit, saves_per_full_state, copies, full_states
+):
+    """Any ``copies`` consecutive saves hold a full state every ``saves_per_full_state``, rounded up."""
+    model = _model()
+    weights = ITEMSIZE * _numel(model)
+    needed = copies * weights + full_states * 2 * weights
+    billed = {"limit": limit, "optimizer": False, "saves_per_full_state": saves_per_full_state}
+    _verify(model, tmp_path, monkeypatch, free=2 * needed, **billed)
+    with pytest.raises(ValueError, match=rf"{copies} more checkpoint\(s\).*{full_states} of them full states"):
+        _verify(model, tmp_path, monkeypatch, free=needed - 1, **billed)
+    _verify(model, tmp_path, monkeypatch, free=needed - 1, limit=limit, optimizer=False)
 
 
 def test_a_rank_that_is_no_filesystems_writer_checks_nothing(tmp_path, monkeypatch):
