@@ -31,7 +31,7 @@ ECR Public, from the `hf jobs` CLI or from Python with
    on. A fine-grained token without the Jobs permission gets
    `403 Forbidden ... missing permissions: job.write`.
 
-3. Create a private Storage Bucket for checkpoints and caches:
+3. Create a private Storage Bucket for checkpoints and the model cache:
 
    ```bash
    hf buckets create halo-runs --private
@@ -89,6 +89,7 @@ job = run_job(
     env={
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
+        "HF_DATASETS_CACHE": "/tmp/hf-datasets",
     },
     secrets={"HF_TOKEN": hf_token},
     volumes=[
@@ -140,6 +141,7 @@ job = run_job(
     env={
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
+        "HF_DATASETS_CACHE": "/tmp/hf-datasets",
     },
     secrets={"HF_TOKEN": hf_token},
     volumes=[
@@ -163,6 +165,7 @@ hf jobs run --dry-run \
   --secrets WANDB_API_KEY \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
   uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
@@ -186,6 +189,7 @@ hf jobs run --detach \
   --secrets WANDB_API_KEY \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
   uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
@@ -249,6 +253,7 @@ hf jobs run --detach \
   --secrets HF_TOKEN \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v ./configs:/configs:ro \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
@@ -271,6 +276,7 @@ hf jobs run --detach \
   --secrets WANDB_API_KEY \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
   uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
@@ -293,6 +299,7 @@ hf jobs run --detach \
   --secrets HF_TOKEN \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:blackwell-1.3.1 -- \
   uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
@@ -362,6 +369,15 @@ hf jobs cancel <job_id>     # stop a running job
   `--ssh` to `hf jobs run` and connect with `hf jobs ssh <job_id>`.
 - If DataLoader workers crash with `SIGBUS` or `Bus error` on a smaller
   flavor, pass `--dataloader_num_workers=0`.
+- If a dataset `map` or `filter` dies with `One of the subprocesses has abruptly
+  died during map operation`, check that `HF_DATASETS_CACHE` is on the job's own
+  disk, as in the commands above. `load_dataset` renames its cache folder right
+  after writing it, and a bucket mount that is still uploading those files saves
+  them under the old name, so the map workers don't find them. A job that kept
+  this cache on the bucket leaves it broken for the next one: delete it with
+  `hf buckets rm --recursive <YOUR_USER>/halo-runs/hf/datasets`.
+- If the map workers run out of memory instead, lower their number with
+  `-e HALO_DATASET_NUM_PROC=<n>` ([Environment variables](environment-variables.md#when-to-set-the-others)).
 - `save_strategy: "no"` writes no weights. Use `save_strategy: steps` with
   `save_only_model: true`, `--push_to_hub=true`, or both.
 

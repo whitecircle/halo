@@ -42,7 +42,7 @@ pass. Most of the rules below are about how these groups may be shaped.
 Halo validates the layout at startup and rejects an invalid shape with a
 message that names the rule. Most checks run at config time. The CP and TP
 model checks (head counts, attention classes) run before any weight loads, and
-Dense SFT supports native PEFT LoRA on pure TP with DP=1 and ordinary colwise/rowwise linear targets. Other TP LoRA layouts, including EP+TP and MoE, fail at trainer construction.
+an unsupported LoRA layout under TP fails at trainer construction.
 
 - **Allowed combinations** are in the
   [Supported matrix](supported-matrix.md#parallelism-modes).
@@ -54,6 +54,9 @@ Dense SFT supports native PEFT LoRA on pure TP with DP=1 and ordinary colwise/ro
   the node, or the rack on NVL72 with `NVLINK_DOMAIN_SIZE=72`; EP+CP; HSDP; the
   FSDP knobs) is in
   [Topology rules](../agent-docs/parallelism/README.md#topology-rules) ↗.
+- **LoRA under TP** trains in dense SFT on pure TP with DP=1, and only with
+  `lora_dropout: 0.0` in the config: left out, it takes TRL's default of 0.05,
+  which Halo refuses because the ranks would draw different dropout masks.
 - **LoRA, QLoRA and the trainers each mode covers** are in the
   [Supported matrix](supported-matrix.md#peft-quantization-and-data) and its
   [Training methods](supported-matrix.md#training-methods) table.

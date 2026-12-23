@@ -130,6 +130,13 @@ instead of the commands under Run ([Inkling 2 → Rollouts](../../agent-docs/mod
   unsharded copy on every rank, under plain FSDP2 as under EP, ETP or TP. A PEFT policy is its own reference with the adapter
   off.
 
+- **`use_maxrl`** weighs rare successes up, as in [Online GRPO](online-grpo.md#run). Here it also refuses a
+  reasoning price or floor, since both subtract from the reward.
+- **`score_centering_top_k`** (SGLang only) reduces the drift that comes from sampling with a policy that
+  differs from the trainer's, such as low-precision or stale rollouts. Raise it until
+  `score_centering/sampler_head_mass_mean` is near 1
+  ([Score centering](../../agent-docs/training-methods/async-grpo/objective.md#score-centering) ↗).
+
 Three decisions matter more than the rest:
 
 - **Turn budget.** `rollout_max_tokens` caps one turn, `max_turns` the number of turns, and
