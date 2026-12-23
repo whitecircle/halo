@@ -3,7 +3,9 @@
 
 import errno
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Barrier
 
 import pytest
 import torch.distributed as dist
@@ -28,12 +30,28 @@ def test_bind_order(monkeypatch, early):
     assert binds == [(("", 0), early)]
 
 
-def test_later_draws_leave_earlier_ports_held():
-    first = free_port()
-    assert free_port() != first
+def _assert_held(port, host="127.0.0.1"):
     with socket.socket() as other, pytest.raises(OSError) as exc:
-        other.bind(("127.0.0.1", first))
+        other.bind((host, port))
     assert exc.value.errno == errno.EADDRINUSE
+
+
+def test_concurrent_workers_hold_distinct_ports():
+    """Every reservation must still exclude a plain bind after the last draw."""
+    start = Barrier(4, timeout=10)
+    draws = 4
+
+    def reserve():
+        start.wait()
+        return [free_port() for _ in range(draws)]
+
+    with ThreadPoolExecutor(max_workers=start.parties) as workers:
+        batches = [workers.submit(reserve) for _ in range(start.parties)]
+        held = {port for batch in batches for port in batch.result()}
+
+    assert len(held) == start.parties * draws
+    for port in held:
+        _assert_held(port)
 
 
 def test_reservation_does_not_accept_connections():
@@ -50,9 +68,22 @@ def test_port_stays_held_between_listeners():
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("", port))
             listener.listen()
-        with socket.socket() as other, pytest.raises(OSError) as exc:
-            other.bind(("", port))
-        assert exc.value.errno == errno.EADDRINUSE
+        _assert_held(port, host="")
+
+
+def test_draw_skips_both_ends_of_a_live_connection():
+    """After the listener closes, the accepted connection still uses the reserved port."""
+    port = free_port()
+    with socket.socket() as client:
+        client.settimeout(5)
+        with socket.create_server(("127.0.0.1", port)) as listener:
+            listener.settimeout(5)
+            client.connect(listener.getsockname())
+            peer, _ = listener.accept()
+
+        with peer:
+            assert free_port() not in {port, client.getsockname()[1]}
+            _assert_held(port)
 
 
 @pytest.mark.parametrize("use_libuv", [False, True])
