@@ -134,7 +134,8 @@ instead of the commands under Run ([Inkling 2 → Rollouts](../../agent-docs/mod
   reasoning price or floor, since both subtract from the reward.
 - **`score_centering_top_k`** (SGLang only) reduces the drift that comes from sampling with a policy that
   differs from the trainer's, such as low-precision or stale rollouts. Raise it until
-  `score_centering/sampler_head_mass_mean` is near 1
+  `score_centering/sampler_head_mass_mean` is near 1 and, with `score_centering_weights: tis`,
+  `score_centering/tail_ratio_mean` stays below 1 over the clip
   ([Score centering](../../agent-docs/training-methods/async-grpo/objective.md#score-centering) ↗).
 
 Three decisions matter more than the rest:
