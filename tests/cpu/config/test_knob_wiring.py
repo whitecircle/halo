@@ -603,14 +603,14 @@ def test_rlvr_prompts_render_the_level_the_config_names(knobs, rendered):
     assert row_fn(args, _LevelEchoTokenizer())(row)["prompt"] == rendered
 
 
-def test_a_random_rlvr_level_is_drawn_from_the_prompt():
+def test_a_random_rlvr_level_is_drawn_from_the_prompt(monkeypatch):
     """Without a shared filesystem every node maps the prompts itself, and one prompt's generations may span nodes, so
     each node has to render it at the same level. A prompt need not hold a user turn."""
     build = load_script_module("scripts/training/grpo/online.py", "halo_test_knob_wiring_rlvr_draw").build_rlvr_row_fn
     args = OnlineGRPOScriptArguments(dataset="org/rlvr", reasoning_effort="random")
 
     def rendered(seed: int) -> list[str]:
-        random.seed(seed)
+        monkeypatch.setattr(random, "choice", random.Random(seed).choice)
         row_fn = build(args, _LevelEchoTokenizer())
         turns = [{"role": "user" if i % 2 else "system", "content": f"q {i}"} for i in range(24)]
         return [row_fn({"prompt": [turn], "answer": "1"})["prompt"] for turn in turns]
