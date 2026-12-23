@@ -386,6 +386,13 @@ FSDP2 does not (`experts_fsdp_managed` false). `aten._fused_adamw_` raises "mixe
 DTensor" over that parameter set at the first step; the message names AdamWBF16 and
 `fp32_non_ep_params` as the two supported shapes.
 
+An optimizer passed as `optimizers=` was built before the trainer set the model up. Construction raises where the
+setup replaced a model parameter it holds, as the FSDP2 wrap and the dtype cast of tensor-parallel LoRA factors do,
+since its steps would leave the live one untrained (`reject_optimizer_over_replaced_params`); a single-process run
+keeps it. Set `args.optim` instead. Without expert parallelism, tensor-parallel LoRA or `fp32_non_ep_params`, a
+trainer whose constructor takes `optimizer_cls_and_kwargs` builds that class under `bf16_optimizer=False`; under
+`bf16` and a stock AdamW `optim` it otherwise builds AdamWBF16 and ignores the class.
+
 Each gradient sweep runs inside the patched `clip_grad_norm_`. At `max_grad_norm <= 0` transformers skips
 the clip but still calls it on every step for an unclipped norm, at an infinite threshold that
 `is_clipping_enabled` treats as no clipping, so no gradient is rescaled; the non-finite step guard reads
