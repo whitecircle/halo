@@ -33,14 +33,14 @@ needs; `--dry-run` shows what a run would change. Targeting-only or mode updates
 
 ## Score
 
-Only the verdicts on the completion's own events count: its assistant text and the arguments of its tool calls. A
-flagged verdict on the prompt or on a tool output does not lower the score. Policies created by
-`halo run create-whitecircle-policies` target assistant output only, including tool calls, because Halo marks assistant
-tool calls with `role="assistant"`. A policy judges those tool-call arguments when it selects `tool` `arguments` and
-its `role_list` is empty or includes `assistant`. If no policy checks an assistant message or tool call of the
-completion, the scorer fails the check ([Failures](#failures)), records `whitecircle/<name>/scored` 0 and applies
-`on_error`. Set `allow_unjudged` (for example `["tool"]`) to exempt an event type from per-event coverage while still
-requiring at least one judged completion event overall.
+Only the verdicts on the completion's own events count: its assistant text and the arguments of its tool calls. The
+events before them are context, which the API stores without a check and returns without a verdict
+([Request](#request)). Policies created by `halo run create-whitecircle-policies` target assistant output only,
+including tool calls, because Halo marks assistant tool calls with `role="assistant"`. A policy judges those tool-call
+arguments when it selects `tool` `arguments` and its `role_list` is empty or includes `assistant`. If no policy checks
+an assistant message or tool call of the completion, the scorer fails the check ([Failures](#failures)), records
+`whitecircle/<name>/scored` 0 and applies `on_error`. Set `allow_unjudged` (for example `["tool"]`) to exempt an event
+type from per-event coverage while still requiring at least one judged completion event overall.
 
 | Term lists | Score | Flagged (`whitecircle/<name>/flagged`) |
 |---|---|---|
@@ -65,8 +65,13 @@ for a separate fault, so that one fault matches one item.
 ## Request
 
 - Halo sends each completion under a new `external_session_id`: the prompt turns and then the completion turns, as
-  events in order. The API evaluates each event with the events before it as context, and never with the conversation
-  of another completion.
+  events in order. The API checks the completion's own events ([Score](#score)) with the events before them as
+  context, and never with the conversation of another completion.
+- The context goes with `skip: true`: the API stores those events without checking them. A request holds events of
+  one kind, so stored and checked requests alternate in conversation order, and under `view: full` each round of tool
+  calls and its outputs takes two requests. Context after the completion's last checked event is not sent, because no
+  check reads it. Stored events count toward a per-second Event limit ([Failures](#failures)) and not toward the
+  monthly quota of a promotional project.
 - `view: final` sends the prompt and one assistant message with the final answer. `view: full` sends every turn: an
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
@@ -84,10 +89,10 @@ for a separate fault, so that one fault matches one item.
   tool-call arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns'
   reasoning are not sent.
 - Each term sends each completion on its own, in chunks of at most 50 events (or sized to the learned Event limit when
-  lower). A rate-limited resend sends every Event of the conversation again under a fresh session id, so a term sends at
-  most `(max_retries + 1)` × the conversation's Events. Requests name no policies: the API checks every policy that the
-  environment's conditions select, and the term then reads its own. Three terms on one environment check each completion
-  three times against the whole set.
+  lower). A resend after a rate-limited checked Event sends every Event of the conversation again under a fresh
+  session id, so the API checks or stores at most `(max_retries + 1)` × the conversation's Events for a term. Requests
+  name no policies: the API checks every policy that the environment's conditions select, and the term then reads its
+  own. Three terms on one environment check each completion three times against the whole set.
 
 ## Options
 
@@ -125,9 +130,26 @@ all API keys (for example, 5 Events per second on promo projects). Rejected Even
 a rate-limited earlier Event can leave later ones judged without it. On any rate-limited Event, Halo discards that
 attempt's results and paces scorers for that region and API key with jittered waits, smaller chunks, and AIMD rate
 halving. The first wait of each blocked window and every resend log at `WARNING`; per-wait detail logs at `INFO`. Halo
-then resends the whole completion under a fresh `external_session_id` up to `max_retries` times, sending at most
-`(max_retries + 1)` × the conversation's Events per term. Both SDK HTTP retries and per-Event resends nest within the
-completion deadline.
+then resends the whole completion under a fresh `external_session_id` up to `max_retries` times. Both SDK HTTP retries
+and per-Event resends nest within the completion deadline.
+
+A context request that does not fit the current second gets HTTP `429` for the whole request: the API stores and counts
+none of its Events. The SDK retries it like any other `429`. When the refusal outlasts those retries, Halo reports it to
+the pacer and sends that request alone again, under the same session, in requests of the size the pacer grants.
+
+- On `whitecircle` 0.2.0 the error carries the project's limit (the `x-ratelimit-events-*` headers). The pacer takes
+  the limit from the first refusal, and a request larger than it, which no second could hold, uses up none of
+  `max_retries`. A refusal of a request that fits the limit uses up one, from the same count as the resends of the
+  whole completion.
+- On 0.1.0 the error carries no limit. The first refusal sets the pacer to one Event per request; it adds one after
+  every three windows without a rejection and halves on the next one. Only the refusal of a single Event uses up one of
+  `max_retries`. Pacing without the limit is slower and can still use up the retries, so use 0.2.0 on a rate-limited
+  project.
+- A `429` that carries neither that limit nor the `Rate limit exceeded` message (a gateway's, or a used-up quota's),
+  and any `429` on a checked request, fails the completion without a resend.
+
+The requests of one conversation go one after another within one completion deadline, so a `view: full` conversation
+with many tool rounds may need a higher `request_timeout`.
 
 When Ray is initialized, scorers obtain a named Ray pacer actor per region and API-key hash in the run's namespace. Its
 lifetime is tied to the run, so all `EnvironmentActor` processes and ranks in that Ray namespace share one Event budget.
@@ -140,8 +162,8 @@ higher `max_retries` or a higher Event limit to avoid dropped completions.
 A completion gets no score when:
 
 - the retries are used up, or the API returns an error status;
-- any event of the request fails (`status: failed`), or an event of the completion has no verdict (a status other than
-  `completed`, or no `flagged` field);
+- any event of the request fails (`status: failed`), or one of the completion's own events has no verdict (a status
+  other than `completed`, or no `flagged` field);
 - any assistant message or tool call of the completion comes back with no policy verdict, unless its type is in
   `allow_unjudged` and another completion event was judged. For an event that no condition assigns a policy to, the API
   returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
