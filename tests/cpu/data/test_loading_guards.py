@@ -245,7 +245,7 @@ def test_tokenized_rows_are_told_apart_from_a_misnamed_column(tmp_path, as_list)
     rows = Dataset.from_dict({"input_ids": [[1, 2, 3]] * 4, "labels": [[1, 2, 3]] * 4})
     _save_raw_dataset(str(tmp_path), rows, rows)
     path = str(tmp_path)
-    with pytest.raises(ValueError, match="already tokenized.*given as one path.*not in a list") as excinfo:
+    with pytest.raises(ValueError, match="already tokenized. Only SFT.*given as one path.*not in a list") as excinfo:
         load_datasets([path] if as_list else path, test_size=None, dataset_ratio=1, conversation_field="messages")
     assert "Point conversation_field at" not in str(excinfo.value)
 

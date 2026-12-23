@@ -44,8 +44,8 @@ def reject_missing_render_column(dataset: DatasetDict, path: str, knob: str, col
         return
     available = sorted(set().union(*(dataset[split].column_names for split in _rendered_splits(dataset))))
     remedy = (
-        "Its rows are already tokenized: train on them through a dataset prepare_dataset.py wrote, given as one path "
-        "(dataset: <path>) and not in a list."
+        "Its rows are already tokenized. Only SFT trains on such rows, from a dataset prepare_dataset.py wrote, given as "
+        "one path (dataset: <path>) and not in a list."
         if "input_ids" in available
         else f"Point {knob} at an existing column."
     )
