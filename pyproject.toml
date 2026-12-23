@@ -31,7 +31,7 @@ dependencies = [
     "flash-linear-attention>=0.6.0,<0.7.0",  # DeltaNet kernels for Qwen3.5 hybrid attention
     "gradio>=6.15.1,<7.0.0",
     "gram-newton-schulz",
-    "httpx>=0.28.1,<1.0.0",
+    "httpx[socks]>=0.28.1,<1.0.0",  # without socksio, httpx raises on a socks5:// proxy set in the environment
     "huggingface-hub>=2.5.0,<3.0.0",
     "kernels>=0.19.1,<0.20.0",  # halo/kernels/hub_kernel_dispatch.py reads its wrappers' closures (pre-1.0 API)
     "liger-kernel>=0.8.4,<0.9.0",
