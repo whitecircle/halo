@@ -724,7 +724,16 @@ def prepare_chat_text_split(
 
 
 def prepare_raw_vlm_split(
-    ds, args, training_config, processor, tokenizer, model_config, generation_config, *, desc: str
+    ds,
+    args,
+    training_config,
+    processor,
+    tokenizer,
+    model_config,
+    generation_config,
+    *,
+    desc: str,
+    dataset_presharded: bool = False,
 ):
     """COLLECTIVE: ``(train, eval, collator)``, raw conversations mapped for :class:`VLMDataCollator`."""
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
@@ -737,6 +746,7 @@ def prepare_raw_vlm_split(
         num_proc,
         eos_token_ids=resolve_eos_token_ids(tokenizer, model_config, generation_config),
         desc=desc,
+        dataset_presharded=dataset_presharded,
     )
     # The mapped columns are not model-forward kwargs, so HF's default remove_unused_columns=True would strip them.
     training_config.remove_unused_columns = False

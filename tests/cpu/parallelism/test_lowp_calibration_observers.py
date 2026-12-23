@@ -444,6 +444,17 @@ def test_calibration_rows_are_a_seeded_draw():
         select_calibration_rows(iter(()), 1, seed=0)
 
 
+def test_drawing_calibration_rows_writes_no_file_beside_the_split(tmp_path):
+    """Every rank draws, so a shuffle caching its indices has all of them write into the cache the split is read
+    from."""
+    _rows().save_to_disk(str(tmp_path / "split"))
+    dataset = Dataset.load_from_disk(str(tmp_path / "split"))
+    files = set(tmp_path.rglob("*"))
+    drawn = select_calibration_rows(dataset, 6, seed=0)
+    assert set(tmp_path.rglob("*")) == files
+    assert drawn["input_ids"] == dataset.shuffle(seed=0).select(range(6))["input_ids"]
+
+
 def test_a_split_without_token_ids_is_refused_where_every_rank_draws():
     """Raw image rows reach the collator untokenized, and the fingerprint rank 0 alone takes reads token ids."""
     raw_images = Dataset.from_dict({"history": ["a", "b"], "tools_json": ["", ""]})

@@ -262,6 +262,8 @@ def _prepare_vlm_data(
     tokenizer,
     hf_config,
     generation_config,
+    *,
+    dataset_presharded: bool,
 ):
     """The pre-processed splits as baked, or the raw VLM map; returns ``(train, eval, None, collator)``, since
     GenerateExamplesCallback needs tokenized input_ids."""
@@ -275,6 +277,7 @@ def _prepare_vlm_data(
             hf_config,
             generation_config,
             desc="Processing train/eval dataset",
+            dataset_presharded=dataset_presharded,
         )
         return train_dataset, eval_dataset, None, collator
     _verify_metadata(
@@ -476,6 +479,7 @@ def build_trainer(args, sft_config, model_config, dist_args):
             tokenizer,
             model.config,
             model.generation_config,
+            dataset_presharded=dataset_presharded,
         )
     else:
         train_dataset, eval_dataset, generate_dataset, collator = _prepare_text_data(

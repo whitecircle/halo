@@ -535,6 +535,7 @@ def test_the_script_runs_the_vlm_audit_at_prep(hint_template, tmp_path, monkeypa
         1,
         None,
         None,
+        dataset_presharded=False,
     )
     if hint_template is None:
         build(hint_template)
