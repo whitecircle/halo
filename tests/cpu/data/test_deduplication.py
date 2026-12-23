@@ -1,18 +1,22 @@
 #!/usr/bin/env python
-"""``halo/data/deduplication.py``: row normalization, the seeded passes that decide which member of a near-duplicate
-group survives, the FAISS search's surviving indices and the staged output."""
+"""``halo/data/deduplication.py``: row normalization, the count of rows cut at the token cap, the seeded passes that
+decide which member of a near-duplicate group survives, the FAISS search's surviving indices and the staged output."""
 
 import argparse
 import gzip
 import json
 import logging
+from types import SimpleNamespace
 
 import faiss
 import numpy as np
 import pytest
+import torch
+from transformers import CanineTokenizer
 
 from halo.data import deduplication
-from halo.data.deduplication import _normalize_embeddings, deduplicate_blocks, deduplicate_embeddings
+from halo.data.deduplication import _normalize_embeddings, deduplicate_blocks, deduplicate_embeddings, embed_texts
+from tests.common.tiny_models import word_level_tokenizer
 
 # Four orthogonal unit rows, each repeated once: rows i and i + 4 are exact duplicates.
 DUPLICATED_BASIS = np.concatenate([np.eye(4, dtype=np.float32)] * 2)
@@ -131,6 +135,45 @@ def test_the_expected_share_of_compared_pairs_is_logged(caplog):
         deduplication.select_unique_rows(DUPLICATED_BASIS, similarity_threshold=0.9, batch_size=8, steps=2)
     (warned,) = [r.getMessage() for r in caplog.records if "compared only within blocks" in r.getMessage()]
     assert "about 75%" in warned, warned
+
+
+class _TokenIdEncoder(torch.nn.Module):
+    """Each position's hidden state is its token id."""
+
+    def forward(self, **inputs):
+        return SimpleNamespace(last_hidden_state=inputs["input_ids"][..., None].float())
+
+
+def _cap_warnings(caplog, tokenizer, rows: list[str]) -> list[str]:
+    """The token-cap warnings of embedding ``rows`` two per batch."""
+    with caplog.at_level(logging.WARNING, logger=deduplication.__name__):
+        embed_texts(rows, batch_size=2, model=_TokenIdEncoder(), tokenizer=tokenizer, device=torch.device("cpu"))
+    return [r.getMessage() for r in caplog.records if "--model_max_length" in r.getMessage()]
+
+
+def test_rows_cut_at_the_token_cap_are_counted_across_batches(caplog):
+    """Rows that differ only past the cap embed alike, so the run says how many it cut, summed over both batches."""
+    tokenizer = word_level_tokenizer(list("abcdef"))
+    tokenizer.model_max_length = 4
+    rows = ["a b c d e f", "a b", "a b c d", "a b c d e"]  # 6, 2, 4 and 5 tokens
+    (warned,) = _cap_warnings(caplog, tokenizer, rows)
+    assert warned.startswith("2 of 4 rows reached --model_max_length=4 tokens"), warned
+    assert "longer-context --model_id with a matching --model_max_length" in warned, warned
+
+
+def test_rows_within_the_token_cap_draw_no_warning(caplog):
+    """A row of exactly the cap loses nothing."""
+    tokenizer = word_level_tokenizer(list("abcd"))
+    tokenizer.model_max_length = 4
+    assert _cap_warnings(caplog, tokenizer, ["a b", "a b c d"]) == []
+
+
+def test_a_tokenizer_without_encodings_counts_the_rows_that_fill_the_cap(caplog):
+    """A Python backend records no overflow, so the mask decides and a row of exactly the cap counts too."""
+    tokenizer = CanineTokenizer(model_max_length=6)
+    rows = ["abcdefgh", "ab", "abcd", "abcde"]  # 10, 4, 6 and 7 tokens with [CLS] and [SEP]
+    (warned,) = _cap_warnings(caplog, tokenizer, rows)
+    assert warned.startswith("3 of 4 rows reached --model_max_length=6 tokens"), warned
 
 
 def test_the_search_takes_the_usable_cpu_count_not_the_hosts(monkeypatch, tmp_path):
