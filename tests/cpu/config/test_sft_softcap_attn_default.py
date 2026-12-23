@@ -380,7 +380,7 @@ def _teacher_distill_refusal(tmp_path, yaml_body: str) -> None:
         mock.patch.object(model_setup, "fetch_checkpoint_config", return_value=_gemma2(128)),
         mock.patch.object(module, "load_script_datasets", return_value=(_dataset(), False)),
         mock.patch.object(module, "resolve_vlm_run", return_value=False),
-        mock.patch.object(module, "_load_teacher_metadata", return_value=(None, _gemma2(128))),
+        mock.patch.object(module, "load_teacher_metadata", return_value=(None, _gemma2(128))),
         mock.patch.object(module, "load_policy_model", side_effect=AssertionError("reached the student load")),
     ):
         module.main()
