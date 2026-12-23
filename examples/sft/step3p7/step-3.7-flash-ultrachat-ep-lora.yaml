@@ -24,7 +24,6 @@ test_size: 0.01
 # --- Parallelism & MoE precision ---
 expert_parallel_size: 8               # 288 routed experts -> 36/rank; one dispatch group on 8 GPUs
 fp32_grad_reduce: true                # tighter gradient reduction; LoRA-cheap (adapter grads only)
-fp32_router: true                     # the release asks for an fp32 gate (need_fp32_gate) and vLLM serves it so
 
 # --- LoRA — attention via PEFT; gate_up_proj/down_proj peel to native EP grouped expert-LoRA ---
 use_peft: true

@@ -56,7 +56,7 @@ Two tokenizer facts to hold:
 
 - Routing: fp32 sigmoid scores plus `gate.e_score_correction_bias` on selection only, plain top-8 with no group limiting. The combine weights are the unbiased scores renormalized, with the block's `routed_scaling_factor` folded into them, which is equivalent because the combine is linear in the expert outputs.
 
-    Keep `fp32_router: true`, as the recipe does. The release sets `need_fp32_gate` and vLLM refuses to serve it otherwise, while transformers and the EP layer compute the logits in the router weight's dtype. In bf16 they pick another expert set than in fp32 for 2 to 3% of random inputs (measured on layers 5, 20 and 40).
+    The logits are fp32 whatever the router weight's dtype, as the release's `need_fp32_gate` asks and vLLM requires to serve it. `apply_family_patches` replaces the upstream router (`halo/models/families/step3p7.py`), which computes them in the weight's dtype: in bf16 they pick another expert set for 2 to 3% of random inputs (measured on layers 5, 20 and 40). `fp32_router` then only keeps an fp32 master of a router that trains.
 
 - Experts: fused `Step3p7Experts.gate_up_proj [E, 2M, H]` / `down_proj [E, H, M]` in-module. Unclamped layers take the base fused-SiLU combine.
 
