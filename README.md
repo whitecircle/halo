@@ -67,8 +67,6 @@ The [`competition`](https://github.com/whitecircle/halo/tree/competition) branch
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
-- **2026-12-23 — The Halo Competition is closed.** More than 1,500 high-quality submissions came in, and the results are
-  on the competition Discord. Thank you to everyone who took part ([Halo Competition](#halo-competition)).
 - **2026-12-09 — Halo 1.3.1.** Qwen4-35B-A3B joins as an experimental family whose text tower trains with SFT and
   GRPO against vLLM and SGLang, environment GRPO can grade code in [Daytona](human-docs/daytona.md) sandboxes,
   and the trainer moves to Transformers 5.26.0. Qwen3.5 and related models no longer stop at the first backward on
@@ -90,7 +88,8 @@ Only the highlights are here. Each release's full notes, with its breaking chang
   - **Also:** the [`whitehalo`](human-docs/whitehalo.md) launcher on PyPI, chunked distillation losses, a native
     DeepGEMM backend for low-precision MoE experts and pre-training on datatrove token folders.
     The release shipped on Transformers 5.24.1.
-- **2026-11-24 — Halo Competition.** Dec 1–13, with $400k in prizes ($250k in cash) and $5M in compute and API credits.
+- **2026-11-24 — Halo Competition.** Dec 1–13, with $400k in prizes ($250k in cash) and $5M in compute and API credits
+  ([Halo Competition](#halo-competition)).
 - **2026-11-04 — Halo 1.2.0.** Training steps are 1.11× to 2.07× faster than in 1.1.0 on all twelve shapes
   benchmarked against it. It also adds pipeline parallelism, tree packing, MTP head training and three model
   families ([benchmarks](human-docs/performance.md),
