@@ -4,7 +4,7 @@
 </p>
 
 <p align="center">
-  Dec 1–13 · $400k in prizes ($250k in cash) · $5M in compute and API credits
+  Dec 1–13, 2026 · Closed, results announced
 </p>
 
 <p align="center">
@@ -16,7 +16,21 @@
 
 <br/>
 
-The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.1 plus the `competition/` folder: the setup script, the submission manifest, a one-page description of your submission and `relaxed_repeats.py`, which measures a few rows with long launches at 2 repeats per side and previews any row at 1 or 2.
+The Halo Competition is over. We received more than 1,500 high-quality submissions, and the results are announced on the competition Discord. Thank you to everyone who took part, and to the partners who ran tracks with us and gave the compute and credits.
+
+No new submission is accepted. New work on Halo starts from [`main`](https://github.com/whitecircle/halo), not from this branch.
+
+## If you took part
+
+- The results are out, so the rules no longer ask you to keep your private copy private or the `halo-competition` GitHub App installed.
+- If you want your change in Halo itself, open a [Feature request issue](https://github.com/whitecircle/halo/issues/new/choose) that links your public fork and your measurements. A maintainer has to approve it there before you open a pull request ([CONTRIBUTING.md](https://github.com/whitecircle/halo/blob/main/CONTRIBUTING.md)).
+- A bug you found in Halo goes in an [issue](https://github.com/whitecircle/halo/issues/new/choose) as well. Questions about results or prizes go to halo@whitecircle.ai, and section 8 of the [Competition Terms](https://whitecircle.com/halo/competition/terms.md) covers prizes.
+
+## About this branch
+
+This branch stays up as the record of what participants built on, so that a submission can still be read and reproduced. The rest of this page is the participants' guide as it stood at the cutoff, and its instructions for setting up and submitting no longer apply.
+
+The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant started. It is Halo 1.3.1 plus the `competition/` folder: the setup script, the submission manifest, a one-page description of your submission and `relaxed_repeats.py`, which measures a few rows with long launches at 2 repeats per side and previews any row at 1 or 2.
 
 The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind.
 
@@ -24,16 +38,14 @@ The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are t
 
 | When | What |
 |---|---|
-| Dec 1 | The competition opens |
-| Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC) | Cutoff. Your final code must be in your public fork before this time |
-| Dec 14–20 | We rerun and judge every submission |
-| Dec 21 | Winners are announced |
-
-You do not have to be around for all thirteen days. What counts is that your final code is in your public fork, and runs, before the cutoff.
+| Dec 1 | The competition opened |
+| Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC) | Cutoff for the final code in the public fork |
+| Dec 14–20 | Submissions rerun and judged |
+| Dec 21 | Date set for announcing the winners |
 
 ## Changes since Dec 1
 
-The branch can gain commits while the competition runs. Each line names a change to what you do, with the time of its commit in UTC:
+The branch gained commits while the competition ran. Each line names a change to what participants did, with the time of its commit in UTC:
 
 - Dec 1, 10:02: the reference benchmarks landed, with [Measuring an optimization](#measuring-an-optimization).
 - Dec 1, 12:29: the reference benchmarks are optional. The judges use them, and a change no row shows is measured with a benchmark of your own, described in sections 2 and 3 of the manifest.
@@ -293,7 +305,7 @@ Some tracks judge how you worked with agents. Keep your session files: they are 
 
 ## Help
 
-A bug in Halo, or a question about how Halo works, goes in an [issue](https://github.com/whitecircle/halo/issues/new/choose) on `whitecircle/halo`: tick the Halo Competition box at the top, and include the Halo commit, the GPU, the exact command, the config and `<output_dir>/log/run.log`. Questions about the rules go to halo@whitecircle.ai.
+A bug in Halo, or a question about how Halo works, goes in an [issue](https://github.com/whitecircle/halo/issues/new/choose) on `whitecircle/halo`: include the Halo commit, the GPU, the exact command, the config and `<output_dir>/log/run.log`. Questions about the competition go to halo@whitecircle.ai.
 
 ## Halo
 
