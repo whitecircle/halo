@@ -230,6 +230,7 @@ _EXPECTED = {
         "system_prompt": "None",
         "teacher_model": "None",
         "teacher_model_revision": "None",
+        "teacher_targets": "None",
         "teacher_tokenizer_subfolder": "None",
         "train_on_completions_only": "True",
     },
