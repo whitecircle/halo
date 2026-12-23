@@ -32,9 +32,11 @@ from halo.checkpoint.format import (
 from halo.checkpoint.reading import iter_checkpoint_shard_entries
 from halo.checkpoint.tools import model_merge as mm
 from halo.checkpoint.writing import resolve_checkpoint_write_threads
+from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
 from tests.common.checkpoint_io import mark_resume_adapter
 from tests.common.inkling2 import write_tiny_inkling2_release
 from tests.common.models import TINY_QWEN3_CONFIG
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 _WORKING_SET_NUMEL = 1 << 20
 # The ops also allocate a few 0-d results (norms, the slerp dot).
@@ -786,8 +788,8 @@ def test_inkling2_loop_preserves_fp32_pins_and_router_biases_in_stored_names(tmp
 
 @pytest.mark.parametrize("order", [("bf16_first", "fp32_second"), ("fp32_first", "bf16_second")])
 def test_preserved_keys_use_widest_dtype_across_inputs_regardless_of_order(order, tmp_path):
-    """Preserved keys must take the widest dtype across all inputs (including --base_model) and never narrower than
-    --dtype, so --models order never changes output precision."""
+    """Preserved keys must take the widest dtype across inputs regardless of --models order, and mixing bfloat16 with
+    float16 promotes them to float32."""
     bias_key = "model.layers.0.mlp.gate.e_score_correction_bias"
     weight_key = "model.layers.0.mlp.down.weight"
     bf16_dir = _write_tiny_checkpoint(
@@ -798,6 +800,10 @@ def test_preserved_keys_use_widest_dtype_across_inputs_regardless_of_order(order
         tmp_path / "m_fp32",
         {bias_key: torch.randn(4, dtype=torch.float32), weight_key: torch.randn(4, 4, dtype=torch.float32)},
     )
+    fp16_dir = _write_tiny_checkpoint(
+        tmp_path / "m_fp16",
+        {bias_key: torch.randn(4, dtype=torch.float16), weight_key: torch.randn(4, 4, dtype=torch.float16)},
+    )
     specs = [str(bf16_dir), str(fp32_dir)] if order[0] == "bf16_first" else [str(fp32_dir), str(bf16_dir)]
     out_linear = tmp_path / f"linear_{order[0]}"
     mm.merge_models(
@@ -807,8 +813,30 @@ def test_preserved_keys_use_widest_dtype_across_inputs_regardless_of_order(order
     assert merged[bias_key].dtype == torch.float32, f"preserved key narrowed under order={order}"
     assert merged[weight_key].dtype == torch.bfloat16, "ordinary weight must still follow --dtype"
 
-    # Base model's float32 must also win when both fine-tunes store bfloat16.
-    out_ta = tmp_path / f"ta_{order[0]}"
+    mixed_specs = [str(bf16_dir), str(fp16_dir)] if order[0] == "bf16_first" else [str(fp16_dir), str(bf16_dir)]
+    out_mixed = tmp_path / f"mixed_{order[0]}"
+    mm.merge_models(
+        mixed_specs, str(out_mixed), method="linear", dtype="bfloat16", allow_missing_tokenizer=True, verbose=False
+    )
+    merged_mixed = load_file(str(out_mixed / "model.safetensors"))
+    assert merged_mixed[bias_key].dtype == torch.float32, "bf16 + fp16 preserved key must promote to fp32"
+    assert merged_mixed[weight_key].dtype == torch.bfloat16
+
+
+def test_preserved_keys_respect_base_model_and_dtype_floor(tmp_path):
+    """--base_model participates in the widest-dtype choice, and preserved keys are never narrower than --dtype."""
+    bias_key = "model.layers.0.mlp.gate.e_score_correction_bias"
+    weight_key = "model.layers.0.mlp.down.weight"
+    bf16_dir = _write_tiny_checkpoint(
+        tmp_path / "m_bf16",
+        {bias_key: torch.randn(4, dtype=torch.bfloat16), weight_key: torch.randn(4, 4, dtype=torch.bfloat16)},
+    )
+    fp32_dir = _write_tiny_checkpoint(
+        tmp_path / "m_fp32",
+        {bias_key: torch.randn(4, dtype=torch.float32), weight_key: torch.randn(4, 4, dtype=torch.float32)},
+    )
+
+    out_ta = tmp_path / "ta"
     mm.merge_models(
         [str(bf16_dir), str(bf16_dir)],
         str(out_ta),
@@ -822,8 +850,7 @@ def test_preserved_keys_use_widest_dtype_across_inputs_regardless_of_order(order
     assert merged_ta[bias_key].dtype == torch.float32, "--base_model dtype must participate in widest-dtype choice"
     assert merged_ta[weight_key].dtype == torch.bfloat16
 
-    # Output dtype is never narrower than --dtype even when all inputs store bfloat16.
-    out_upcast = tmp_path / f"upcast_{order[0]}"
+    out_upcast = tmp_path / "upcast"
     mm.merge_models(
         [str(bf16_dir), str(bf16_dir)],
         str(out_upcast),
@@ -835,6 +862,112 @@ def test_preserved_keys_use_widest_dtype_across_inputs_regardless_of_order(order
     merged_up = load_file(str(out_upcast / "model.safetensors"))
     assert merged_up[bias_key].dtype == torch.float32, "preserved key must never be narrower than --dtype"
     assert merged_up[weight_key].dtype == torch.float32
+
+
+def test_norm_weights_keep_fp32_while_ordinary_weights_cast_to_dtype(tmp_path):
+    """Norm weights are preserved at float32 via norm_param_keys while ordinary fp32 linear weights cast to --dtype."""
+    a_dir, b_dir, out_dir = tmp_path / "a", tmp_path / "b", tmp_path / "merged"
+    for d, seed in ((a_dir, 0), (b_dir, 1)):
+        torch.manual_seed(seed)
+        model = Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG))
+        model.save_pretrained(d, safe_serialization=True)
+
+    mm.merge_models(
+        [str(a_dir), str(b_dir)],
+        str(out_dir),
+        method="linear",
+        dtype="bfloat16",
+        allow_missing_tokenizer=True,
+        verbose=False,
+    )
+    merged = load_file(str(out_dir / "model.safetensors"))
+    assert merged["model.layers.0.input_layernorm.weight"].dtype == torch.float32
+    assert merged["model.norm.weight"].dtype == torch.float32
+    assert merged["model.layers.0.self_attn.q_proj.weight"].dtype == torch.bfloat16
+
+
+def test_step3p7_preserves_router_bias_in_stored_names(tmp_path):
+    """Step-3.7 stores its router bias as ``moe.router_bias`` (not an fp32 pin); checking live names with
+    ``is_balancing_state_key`` must preserve it at float32 on a plain transformers shell."""
+    a_dir, b_dir, out_dir = tmp_path / "a", tmp_path / "b", tmp_path / "merged"
+    for d, seed in ((a_dir, 0), (b_dir, 1)):
+        torch.manual_seed(seed)
+        model = tiny_family_model(TINY_MOE_FAMILIES["step3p7"]).to(torch.bfloat16)
+        model.save_pretrained(d, safe_serialization=True)
+        tensors = load_file(str(d / "model.safetensors"))
+        router_keys = [k for k in tensors if k.endswith("moe.router_bias")]
+        assert router_keys, "premise: tiny step3p7 checkpoint must store moe.router_bias"
+        for k in router_keys:
+            tensors[k] = tensors[k].float()
+        save_file(tensors, str(d / "model.safetensors"), metadata={"format": "pt"})
+
+    mm.merge_models(
+        [str(a_dir), str(b_dir)],
+        str(out_dir),
+        method="linear",
+        dtype="bfloat16",
+        allow_missing_tokenizer=True,
+        verbose=False,
+    )
+    merged = load_file(str(out_dir / "model.safetensors"))
+    router_keys = [k for k in merged if k.endswith("moe.router_bias")]
+    for k in router_keys:
+        assert merged[k].dtype == torch.float32, f"{k} lost float32 precision under --dtype bfloat16"
+
+
+def test_unmapped_keys_match_declared_fp32_pins(tmp_path):
+    """Stored keys the meta shell does not map (such as an ``mtp.*`` head) still match declared fp32 pins by name."""
+    a_dir, b_dir, out_dir = tmp_path / "a", tmp_path / "b", tmp_path / "merged"
+    pinned_mtp = "mtp.0.final_input.query"
+    ordinary_mtp = "mtp.0.proj.weight"
+    for d, seed in ((a_dir, 0), (b_dir, 1)):
+        tensors = _write_tiny_inkling2_loop_bf16(d, seed=seed)
+        tensors[pinned_mtp] = torch.randn(4, dtype=torch.float32)
+        tensors[ordinary_mtp] = torch.randn(4, 4, dtype=torch.float32)
+        save_file(tensors, str(d / "model.safetensors"), metadata={"format": "pt"})
+
+    mm.merge_models(
+        [str(a_dir), str(b_dir)],
+        str(out_dir),
+        method="linear",
+        dtype="bfloat16",
+        allow_missing_tokenizer=True,
+        verbose=False,
+    )
+    merged = load_file(str(out_dir / "model.safetensors"))
+    assert merged[pinned_mtp].dtype == torch.float32, "unmapped key matching declared fp32 pin must stay float32"
+    assert merged[ordinary_mtp].dtype == torch.bfloat16, "unmapped non-pinned key must cast to --dtype"
+
+
+def test_meta_shell_failure_warns_and_falls_back_to_balancing_name_check(tmp_path, monkeypatch, caplog):
+    """When the meta shell cannot be built, the merge logs a warning and falls back to the balancing-key name check."""
+    a_dir, b_dir, out_dir = tmp_path / "a", tmp_path / "b", tmp_path / "merged"
+    for d, seed in ((a_dir, 0), (b_dir, 1)):
+        torch.manual_seed(seed)
+        model = Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG))
+        model.save_pretrained(d, safe_serialization=True)
+        tensors = load_file(str(d / "model.safetensors"))
+        tensors["model.layers.0.mlp.gate.e_score_correction_bias"] = torch.randn(4, dtype=torch.float32)
+        save_file(tensors, str(d / "model.safetensors"), metadata={"format": "pt"})
+
+    def _boom(*_args, **_kwargs):
+        raise MetaShellBuildError("simulated meta shell failure")
+
+    monkeypatch.setattr(mm, "build_config_meta_shell", _boom)
+    with caplog.at_level("WARNING", logger=mm.logger.name):
+        mm.merge_models(
+            [str(a_dir), str(b_dir)],
+            str(out_dir),
+            method="linear",
+            dtype="bfloat16",
+            allow_missing_tokenizer=True,
+            verbose=False,
+        )
+    assert any("Falling back to the balancing-key name check" in rec.message for rec in caplog.records)
+    merged = load_file(str(out_dir / "model.safetensors"))
+    assert merged["model.layers.0.mlp.gate.e_score_correction_bias"].dtype == torch.float32
+    assert merged["model.layers.0.input_layernorm.weight"].dtype == torch.bfloat16
+    assert merged["model.layers.0.self_attn.q_proj.weight"].dtype == torch.bfloat16
 
 
 if __name__ == "__main__":
