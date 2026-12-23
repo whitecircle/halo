@@ -45,6 +45,8 @@ TARGETS = {
     ("train",): DOCKER_RUN | {"CONFIG"},
     ("up-vllm-inkling2",): DOCKER_RUN,
     ("train-inkling2",): DOCKER_RUN,
+    ("up-vllm-inkling2-mini",): DOCKER_RUN,
+    ("train-inkling2-mini",): DOCKER_RUN,
     ("clean",): {"HALO_SCRATCH"},
 }
 

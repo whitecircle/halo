@@ -56,6 +56,7 @@ from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.gemma4 import Gemma4Router
 from vllm.model_executor.models.gpt_oss import OAIAttention
 from vllm.model_executor.models.registry import ModelRegistry
+from vllm.reasoning import ReasoningParserManager
 from vllm.tool_parsers import ToolParser, ToolParserManager
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
@@ -63,7 +64,7 @@ from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 
 from halo.weight_sync.transport.nccl_library import ncclUniqueId as shim_unique_id
 
-# Dockerfile.vllm's VLLM_ENGINE values: the release tag every family is served from, and the Inkling 2 tag.
+# Dockerfile.vllm sets VLLM_ENGINE to inkling2 for Inkling 2 Small and Mini, and to release for other families.
 RELEASE, INKLING2 = "release", "inkling2"
 # Request fields the Inkling 2 build declares beyond the release's; the client sends none of them.
 INKLING2_INIT_FIELDS = {"use_load_plan", "metadata"}
@@ -225,6 +226,20 @@ def check_serve_flags() -> None:
     print("serve flags: OK")
 
 
+def check_inkling2_adapter_support(engine: str) -> None:
+    """The shared Inkling build registers Mini and the flags and parsers its attention adapters need."""
+    if engine != INKLING2:
+        return
+    names = {field.name for field in dataclasses.fields(EngineArgs)}
+    required = {"enable_lora", "max_lora_rank", "max_loras", "max_cpu_loras", "logprobs_mode", "reasoning_parser"}
+    assert required <= names, f"adapter launch flags lost: {required - names}"
+    assert envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING, "runtime adapter loading is off"
+    assert "Inkling2LoopForConditionalGeneration" in ModelRegistry.get_supported_archs(), "Mini is not registered"
+    assert ReasoningParserManager.get_reasoning_parser("inkling"), "Inkling reasoning parser is not registered"
+    assert ToolParserManager.get_tool_parser("inkling"), "Inkling tool parser is not registered"
+    print("Inkling 2 adapter flags, Mini registration and parsers: OK")
+
+
 def check_model_runner_v2(engine: str) -> None:
     """Model Runner V2 is the runner the engine starts: it enforces thinking budgets (the completion patch targets its
     sampler), and it is the only runner R3 capture runs on. The release ships both runners behind a switch, which the
@@ -268,7 +283,7 @@ def check_qwen4_release_resolves(engine: str) -> None:
     """The release tag reads a Qwen4 checkpoint's config.json as the Flash-Next composite its classes rename, through the
     engine's own config parse, per-layer attention geometry and model registry: the base's transformers maps no
     ``qwen4_moe``, so without the source edit the server never starts. The parity gate holds no Qwen4 fixture, as it
-    runs on both tags, and the Inkling 2 tag serves Inkling 2 alone and carries no such edit."""
+    runs on both tags. The Inkling 2 tag serves Small and Mini without the Qwen4 edit."""
     if engine != RELEASE:
         print(f"Qwen4 release: not served on the {engine} tag")
         return
@@ -420,6 +435,7 @@ CHECKS = (
 # The checks of what the two engines do differently; each takes the engine it runs on.
 ENGINE_CHECKS = (
     check_weight_transfer_wire_contract,
+    check_inkling2_adapter_support,
     check_model_runner_v2,
     check_image_identity,
     check_pause_keep_clears_cache,
