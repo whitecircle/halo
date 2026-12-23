@@ -16,6 +16,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch.profiler import ProfilerActivity, profile
 from transformers import CONFIG_MAPPING, Gemma3Config, Qwen3Config, Qwen3ForCausalLM
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 from transformers.models.qwen3_5_moe import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
 from transformers.trainer import SCHEDULER_NAME, TRAINER_STATE_NAME
 
@@ -32,6 +33,7 @@ from halo.checkpoint.reading import iter_checkpoint_shard_entries
 from halo.checkpoint.tools import model_merge as mm
 from halo.checkpoint.writing import resolve_checkpoint_write_threads
 from tests.common.checkpoint_io import mark_resume_adapter
+from tests.common.inkling2 import write_tiny_inkling2_release
 from tests.common.models import TINY_QWEN3_CONFIG
 
 _WORKING_SET_NUMEL = 1 << 20
@@ -732,6 +734,107 @@ def test_the_merge_loop_releases_each_keys_inputs_before_reading_the_next(tmp_pa
     )
     assert [key for key, _ref in reads] == [key for key in keys for _model in models], "premise: every key read"
     assert not held_over, f"(key read, earlier key still alive): {held_over}"
+
+
+def _write_tiny_inkling2_loop_bf16(out_dir: Path, seed: int) -> dict[str, torch.Tensor]:
+    """Tiny Inkling-2-Loop checkpoint in stored ``model.llm.*`` names with fp32-pinned queries and router biases."""
+    release_dir = out_dir.parent / f"{out_dir.name}_release"
+    ref_dir = out_dir.parent / f"{out_dir.name}_ref"
+    write_tiny_inkling2_release(str(release_dir), str(ref_dir), seed=seed, loop=True)
+    # Reload through from_pretrained so transformers pins _keep_in_fp32_modules_strict back to float32, then re-save.
+    model = Inkling2LoopForConditionalGeneration.from_pretrained(str(ref_dir), dtype=torch.bfloat16)
+    model.save_pretrained(str(out_dir), safe_serialization=True)
+    return load_file(str(out_dir / "model.safetensors"))
+
+
+def test_inkling2_loop_preserves_fp32_pins_and_router_biases_in_stored_names(tmp_path):
+    """Inkling 2 renames live pins (e.g. ``final_input`` -> ``model.llm.attn_res.output_query``) and stores router
+    biases as ``mlp.gate.bias``; merging with ``--dtype bfloat16`` must keep them fp32 while casting ordinary fp32
+    weights to bfloat16."""
+    a_dir, b_dir, out_dir = tmp_path / "a", tmp_path / "b", tmp_path / "merged"
+    a_tensors = _write_tiny_inkling2_loop_bf16(a_dir, seed=0)
+    b_tensors = _write_tiny_inkling2_loop_bf16(b_dir, seed=1)
+
+    fp32_keys = {k for k, v in a_tensors.items() if v.dtype == torch.float32}
+    assert "model.llm.attn_res.output_query" in fp32_keys
+    assert any(k.endswith("mlp.gate.bias") for k in fp32_keys)
+
+    # Also store one ordinary attention projection weight in float32 to confirm --dtype still casts non-pinned weights.
+    ordinary_key = next(
+        k
+        for k, v in a_tensors.items()
+        if ".attn." in k and k.endswith(".weight") and v.ndim == 2 and k not in fp32_keys and "norm" not in k.lower()
+    )
+    for d, tensors in ((a_dir, a_tensors), (b_dir, b_tensors)):
+        updated = dict(tensors)
+        updated[ordinary_key] = updated[ordinary_key].float()
+        save_file(updated, str(d / "model.safetensors"), metadata={"format": "pt"})
+
+    mm.merge_models(
+        [str(a_dir), str(b_dir)],
+        str(out_dir),
+        method="linear",
+        dtype="bfloat16",
+        allow_missing_tokenizer=True,
+        verbose=False,
+    )
+    merged = load_file(str(out_dir / "model.safetensors"))
+    for key in fp32_keys:
+        assert merged[key].dtype == torch.float32, f"{key} lost float32 precision under --dtype bfloat16"
+    assert merged[ordinary_key].dtype == torch.bfloat16, f"ordinary weight {ordinary_key} was not cast to --dtype"
+
+
+@pytest.mark.parametrize("order", [("bf16_first", "fp32_second"), ("fp32_first", "bf16_second")])
+def test_preserved_keys_use_widest_dtype_across_inputs_regardless_of_order(order, tmp_path):
+    """Preserved keys must take the widest dtype across all inputs (including --base_model) and never narrower than
+    --dtype, so --models order never changes output precision."""
+    bias_key = "model.layers.0.mlp.gate.e_score_correction_bias"
+    weight_key = "model.layers.0.mlp.down.weight"
+    bf16_dir = _write_tiny_checkpoint(
+        tmp_path / "m_bf16",
+        {bias_key: torch.randn(4, dtype=torch.bfloat16), weight_key: torch.randn(4, 4, dtype=torch.bfloat16)},
+    )
+    fp32_dir = _write_tiny_checkpoint(
+        tmp_path / "m_fp32",
+        {bias_key: torch.randn(4, dtype=torch.float32), weight_key: torch.randn(4, 4, dtype=torch.float32)},
+    )
+    specs = [str(bf16_dir), str(fp32_dir)] if order[0] == "bf16_first" else [str(fp32_dir), str(bf16_dir)]
+    out_linear = tmp_path / f"linear_{order[0]}"
+    mm.merge_models(
+        specs, str(out_linear), method="linear", dtype="bfloat16", allow_missing_tokenizer=True, verbose=False
+    )
+    merged = load_file(str(out_linear / "model.safetensors"))
+    assert merged[bias_key].dtype == torch.float32, f"preserved key narrowed under order={order}"
+    assert merged[weight_key].dtype == torch.bfloat16, "ordinary weight must still follow --dtype"
+
+    # Base model's float32 must also win when both fine-tunes store bfloat16.
+    out_ta = tmp_path / f"ta_{order[0]}"
+    mm.merge_models(
+        [str(bf16_dir), str(bf16_dir)],
+        str(out_ta),
+        method="task_arithmetic",
+        base_model=str(fp32_dir),
+        dtype="bfloat16",
+        allow_missing_tokenizer=True,
+        verbose=False,
+    )
+    merged_ta = load_file(str(out_ta / "model.safetensors"))
+    assert merged_ta[bias_key].dtype == torch.float32, "--base_model dtype must participate in widest-dtype choice"
+    assert merged_ta[weight_key].dtype == torch.bfloat16
+
+    # Output dtype is never narrower than --dtype even when all inputs store bfloat16.
+    out_upcast = tmp_path / f"upcast_{order[0]}"
+    mm.merge_models(
+        [str(bf16_dir), str(bf16_dir)],
+        str(out_upcast),
+        method="linear",
+        dtype="float32",
+        allow_missing_tokenizer=True,
+        verbose=False,
+    )
+    merged_up = load_file(str(out_upcast / "model.safetensors"))
+    assert merged_up[bias_key].dtype == torch.float32, "preserved key must never be narrower than --dtype"
+    assert merged_up[weight_key].dtype == torch.float32
 
 
 if __name__ == "__main__":

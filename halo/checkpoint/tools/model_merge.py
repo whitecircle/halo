@@ -3,12 +3,15 @@ tensor at a time into a sharded safetensors checkpoint behind the key-coverage, 
 
 from __future__ import annotations
 
+import copy
+import functools
+import itertools
 import keyword
 import logging
 import math
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import NamedTuple
 
 import torch
@@ -18,6 +21,7 @@ from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import finalize_exported_config
 from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
+from halo.checkpoint.hub_layout import CheckpointNamespace
 from halo.checkpoint.reading import header_nbytes, header_numel, iter_checkpoint_shard_entries
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
@@ -25,11 +29,20 @@ from halo.checkpoint.tools.offline_export import (
     reject_in_place_conversion,
 )
 from halo.checkpoint.writing import StreamingShardWriter, is_tie_reconcile_key
+from halo.model_loading.checkpoint_keys import build_key_plan
 from halo.model_loading.dtype import DTYPE_BY_NAME
-from halo.model_loading.model_preparation import declared_load_ignores
+from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
+from halo.model_loading.model_preparation import declared_load_ignores, resolve_auto_model_class
 from halo.model_loading.quantization_routes import find_quantization_claim
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
-from halo.models.moe.balancing import is_balancing_state_key
+from halo.models.introspection.param_roles import (
+    declared_fp32_pins,
+    fp32_pin_matches,
+    fp32_pinned_names,
+    norm_param_keys,
+    persistent_buffers,
+)
+from halo.models.moe.balancing import balancing_param_keys, is_balancing_state_key
 from halo.models.mtp.spec import tail_load_patterns
 
 logger = logging.getLogger(__name__)
@@ -360,6 +373,67 @@ def _reject_quantized_input(source: str) -> None:
     )
 
 
+def _preserved_dtype_keys(
+    ref_keys: list[str],
+    config_source: str,
+    *,
+    trust_remote_code: bool,
+) -> frozenset[str]:
+    """Stored keys whose merged output keeps the widest stored dtype (never narrower than ``--dtype``): norms,
+    balancing tensors and fp32-pinned parameters/buffers of the shipped config's model mapped through
+    ``build_key_plan``, plus unmapped keys (such as ``mtp.*`` heads) matched against declared fp32 pins and the
+    balancing-key name check."""
+    by_name = {key for key in ref_keys if is_balancing_state_key(key)}
+    try:
+        config = AutoConfig.from_pretrained(config_source, trust_remote_code=trust_remote_code)
+        shell = instantiate_on_meta(
+            config_source,
+            resolve_auto_model_class(config),
+            copy.deepcopy(config),
+            trust_remote_code=trust_remote_code,
+            config_only=True,
+        )
+    except MetaShellBuildError as e:
+        logger.warning(
+            f"{e} Falling back to the balancing-key name check for preserved dtypes; "
+            "norm and fp32-pinned tensors will follow --dtype."
+        )
+        return frozenset(by_name)
+
+    live = {
+        name
+        for name, _ in itertools.chain(
+            shell.named_parameters(remove_duplicate=False),
+            persistent_buffers(shell),
+        )
+    }
+    keep_live = norm_param_keys(shell) | balancing_param_keys(shell) | fp32_pinned_names(shell, include_buffers=True)
+    namespace = CheckpointNamespace.of(shell)
+    plan = build_key_plan(ref_keys, live, namespace.conversions, namespace.base_model_prefix)
+
+    mapped_sources = {key for key, target in plan.renamed_by_key.items() if target in live} | {
+        key for group in plan.live_groups() for key, _ in group.parts
+    }
+    preserved = (
+        {key for key, target in plan.renamed_by_key.items() if target in keep_live}
+        | {
+            key
+            for group in plan.groups
+            if any(target in keep_live for target in group.targets)
+            for key, _ in group.parts
+        }
+        | by_name
+    )
+    unmapped = [key for key in ref_keys if key not in mapped_sources]
+    if unmapped:
+        preserved |= fp32_pin_matches(unmapped, declared_fp32_pins(shell))
+    return frozenset(preserved)
+
+
+def _widest_dtype(dtypes: Iterable[torch.dtype]) -> torch.dtype:
+    return functools.reduce(torch.promote_types, dtypes)
+
+
 def _stream_merged_tensors(
     ref_keys: list[str],
     readers: list[_TensorReader],
@@ -370,6 +444,7 @@ def _stream_merged_tensors(
     out_dtype: torch.dtype,
     writer: StreamingShardWriter,
     verbose: bool,
+    preserved_dtype_keys: frozenset[str] = frozenset(),
 ) -> None:
     """Merge ``ref_keys`` one at a time through ``method``'s op, so only one key's copies are resident."""
     spec = MERGE_METHODS[method]
@@ -396,8 +471,16 @@ def _stream_merged_tensors(
             per_key["base"] = base_reader.get(key)
         out = spec.op(**{name: per_key[name] for name in spec.tensor_args}, **op_knobs)
 
-        # Balancing tensors keep their trained dtype; casting the fp32 biases to --dtype quantizes the routing.
-        writer.add(key, out.to(tensors[0].dtype if is_balancing_state_key(key) else out_dtype))
+        # Norms, balancing tensors and fp32-pinned slots keep the widest stored dtype across all inputs (including
+        # --base_model) and never narrower than --dtype, so model order never changes precision.
+        if key in preserved_dtype_keys or is_balancing_state_key(key):
+            input_dtypes = [t.dtype for t in tensors]
+            if "base" in per_key:
+                input_dtypes.append(per_key["base"].dtype)
+            target_dtype = _widest_dtype((*input_dtypes, out_dtype))
+        else:
+            target_dtype = out_dtype
+        writer.add(key, out.to(target_dtype))
         # per_key holds the inputs too: left bound, they would sit beside the next key's reads.
         del out, tensors, per_key
         if verbose and (i + 1) % 100 == 0:
@@ -458,6 +541,8 @@ def merge_models(
     ref_keys = [key for key in ref_keys if key not in excused]
     _check_key_coverage(set(ref_keys), contributors, excused)
 
+    preserved_dtype_keys = _preserved_dtype_keys(ref_keys, aux_source, trust_remote_code=trust_remote_code)
+
     # Created past the last input gate, so a refused merge leaves no directory behind.
     os.makedirs(output_dir, exist_ok=True)
 
@@ -484,7 +569,16 @@ def merge_models(
         )
 
         _stream_merged_tensors(
-            ref_keys, readers, base_reader, method, weights, knob_values, DTYPE_BY_NAME[dtype], writer, verbose
+            ref_keys,
+            readers,
+            base_reader,
+            method,
+            weights,
+            knob_values,
+            DTYPE_BY_NAME[dtype],
+            writer,
+            verbose,
+            preserved_dtype_keys=preserved_dtype_keys,
         )
 
         writer.close_as_hf_checkpoint()
