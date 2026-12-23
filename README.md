@@ -85,6 +85,8 @@ during the competition.
 Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
+- **2026-12-23 — The Halo Competition is closed.** More than 1,500 high-quality submissions came in, and the results are
+  on the competition Discord. Thank you to everyone who took part ([Halo Competition](#halo-competition)).
 - **2026-12-09 — Halo 1.3.1.** [Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) joins as an
   experimental family. Meta's [Muse Glimmer](agent-docs/models/muse-glimmer.md) 30B trains full or with LoRA, and
   [Muse Spark](agent-docs/models/muse-spark.md) Open with LoRA on its attention. Environment GRPO can grade code in
