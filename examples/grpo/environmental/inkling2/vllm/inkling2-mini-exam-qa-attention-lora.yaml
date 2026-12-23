@@ -27,7 +27,7 @@ rollout_actor_budget: 4
 max_concurrent_rollouts: 8
 rollout_temperature: 1.0
 rollout_top_p: 1.0
-rollout_max_tokens: 512
+rollout_max_tokens: 2048
 rollout_reasoning_end_token: "<|end_message|>"
 enable_prefetch: false
 
@@ -44,7 +44,7 @@ per_device_train_batch_size: 1
 gradient_accumulation_steps: 8
 use_chunked_grpo_logprobs: true
 loss_forward_importance_weights: true
-max_train_row_tokens: 1536
+max_train_row_tokens: 4096
 num_train_epochs: 1.0
 learning_rate: 2.0e-05
 lr_scheduler_type: cosine
