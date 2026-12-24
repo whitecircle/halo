@@ -167,7 +167,7 @@ White Circle projects with a per-second Event limit count every Event in a batch
 discards that attempt and paces scorers for that region and API key to the project's Event budget. It then resends the
 whole completion under a fresh session id up to `max_retries` times. The prompt and tool outputs go in requests of their
 own, stored as context without a check. When the limit refuses one of those, Halo sends only that request again, in the
-same session.
+same session. That uses up one of `max_retries` too, unless the request was larger than the limit.
 
 When Ray is initialized, all environment actors in the
 run's namespace share one named Ray pacer actor, so `max_retries` does not need raising for multiple actors. Without
