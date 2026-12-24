@@ -231,6 +231,12 @@ are enforced by `tests/cpu/conventions/`.
 - A test leaves its worker no child subreaper. A CPU launch of the reference driver makes its process one for
   good, so `tests/cpu/benchmarks/conftest.py` puts the flag back after each test there: a bubblewrap run keeps a
   flag its process already holds, and a later sandbox test in that worker would find it set.
+- A test leaves no Ray running in its worker. `tests/cpu/conftest.py` fails a test at teardown when Ray is up at its
+  end and was down at its start, and shuts that Ray down: every later test in the worker would find
+  `ray.is_initialized()` true, and code that starts Ray only when it is down would join that instance. A test keeps
+  the code under test from starting Ray by replacing `ensure_ray_initialized` on the module that calls it. That
+  function reads the `ray` of `halo/environments/rollouts/ray_actors.py`, so a stub of another module's `ray` name
+  leaves the real start in place.
 - An oracle a test loads itself is finalized as production loads are. `finalize_loaded_model` runs once its
   weights sit on their device: transformers 5 leaves a remote-code family's rotary table as uninitialized memory,
   and a bare oracle reads that noise as the parallel run's error. `tests/cpu/model_loading/test_load_finalization.py`

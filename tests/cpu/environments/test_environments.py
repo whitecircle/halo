@@ -1816,6 +1816,20 @@ def test_exam_qa_index_answer_is_graded_as_its_choice_letter():
     env.cleanup(episode_ids + other_ids)
 
 
+def test_exam_qa_rewards_the_letter_a_reply_settles_on():
+    env = ExamQAEnvironment(max_turns=3)
+    choices = ["A: Mars", "B: Jupiter", "C: Saturn", "D: Neptune"]
+
+    episode_ids, _ = env.reset(
+        ["Which is the largest planet?"] * 2,
+        [{"answer": "B", "choices": choices}, {"answer": "C", "choices": choices}],
+    )
+    env.step(episode_ids, ["The answer is C.\n\nOn a second look, the answer is B."] * 2)
+    assert [traj.total_reward for traj in env.get_trajectories(episode_ids)] == [1.0, 0.0]
+
+    env.cleanup(episode_ids)
+
+
 def test_exam_qa_hands_a_scorer_the_letter_not_the_index():
     """A judge's reference is the answer as the grader compares it: an MMLU row's int index arrives
     as its letter, an open-ended row's answer as is."""

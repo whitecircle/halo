@@ -123,7 +123,7 @@ def _record(tmp_dir: str, rank: int, step) -> None:
 
 def _start_worker(rank: int, tmp_dir: str, failure: str, failing_rank: int) -> None:
     failing = rank == failing_rank
-    async_mod.ray = types.SimpleNamespace(is_initialized=lambda: True)
+    async_mod.ensure_ray_initialized = lambda address=None: None
     async_mod.RolloutManager = lambda **kwargs: _Manager(
         fail_start=failing and failure == "actors", fail_loopback=failing and failure == "loopback"
     )
@@ -132,7 +132,7 @@ def _start_worker(rank: int, tmp_dir: str, failure: str, failing_rank: int) -> N
 
 
 def _tool_discovery_worker(rank: int, tmp_dir: str, fail_discovery: bool) -> None:
-    async_mod.ray = types.SimpleNamespace(is_initialized=lambda: True)
+    async_mod.ensure_ray_initialized = lambda address=None: None
     async_mod.RolloutManager = lambda **kwargs: _Manager(fail_start=False)
     host = _Host(rank, tp_group=dist.group.WORLD)
     host.async_config.isr_engine_reference = False
@@ -262,16 +262,18 @@ def test_tool_discovery_at_tp_startup(tmp_path, fail_discovery):
 def test_the_rescore_clients_are_built_at_component_start(monkeypatch):
     """At start, under the start verdict: the batch build that reads them sits between collectives that could not
     report a server this rank cannot reach."""
-    monkeypatch.setattr(async_mod, "ray", types.SimpleNamespace(is_initialized=lambda: True))
+    monkeypatch.setattr(async_mod, "ensure_ray_initialized", lambda address=None: None)
     monkeypatch.setattr(async_mod, "RolloutManager", lambda **kwargs: _Manager(fail_start=False))
     monkeypatch.setattr(async_mod, "resolve_weight_sync_client", lambda backend: _scorer_cls(False))
     host = _Host(0)
     host._init_async_components()
     assert len(host._engine_rescore_clients) == 1
 
+    # A fresh host: a second init on the first returns before the start, its components already up.
+    host = _Host(0)
     host.async_config.isr_engine_reference = False
-    host._rollout_manager = host._engine_rescore_clients = None
     host._init_async_components()
+    assert host._rollout_manager is not None, "the second start never ran"
     assert host._engine_rescore_clients is None, "a run without the re-score built its clients"
 
 
