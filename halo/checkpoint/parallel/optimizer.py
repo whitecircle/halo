@@ -29,6 +29,13 @@ from halo.checkpoint.parallel.optimizer_meta import (
     read_optimizer_meta,
     write_optimizer_meta,
 )
+from halo.checkpoint.parallel.optimizer_remap import (
+    gather_placements,
+    read_remapped_state,
+    remap_refusal,
+    shard_placement,
+    tracked_fqns,
+)
 from halo.checkpoint.parallel.sidecars import restore_lr_scheduler
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.fsdp import reshard_fsdp2_modules
@@ -49,18 +56,6 @@ from halo.runtime.load_coordination import joined_node_load, resolve_load_concur
 from halo.runtime.ranks import get_global_rank, get_global_world_size, get_local_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
-
-
-def _tracked_fqns(osd) -> set[str]:
-    """The param FQNs a shard's ``param_groups`` tracked, the one key space surviving a deduplicated save."""
-    shard = osd if isinstance(osd, dict) else {}
-    return {
-        fqn
-        for group in (shard.get("param_groups") or ())
-        if isinstance(group, dict)
-        for fqn in (group.get("params") or ())
-        if isinstance(fqn, str)
-    }
 
 
 def _saved_pipeline_split(saved_partition) -> list[int] | None:
@@ -181,7 +176,7 @@ class OptimizerShardStore:
             # incomplete set with the meta. Ranks enter the throttle in turn, so nothing in it may be a collective.
             guard = DeferredRankFailure(f"optimizer shard save to {output_dir}")
             with joined_node_load(f"Writing the per-rank optimizer shards to {output_dir}", max_concurrent):
-                guard.run(partial(self._write_shard, output_dir))
+                placement = guard.run(partial(self._write_shard, output_dir))
 
             # What makes "meta present ⇒ complete shard set" true, which lets resume call a missing shard torn.
             # Over the store: the throttled batches and the slowest shard on shared storage outlast any collective.
@@ -193,10 +188,19 @@ class OptimizerShardStore:
                 else None
             )
 
+            placements = gather_placements(placement) if self._places_shards else None
+
             # One meta writer per node (read per node on resume), fenced like the shard write.
             if is_fs_save_rank():
                 guard.run(
-                    partial(write_optimizer_meta, output_dir, ctx.parallelism_config, ctx.optimizer, pp_partition)
+                    partial(
+                        write_optimizer_meta,
+                        output_dir,
+                        ctx.parallelism_config,
+                        ctx.optimizer,
+                        pp_partition,
+                        placements,
+                    )
                 )
                 if guard.reason is None:
                     logger.info(f"✓ Saved per-rank optimizer shards ({get_global_world_size()} ranks) to {output_dir}")
@@ -204,9 +208,17 @@ class OptimizerShardStore:
         finally:
             barrier()
 
-    def _write_shard(self, output_dir: str) -> None:
+    @property
+    def _places_shards(self) -> bool:
+        """Whether every trainable parameter is a DTensor or a copy TP placed: EP and ETP experts are plain slices, and
+        a PP stage names its layers locally."""
+        config = self.ctx.parallelism_config
+        return config.ep_size == config.expert_tp_size == config.pp_size == 1
+
+    def _write_shard(self, output_dir: str) -> dict | None:
         """This rank's optimizer view, offloaded to host, written without the replicated expert state it does not
-        write. Rank-local; raises when it holds no optimizer or cannot produce state under the live sharding."""
+        write; returns its placement, None where it has none. Rank-local; raises when it holds no optimizer or cannot
+        produce state under the live sharding."""
         ctx = self.ctx
         if ctx.optimizer is None:
             raise RuntimeError("This rank holds no optimizer to save.")
@@ -224,6 +236,15 @@ class OptimizerShardStore:
             ) from e
         self._drop_replicated_state(osd)
         torch.save(osd, os.path.join(output_dir, optimizer_shard_filename(get_global_rank())))
+        if not self._places_shards:
+            return None
+        try:
+            return shard_placement(self.model, osd)
+        except ValueError as error:
+            # The shard still restores exactly under this layout, so the save stands.
+            if is_global_main_process():
+                logger.warning(f"This optimizer state resumes only under the saving layout: {error}.")
+            return None
 
     def _drop_replicated_state(self, osd) -> None:
         """Strip replicated expert moments (``state`` only) from every shard but their writer's; skipped, with a
@@ -247,19 +268,25 @@ class OptimizerShardStore:
             state.pop(key, None)
 
     def load(self, checkpoint: str | None) -> None:
-        """COLLECTIVE. Restore the optimizer state and LR scheduler on resume, each verdict consensus'd. A fingerprint
-        mismatch or no shards warm-restarts; a meta without fingerprint and misplaced or torn shards raise; state that
-        exists but cannot be restored raises unless ``allow_optimizer_warm_restart``. Under PP every warm restart
-        raises once any shard is present."""
+        """COLLECTIVE. Restore the optimizer state and LR scheduler on resume, each verdict consensus'd. A layout change
+        the saved placements span is remapped; any other fingerprint mismatch or no shards warm-restarts; a meta without
+        fingerprint and misplaced or torn shards raise; state that exists but cannot be restored raises unless
+        ``allow_optimizer_warm_restart``. Under PP every warm restart raises once any shard is present."""
         if not self.writes_shards or checkpoint is None:
             return self._resume_unsharded(checkpoint)
         shard_path = os.path.join(checkpoint, optimizer_shard_filename(get_global_rank()))
         shards = rank_consensus(os.path.exists(shard_path))
         # Stage-local FQNs map drifted moments onto the wrong layers, so PP raises instead of warm-restarting.
         pp_strict = self.ctx.parallelism_config.is_pp_mode and shards.any_ok
-        if not self._gate_saved_shards(checkpoint, shards, pp_strict=pp_strict):
+        # Read before the presence verdict, so a topology change reads as change, not torn.
+        saved = read_optimizer_meta(checkpoint, shard_any=shards.any_ok)
+        if self._remaps(saved):
+            read = partial(self._read_remapped_state, checkpoint, saved)
+        elif self._gate_saved_shards(checkpoint, saved, shards, pp_strict=pp_strict):
+            read = partial(self._read_local_state, checkpoint, shard_path)
+        else:
             return
-        osd, read_failure = self._read_local_state(checkpoint, shard_path)
+        osd, read_failure = read()
         if self._settle_restore_failure(
             checkpoint, read_failure, f"Reading the per-rank optimizer shards from {checkpoint}", pp_strict=pp_strict
         ):
@@ -278,13 +305,37 @@ class OptimizerShardStore:
         if checkpoint is not None and not broadcast_from_rank0(optimizer_file_present):
             restore_lr_scheduler(self.ctx.lr_scheduler, self.ctx.optimizer, checkpoint)
 
-    def _gate_saved_shards(self, checkpoint: str, shards: RankConsensus, *, pp_strict: bool) -> bool:
+    def _remaps(self, saved: SavedOptimizerMeta) -> bool:
+        """COLLECTIVE. Whether the shards were written under another layout and every rank can rebuild its whole state
+        from them. Rank 0 logs the verdict where the layout changed; every other case is the gates'."""
+        if not self._places_shards:
+            return False
+        ctx = self.ctx
+        live = OptimizerStateFingerprint.capture(ctx.parallelism_config, ctx.optimizer, get_global_world_size())
+        changed = live.mismatched_keys(saved.fingerprint) if saved.fingerprint is not None else []
+        refusal = (
+            remap_refusal(saved.placements, changed, self.model, len(ctx.optimizer.param_groups))
+            if changed
+            else f"{OPTIMIZER_META_FILE} records no other layout"
+        )
+        refused = gathered_failure_summary(
+            gather_rank_reasons(refusal), "Remapping the saved optimizer state onto this run's layout"
+        )
+        if changed and is_global_main_process():
+            if refused is None:
+                logger.info(
+                    f"Remapping the optimizer state onto this run's layout: {live.mismatches(saved.fingerprint)}"
+                )
+            else:
+                logger.warning(refused)
+        return refused is None
+
+    def _gate_saved_shards(
+        self, checkpoint: str, saved: SavedOptimizerMeta, shards: RankConsensus, *, pp_strict: bool
+    ) -> bool:
         """COLLECTIVE. The meta and fingerprint gates ahead of the shard read: True when every rank holds a shard
         the saved topology vouches for; a failed gate raises or warm-restarts and returns False."""
         ctx = self.ctx
-        # Topology gates run before the presence verdict, so a topology change reads as change, not torn.
-        saved = read_optimizer_meta(checkpoint, shard_any=shards.any_ok)
-
         # A meta that cannot vouch for its shards is an interrupted save, not a topology change.
         if not rank_consensus(saved.torn is None).all_ok:
             self._refuse_unless_opted_in(
@@ -486,6 +537,16 @@ class OptimizerShardStore:
             logger.warning(f"[rank {get_global_rank()}] {failure}")
         return osd, failure
 
+    def _read_remapped_state(self, checkpoint: str, saved: SavedOptimizerMeta) -> tuple[object | None, str | None]:
+        """COLLECTIVE. This rank's state read out of another layout's shards and why it could not be, under the node's
+        load throttle."""
+        max_concurrent = self.ctx.parallelism_config.max_concurrent_loading
+        _warn_if_low_host_ram(self.ctx.optimizer, f"remapping the optimizer shards of {checkpoint}", max_concurrent)
+        guard = DeferredRankFailure(f"Remapping the optimizer shards of {checkpoint}")
+        with joined_node_load(f"Reading the optimizer shards of {checkpoint} for a remap", max_concurrent):
+            osd = guard.run(partial(read_remapped_state, checkpoint, saved.placements, self.model))
+        return osd, guard.reason
+
     def _read_shard(self, shard_path: str) -> tuple[object | None, str | None]:
         """An optimizer shard, or why it could not be read (a crash truncates one). Rank-local; the caller joins it."""
         try:
@@ -502,7 +563,7 @@ class OptimizerShardStore:
         state = osd.get("state") if isinstance(osd, dict) else None
         if writer_rank == get_global_rank() or not isinstance(state, dict):
             return None
-        tracked = keys & _tracked_fqns(osd)
+        tracked = keys & tracked_fqns(osd)
         if not tracked or keys & set(state):
             return None
         path = os.path.join(checkpoint, optimizer_shard_filename(writer_rank))
@@ -539,7 +600,7 @@ class OptimizerShardStore:
         self._refuse_unless_opted_in(
             checkpoint,
             failure,
-            "The shards match this run's topology, so resuming without them would reset every optimizer "
+            "The saved state fits this run, so resuming without it would reset every optimizer "
             "moment while weights, step and LR schedule resume. Fix the cause (each failing rank's log "
             "carries its error) and resume again",
             pp_strict=pp_strict,
@@ -553,7 +614,7 @@ class OptimizerShardStore:
         shard = osd if isinstance(osd, dict) else {}
         state_keys = set(shard.get("state") or {})
         trainable = {name for name, param in self.model.named_parameters() if param.requires_grad}
-        missing_fqns = sorted(trainable - _tracked_fqns(shard) - state_keys) if state_keys else []
+        missing_fqns = sorted(trainable - tracked_fqns(shard) - state_keys) if state_keys else []
         if not rank_consensus(not missing_fqns).all_ok:
             raise RuntimeError(
                 f"Optimizer resume from {checkpoint}: trainable parameter(s) have no saved optimizer state on at "

@@ -112,7 +112,7 @@ absent parts, until `merge_pp_stages.py` merges the node directories
 | `generation_config.json` | Yes | Yes | Sampling defaults, stop strings and the custom `eos_token_id` set — written for a generative model only, and paired with `config.json` by `save_model_config`. `PretrainedConfig` does not carry it, so a save that writes only `config.json` serves with defaults. |
 | `trainer_state.json` | Yes | Yes | Step count, epoch, loss history, a `token_sources` run's mix fingerprint ([Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders)) and the pin of a cached-target distillation run's cache ([Teacher distillation](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets)) — published last ([Interrupted saves](#interrupted-saves)) |
 | `optimizer_shard_XXXXX.pt` | Yes | No | Per-rank optimizer shard — every torchrun sharded mode. Under multi-group EP only the replica group's lowest rank carries the replicated (FSDP-ignored) expert state; its peers read it from that shard |
-| `optimizer_meta.pt` | Yes | No | Topology fingerprint gating exact resume |
+| `optimizer_meta.pt` | Yes | No | Topology fingerprint gating exact resume, and the table of what each shard holds that a [remap](#resuming-under-another-layout) reads |
 | `scheduler.pt` | Yes | Yes | LR scheduler state — re-persisted on every mode so resume continues the schedule |
 | `router_balancing_biases.pt` | Yes | Yes | Router balancing biases of a bias-update run, written only when the model holds some, restored on resume ([The balancing sidecar](../training-methods/callbacks.md#the-balancing-sidecar)) |
 | `moe_expert_token_counts.json` | Yes | Yes | Per-layer, per-expert routed token slots since the run's first step, continued on resume ([Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)) |
@@ -763,11 +763,11 @@ This applies to every torchrun sharded mode: FSDP2 DP, EP, EP+ETP, EP+CP, EP+TP,
 |--------|:--:|:--:|
 | Model weights | Restored (Path A) / rebuilt via `load_distributed_model()` (Path B) | Same — the weight path is independent of optimizer resume |
 | Dataloader position | Skipped to step | Skipped to step |
-| Optimizer state | Reinitialized | Restored from per-rank shards (matching fingerprint) |
+| Optimizer state | Reinitialized | Restored from per-rank shards (matching fingerprint), or [remapped](#resuming-under-another-layout) |
 | LR scheduler | Restored from `scheduler.pt` | Restored from `scheduler.pt` |
 | RNG states | New | Restored per-rank |
 | Checkpoint size | Smaller | ~2–3× larger (optimizer shards) |
-| World size + layout | Any | Must match the saved fingerprint |
+| World size + layout | Any | The saved fingerprint, or another world size, HSDP, TP or CP layout without EP, ETP or PP |
 
 Exact resume saves per-rank optimizer shards via `torch.distributed.checkpoint.state_dict`, with no gather
 to rank 0, and restores them with `set_optimizer_state_dict`, gated on the `optimizer_meta.pt` fingerprint:
@@ -801,8 +801,8 @@ help.
 
 Every restore verdict is rank-uniform, so all ranks restore, warm-restart or raise together:
 
-- **Fingerprint mismatch** gives a warm restart, with a warning naming each differing key (`saved='<absent>'` for
-  a key the meta lacks). A meta without `expert_replica_size` holds every rank's own expert moments in its
+- **Fingerprint mismatch** that no [remap](#resuming-under-another-layout) covers gives a warm restart, with a warning
+  naming each differing key (`saved='<absent>'` for a key the meta lacks). A meta without `expert_replica_size` holds every rank's own expert moments in its
   shards, so they restore under any replica size.
 - **Shards absent on every rank** give a warm restart, unless the directory still proves state was written
   (other ranks' shards, or a fingerprint-matched meta on a non-shared filesystem whose restart permuted the
@@ -823,6 +823,36 @@ Every restore verdict is rank-uniform, so all ranks restore, warm-restart or rai
 0 warns with the same summary); the other gates keep their outcomes. Deleting every `optimizer_shard_*.pt`
 plus `optimizer_meta.pt` is the explicit warm-restart opt-in. Resuming a sharded-optimizer checkpoint in a
 **non-sharded** mode (single GPU, DDP) raises: the base Trainer's loader knows only `optimizer.pt`/`.bin`.
+
+#### Resuming under another layout
+
+A run without EP, ETP or PP resumes its optimizer state on another world size, `use_hsdp`, `tensor_parallel_size` or
+`context_parallel_size` layout, with no setting to turn on. The save records in `optimizer_meta.pt` which index ranges
+of every global tensor each shard holds (`halo/checkpoint/parallel/optimizer_remap.py`). When the fingerprint differs,
+each rank opens the shards that overlap the slices it now holds, memory-mapped and under the node's
+`max_concurrent_loading` throttle, and copies its part out. Every moment and step count is restored bit for bit, and
+rank 0 logs `Remapping the optimizer state onto this run's layout` with the keys that changed. The shard files
+themselves are the same as before.
+
+A rank rebuilds its whole state or the run warm-restarts, never a mix. These keep the warm restart, and rank 0's
+warning says which one applied:
+
+- a changed `optimizer_class`, `use_grouped_gemm`, `ep_scope`, `fsdp_shard_ep1_experts`, `ep_size` or
+  `expert_tp_size`. Any change under PP raises.
+- a parameter that only one of the two runs trains or that has another global shape, or another number of param
+  groups.
+- a checkpoint with no table: one from an earlier release, or one whose optimizer state is not shaped like its
+  parameters (FlashAdamW), which the save warns about.
+
+A remap that fails partway is a failed restore: a missing or unreadable shard, or shards that do not cover what a rank
+holds, raises on every rank unless `allow_optimizer_warm_restart: true`. On a **non-shared output filesystem** a rank
+reads only its own node's shards. The remap works there when those cover its slices, as one HSDP replica does for
+another, and otherwise raises, naming the absent files. Copy every node's `optimizer_shard_*.pt` into the checkpoint
+directory on every node, or resume from a shared filesystem.
+
+Keep the global batch size (per-device batch × data-parallel size × accumulation) across the change, so that the
+resume skips the samples the run already trained on. RNG states are per rank and do not carry over to ranks the save
+did not have.
 
 Checkpoint **rotation** (`save_total_limit`) runs only after every toolkit sidecar is on disk, and never
 after a failed save: the base Trainer would otherwise delete the oldest checkpoint before this save's

@@ -32,7 +32,8 @@ Read the script's `--help` before running it — don't guess the flags.
   leave `model_name_or_path` at the base.** The scripts repoint the policy's weights at the checkpoint
   themselves; the base keeps feeding the DPO/KTO/SDPG reference and the dataset-compat check, so
   repointing it yourself moves the reference onto trained weights. Exact resume needs the saved topology
-  fingerprint; a mismatch warm-restarts, and under PP it raises. Per-mode table and every restore verdict:
+  fingerprint, except that a run without EP, ETP or PP remaps its optimizer state onto another world size, HSDP, TP
+  or CP layout. Any other mismatch warm-restarts, and under PP it raises. Per-mode table and every restore verdict:
   `agent-docs/reference/checkpoints.md#resume-by-parallelism-mode` and
   `#warm-restart-vs-exact-resume-torchrun`.
 - **A per-rank sharded checkpoint is NOT directly loadable.** Every loader refuses `metadata.format`

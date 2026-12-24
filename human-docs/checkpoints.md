@@ -46,7 +46,8 @@ hand-built model.
 | Situation | What happens |
 | --- | --- |
 | Same topology fingerprint: world size, every parallel size, the layout knobs, the optimizer class | exact resume: weights, optimizer state, LR schedule and step |
-| A different fingerprint, or a save with `save_only_model: true` | warm restart: weights and LR schedule, fresh optimizer moments |
+| Another world size, HSDP, TP or CP layout, in a run without EP, ETP or PP | the optimizer state is remapped: weights, optimizer state, LR schedule and step |
+| Any other difference in the fingerprint, or a save with `save_only_model: true` | warm restart: weights and LR schedule, fresh optimizer moments |
 | The optimizer restore fails (a truncated shard, a CUDA OOM, the optimizer half of an interrupted save) | every rank stops, naming the cause; `allow_optimizer_warm_restart: true` accepts fresh moments |
 | `resume_from_checkpoint: true` and a step directory lacks `trainer_state.json` (written last) | that save never completed: it moves to `output_dir/_incomplete_checkpoints/` and the newest complete one resumes |
 | An explicit path to an incomplete directory, or an `output_dir` whose step directories are all incomplete | raises |
