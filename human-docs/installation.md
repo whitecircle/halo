@@ -43,8 +43,13 @@ Pick the image that matches your GPUs:
 | --- | --- | --- |
 | B200 / B300 | `halo:blackwell` | Flash Attention 4 + 2 |
 | H100 / H200 | `halo:hopper` | Flash Attention 3 + 2 |
-| A100, RTX 3090 / 4090 (single GPU, LoRA/QLoRA) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP; not validated |
+| A100, RTX 3060 / 3090 / 4090 (single GPU, LoRA/QLoRA) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP; not validated |
 | RTX PRO 6000, RTX 50-series (no expert parallelism) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP, which needs NVLink between the GPUs; not validated |
+
+On a 12 GB card, the [Qwen3-4B QLoRA recipe](../examples/sft/qwen3/qwen3-4b-ultrachat-qlora.yaml) runs as
+shipped, and the [LoRA recipe](../examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml) needs the settings in its
+header. One user ran both on an RTX 3060, once each, and they peaked at 7.7 and 10.0 GiB
+([#255](https://github.com/whitecircle/halo/issues/255)).
 
 Pull a prebuilt image from Amazon ECR Public (no login or AWS account needed) and
 give it the local name:
@@ -67,6 +72,8 @@ the local name. They default to `halo:blackwell`. On Hopper, pass
   `:hopper-1.3.1` pin it.
 - There is no `latest` tag, so a Hopper host can't pull a Blackwell image by
   mistake.
+- `:blackwell-1.3.1` is a 14.3 GB download and `:hopper-1.3.1` a 14.6 GB one. Unpacked,
+  the Blackwell image takes 30.5 GB of the disk that holds Docker's data directory.
 - The RL rollout servers are in the same repository, as `:vllm-0.32.0` and
   `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`.
   Inkling 2's server is `:vllm-0.34.0rc1.dev1133`, pinned as `:vllm-0.34.0rc1.dev1133-1.3.1`.

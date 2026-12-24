@@ -24,7 +24,7 @@ no image build.
 
 ## Modal GPUs and Halo images
 
-Pin a release tag such as `1.3.1` so Modal caches the 45 GB image once and
+Pin a release tag such as `1.3.1` so Modal caches the image once and
 later runs start in seconds. The tags Halo publishes are listed in
 [Installation](installation.md#2-get-the-image).
 
