@@ -196,6 +196,6 @@ days later. A `keep-open` or `help wanted` label, an assignee or a milestone exe
 accepted issue (`/approve` assigns its contributor) stays open while it is worked. PRs are left alone.
 
 `.github/workflows/branch-cleanup.yml` (weekly, Monday 02:00 UTC) deletes remote branches older than 90
-days with no open PR, never the default branch, `allowlist` or `release/*`; a branch a ruleset shields
-fails its delete and is logged. Every deleted tip SHA is logged (recoverable by SHA), and
-`workflow_dispatch` defaults to a dry run that prints the list.
+days with no open PR, never the default branch, `allowlist`, `competition` or `release/*`; a branch a
+ruleset shields fails its delete and is logged. Every deleted tip SHA is logged (recoverable by SHA),
+and `workflow_dispatch` defaults to a dry run that prints the list.
