@@ -163,9 +163,11 @@ policy id fails before the first step. Each term logs its reward as `rewards/<na
 flight on each trainer rank: the Gemma recipe can hold 96 at once over its three terms and two ranks.
 
 White Circle projects with a per-second Event limit count every Event in a batch across a fixed one-second window
-(promo projects allow 5 Events per second). When any Event comes back with `Rate limit exceeded`, Halo discards that
-attempt and paces scorers for that region and API key to the project's Event budget. It then resends the whole
-completion under a fresh session id up to `max_retries` times.
+(promo projects start at 10 Events per second). When a checked Event comes back with `Rate limit exceeded`, Halo
+discards that attempt and paces scorers for that region and API key to the project's Event budget. It then resends the
+whole completion under a fresh session id up to `max_retries` times. The prompt and tool outputs go in requests of their
+own, stored as context without a check. When the limit refuses one of those, Halo sends only that request again, in the
+same session.
 
 When Ray is initialized, all environment actors in the
 run's namespace share one named Ray pacer actor, so `max_retries` does not need raising for multiple actors. Without

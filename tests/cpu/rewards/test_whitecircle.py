@@ -1148,6 +1148,10 @@ def test_event_pacer_reads_no_contention_from_a_refusal_larger_than_the_limit(mo
     assert headerless.record(True, 0, 26) == 0.0
     assert (headerless._limit, headerless._blocked_until) == (1, blocked_until)
 
+    # A refusal of one Event is within that limit, so it still slows the pacer down.
+    assert headerless.record(True, 0, 1) > 0.0
+    assert headerless._pace_window == 2 * whitecircle._EVENT_RATE_LIMIT_WINDOW_S
+
 
 @pytest.mark.parametrize("max_concurrency", [1, 16])
 def test_event_pacer_three_terms_in_one_process_finish_with_zero_failures(server, monkeypatch, max_concurrency):

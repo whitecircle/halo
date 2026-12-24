@@ -72,9 +72,9 @@ for a separate fault, so that one fault matches one item.
   calls and its outputs takes two requests. Context after the completion's last checked event is not sent, because no
   check reads it. Stored events count toward a per-second Event limit ([Failures](#failures)) and not toward the
   monthly quota of a promotional project.
-- `view: final` sends the prompt and one assistant message with the final answer. `view: full` sends every turn: an
-  assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
-  `view: digest` raises an error.
+- `view: final` sends the prompt and one assistant message with the final answer. `view: full` sends every turn up to
+  the last checked event: an assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool`
+  event with its `output`. `view: digest` raises an error.
 - Each request carries at most 50 events (the API limit per request), or fewer once a lower per-second project Event
   limit is learned, sent in consecutive requests under the same session.
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
@@ -125,7 +125,7 @@ completion's `POST /api/events` calls and rate-limit waits across all retries at
 counts against `episode_timeout` ([Settlement](README.md#settlement)).
 
 Projects with a per-second Event limit count every Event sent to `POST /api/events` in a fixed one-second window across
-all API keys (for example, 5 Events per second on promo projects). Rejected Events come back inside HTTP `200` with
+all API keys (promo projects start at 10 Events per second). Rejected Events come back inside HTTP `200` with
 `status: failed` and a `Rate limit exceeded` note. Because the batch endpoint evaluates a request's Events concurrently,
 a rate-limited earlier Event can leave later ones judged without it. On any rate-limited Event, Halo discards that
 attempt's results and paces scorers for that region and API key with jittered waits, smaller chunks, and AIMD rate
