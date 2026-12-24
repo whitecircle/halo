@@ -81,6 +81,14 @@ class GenerationRoundMixin:
         generate_every = self.args.steps_per_generation * self.num_iterations
         return self.args.gradient_accumulation_steps % generate_every != 0
 
+    def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
+        """TRL picks a round's micro-batch by ``_step``, which no checkpoint holds, while the resumed epoch skips the
+        trained batches, so a save inside a round would resume with the next batch read as a round's start. The resumed
+        epoch starts the counter at the batches it skips."""
+        if epoch == kwargs["epochs_trained"] and kwargs["resume_from_checkpoint"] is not None:
+            self._step = kwargs["steps_trained_in_current_epoch"]
+        return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
+
     def _prepare_inputs(self, generation_batch):
         """Re-sync the micro-batch across the TP/ETP group: TRL shuffles the buffer with ``torch.randperm`` on the
         per-rank-seeded CPU generator, so TP siblings would all-reduce partial activations of different samples."""
