@@ -23,6 +23,7 @@ On one RTX 5070 Ti, the chunked term adds 2.85 GiB at the peak of a loss step at
 ## Refusals
 
 - **`packed_microbatch_tokens`**: a packed slot cannot pair the student's per-row logits with the teacher pass ([Packed micro-batches](../async-grpo/performance.md#packed-micro-batches)).
+- **`moe_backend: mok`** at a non-zero `sdpg_beta_base` with a `sdpg_hint_template` that names `{answer}`, as the default does: MoK sizes its buffers once from the declared row length, and no field bounds the answer the template inserts into every teacher row ([Mixture-of-Kittens backend](../../parallelism/expert-parallelism.md#mixture-of-kittens-backend)).
 
 ## Launch
 

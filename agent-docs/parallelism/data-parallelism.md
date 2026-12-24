@@ -280,8 +280,9 @@ faster than replicated experts on gpt-oss-20b at batch 1 and 4
 ([Throughput Benchmarks](../optimization/throughput-benchmarks.md#ep-only-batch-scaling)).
 
 Set it `false` to keep a full replicated copy on every DP rank, with the EP modules as FSDP
-`ignored_params`. `fp32_non_ep_params` and `fp32_experts` need that at ep1: the first raises on a MoE at
-`true`, and the second is skipped with a warning. The flag has no effect when `ep_group_size>1`. The wrap
+`ignored_params`. `fp32_non_ep_params`, `fp32_experts` and
+[`moe_backend: mok`](expert-parallelism.md#mixture-of-kittens-backend) need that at ep1: the first raises on a MoE at
+`true`, the second is skipped with a warning, and the third is refused at config time. The flag has no effect when `ep_group_size>1`. The wrap
 broadcasts those copies, the router and native expert LoRA adapters included, from DP rank 0, so
 adapters each rank drew from its own RNG stream start identical.
 

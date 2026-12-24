@@ -17,7 +17,7 @@ trains with GRPO. For pre-collected rewards use [Offline GRPO](../grpo/offline.m
 2. Each actor holds its own environment instance: POST `/v1/chat/completions`, parse the reply and its `tool_calls`, run the step, repeat until done or `max_turns`.
 3. The environment grades each finished episode, and the actor that played it waits for any external reward term (`judge`, `reward_model`, `whitecircle`) before handing it back, inside `episode_timeout`; the trainer builds training rows from the engine's sampled tokens and computes the GRPO loss.
 
-![One async GRPO step: weight push, multi-turn episodes on Ray actors against the rollout servers, grading, one training row per assistant turn, GRPO loss](../../assets/diagrams/batch_rollout_pipeline.png)
+![One async GRPO step: weight push, multi-turn episodes on Ray actors against the rollout servers, grading, one training row per assistant turn, GRPO loss. The rollout engine generates each assistant turn, and the Ray actor parses its tool calls, executes them in the environment and adds the result to the history](../../assets/diagrams/batch_rollout_pipeline.png)
 
 ## Configuration surface
 

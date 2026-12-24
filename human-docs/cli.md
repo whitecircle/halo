@@ -66,8 +66,8 @@ halo run <tool> [launcher flags] [tool flags]
 
 `halo run` takes `--list`, `--dry_run`, `--root` and `--halo-rollout-backend`, and runs the tool as one
 process from your current directory: every tool is single-process, except
-`calibrate_lowp.py`, which takes more than one rank under `torchrun` directly. Everything
-else goes to the tool, a Gradio app's own `--port` included.
+`calibrate_lowp.py` and `score_teacher_targets.py`, which take more than one rank under
+`torchrun` directly. Everything else goes to the tool, a Gradio app's own `--port` included.
 
 When a tool flag has the same name as a launcher flag (`--help`, `--dry_run`,
 `--root`, `--list`, `--halo-rollout-backend`), put `--` before it: `halo run <tool> -- --help` prints the
@@ -80,6 +80,8 @@ tool's help, not the launcher's.
 | `merge-ep-shards` / `merge-pp-stages` | merge a per-rank EP save or the per-node directories of a pipeline-parallel save into one loadable checkpoint; see [Checkpoints](checkpoints.md) |
 | `merge-peft-adapters` / `merge-models` | fold an adapter into its base, or merge several checkpoints in weight space |
 | `convert-to-bf16` / `quantize-to-lowp` / `unfuse-moe-experts` / `reset-sinks` / `reattach-vision-tower` | checkpoint post-processing: bf16 export, low-precision export, per-expert layout, GPT-OSS sink reset, the vision tower back on a text-only export |
+| `calibrate-lowp` | run fixed rows of an SFT config's dataset through a checkpoint and record the loss, and under `lowp_precision: fp4` the static input scales an engine serving nvfp4 with 4-bit activations loads (`quantize-to-lowp --calibration` writes them into a compressed-tensors nvfp4 export); see [Calibrating nvfp4 input scales](../agent-docs/optimization/low-precision-moe-kernels.md#calibrating-nvfp4-input-scales) ↗ |
+| `score-teacher-targets` | score a teacher-distillation config's text rows with its teacher once and write the sampled targets the run then trains from; see [Cached teacher targets](../agent-docs/training-methods/distillation/teacher-distillation.md#cached-teacher-targets) ↗ |
 | `patch-vocab` | add tokens to a model's vocabulary before training |
 | `export-block-fp8` | write the block-FP8 checkpoint a rollout server boots from under `rollout_weight_precision: fp8_block`; see [Rollout Servers](rollout-servers.md) |
 | `export-engine-adapter` | write a saved LoRA adapter as the directory a rollout server loads by path; see [Checkpoints](checkpoints.md) |

@@ -67,7 +67,7 @@ holding an unparsed call. Set the parser per family:
 - `qwen3_xml`: Qwen3.5/3.6, Qwen3-Coder, Qwen3.8-Flash-Next and Qwen4-35B-A3B, which
   also take `VLLM_REASONING_PARSER=qwen3`.
 - `gpt_oss_text`: GPT-OSS, loaded with `VLLM_TOOL_PARSER_PLUGIN`.
-- `glm47`: GLM-4.7-Flash.
+- `glm47`: GLM-4.7-Flash and GLM-5.3-Flash.
 - `gemma4`, `lfm2`, `poolside_v1`, `step3p5`: Gemma 4, LFM-2, Laguna and
   Step-3.7 Flash.
 - `muse_glimmer`: Muse Glimmer, which also takes `VLLM_REASONING_PARSER=muse_glimmer`.

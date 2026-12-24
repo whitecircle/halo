@@ -33,7 +33,7 @@ recipe and GPU-validated coverage, except where a row says otherwise.
 | [Qwen3-Next](../agent-docs/models/qwen3-next.md) ↗ | `Qwen/Qwen3-Next-80B-A3B-Instruct` | MoE | hybrid linear attention; tiny-model GPU tests only |
 | [Qwen3.8-Flash-Next](../agent-docs/models/qwen4_exp.md) ↗ | `Qwen/Qwen3.8-Flash-Next` | MoE | experimental: text tower under EP, ETP and PP; 95 GiB n-gram table in host memory |
 | [Qwen4-35B-A3B](../agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) ↗ | `Qwen/Qwen4-35B-A3B` | MoE | experimental: text rows on the text tower, with `tokenizer_subfolder: tokenizer-compat`, and image rows on the whole model ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗); the EP8 full fine-tuning and LoRA recipes ran 30 steps each on one 8× B300 node; environmental and online GRPO run against this repo's vLLM image, and environmental GRPO against its SGLang image |
-| [Qwen3.8-27B](../agent-docs/models/qwen3_5.md#qwen38-27b) ↗ | `Qwen/Qwen3.8-27B` | dense | the Qwen3.5 dense path; no recipe and no GPU run |
+| [Qwen3.8-27B](../agent-docs/models/qwen3_5.md#qwen38-27b) ↗ | `Qwen/Qwen3.8-27B` | dense | the Qwen3.5 dense path; one environmental GRPO recipe, no SFT recipe |
 | [Qwen3 dense](../agent-docs/models/qwen3.md) ↗ | `Qwen/Qwen3-4B-Instruct-2507` | dense | the reference dense family |
 | Any other HF causal LM | Llama, Mistral, Phi, … | dense | FSDP2 by default; TP needs a `tp_plan` |
 

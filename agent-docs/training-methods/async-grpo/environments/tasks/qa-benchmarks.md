@@ -7,7 +7,7 @@ Two registry names cover question answering with rule-based rewards (`halo/envir
 | `qa_search` | Factual QA with web search (SimpleQA, GAIA, TriviaQA, PopQA) | A factory preset over `NativeToolUseEnvironment`: search tools, a research-assistant prompt, a required `answer` column |
 | `exam_qa` | Multiple-choice or open-ended exams (MMLU-Pro, GPQA, MMLU, ARC) | `ExamQAEnvironment`, closed-book by default |
 
-Shipped recipe: `examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-exam-qa-full-ep4.yaml`.
+Shipped `exam_qa` recipes: `examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-exam-qa-full-ep4.yaml`, and the Qwen4, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer ones in their families' folders ([Shipped recipes](../../setup.md#shipped-recipes)).
 
 ## Configuration
 
