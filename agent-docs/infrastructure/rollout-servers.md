@@ -1002,10 +1002,16 @@ training images (upstream's wheel trails `uv.lock`'s pin), install the EFA users
 loader patches an online update needs ([above](#which-families-each-engine-serves)). It also patches
 the prefill result loop to step its log-prob offset over a request retracted while its prefill ran;
 upstream leaves the offset behind, so each later request in the batch reads another request's
-log-probs and the `isr_engine_reference` re-score is silently wrong. The build asserts the weight-sync
-routes, request schemas, rendezvous convention, the two join clean-up replies and the expert loader layouts the
-client relies on
-(`docker/sglang/verify_image.py`) and drives the patched loop on a retracted request.
+log-probs and the `isr_engine_reference` re-score is silently wrong. A hybrid recurrent family, such as
+Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4, GLM-5 Next or Nemotron-H, writes a decoding request's state every
+`--mamba-track-interval` tokens (256 by default) into one of two slots, and the image rotates them on the
+result of the launch that wrote one. Upstream rotates on a guess at the next launch, so after a prefill
+between two decodes, or a prompt one token short of a multiple of the interval, the prefix cache can keep a later state
+under an earlier prefix, and every request that matches the prefix starts from it with no error (the
+ordinary-decode part of sgl-project/sglang#60046). The build asserts the weight-sync routes, request
+schemas, rendezvous convention, the two join clean-up replies and the expert loader layouts the client
+relies on (`docker/sglang/verify_image.py`), and drives the patched code on a retracted request and over
+the launch orders of overlap scheduling.
 An explicit `/unload_lora_adapter` also forgets the adapter's name, which upstream keeps and serves again from its path
 ([Adapter sync](#adapter-sync)).
 
