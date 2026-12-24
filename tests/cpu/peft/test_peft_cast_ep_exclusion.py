@@ -9,43 +9,13 @@ import types
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 
 from halo.distributed.expert_parallel.families.lfm2 import EPLfm2MoELayer
+from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.parallelism import single_process_ep_config
-
-E, H, M, K = 4, 8, 16, 2  # experts, hidden, intermediate, top_k
-
-
-class _Lfm2Gate(nn.Module):
-    # The wrapper reads the routing constants off the gate without defaults, as on Lfm2MoeTopKRouter.
-    def __init__(self):
-        super().__init__()
-        self.weight = nn.Parameter(torch.randn(E, H))
-        self.num_experts = E
-        self.top_k = K
-        self.norm_topk_prob = True
-        self.routed_scaling_factor = 1.0
-        self.use_expert_bias = False
-
-    def forward(self, x):
-        return F.linear(x, self.weight)
-
-
-class _Lfm2Block(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.gate = _Lfm2Gate()
-        self.experts = nn.Module()
-        self.experts.gate_up_proj = nn.Parameter(torch.randn(E, 2 * M, H))
-        self.experts.down_proj = nn.Parameter(torch.randn(E, H, M))
-        self.experts.act_fn = F.silu
-        self.top_k = K
-        self.norm_topk_prob = True
-        self.routed_scaling_factor = 1.0
-        self.use_expert_bias = False
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 
 class _TinyMoEModel(nn.Module):
@@ -53,8 +23,12 @@ class _TinyMoEModel(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.proj = nn.Linear(H, H, bias=False)
-        self.moe = EPLfm2MoELayer(_Lfm2Block(), single_process_ep_config(E, experts_fsdp_managed=False)).cpu()
+        self.proj = nn.Linear(8, 8, bias=False)
+        model = tiny_family_model(TINY_MOE_FAMILIES["lfm2_moe"])
+        _, block = ep_claimed_blocks(model)[0]
+        self.moe = EPLfm2MoELayer(
+            block, single_process_ep_config(model.config.num_experts, experts_fsdp_managed=False)
+        ).cpu()
 
     def forward(self, x):  # pragma: no cover - never called
         return self.moe(self.proj(x))

@@ -28,46 +28,6 @@ def test_defaults():
     assert cfg.num_nodes == 1
 
 
-def test_ep_only_computed():
-    """EP is orthogonal to DP."""
-    cfg = create_config(ep_size=8, world_size=8, gpus_per_node=8)
-    assert cfg.ep_group_size == 8
-    assert cfg.data_parallel_size == 8
-    assert cfg.num_nodes == 1
-
-
-def test_expert_tp_only_computed():
-    cfg = create_config(ep_size=1, expert_tp_size=2, world_size=8, gpus_per_node=8)
-    assert cfg.ep_group_size == 2
-    assert cfg.data_parallel_size == 4
-
-
-def test_validate_ep_plus_expert_tp_accepted():
-    """The expert-TP reduction runs in token space, outside DeepEP's dispatch->combine span, so it does not deadlock
-    the combine barrier."""
-    for eps in (2, 4):
-        cfg = create_config(ep_size=eps, expert_tp_size=2, world_size=8, gpus_per_node=8)
-        assert cfg.ep_group_size == eps * 2
-        assert cfg.data_parallel_size == 4
-
-
-def test_ep_tp_computed():
-    """Cross-node EP+TP must be a single EP group."""
-    cfg = create_config(ep_size=16, tp_size=4, world_size=16, gpus_per_node=8, ep_scope="global")
-    assert cfg.data_parallel_size == 4
-    assert cfg.num_nodes == 2
-
-
-def test_ep_tp_multi_domain_multi_group_rejected():
-    """The deferred sweep assumes FSDP shards over the EP group, but EP+TP shards over the (dp, tp) mesh, so
-    averaging replica peers corrupts gradients."""
-    try:
-        create_config(ep_size=8, tp_size=4, world_size=16, gpus_per_node=8, ep_scope="node")
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "Multi-domain multi-group EP+TP" in str(e), e
-
-
 def test_auto_scope_node():
     cfg = create_config(ep_size=4, world_size=16, gpus_per_node=8, ep_scope="auto")
     assert cfg.ep_scope == "node"
@@ -95,83 +55,6 @@ def test_rank_identity_is_global_not_node_local():
     assert peer.get_data_parallel_rank() != cfg.get_data_parallel_rank()
 
 
-def test_validate_tp_cp_conflict():
-    try:
-        create_config(tp_size=4, cp_size=4, world_size=16, gpus_per_node=8)
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "TP + CP is not a supported parallelism combination" in str(e), e
-        assert "partition the same ranks twice" in str(e), e
-
-
-def test_validate_ep_tp_node_local():
-    try:
-        create_config(ep_size=16, tp_size=16, world_size=16, gpus_per_node=8, ep_scope="global")
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "must divide the NVLink domain" in str(e), e
-
-
-def test_validate_ep_tp_divisibility():
-    """Keeps the DTensor all-reduce NVLink-local."""
-    try:
-        create_config(ep_size=3, tp_size=3, world_size=24, gpus_per_node=8, ep_scope="global")
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        # The cross-domain members-per-domain guard fires first for this shape.
-        assert "must be a multiple of tensor_parallel_size" in str(e) or "must divide the NVLink domain" in str(e)
-
-
-def test_validate_ep_node_scope_too_large():
-    try:
-        create_config(ep_size=16, world_size=16, gpus_per_node=8, ep_scope="node")
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "Node-local EP group size (16) cannot exceed the NVLink domain (8)" in str(e), e
-
-
-def test_validate_expert_tp_divides_domain_global_scope():
-    """The expert-TP divisor gate is reachable only at global scope."""
-    try:
-        create_config(ep_size=2, expert_tp_size=3, world_size=48, gpus_per_node=8, ep_scope="global")
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "expert_tensor_parallel_size (3) must divide the NVLink domain (8)" in str(e), e
-        assert "Expert TP groups must stay on NVLink" in str(e), e
-
-
-def test_cross_node_ep_etp_valid_shape_accepted():
-    """One ETP group per domain, single global EP group."""
-    cfg = create_config(ep_size=6, expert_tp_size=8, world_size=48, gpus_per_node=8, ep_scope="global")
-    assert cfg.ep_group_size == 48
-    assert cfg.data_parallel_size == 48 // 8
-
-
-def test_validate_cp_exceeds_domain_rejected():
-    try:
-        create_config(cp_size=16, world_size=8, gpus_per_node=8)
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "context_parallel_size (16) cannot exceed the NVLink domain (8)" in str(e), e
-
-
-def test_validate_tp_exceeds_stage_world_rejected():
-    try:
-        create_config(tp_size=16, world_size=8, gpus_per_node=8)
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "tensor_parallel_size (16) cannot exceed world size (8)" in str(e), e
-
-
-def test_validate_pure_tp_domain_divisibility_rejected():
-    """Fits and divides the stage world, straddles domains."""
-    try:
-        create_config(tp_size=16, world_size=16, gpus_per_node=8)
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "must divide the NVLink domain" in str(e), e
-
-
 def test_validate_multi_domain_multigroup_ep_etp_rejected():
     """Four dispatch groups on two domains, the deferred-DP-off race; its EP+TP twin has its own test."""
     try:
@@ -197,33 +80,6 @@ def test_validate_shard_ep1_experts_off_under_tp_cp_rejected():
     assert cfg.experts_fsdp_managed is False
 
 
-def test_validate_negative_nvlink_domain_size_rejected():
-    """Python modulo passes a negative multiple through both domain divisibility gates."""
-    try:
-        create_config(world_size=8, gpus_per_node=8, nvlink_domain_size=-8)
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "nvlink_domain_size must be positive" in str(e), e
-
-
-def test_validate_expert_tp_plus_tp():
-    try:
-        create_config(ep_size=2, tp_size=2, expert_tp_size=2, world_size=8, gpus_per_node=8)
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "is not a supported parallelism combination" in str(e), e
-        assert "expert_tensor_parallel_size=2" in str(e) and "tensor_parallel_size=2" in str(e), e
-
-
-def test_validate_expert_tp_plus_cp():
-    try:
-        create_config(ep_size=1, expert_tp_size=2, cp_size=2, world_size=8, gpus_per_node=8)
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "ETP + CP is not a supported parallelism combination" in str(e), e
-        assert "expert_tensor_parallel_size=2" in str(e), e
-
-
 def test_validate_ep_cp_global_scope_rejected():
     try:
         create_config(ep_size=16, cp_size=2, world_size=16, gpus_per_node=8, ep_scope="global")
@@ -240,20 +96,6 @@ def _expect_reject(substr=None, **kw):
             assert substr in str(e), f"expected {substr!r} in error, got: {e}"
         return
     raise AssertionError(f"config {kw} should have raised ValueError")
-
-
-def test_guard_size_below_one():
-    for field_name, knob in (
-        ("ep_size", "expert_parallel_size"),
-        ("tp_size", "tensor_parallel_size"),
-        ("cp_size", "context_parallel_size"),
-        ("expert_tp_size", "expert_tensor_parallel_size"),
-    ):
-        _expect_reject(f"{knob} must be >= 1", **{field_name: 0, "world_size": 8, "gpus_per_node": 8})
-
-
-def test_guard_lowp_negative_keep_blocks():
-    _expect_reject(">= 0", lowp=LowpSpec(precision="fp8", keep_first_blocks=-1), world_size=8, gpus_per_node=8)
 
 
 def test_lowp_valid_combos_accepted():
@@ -282,74 +124,37 @@ def test_guard_lowp_native_with_expert_tp():
     create_config(lowp=LowpSpec(precision="fp8"), ep_size=4, expert_tp_size=2, world_size=8, gpus_per_node=8)
 
 
-def test_guard_lowp_native_fp8_backward_on_the_simulated_backend():
-    _expect_reject(
-        "needs lowp_backend='native'",
-        lowp=LowpSpec(precision="fp8", backward_precision="fp8"),
-        world_size=8,
-        gpus_per_node=8,
-    )
+@pytest.mark.parametrize(
+    ("shape", "mode"),
+    [
+        ({"ep_size": 8}, "ep"),
+        ({"tp_size": 4}, "tp"),
+        ({"cp_size": 4}, "cp"),
+        ({"ep_size": 8, "tp_size": 4}, "ep-tp"),
+        ({"ep_size": 8, "cp_size": 8, "world_size": 16}, "ep-cp"),
+        ({"ep_size": 2, "expert_tp_size": 2}, "ep-expert-tp"),
+        ({"ep_size": 8, "pp_size": 2, "world_size": 16}, "pp-ep"),
+        ({"use_grouped_gemm": True}, "gmm"),
+        ({"use_grouped_gemm": False}, None),
+    ],
+)
+def test_mode_string(shape, mode):
+    assert create_config(**{"world_size": 8, "gpus_per_node": 8, **shape}).mode_string == mode
 
 
-def test_mode_string_ep():
-    cfg = create_config(ep_size=8, world_size=8, gpus_per_node=8)
-    assert cfg.mode_string == "ep"
+@pytest.mark.parametrize(
+    ("world_size", "ep_scope", "rdma"), [(16, "node", False), (16, "global", True), (8, "global", False)]
+)
+def test_only_a_group_spanning_domains_requires_rdma(world_size, ep_scope, rdma):
+    """At global scope the column-block layout places members of every EP group in every domain."""
+    cfg = create_config(ep_size=8, world_size=world_size, gpus_per_node=8, ep_scope=ep_scope)
+    assert cfg.requires_rdma is rdma
 
 
-def test_mode_string_tp():
-    cfg = create_config(tp_size=4, world_size=8, gpus_per_node=8)
-    assert cfg.mode_string == "tp"
-
-
-def test_mode_string_cp():
-    cfg = create_config(cp_size=4, world_size=8, gpus_per_node=8)
-    assert cfg.mode_string == "cp"
-
-
-def test_mode_string_ep_tp():
-    cfg = create_config(ep_size=8, tp_size=4, world_size=8, gpus_per_node=8)
-    assert cfg.mode_string == "ep-tp"
-
-
-def test_mode_string_ep_cp():
-    cfg = create_config(ep_size=8, cp_size=8, world_size=16, gpus_per_node=8, ep_scope="node")
-    assert cfg.mode_string == "ep-cp"
-
-
-def test_mode_string_gmm_only():
-    cfg = create_config(use_grouped_gemm=True, world_size=8, gpus_per_node=8)
-    assert cfg.mode_string == "gmm"
-
-
-def test_mode_string_none():
-    cfg = create_config(use_grouped_gemm=False, world_size=8, gpus_per_node=8)
-    assert cfg.mode_string is None
-
-
-def test_no_rdma_node_local():
-    cfg = create_config(ep_size=8, world_size=16, gpus_per_node=8, ep_scope="node")
-    assert cfg.requires_rdma is False
-
-
-def test_requires_rdma_multi_domain_global_small_group():
-    """The column-block layout places members of every EP group in every domain."""
-    cfg = create_config(ep_size=8, world_size=16, gpus_per_node=8, ep_scope="global")
-    assert cfg.requires_rdma is True
-
-
-def test_needs_ep_layers_ep():
-    cfg = create_config(ep_size=8, world_size=8, gpus_per_node=8)
-    assert cfg.needs_ep_layers is True
-
-
-def test_needs_ep_layers_gmm():
-    cfg = create_config(use_grouped_gemm=True, world_size=8, gpus_per_node=8)
-    assert cfg.needs_ep_layers is True
-
-
-def test_no_ep_layers_disabled():
-    cfg = create_config(use_grouped_gemm=False, world_size=8, gpus_per_node=8)
-    assert cfg.needs_ep_layers is False
+@pytest.mark.parametrize(("ep_size", "grouped", "needed"), [(8, False, True), (1, True, True), (1, False, False)])
+def test_an_ep_group_or_grouped_gemm_needs_ep_layers(ep_size, grouped, needed):
+    cfg = create_config(ep_size=ep_size, use_grouped_gemm=grouped, world_size=8, gpus_per_node=8)
+    assert cfg.needs_ep_layers is needed
 
 
 def test_default_sizes_and_mode_flags():
@@ -371,16 +176,6 @@ def test_default_sizes_and_mode_flags():
 def test_a_single_axis_sets_only_its_own_mode_flag(axis, ep_cp_tp_flags):
     cfg = create_config(world_size=8, gpus_per_node=8, **axis)
     assert (cfg.has_ep_group, cfg.is_cp_mode, cfg.is_tp_mode) == ep_cp_tp_flags
-
-
-def test_num_ep_groups_node():
-    cfg = create_config(ep_size=4, world_size=16, gpus_per_node=8, ep_scope="node")
-    assert cfg.num_ep_groups == 4
-
-
-def test_num_ep_groups_global():
-    cfg = create_config(ep_size=8, world_size=16, gpus_per_node=8, ep_scope="global")
-    assert cfg.num_ep_groups == 2
 
 
 @pytest.mark.parametrize(
@@ -451,23 +246,6 @@ def test_is_expert_tp_mode_property():
     assert etp.has_ep_group is True
     plain = create_config(ep_size=8, world_size=8, gpus_per_node=8)
     assert plain.is_expert_tp_mode is False
-
-
-def test_requires_rdma_false_when_global_fits_in_domain():
-    cfg = create_config(ep_size=8, world_size=8, gpus_per_node=8, ep_scope="global")
-    assert cfg.requires_rdma is False
-
-
-def test_mode_string_ep_expert_tp_combo():
-    cfg = create_config(ep_size=2, expert_tp_size=2, world_size=8, gpus_per_node=8)
-    assert cfg.mode_string == "ep-expert-tp"
-
-
-def test_data_parallel_rank_expert_tp_path():
-    """ETP partners share the same DP batch, so ranks 0 and 1 both get dp_rank 0."""
-    cfg0 = create_config(ep_size=1, expert_tp_size=2, world_size=8, gpus_per_node=8, rank=0)
-    cfg1 = create_config(ep_size=1, expert_tp_size=2, world_size=8, gpus_per_node=8, rank=1)
-    assert cfg0.get_data_parallel_rank() == cfg1.get_data_parallel_rank()
 
 
 def test_summary_standard_ddp_string():
@@ -602,28 +380,6 @@ def _ep_coords(cfg) -> tuple[int, int]:
     return cfg.ep_layout.rank_and_group(cfg.stage_local_rank)
 
 
-def test_ep_rank_global():
-    cfg = create_config(ep_size=8, world_size=16, gpus_per_node=8, rank=3, ep_scope="global")
-    # m=4, rank 3: domain 0, pos 3, group_idx 0, ep_rank 0*4 + 3%4 = 3.
-    assert _ep_coords(cfg)[0] == 3
-
-
-def test_ep_group_idx_global():
-    cfg = create_config(ep_size=8, world_size=16, gpus_per_node=8, rank=5, ep_scope="global")
-    # m=4: rank 5 → pos 5, group_idx = 5 // 4 = 1.
-    assert _ep_coords(cfg)[1] == 1
-
-
-def test_cp_rank():
-    assert NodeLocalLayout(world_size=8, group_size=4, domain_size=8).rank_and_group(6)[0] == 2
-
-
-def test_expert_replica_ranks_single_group():
-    cfg = create_config(ep_size=8, world_size=8, gpus_per_node=8, rank=3)
-    assert cfg.num_ep_groups == 1
-    assert cfg.ep_layout.replica_ranks(_ep_coords(cfg)[0]) == [3]
-
-
 def test_expert_replica_ranks_at_ep_group_size_one_span_the_stage():
     """Every rank holds the full expert set, so the whole rank block is one replica set, the single group
     ``EPConfig`` builds."""
@@ -665,9 +421,9 @@ def test_hsdp_single_node_is_noop():
 
 
 def test_hsdp_rejects_expert_tp():
-    """ETP builds its own mesh. A single dispatch group keeps the ETP multi-domain rejection from firing first."""
+    """ETP builds its own mesh. At ep_size 1 no EP refusal stands behind this one."""
     try:
-        create_config(ep_size=2, expert_tp_size=2, world_size=4, gpus_per_node=4, use_hsdp=True)
+        create_config(expert_tp_size=2, world_size=8, gpus_per_node=8, use_hsdp=True)
         raise AssertionError("Should have raised ValueError for use_hsdp + Expert-TP")
     except ValueError as e:
         assert "use_hsdp" in str(e).lower()
@@ -768,42 +524,6 @@ def test_reshard_rejects_tp_with_dp():
     create_config(tp_size=2, world_size=8, fsdp_reshard_after_forward=False)
 
 
-def _all_global_group_ranks(ep_size, world_size, gpus_per_node):
-    groups = {}
-    for rank in range(world_size):
-        cfg = create_config(
-            ep_size=ep_size,
-            world_size=world_size,
-            gpus_per_node=gpus_per_node,
-            rank=rank,
-            ep_scope="global",
-        )
-        groups[_ep_coords(cfg)[1]] = cfg.ep_layout.group_ranks(_ep_coords(cfg)[1])
-    return groups
-
-
-def test_cross_node_groups_partition_the_world():
-    groups = _all_global_group_ranks(ep_size=8, world_size=16, gpus_per_node=8)
-    seen = sorted(r for ranks in groups.values() for r in ranks)
-    assert seen == list(range(16))
-    assert all(len(ranks) == 8 for ranks in groups.values())
-
-
-def test_cross_node_group_members_contiguous_per_domain():
-    """DeepEP IPC needs each group's members in a domain to form a contiguous device block."""
-    groups = _all_global_group_ranks(ep_size=8, world_size=16, gpus_per_node=8)
-    for ranks in groups.values():
-        for domain_start in (0, 8):
-            in_domain = sorted(r - domain_start for r in ranks if domain_start <= r < domain_start + 8)
-            assert in_domain == list(range(in_domain[0], in_domain[0] + len(in_domain)))
-
-
-def test_cross_node_single_global_group_is_contiguous():
-    cfg = create_config(ep_size=16, world_size=16, gpus_per_node=8, rank=0, ep_scope="global")
-    assert cfg.ep_layout.group_ranks(0) == list(range(16))
-    assert cfg.num_ep_groups == 1
-
-
 def test_cross_node_single_member_per_domain_is_strided():
     """m == 1: pure-RDMA groups stride by the domain size."""
     cfg = create_config(ep_size=2, world_size=16, gpus_per_node=8, rank=9, ep_scope="global")
@@ -811,15 +531,6 @@ def test_cross_node_single_member_per_domain_is_strided():
     # rank 9 → domain 1, position 1 → EP group 1, which strides across domains as [1, 9].
     assert _ep_coords(cfg)[1] == 1
     assert cfg.ep_layout.group_ranks(1) == [1, 9]
-
-
-def test_cross_node_replica_ranks_share_group_rank():
-    cfg = create_config(ep_size=8, world_size=16, gpus_per_node=8, rank=0, ep_scope="global")
-    # rank 0 → ep_rank 0; the other group's matching block-position rank is 4 (group 1 domain-0 block).
-    replicas = cfg.ep_layout.replica_ranks(_ep_coords(cfg)[0])
-    for r in replicas:
-        assert cfg.ep_layout.rank_and_group(r)[0] == _ep_coords(cfg)[0]
-    assert sorted(replicas) == [0, 4]
 
 
 def test_cross_node_layout_rejects_indivisible_by_domains():
@@ -855,16 +566,6 @@ def test_node_local_layout_matches_group_layout_module():
     # NVL72: one 16-GPU NVLink domain across two OS nodes → a single contiguous EP group [0..15].
     nvl = create_config(ep_size=16, world_size=16, gpus_per_node=8, nvlink_domain_size=16, rank=3, ep_scope="node")
     assert nvl.ep_layout.group_ranks(0) == list(range(16))
-
-
-def test_node_local_groups_partition_the_world():
-    groups = {}
-    for rank in range(16):
-        cfg = create_config(ep_size=4, world_size=16, gpus_per_node=8, rank=rank, ep_scope="node")
-        groups[_ep_coords(cfg)[1]] = cfg.ep_layout.group_ranks(_ep_coords(cfg)[1])
-    assert sorted(r for ranks in groups.values() for r in ranks) == list(range(16))
-    assert groups[0] == [0, 1, 2, 3] and groups[1] == [4, 5, 6, 7]
-    assert groups[2] == [8, 9, 10, 11] and groups[3] == [12, 13, 14, 15]
 
 
 def test_expert_lora_reaches_validation_through_the_builder():

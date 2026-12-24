@@ -3,8 +3,6 @@
 whole FFN. Negative controls replace one sum with the identity."""
 
 import contextlib
-import json
-from pathlib import Path
 
 import pytest
 import torch
@@ -13,7 +11,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer import layer as layer_module
 from tests.common.ep_stubs import StubEPLayerBase
-from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo import gloo_rank_results
 
 ETP = 2
 EXPERTS, HIDDEN, INTER, TOKENS, TOP_K = 4, 8, 8, 6, 2
@@ -77,7 +75,7 @@ def _close(got: torch.Tensor, expected: torch.Tensor) -> bool:
     return got.shape == expected.shape and torch.allclose(got, expected, rtol=TOLERANCE, atol=TOLERANCE)
 
 
-def _worker(rank: int, output_dir: str, broken: str | None) -> None:
+def _worker(rank: int, broken: str | None) -> dict[str, bool]:
     if broken is not None:
         setattr(layer_module, BREAKS[broken][0], _Identity)
     generator = torch.Generator().manual_seed(SEED)
@@ -98,7 +96,7 @@ def _worker(rank: int, output_dir: str, broken: str | None) -> None:
         "up_proj": sharded._etp_narrow(whole.up_proj.grad, 2),
         "down_proj": sharded._etp_narrow(whole.down_proj.grad, 1),
     }
-    result = {
+    return {
         "output": _close(got[0], expected[0]),
         "token_grad": _close(got[1], expected[1]),
         "routing_weight_grad": _close(got[2], expected[2]),
@@ -107,23 +105,17 @@ def _worker(rank: int, output_dir: str, broken: str | None) -> None:
         ),
         "combine_output_untouched": torch.equal(sharded.dispatcher.returned, sharded.dispatcher.returned_values),
     }
-    Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
 
-def _run(tmp_path: Path, broken: str | None) -> list[dict]:
-    run_gloo_ranks(_worker, ETP, str(tmp_path), broken)
-    return [json.loads(Path(tmp_path, f"rank{rank}.json").read_text()) for rank in range(ETP)]
-
-
-def test_the_expert_tp_layer_reproduces_the_whole_ffn(tmp_path):
-    for rank, result in enumerate(_run(tmp_path, None)):
+def test_the_expert_tp_layer_reproduces_the_whole_ffn():
+    for rank, result in enumerate(gloo_rank_results(_worker, ETP, None)):
         assert result == dict.fromkeys(CHECKS, True), f"rank {rank}: {result}"
 
 
 @pytest.mark.parametrize("broken", sorted(BREAKS))
-def test_each_dropped_sum_is_caught(tmp_path, broken):
+def test_each_dropped_sum_is_caught(broken):
     expected = {check: check not in BREAKS[broken][1] for check in CHECKS}
-    for rank, result in enumerate(_run(tmp_path, broken)):
+    for rank, result in enumerate(gloo_rank_results(_worker, ETP, broken)):
         assert result == expected, f"rank {rank} with {broken} dropped: {result}"
 
 
