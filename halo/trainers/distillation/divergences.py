@@ -191,6 +191,56 @@ def teacher_topk_loss(
     return temperature_rescaled(loss_fn(student_logprobs, teacher_logprobs, 1.0), temperature)
 
 
+def sampled_forward_kl_loss(
+    student_logits: torch.Tensor, target_ids: torch.Tensor, target_probs: torch.Tensor, temperature: float
+) -> torch.Tensor:
+    """Forward KL ``T**2 * sum_k t_k (log t_k - log p_k)`` per row against a sampled sparse target (Random Sampling KD,
+    arXiv:2503.16870): ``target_probs`` are draw counts over N at the ``target_ids`` of ``[rows, K]``, zero on padding.
+    ``p`` is the student's softmax over its whole row, so its gradient ``T * (p - t)`` is unbiased for full KD's."""
+    student_logprobs = softened_log_probs(student_logits, temperature).gather(-1, target_ids)
+    divergence = torch.xlogy(target_probs, target_probs) - target_probs * student_logprobs
+    return temperature_rescaled(divergence.sum(-1), temperature)
+
+
+def sampled_soft_cross_entropy_loss(
+    student_logits: torch.Tensor, target_ids: torch.Tensor, target_probs: torch.Tensor, temperature: float
+) -> torch.Tensor:
+    """``-T**2 * sum_k t_k log p_k`` per row: :func:`sampled_forward_kl_loss` less the target's entropy, the same
+    gradient."""
+    student_logprobs = softened_log_probs(student_logits, temperature).gather(-1, target_ids)
+    return temperature_rescaled(-(target_probs * student_logprobs).sum(-1), temperature)
+
+
+# The losses a sampled target serves: the two linear in the teacher's probabilities, so the expected gradient over the
+# draws is full KD's. Their keys are pinned to TEACHER_TARGET_DISTILL_LOSSES by a test.
+SAMPLED_TARGET_DIVERGENCES: dict[str, Callable[..., torch.Tensor]] = {
+    "kl_divergence": sampled_forward_kl_loss,
+    "soft_cross_entropy": sampled_soft_cross_entropy_loss,
+}
+
+
+def sampled_target_terms(
+    loss_fn: Callable[..., torch.Tensor],
+    student_logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    target_probs: torch.Tensor,
+    temperature: float,
+    hard_labels: torch.Tensor,
+    *,
+    trains_cross_entropy: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(divergence, cross-entropy)`` per position of ``[B, S, V]`` student logits against ``[B, S, K]`` sampled
+    targets, from one chunked pass; the cross-entropy carries a gradient only when ``trains_cross_entropy``."""
+
+    def per_token(student: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, labels: torch.Tensor):
+        divergence = loss_fn(student, ids, probs, temperature)
+        cross_entropy = _token_cross_entropy(student if trains_cross_entropy else student.detach(), labels)
+        return torch.stack([divergence, cross_entropy.to(divergence.dtype)], dim=-1)
+
+    both = map_token_chunks(per_token, student_logits, target_ids, target_probs, hard_labels)
+    return both[..., 0], both[..., 1]
+
+
 # Pinned by a test against each arm's config Literal (SelfDistillationLoss, TeacherDistillationConfig.distill_loss):
 # the config layer imports no trainer.
 DIVERGENCES: dict[str, Callable[..., torch.Tensor]] = {
@@ -415,13 +465,9 @@ def verify_same_token_ids(tokenizer, scorer_tokenizer) -> None:
         )
 
 
-def resolve_shared_vocab_width(config, scorer_config, tokenizer, scorer_tokenizer) -> int | None:
-    """``None`` for the whole row; rows past ``len(tokenizer)`` are embedding padding no token reaches. Reads only
-    configs and tokenizers, so a script can call it before any scorer weight loads."""
-    if scorer_tokenizer is not tokenizer:
-        verify_same_token_ids(tokenizer, scorer_tokenizer)
-    model_rows = config.get_text_config().vocab_size
-    scorer_rows = scorer_config.get_text_config().vocab_size
+def resolve_vocab_width_of_rows(model_rows: int, scorer_rows: int, tokenizer) -> int | None:
+    """``None`` for the whole row, else ``len(tokenizer)``: rows past it are embedding padding no token reaches.
+    From the two logit-row counts alone, for a scorer known by its config."""
     if model_rows == scorer_rows:
         return None
     if min(model_rows, scorer_rows) < len(tokenizer):
@@ -430,6 +476,16 @@ def resolve_shared_vocab_width(config, scorer_config, tokenizer, scorer_tokenize
             f"rows than the tokenizer's {len(tokenizer)} ids, so some token has no logit to compare."
         )
     return len(tokenizer)
+
+
+def resolve_shared_vocab_width(config, scorer_config, tokenizer, scorer_tokenizer) -> int | None:
+    """:func:`resolve_vocab_width_of_rows` of two models whose tokenizers map every token to the same id. Reads only
+    configs and tokenizers, so a script can call it before any scorer weight loads."""
+    if scorer_tokenizer is not tokenizer:
+        verify_same_token_ids(tokenizer, scorer_tokenizer)
+    return resolve_vocab_width_of_rows(
+        config.get_text_config().vocab_size, scorer_config.get_text_config().vocab_size, tokenizer
+    )
 
 
 def reject_topk_covering_vocab(topk: int | None, vocab_width: int | None, model) -> None:

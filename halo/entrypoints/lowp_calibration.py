@@ -16,6 +16,7 @@ from torch import nn
 from halo.checkpoint.tools.lowp_calibration import (
     DENSE_SITE,
     EXPERTS_SITE,
+    SCOPE_FIELDS,
     CalibrationSite,
     calibration_tensors,
     read_calibration_manifest,
@@ -40,7 +41,6 @@ logger = logging.getLogger(__name__)
 CALIBRATED_PRECISION = "fp4"
 # The split the rows are drawn from: an evaluation split stays held out for whoever scores the export.
 CALIBRATION_SPLIT = "train"
-_SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
 _LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only")
 
 
@@ -262,13 +262,21 @@ def select_calibration_rows(dataset, rows: int, seed: int):
 
 
 def rows_fingerprint(dataset) -> tuple[str, int]:
-    """``(sha256 over every row's input_ids, total tokens)``: two passes scored the same rows exactly when it agrees."""
+    """``(sha256 over the row count and every row's input_ids and, where rows carry them, seq_lengths, each under its
+    column's name, total tokens)``: two passes scored the same rows exactly when it agrees. The packing collator reads
+    ``seq_lengths`` for each document's positions and label mask, so the same tokens split into other documents score
+    otherwise, and one packed row must not hash as two plain ones."""
     digest, tokens = hashlib.sha256(), 0
-    for input_ids in dataset["input_ids"]:
-        ids = torch.as_tensor(input_ids, dtype=torch.int64)
-        tokens += ids.numel()
-        digest.update(ids.numel().to_bytes(8, "little"))
-        digest.update(ids.numpy().tobytes())
+    columns = [name for name in ("input_ids", "seq_lengths") if name in dataset.column_names]
+    digest.update(len(dataset).to_bytes(8, "little"))
+    for row in dataset.select_columns(columns):
+        for name in columns:
+            digest.update(name.encode())
+            values = torch.as_tensor(row[name], dtype=torch.int64)
+            if name == "input_ids":
+                tokens += values.numel()
+            digest.update(values.numel().to_bytes(8, "little"))
+            digest.update(values.numpy().tobytes())
     return digest.hexdigest(), tokens
 
 
@@ -372,7 +380,7 @@ def run_lowp_calibration(
         "lowp_precision": lowp.precision,
         "format": LOWP_RECIPES[lowp.precision].quant_format if observes else None,
         # The export restates this scope; one that differs quantizes other modules than these statistics cover.
-        "scope": {f.name: getattr(lowp, f.name) for f in fields(LowpSpec) if f.name in _SCOPE_FIELDS},
+        "scope": {f.name: getattr(lowp, f.name) for f in fields(LowpSpec) if f.name in SCOPE_FIELDS},
         "model": model_source,
         "rows": {
             "split": CALIBRATION_SPLIT,

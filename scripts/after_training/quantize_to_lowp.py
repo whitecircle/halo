@@ -17,7 +17,8 @@ The weights the export quantizes are those the training conversion converts in t
 builds; all else is copied unchanged. The ``lowp_*`` scope knobs the run trained with must be passed back in, and
 the export refuses them before any write where they disagree with the ``lowp_training.json`` a low-precision run saves
 beside its weights (a merge or a vocabulary patch drops that file, and its output exports at the flags given). So must
-the run's precision flags, unless the checkpoint's ``training_args.bin`` records them."""
+the run's precision flags, unless the checkpoint's ``training_args.bin`` records them. ``--calibration`` adds each
+nvfp4 module's static ``<name>.input_global_scale`` from a ``calibrate_lowp.py`` directory, for an engine's W4A4."""
 
 import argparse
 from typing import get_args
@@ -97,6 +98,13 @@ def parse_args():
         "calibrate_lowp.py scores against the source.",
     )
     p.add_argument(
+        "--calibration",
+        default=None,
+        help="A directory scripts/after_training/calibrate_lowp.py wrote: an nvfp4 compressed-tensors export then "
+        "writes each quantized module's static input_global_scale and declares its activations quantized (W4A4). "
+        "A pass over another scope or module set is refused before any write.",
+    )
+    p.add_argument(
         "--verify",
         action="store_true",
         help="Report the max round-trip dequant relerr, and fail when it exceeds the format's own error.",
@@ -126,6 +134,7 @@ def main() -> None:
         verify=a.verify,
         export_format=a.export_format,
         dequantized=a.dequantized,
+        calibration_dir=a.calibration,
     )
 
 
