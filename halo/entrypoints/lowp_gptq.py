@@ -77,11 +77,12 @@ class GptqSettings:
             raise ValueError(f"calibration_gptq_budget_gib must be positive, got {self.budget_gib}.")
 
 
-def reject_unsupported_gptq(settings: GptqSettings | None, dist_args) -> None:
+def reject_unsupported_gptq(settings: GptqSettings | None, args, dist_args) -> None:
     """Refuse, before any load, a GPTQ pass that cannot round what it claims: under a quantized forward (the Hessians
     are the bf16 model's), under ``moe_backend: mok``, whose kernels compute the experts without the grouped
-    projections the observer reads, and across nodes that write to filesystems of their own, where rank 0's directory
-    would miss the other nodes' codes."""
+    projections the observer reads, with ``mtp_loss_weight`` set, which builds the MTP head whose stored weights an
+    export keeps to nearest, and across nodes that write to filesystems of their own, where rank 0's directory would
+    miss the other nodes' codes."""
     if settings is None:
         return
     if dist_args.lowp_precision != "bf16":
@@ -95,6 +96,13 @@ def reject_unsupported_gptq(settings: GptqSettings | None, dist_args) -> None:
             "calibration_gptq_format reads each expert's input where the grouped GEMM runs, and moe_backend 'mok' "
             "computes the experts in MoK's own kernels, which no observer sees: every expert would be rounded to "
             "nearest. Run the GPTQ pass under moe_backend: deepep, which computes the same bf16 function."
+        )
+    if args.mtp_loss_weight > 0:
+        raise ValueError(
+            f"calibration_gptq_format rounds the trunk, and mtp_loss_weight={args.mtp_loss_weight} builds the MTP head "
+            f"beside it. The pass would round a head that joins the trunk's layers (GLM-4 MoE Lite's), and the export, "
+            f"which keeps a stored head to nearest, would refuse those codes. Remove mtp_loss_weight and the other "
+            f"mtp_* keys: the trunk's inputs do not depend on the head."
         )
     if get_num_nodes() > 1 and not is_output_shared_filesystem():
         raise ValueError(

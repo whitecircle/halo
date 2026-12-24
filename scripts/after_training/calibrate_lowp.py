@@ -93,7 +93,7 @@ def main():
     )
     reject_unsupported_calibration(args, sft_config, model_config, dist_args, rows=calibration.calibration_rows)
     gptq = calibration.gptq_settings()
-    reject_unsupported_gptq(gptq, dist_args)
+    reject_unsupported_gptq(gptq, args, dist_args)
     # The pass is one evaluation: the collator and the row rules size for an eval batch only on a run that evaluates,
     # and no tracker run opens for it.
     sft_config.eval_strategy = IntervalStrategy.EPOCH

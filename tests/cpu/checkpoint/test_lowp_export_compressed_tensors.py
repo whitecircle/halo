@@ -882,17 +882,29 @@ def test_a_left_out_expert_beyond_the_sites_count_is_refused(tmp_path):
         calibrated_input_scales(calibration, modules, fmt="nvfp4", scope=scope, left_out=left_out)
 
 
+def _checkpoint_with_head(tmp_path, family: str, overrides: dict | None) -> str:
+    """Family ``family``'s tiny trunk beside its stored MTP head, one Linear per expert, as engines read them."""
+    write_checkpoint_with_tail(family, tmp_path / "stored", per_expert=True, overrides=overrides)
+    unfuse_checkpoint(str(tmp_path / "stored"), str(tmp_path / "src"))
+    return str(tmp_path / "src")
+
+
 @pytest.mark.parametrize(
     ("family", "overrides", "head", "remedy"),
     [
-        ("qwen3_5", None, r"mtp\.layers\.0\.", r"--exclude cannot leave a head under mtp\.\* out"),
+        (
+            "qwen3_5",
+            None,
+            r"mtp\.layers\.0\.",
+            r"--exclude cannot leave a head under mtp\.\* out.*Export without --calibration",
+        ),
         # Stored as decoder layer num_hidden_layers, found only as a key past the trunk its config declares (no load
         # ignore names it), as GLM-4.7-Flash declares num_nextn_predict_layers: 1.
         (
             "glm4_moe_lite",
             {"num_nextn_predict_layers": 1},
             r"model\.layers\.2\.",
-            r"decoder layer\(s\) \[2\] past the trunk.*layers\\\.2\\\.",
+            r"decoder layer\(s\) \[2\] past the trunk.*pass --exclude '.*'\. Or export without --calibration",
         ),
     ],
     ids=["under-mtp", "decoder-layer"],
@@ -903,27 +915,105 @@ def test_a_stored_mtp_head_is_refused_by_name_before_the_calibration_is_read(
     """No pass observes a stored MTP head: an fp4 run builds none, and a forward without one never runs it. The way out
     the refusal names depends on where the head is stored. The weight-only export of the same checkpoint quantizes the
     head with the trunk."""
-    src = tmp_path / "src"
-    write_checkpoint_with_tail(family, tmp_path / "stored", per_expert=True, overrides=overrides)
-    # Engines read one Linear per expert, so the fused trunk is un-fused first. The un-fuse drops the head, which its
-    # class does not build, so the stored head is put back beside the trunk, as a release stores the two.
-    unfuse_checkpoint(str(tmp_path / "stored"), str(src))
-    stored = load_file(str(tmp_path / "stored" / "model.safetensors"))
-    (trunk_file,) = src.glob("*.safetensors")
-    trunk = load_file(str(trunk_file))
-    save_file({**{key: value for key, value in stored.items() if re.match(head, key)}, **trunk}, str(trunk_file))
+    src = _checkpoint_with_head(tmp_path, family, overrides)
     with pytest.raises(ValueError, match=rf"stored MTP head .*'{head}.*{remedy}"):
         quantize_checkpoint(
-            str(src),
+            src,
             str(tmp_path / "out"),
             "nvfp4",
             export_format=COMPRESSED_TENSORS,
             calibration_dir=str(tmp_path / "never-read"),
         )
     assert not (tmp_path / "out").exists()
-    quantize_checkpoint(str(src), str(tmp_path / "weight-only"), "nvfp4", export_format=COMPRESSED_TENSORS)
+    quantize_checkpoint(src, str(tmp_path / "weight-only"), "nvfp4", export_format=COMPRESSED_TENSORS)
     saved = {key for shard in (tmp_path / "weight-only").glob("*.safetensors") for key in load_file(shard)}
     assert any(re.match(head, key) and key.endswith(".weight_packed") for key in saved)
+
+
+def _trunk_sites(modules: list[str], live_names) -> tuple[list[CalibrationSite], dict[str, tuple[str, int]]]:
+    """The sites a pass observes for the stored ``modules``, every abs-max another power of two, and the site and expert
+    index each module reads: a dense module its live name's, an expert's projection its layer's at its index."""
+    amax: dict[tuple[str, str], dict[int, float]] = {}
+    reads = {}
+    for module in modules:
+        layer, _, rest = module.partition(".experts.")
+        if rest:
+            expert, proj = rest.split(".")
+            site, kind, index = (
+                f"{layer}.{'down_proj' if proj == 'down_proj' else 'gate_up_proj'}",
+                EXPERTS_SITE,
+                int(expert),
+            )
+        else:
+            site, kind, index = live_names[f"{module}.weight"][0].removesuffix(".weight"), DENSE_SITE, 0
+        amax.setdefault((site, kind), {}).setdefault(index, 2.0 ** sum(map(len, amax.values())))
+        reads[module] = (site, index)
+    sites = [
+        CalibrationSite(site, kind, torch.tensor([found[i] for i in range(len(found))]), torch.full((len(found),), 5))
+        for (site, kind), found in amax.items()
+    ]
+    return sites, reads
+
+
+@pytest.mark.parametrize(
+    ("family", "overrides", "head", "window"),
+    [
+        ("glm4_moe_lite", {"num_nextn_predict_layers": 1}, r"model\.layers\.2\.", {}),
+        # The targets name the trunk's block 1 alone, so they do not reach the head at mtp.layers.0.
+        ("qwen3_5", None, r"mtp\.", {"keep_first_blocks": 1}),
+    ],
+    ids=["decoder-layer", "under-mtp-with-a-window"],
+)
+def test_a_stored_mtp_head_left_out_exports_beside_a_calibrated_trunk(tmp_path, family, overrides, head, window):
+    """``--exclude`` widened by the head's layers keeps the head in bf16 as stored, outside the targets, and every trunk
+    module takes its site's scale. For a head stored as decoder layers the value is the one the refusal prints, which
+    keeps the export's own ``--exclude``."""
+    src = _checkpoint_with_head(tmp_path, family, overrides)
+    exclude = rf"{lowp_export.DEFAULT_EXCLUDE}|{head}"
+    if not window:
+        given = rf"{lowp_export.DEFAULT_EXCLUDE}|\bq_proj\b"
+        with pytest.raises(ValueError, match="stored MTP head") as refusal:
+            quantize_checkpoint(
+                src,
+                str(tmp_path / "out"),
+                "nvfp4",
+                export_format=COMPRESSED_TENSORS,
+                calibration_dir=str(tmp_path / "never-read"),
+                exclude=given,
+            )
+        exclude = re.search(r"pass --exclude '(.*)'\. Or", str(refusal.value))[1]
+        assert exclude == rf"{given}|layers\.2\."
+    stored = {
+        key: value for shard in (tmp_path / "src").glob("*.safetensors") for key, value in load_file(shard).items()
+    }
+    view = lowp_export._resolve_model_view(src, trust_remote_code=False)
+    projections = {key.removesuffix(".weight") for key in stored if re.search(r"\.(gate|up|down)_proj\.weight$", key)}
+    heads = {module for module in projections if re.match(head, module)}
+    kept = {module for module in projections - heads if window and ".layers.0." in module}
+    trunk = sorted(projections - heads - kept)
+    assert heads and trunk, "premise: a stored head beside the trunk's MLPs"
+    sites, reads = _trunk_sites(trunk, view.live_names)
+    scope = {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 0, "keep_last_blocks": 0}
+    calibration = _calibration(tmp_path, sites, scope={**scope, **window})
+    statistics = load_file(os.path.join(calibration, CALIBRATION_STATISTICS_FILE))
+    out = tmp_path / "out"
+    quantize_checkpoint(
+        src,
+        str(out),
+        "nvfp4",
+        export_format=COMPRESSED_TENSORS,
+        calibration_dir=calibration,
+        exclude=exclude,
+        **window,
+    )
+    saved = {key: value for shard in out.glob("*.safetensors") for key, value in load_file(shard).items()}
+    suffix = ".input_global_scale"
+    assert {key.removesuffix(suffix) for key in saved if key.endswith(suffix)} == set(trunk)
+    for module, (site, index) in reads.items():
+        assert torch.equal(saved[f"{module}{suffix}"], statistics[f"{site}{suffix}"][index].reshape(1)), module
+    assert all(torch.equal(saved[f"{module}.weight"], stored[f"{module}.weight"]) for module in heads | kept)
+    (group,) = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"].values()
+    assert not any(_engine_matches(module, group["targets"]) for module in heads | kept)
 
 
 def test_the_script_passes_calibration_through(tmp_path):

@@ -424,7 +424,8 @@ class _ExportTally:
     max_relerr: float = 0.0
     worst_relerr_name: str | None = None
     rescaled: int = 0
-    # --rounding gptq: weights written from GPTQ's codes, and those left to round-to-nearest (starved experts).
+    # --rounding gptq: weights written from GPTQ's codes, and those left to round-to-nearest (starved experts, a stored
+    # MTP head).
     gptq_rounded: int = 0
     gptq_nearest: int = 0
     weight_map: dict[str, str] = field(default_factory=dict)
@@ -836,7 +837,8 @@ def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bo
     return out_tensors
 
 
-def _log_export(tally: _ExportTally, fmt: str, *, verify: bool) -> None:
+def _log_export(tally: _ExportTally, fmt: str, *, verify: bool, mtp_head: int) -> None:
+    """``mtp_head`` of the weights ``--rounding gptq`` rounded to nearest are a stored MTP head's."""
     block = FORMAT_BLOCK_SIZE[fmt]
     logger.info(
         f"quantized {len(tally.quantized)} weights to {fmt}; copied {tally.copied} tensors unchanged; "
@@ -844,8 +846,9 @@ def _log_export(tally: _ExportTally, fmt: str, *, verify: bool) -> None:
     )
     if tally.gptq_rounded or tally.gptq_nearest:
         logger.info(
-            f"  {tally.gptq_rounded} weights written from GPTQ's codes; {tally.gptq_nearest} rounded to nearest (experts "
-            f"the calibration pass saw too few tokens for)."
+            f"  {tally.gptq_rounded} weights written from GPTQ's codes; {tally.gptq_nearest} rounded to nearest "
+            f"({tally.gptq_nearest - mtp_head} of experts the calibration pass saw too few tokens for, {mtp_head} of a "
+            f"stored MTP head, which has no codes)."
         )
     if tally.rescaled:
         logger.info(
@@ -918,7 +921,8 @@ def _write_manifest(
             f"layer's output error over the calibration rows in rounding.dir, so they differ from the round-to-nearest "
             f"weights a QAT forward (lowp_precision: {lowp_precision}) quantized, and an export of a QAT run does not "
             f"reproduce its forward. A module whose experts received fewer than rounding.min_tokens calibration tokens "
-            "is rounded to nearest. Dequantize via halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale "
+            "is rounded to nearest, and so is a stored MTP head (rounding.mtp_head_modules), which has no codes. "
+            "Dequantize via halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale "
             "is the reciprocal of the stored weight_global_scale."
         )
     if merged_adapter:
@@ -1010,18 +1014,19 @@ def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None, ex
 def _reject_unshared_pair_scales(
     fmt: str, export_format: ExportFormat, modules: list[str], left_out: Sequence[str] = ()
 ) -> None:
-    """Refuse nvfp4 GPTQ codes outside compressed-tensors where the scope covers a gate and up pair, whether the
-    export selects both or ``--include`` / ``--exclude`` leave one out: the pass rounds a pair under the larger of
-    their global scales, as compressed-tensors writes a merged layer, and Halo's own layout gives each its own. A
-    gateless family (up and down only) shares no scale, and exports its codes in Halo's own layout (compressed-tensors
-    refuses its experts). Headers only, ahead of the codes."""
+    """Refuse nvfp4 GPTQ codes outside compressed-tensors where the export writes either half of a gate and up pair,
+    the other selected too or ``left_out`` by ``--include`` / ``--exclude``: the pass rounds a pair under the larger of
+    their global scales, as compressed-tensors writes a merged layer, and Halo's own layout gives each its own. A pair
+    left out whole writes no codes. A gateless family (up and down only) shares no scale, and exports its codes in
+    Halo's own layout (compressed-tensors refuses its experts). Headers only, ahead of the codes."""
     if fmt != "nvfp4" or export_format == COMPRESSED_TENSORS:
         return
+    selected = set(modules)
     halves: dict[str, list[str]] = {}
     for module in [*modules, *left_out]:
         if (key := _merged_layer_key(f"{module}.weight")) is not None:
             halves.setdefault(key, []).append(module)
-    pair = next((sorted(found) for found in halves.values() if len(found) > 1), None)
+    pair = next((sorted(found) for found in halves.values() if len(found) > 1 and selected.intersection(found)), None)
     if pair is not None:
         raise ValueError(
             f"--rounding gptq rounds an nvfp4 gate and up ({pair[0]!r} with {pair[1]!r}) under the larger of their "
@@ -1073,31 +1078,29 @@ def _selected_matrices(plan: _ExportPlan) -> list[str]:
     return modules
 
 
-# A stored head's modules under an ``mtp`` module (Qwen3.5, Qwen3-Next), and its decoder index where it is stored as
-# decoder layers past the trunk (GLM-4 MoE Lite).
-_MTP_MODULE = re.compile(r"(?:^|\.)mtp\.")
-_DECODER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
-
-
-def _reject_uncalibrated_mtp_head(modules: list[str], mtp_tail: frozenset[str], calibration_dir: str) -> None:
+def _reject_uncalibrated_mtp_head(
+    modules: list[str], mtp_tail: frozenset[str], calibration_dir: str, exclude: str
+) -> None:
     """Refuse a calibrated export that quantizes a stored MTP head, ahead of reading the calibration directory: no pass
-    observes the head, so it has no input scale to write. The way out depends on where the head is stored."""
+    observes the head, so it has no input scale to write. The way out depends on where the head is stored: under an
+    ``mtp`` module (Qwen3.5, Qwen3-Next), or as decoder layers past the trunk (GLM-4 MoE Lite), which ``exclude``, the
+    export's own, can be widened to leave out."""
     head = sorted(module for module in modules if f"{module}.weight" in mtp_tail)
     if not head:
         return
     layers = sorted(
         {
-            int(match[1])
+            layer
             for module in head
-            if not _MTP_MODULE.search(module) and (match := _DECODER_INDEX.search(module))
+            if "mtp" not in module.split(".") and (layer := decoder_layer_index(module)) is not None
         }
     )
     if layers:
-        patterns = "|".join(f"layers\\.{layer}\\." for layer in layers)
+        widened = "|".join([exclude, *(f"layers\\.{layer}\\." for layer in layers)])
         remedy = (
             f"It is stored as decoder layer(s) {layers} past the trunk, which --exclude can leave in bf16 beside a "
-            f"calibrated trunk (add {patterns} to the default exclude). Or export without --calibration: the "
-            f"weight-only export quantizes the head with the trunk."
+            f"calibrated trunk: pass --exclude '{widened}'. Or export without --calibration: the weight-only export "
+            f"quantizes the head with the trunk."
         )
     else:
         remedy = (
@@ -1143,7 +1146,8 @@ def quantize_checkpoint(
     served with bf16 activations. ``calibration_dir``, a directory ``calibrate_lowp.py`` wrote, gives an nvfp4
     compressed-tensors export each quantized module's static ``input_global_scale`` and declares its activations
     quantized (W4A4). ``rounding`` ``gptq`` writes each module from the codes the GPTQ pass ``gptq_dir`` rounded
-    instead of rounding it to nearest, and a module whose experts that pass saw too few tokens for to nearest."""
+    instead of rounding it to nearest. A module whose experts that pass saw too few tokens for, and a stored MTP head,
+    which has no codes, round to nearest."""
     if export_format not in get_args(ExportFormat):
         raise ValueError(f"unknown export_format {export_format!r} (expected one of {list(get_args(ExportFormat))})")
     if calibration_dir is not None:
@@ -1222,7 +1226,7 @@ def quantize_checkpoint(
     # Modules the scope covers and --include / --exclude keep in high precision, which a pass observed or rounded.
     left_out = _left_out_modules(plan) if calibration_dir is not None or gptq_dir is not None else []
     if calibration_dir is not None:
-        _reject_uncalibrated_mtp_head(engine_modules, view.mtp_tail, calibration_dir)
+        _reject_uncalibrated_mtp_head(engine_modules, view.mtp_tail, calibration_dir, exclude)
         scales, input_scales = calibrated_input_scales(
             calibration_dir,
             engine_modules,
@@ -1235,8 +1239,8 @@ def quantize_checkpoint(
     if gptq_dir is not None:
         rounded_modules = engine_modules if export_format == COMPRESSED_TENSORS else _selected_matrices(plan)
         _reject_unshared_pair_scales(fmt, export_format, rounded_modules, left_out)
-        # No pass builds a stored MTP head's forward (an fp4 run builds none, a bf16 one never runs stored weights),
-        # so the head keeps round-to-nearest and is counted with the starved experts.
+        # A GPTQ pass refuses mtp_loss_weight, the one setting that builds an MTP head, so a stored head has no codes:
+        # it keeps round-to-nearest, counted beside the starved experts.
         head = [module for module in rounded_modules if f"{module}.weight" in view.mtp_tail]
         trunk = [module for module in rounded_modules if module not in head]
         gptq = read_gptq_weights(
@@ -1253,7 +1257,7 @@ def quantize_checkpoint(
             gptq.provenance["mtp_head_modules"] = len(head)
             logger.info(
                 f"--rounding gptq: the stored MTP head's {len(head)} module(s) (e.g. {head[0]!r}) keep round-to-nearest, "
-                f"as no calibration pass runs the head."
+                f"as a GPTQ pass builds no head."
             )
         plan = replace(plan, gptq=gptq)
     # After the header-only refusals, since it reads the merged partitions' data.
@@ -1325,4 +1329,5 @@ def quantize_checkpoint(
             f"{input_scales['dir']} ({input_scales['rows']} rows, {input_scales['tokens']} tokens): the config "
             f"declares {fmt} activations quantized under them (W4A4)."
         )
-    _log_export(tally, fmt, verify=verify)
+    mtp_head = plan.gptq.provenance.get("mtp_head_modules", 0) if plan.gptq is not None else 0
+    _log_export(tally, fmt, verify=verify, mtp_head=mtp_head)

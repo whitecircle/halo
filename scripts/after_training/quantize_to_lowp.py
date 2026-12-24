@@ -43,7 +43,12 @@ def parse_args():
         default=DEFAULT_INCLUDE,
         help="Regex narrowing the quantized set (dense MLP projections and declared expert weights).",
     )
-    p.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="Regex of weight names to keep high precision.")
+    p.add_argument(
+        "--exclude",
+        default=DEFAULT_EXCLUDE,
+        help="Regex of weight names to keep high precision. It replaces the default, so repeat that in a wider one "
+        "(default: %(default)s).",
+    )
     # The training run's lowp scope, which the checkpoint does not carry; same names and defaults as ParallelismConfig.
     p.add_argument(
         "--lowp_apply_dense_mlp",

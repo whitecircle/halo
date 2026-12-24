@@ -5,6 +5,7 @@ one must be written as rounded, a starved expert to nearest. Every refusal comes
 the codes were not rounded from included."""
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -242,13 +243,17 @@ def test_a_correlated_pass_is_written_as_rounded_and_recorded(tmp_path, fmt):
     assert _manifest(tmp_path / "rtn")["rounding"] == {"method": "rtn"}
 
 
-def test_a_starved_expert_is_rounded_to_nearest(tmp_path):
+def test_a_starved_expert_is_rounded_to_nearest(tmp_path, caplog):
     gptq = _gptq(tmp_path, _weights(), "nvfp4", starved=1)
     record = json.loads((tmp_path / "gptq" / CALIBRATION_MANIFEST_FILE).read_text())["gptq"]
     assert record["sites"]["model.layers.1.mlp.gate_up_proj"]["starved"] == 1
     assert record["starved_expert_layers"] == 1 and record["expert_layers"] == (_BLOCKS - 1) * _EXPERTS
     nearest = _export(tmp_path, "rtn", "nvfp4", export_format=COMPRESSED_TENSORS)
-    rounded = _export(tmp_path, "gptq_out", "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq)
+    with caplog.at_level(logging.INFO, logger=lowp_export.__name__):
+        rounded = _export(
+            tmp_path, "gptq_out", "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq
+        )
+    assert "3 rounded to nearest (3 of experts the calibration pass saw too few tokens for, 0 of a" in caplog.text
     for module in _modules():
         same = torch.equal(rounded[f"{module}.weight_packed"], nearest[f"{module}.weight_packed"])
         assert same == module.startswith("model.layers.1.mlp.experts.1."), module
@@ -288,8 +293,8 @@ def _gptq_directory(tmp_path, groups: list, fmt: str, model: str) -> str:
     return directory
 
 
-def test_a_stored_mtp_head_keeps_round_to_nearest(tmp_path):
-    """No pass runs a stored MTP head, so a Qwen3.5 release's head has no codes. The export rounds it to nearest and
+def test_a_stored_mtp_head_keeps_round_to_nearest(tmp_path, caplog):
+    """A GPTQ pass builds no MTP head, so a Qwen3.5 release's stored head has no codes. The export rounds it to nearest and
     counts it, and every trunk module still comes from the codes: a diagonal pass exports the round-to-nearest export
     bit for bit."""
     src = tmp_path / "src"
@@ -314,12 +319,16 @@ def test_a_stored_mtp_head_keeps_round_to_nearest(tmp_path):
     directory = _gptq_directory(tmp_path, groups, "nvfp4", "qwen3_5")
     nearest, rounded = tmp_path / "rtn", tmp_path / "gptq_out"
     quantize_checkpoint(str(src), str(nearest), "nvfp4", export_format=COMPRESSED_TENSORS)
-    quantize_checkpoint(
-        str(src), str(rounded), "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=directory
-    )
+    with caplog.at_level(logging.INFO, logger=lowp_export.__name__):
+        quantize_checkpoint(
+            str(src), str(rounded), "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=directory
+        )
+    assert f"{len(head)} rounded to nearest (0 of experts" in caplog.text
+    assert f"{len(head)} of a stored MTP head" in caplog.text
     want, got = ({k: v for f in d.glob("*.safetensors") for k, v in load_file(f).items()} for d in (nearest, rounded))
     assert set(got) == set(want)
     assert all(torch.equal(got[key].view(torch.uint8), want[key].view(torch.uint8)) for key in want)
+    assert "so is a stored MTP head (rounding.mtp_head_modules)" in _manifest(rounded)["note"]
     provenance = _manifest(rounded)["rounding"]
     assert provenance["mtp_head_modules"] == len(head) == provenance["round_to_nearest_modules"]
     assert provenance["rounded_modules"] == 3 * len(trunk)
@@ -508,10 +517,20 @@ def test_nvfp4_in_halos_own_layout_is_refused(tmp_path):
         # pair's scale.
         ("nvfp4", BLOCK_SCALED, ("gate_proj", "down_proj"), ("up_proj",), True),
         ("nvfp4", BLOCK_SCALED, ("gate_proj", "down_proj"), (), False),
+        # Neither half is written, so no codes sit under the pair's scale.
+        ("nvfp4", BLOCK_SCALED, ("down_proj",), ("gate_proj", "up_proj"), False),
         ("nvfp4", COMPRESSED_TENSORS, ("gate_proj", "up_proj", "down_proj"), (), False),
         ("mxfp4", BLOCK_SCALED, ("gate_proj", "up_proj", "down_proj"), (), False),
     ],
-    ids=["gated-own-layout", "gateless-own-layout", "up-left-out", "gate-alone", "compressed-tensors", "mxfp4"],
+    ids=[
+        "gated-own-layout",
+        "gateless-own-layout",
+        "up-left-out",
+        "gate-alone",
+        "pair-left-out",
+        "compressed-tensors",
+        "mxfp4",
+    ],
 )
 def test_only_a_gate_and_up_pair_keeps_nvfp4_gptq_out_of_halos_own_layout(
     fmt, export_format, projections, left_out, refused
@@ -527,6 +546,26 @@ def test_only_a_gate_and_up_pair_keeps_nvfp4_gptq_out_of_halos_own_layout(
             lowp_export._reject_unshared_pair_scales(fmt, export_format, modules(projections), modules(left_out))
     else:
         lowp_export._reject_unshared_pair_scales(fmt, export_format, modules(projections), modules(left_out))
+
+
+def test_a_pair_half_left_out_of_halos_own_layout_is_refused(tmp_path):
+    """The gate's codes sit under the scale it shares with the up ``--exclude`` keeps in bf16."""
+    exclude = DEFAULT_EXCLUDE + r"|\bup_proj\b"
+    _refused(tmp_path, "rounds an nvfp4 gate and up", export_format=BLOCK_SCALED, exclude=exclude)
+
+
+def test_a_pair_left_out_whole_exports_the_downs_codes_in_halos_own_layout(tmp_path):
+    ckpt = _weights()
+    gptq = _gptq(tmp_path, ckpt, "nvfp4")
+    out = _export(
+        tmp_path, "out", "nvfp4", export_format=BLOCK_SCALED, rounding="gptq", gptq_dir=gptq, include=r"\bdown_proj\b"
+    )
+    weights = read_gptq_weights(gptq, _modules(), fmt="nvfp4", scope=_SCOPE, compute_dtype=torch.bfloat16)
+    for module in _modules():
+        if module.endswith(".down_proj"):
+            assert torch.equal(out[f"{module}.weight_packed"], weights.tensor(module).data), module
+        else:
+            assert torch.equal(out[f"{module}.weight"], ckpt[f"{module}.weight"]), module
 
 
 def test_the_shared_scale_pre_pass_rounds_nothing_gptq_covers(tmp_path, monkeypatch):

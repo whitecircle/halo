@@ -23,6 +23,7 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBl
 
 from halo.checkpoint.tools.lowp_calibration import CALIBRATION_MANIFEST_FILE, DENSE_SITE, EXPERTS_SITE
 from halo.checkpoint.tools.lowp_gptq import read_gptq_weights
+from halo.configs.sft import SFTScriptArguments
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
@@ -361,8 +362,12 @@ def test_the_pass_writes_codes_an_export_reads_back(tmp_path):
         weights.verify("mlp.experts.0.gate_proj", -gate)
 
 
-def _gptq_args(**given) -> SimpleNamespace:
-    return SimpleNamespace(**{"lowp_precision": "bf16", "moe_backend": "deepep", **given})
+def _reject(fmt: str | None = "nvfp4", **given) -> None:
+    """The refusal ahead of the load, over a default SFT config with ``given`` set."""
+    settings = GptqSettings(fmt) if fmt is not None else None
+    keys = {"mtp_loss_weight": 0.0, "lowp_precision": "bf16", "moe_backend": "deepep", **given}
+    script_args = SimpleNamespace(mtp_loss_weight=keys.pop("mtp_loss_weight"))
+    reject_unsupported_gptq(settings, script_args, SimpleNamespace(**keys))
 
 
 @pytest.mark.parametrize(
@@ -371,12 +376,29 @@ def _gptq_args(**given) -> SimpleNamespace:
         ({"lowp_precision": "mxfp4"}, "takes the Hessians of the bf16 forward"),
         ({"lowp_precision": "fp4"}, "takes the Hessians of the bf16 forward"),
         ({"moe_backend": "mok"}, "MoK's own kernels, which no observer sees"),
+        ({"mtp_loss_weight": 0.1}, r"mtp_loss_weight=0\.1 builds the MTP head"),
     ),
 )
 def test_a_pass_gptq_cannot_round_is_refused_before_the_load(given, message):
     with pytest.raises(ValueError, match=message):
-        reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args(**given))
-    reject_unsupported_gptq(None, _gptq_args(**given))
+        _reject(**given)
+    _reject(None, **given)
+
+
+def test_the_script_refuses_an_mtp_head_before_the_load(monkeypatch):
+    """``mtp_loss_weight`` is an SFT script key, so the script hands that config to the refusal, ahead of the model."""
+    parsed = (
+        calibrate_lowp.CalibrationArguments(calibration_gptq_format="nvfp4"),
+        SFTScriptArguments(dataset="rows", mtp_loss_weight=0.1),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(lowp_precision="bf16", moe_backend="deepep"),
+    )
+    monkeypatch.setattr(calibrate_lowp, "parse_script_args", lambda *classes: parsed)
+    monkeypatch.setattr(calibrate_lowp, "reject_unsupported_calibration", lambda *args, **kwargs: None)
+    monkeypatch.setattr(calibrate_lowp, "build_trainer", lambda *args: pytest.fail("the model loaded"))
+    with pytest.raises(ValueError, match="builds the MTP head"):
+        calibrate_lowp.main()
 
 
 def test_nodes_writing_to_their_own_filesystems_are_refused(monkeypatch):
@@ -384,13 +406,13 @@ def test_nodes_writing_to_their_own_filesystems_are_refused(monkeypatch):
     monkeypatch.setattr(lowp_gptq, "get_num_nodes", lambda: 2)
     monkeypatch.setattr(lowp_gptq, "is_output_shared_filesystem", lambda: False)
     with pytest.raises(ValueError, match="filesystems of their own"):
-        reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
+        _reject()
     monkeypatch.setattr(lowp_gptq, "is_output_shared_filesystem", lambda: True)
-    reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
+    _reject()
     # One node writes every rank's file to its own filesystem, which is the output.
     monkeypatch.setattr(lowp_gptq, "get_num_nodes", lambda: 1)
     monkeypatch.setattr(lowp_gptq, "is_output_shared_filesystem", lambda: False)
-    reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
+    _reject()
 
 
 def test_a_pass_no_token_reached_is_stopped_before_rounding(tmp_path):
