@@ -13,7 +13,7 @@ from halo.configs.grpo import (
     RLRRArguments,
     RolloutWeightPrecisionArguments,
 )
-from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments
+from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments, DatasetNumProcArguments
 from halo.environments.rollout_config import ReasoningEffortChoice
 from halo.rewards.graders.verifiable import RLVR_REWARD_SOURCES
 from halo.rewards.terms import RewardTerm, parse_reward_terms, read_context_files, reject_veto_judges
@@ -22,6 +22,7 @@ from halo.rewards.terms import RewardTerm, parse_reward_terms, read_context_file
 @dataclass
 class OnlineGRPOScriptArguments(
     PromptDatasetArguments,
+    DatasetNumProcArguments,
     ChunkedLogprobsArguments,
     PackedMicrobatchArguments,
     RankBalanceArguments,

@@ -26,7 +26,7 @@ from halo.configs.grpo import (
     ScoreCenteringArguments,
 )
 from halo.configs.rollout_arguments import RolloutBudgetArguments, RolloutSamplingArguments
-from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments
+from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments, DatasetNumProcArguments
 from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES, WATCHDOG_WARN_FRACTION, nccl_timeout
 from halo.environments.rollout_config import (
     ENABLE_THINKING,
@@ -840,7 +840,7 @@ class EnvironmentConfig(ValidatedConfig):
 
 
 @dataclass
-class EnvironmentalGRPOScriptArguments(PromptDatasetArguments, CommonScriptArguments):
+class EnvironmentalGRPOScriptArguments(PromptDatasetArguments, DatasetNumProcArguments, CommonScriptArguments):
     """Dataset args; async infra is in AsyncRolloutConfig, env selection in EnvironmentConfig (parsed separately)."""
 
     PROJECT_NAME: ClassVar[str] = "environmental-grpo"

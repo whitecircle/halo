@@ -18,7 +18,7 @@ from halo.data.conversation import (
     resolve_conversation_feature,
     template_column_kwargs,
 )
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
+from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import blank_conversation
 from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
 from halo.data.sources.paths import TRAIN_TEST_SPLITS
@@ -130,6 +130,7 @@ def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
             DatasetDict({name: split}),
             process_for_rlvr,
             filter_field="prompt",
+            num_proc=resolve_map_num_proc(args.dataset_num_proc),
             remove_columns=[column for column in split.column_names if column not in features],
             desc="Processing dataset for RLVR Online GRPO",
             cache_key_extras={
