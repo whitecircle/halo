@@ -1005,7 +1005,7 @@ log-probs and the `isr_engine_reference` re-score is silently wrong. A hybrid re
 Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4, GLM-5 Next or Nemotron-H, writes a decoding request's state every
 `--mamba-track-interval` tokens (256 by default) into one of two slots, and the image rotates them on the
 result of the launch that wrote one. Upstream rotates on a guess at the next launch, so after a prefill
-between two decodes, or a prompt one token short of the interval, the prefix cache can keep a later state
+between two decodes, or a prompt one token short of a multiple of the interval, the prefix cache can keep a later state
 under an earlier prefix, and every request that matches the prefix starts from it with no error (the
 ordinary-decode part of sgl-project/sglang#60046). The build asserts the weight-sync routes, request
 schemas, rendezvous convention, the two join clean-up replies and the expert loader layouts the client
