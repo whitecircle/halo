@@ -340,18 +340,24 @@ def _absent_server(markers: tuple) -> str | None:
     return None
 
 
-def _ensure_port_budget(reservations: int) -> None:
+def _ensure_port_budget(reservations: int, *, mixed: bool = False) -> None:
     """Each launch attempt keeps its port open until pytest exits, even after a retry."""
     needed = len(os.listdir("/proc/self/fd")) + reservations + _LAUNCH_FD_MARGIN
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if soft == resource.RLIM_INFINITY or soft >= needed:
+    if soft == resource.RLIM_INFINITY:
         return
     if hard != resource.RLIM_INFINITY and hard < needed:
         raise pytest.UsageError(
             f"{reservations} port reservations need at least {needed} file descriptors including launcher overhead, "
             f"but the hard limit is {hard}. Run fewer rows or start Docker with --ulimit nofile={needed}:{needed}."
         )
-    resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+    if mixed:
+        # CPU tests can hold more sockets after collection. Preserve their original allowance where possible.
+        needed = max(needed, soft + reservations)
+        if hard != resource.RLIM_INFINITY:
+            needed = min(needed, hard)
+    if needed > soft:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
 
 
 # trylast: after ``-m``/``-k`` deselection, so a CPU-tier run from the repo root is not refused for having no GPU.
@@ -398,4 +404,4 @@ def pytest_collection_modifyitems(config, items):
         elif case.spec.launcher == "torchrun":
             reservations += case.max_attempts
     if reservations and not config.option.collectonly:
-        _ensure_port_budget(reservations)
+        _ensure_port_budget(reservations, mixed=any("cpu" in item.keywords for item in items))
