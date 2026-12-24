@@ -455,6 +455,10 @@ def _letters_read(response: str) -> list[str]:
         pytest.param("The answer is B. Wait, the answer is D. No, the answer is C.", "C", id="three-statements"),
         pytest.param("If the answer is C, the units would not match. So the answer is A.", "A", id="condition-first"),
         pytest.param("The Answer is B. Rechecking, the ANSWER IS D.", "D", id="phrase-in-any-case"),
+        pytest.param(r"The answer is \boxed{A}. Rechecking, the answer is \boxed{B}.", "B", id="boxed"),
+        pytest.param(r"The answer is A. Rechecking, the answer is $\boxed{\text{b}}$.", "B", id="boxed-math"),
+        pytest.param("The answer is A. Rechecking, the answer is:\n\n\\[\n\\boxed{(B)}\n\\]", "B", id="boxed-display"),
+        pytest.param(r"The answer is A, because the answer is \boxed{C_2H_5OH}.", "A", id="boxed-formula"),
     ],
 )
 def test_multiple_choice_reads_the_last_answer_is(response, letter):
