@@ -164,8 +164,20 @@ class DataParallelLoaderMixin:
 
     def get_eval_dataloader(self, eval_dataset=None) -> DataLoader:
         if not self._needs_custom_dataloader():
-            with self._eval_batch_size_as(self._eval_loader_batch_size()):
-                return super().get_eval_dataloader(eval_dataset=eval_dataset)
+            if not getattr(self.args, "dataloader_persistent_workers", False):
+                with self._eval_batch_size_as(self._eval_loader_batch_size()):
+                    return super().get_eval_dataloader(eval_dataset=eval_dataset)
+
+            def stock_build(dataset):
+                # HF Trainer caches every non-string dataset under "eval"; hide the dict so _cached_eval_dataloader
+                # owns the cache keys while DataLoader still sees persistent_workers=True.
+                with (
+                    self._eval_batch_size_as(self._eval_loader_batch_size()),
+                    _instance_override(self, "_eval_dataloaders", {}),
+                ):
+                    return super(DataParallelLoaderMixin, self).get_eval_dataloader(eval_dataset=dataset)
+
+            return self._cached_eval_dataloader(eval_dataset, stock_build)
         # Read before the cache resolves it to a dataset.
         caller_supplied = eval_dataset is not None
 
@@ -366,8 +378,14 @@ class DataParallelLoaderMixin:
 
         persistent = self.args.dataloader_persistent_workers
         if key is None:
-            key = eval_dataset if isinstance(eval_dataset, str) else "eval"
-            hit = persistent and key in self._eval_dataloaders
+            if eval_dataset is None or isinstance(eval_dataset, str) or eval_dataset is self.eval_dataset:
+                key = eval_dataset if isinstance(eval_dataset, str) else "eval"
+                hit = persistent and key in self._eval_dataloaders
+            elif isinstance(eval_dataset, datasets.Dataset) and getattr(eval_dataset, "_fingerprint", None):
+                key = f"eval/{eval_dataset._fingerprint}"
+                hit = persistent and rank_consensus(key in self._eval_dataloaders).all_ok
+            else:
+                return build(eval_dataset)
         else:
             hit = persistent and rank_consensus(key in self._eval_dataloaders).all_ok
         if hit:
