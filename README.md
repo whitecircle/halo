@@ -34,7 +34,7 @@ On 8× B300, Halo 1.2.0 trains Qwen3.6-35B-A3B on packed 64k and 128k rows at 1.
 
 ## Halo Competition
 
-The Halo Competition ran Dec 1–13, 2026 and is now closed. We received more than 1,500 high-quality submissions, and the results are announced on the competition Discord. Thank you to everyone who took part, and to the partners who ran tracks with us and gave the compute and credits.
+The Halo Competition ran Dec 1–13, 2026 and is now closed. We received more than 1,500 high-quality submissions, and [the results are on X](https://x.com/whitecircle/status/2135803666317603012). Thank you to everyone who took part, and to the partners who ran tracks with us and gave the compute and credits.
 
 The [`competition`](https://github.com/whitecircle/halo/tree/competition) branch stays up as the record of what participants built on. If you want your optimization in Halo itself, open a Feature request issue for it, as [CONTRIBUTING.md](CONTRIBUTING.md) says.
 
