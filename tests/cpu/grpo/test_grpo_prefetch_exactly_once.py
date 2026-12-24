@@ -22,6 +22,7 @@ import halo.trainers.loop.checkpointing as checkpointing_mod
 import halo.trainers.parallelism.tp_leader as tp_leader_mod
 from halo.configs.grpo import EarlyStopConfig
 from halo.configs.grpo_environmental import AsyncRolloutConfig
+from halo.kernels.lowp.spec import LowpSpec
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.grpo.early_stop import GRPOEarlyStopCallback
 from halo.trainers.grpo.environmental.async_rollouts import AsyncRolloutMixin
@@ -875,7 +876,7 @@ def test_the_pending_rounds_are_durable_before_the_checkpoint_counts_as_written(
 class _LoadHost(CheckpointingMixin):
     def __init__(self):
         self.restored: list[str] = []
-        self.parallelism_config = types.SimpleNamespace(is_pp_mode=False)
+        self.parallelism_config = types.SimpleNamespace(is_pp_mode=False, lowp=LowpSpec())
 
     def _checkpoint_load_context(self):
         return None
