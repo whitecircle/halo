@@ -252,7 +252,9 @@ def select_calibration_rows(dataset, rows: int, seed: int):
             f"calibration_rows={rows} exceeds the {len(dataset)} rows the {CALIBRATION_SPLIT} split holds after "
             f"tokenization and packing. Lower calibration_rows or calibrate on a larger dataset."
         )
-    return dataset.shuffle(seed=seed).select(range(rows))
+    # In memory, 8 to 16 bytes per row of the split: every rank draws, and each would write the shuffle's indices file
+    # beside the split's Arrow files.
+    return dataset.shuffle(seed=seed, keep_in_memory=True).select(range(rows))
 
 
 def rows_fingerprint(dataset) -> tuple[str, int]:

@@ -515,6 +515,25 @@ def test_a_script_rendering_rows_through_its_processor_marks_its_tokenizer_befor
     assert not unmarked, f"these scripts probe the tokenizer's template for an image run's rows: {unmarked}"
 
 
+def test_a_script_preparing_raw_vlm_rows_says_whether_its_load_is_presharded():
+    """Left out, a presharded load keys every rank's rows by the load rank's audio clips, and a clip replaced in another
+    rank's shard goes on serving the cached rows."""
+    calls = [
+        (script.name, call)
+        for script in _TRAINING_SCRIPTS
+        for pipeline in ("prepare_vlm_dataset", "prepare_raw_vlm_split")
+        for call in _named_calls(ast.parse(script.read_text(encoding="utf-8")), pipeline)
+    ]
+    assert calls, "the sweep found no script preparing raw VLM rows"
+    silent = [
+        name
+        for name, call in calls
+        if {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}.get("dataset_presharded")
+        != "dataset_presharded"
+    ]
+    assert not silent, f"these scripts pass no dataset_presharded: {silent}"
+
+
 def test_init_training_script_takes_the_parsed_parallelism_arguments(subtests):
     """It builds the ``ParallelismConfig`` from its fourth argument, so any other dataclass fails the run after the
     process group is up."""
