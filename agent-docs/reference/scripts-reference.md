@@ -296,9 +296,10 @@ beside `--load_embeddings`. A row whose cosine similarity to an earlier row of i
 per block (`100000`) on `--max_workers` OpenMP threads (default: the CPUs the process may use).
 
 Text past `--model_max_length` (`512`) is dropped before embedding, so rows that differ only after it compare as
-duplicates, and the run warns with the count of rows it cut. A longer-context `--model_id` needs a matching
-`--model_max_length`, since the cap does not follow the model. A cap past a learned position table (512 positions in
-the default model) fails, while a rotary model runs past its trained length without an error.
+duplicates, and the run warns with the count of rows it cut (on a slow tokenizer the count includes rows of exactly
+the cap). A longer-context `--model_id` needs a matching `--model_max_length`, since the cap does not follow the model.
+Under a cap past a learned position table (512 positions in the default model) the run fails at the first row longer
+than the table, while a rotary model runs past its trained length without an error.
 
 Rows in different blocks are never compared, so a duplicate pair meets with probability about `1 - (1 - batch/N)^steps` over `N` rows,
 which the run logs: at the defaults, about 27% of the pairs in a million rows. `--sample_size N` runs on a seeded

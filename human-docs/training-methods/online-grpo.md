@@ -71,6 +71,11 @@ groups carry a signal, and leave the sampling cuts (`top_p`, `top_k`, `min_p`, `
 off. Serve MoE models with the compose default `--moe-backend triton`
 ([why](../rollout-servers.md#what-weight-sync-does)).
 
+If the model rarely solves a prompt, `use_maxrl: true` makes those few successes count for more: it divides
+each advantage by the group's mean reward, so one success among 16 completions gets advantage 15, where
+subtracting the mean alone gives 0.94. It needs `scale_rewards: none` and rewards that are never negative
+([Advantages](../../agent-docs/training-methods/async-grpo/objective.md#advantages) ↗).
+
 ## What to watch
 
 - `rewards/accuracy/mean` is progress. `frac_reward_zero_std` is the share of groups that gave no signal

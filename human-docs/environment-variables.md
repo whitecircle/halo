@@ -74,6 +74,10 @@ the default.
 - **Shared NFS with long attribute caching:** raise
   `DIST_FS_PROBE_TIMEOUT_SECONDS` when the multi-node startup probe refuses a
   mount you declared shared.
+- **Slow EP saves on a shared filesystem:** raise
+  `HALO_CHECKPOINT_WRITERS_PER_NODE` (default `1`), and that many ranks of each
+  node write a gathered checkpoint. Every writer holds one gathered layer and the
+  part it is filling in host RAM.
 - **NVL72:** `NVLINK_DOMAIN_SIZE=72`, since the NVLink domain spans the rack.
 - **Dense SFT, DPO or SMPO launch:** `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
   in front of the command, as their examples carry it (`make train` takes it as
