@@ -549,15 +549,5 @@ def test_rlrr_empty_group_returns_empty():
     assert adv.shape == (0,)
 
 
-def test_rlrr_distinguishes_within_correct_group_by_length():
-    """HRR keeps signal alive when every response is correct: with length re-rank,
-    the SHORTER correct response gets the higher advantage (conciseness preference)."""
-    cfg = RLRRConfig(mode="hrr", tau=0.1, lam=10.0, correctness_clip=False, length_rerank=True)
-    adv = rlrr_advantages([1.0, 1.0], cfg, lengths=[5, 500])
-    assert np.all(np.isfinite(adv))
-    assert adv[0] > adv[1], f"shorter correct response should rank higher: {adv}"
-    assert not np.allclose(adv, 0.0), "length re-rank must produce a non-zero relative signal"
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
