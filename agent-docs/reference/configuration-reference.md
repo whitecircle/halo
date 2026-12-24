@@ -649,6 +649,7 @@ RLVR Online GRPO. **Source:** `halo/configs/grpo_online.py`
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `max_prompt_length` | `int \| None` | `None` | Prompt budget applied as a dataset **filter**: rows above it are dropped, never truncated. `null` = no filtering. |
+| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means Halo's default (`HALO_DATASET_NUM_PROC`), not one worker. |
 | `prompt_field` | `str` | `"prompt"` | Field with the prompt (string or conversation list). |
 | `answer_field` | `str` | `"answer"` | Field with the ground-truth answer. |
 | `system_prompt` | `str \| None` | `None` | System prompt to prepend. |
@@ -722,6 +723,7 @@ The conversation-rendering and vision fields of [SFTScriptArguments](#sftscripta
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `max_prompt_length` | `int \| None` | `None` | Prompt budget applied as a dataset **filter**: rows above it are dropped, never truncated. `null` = no filtering. |
+| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means Halo's default (`HALO_DATASET_NUM_PROC`), not one worker. |
 | `prompt_field` | `str` | `"prompt"` | Field with the prompt or question. |
 | `answer_field` | `str \| None` | `"answer"` | Field with the expected answer, carried into the row as `answer` when the column exists. Whether an answer is needed is the environment's `requires_answer`; a value other than the default must name a real column or startup raises. |
 | `context_fields` | `list[str] \| None` | `None` | Additional fields passed as context to the environment. |

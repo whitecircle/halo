@@ -48,7 +48,7 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, ModelArguments
 from halo.data.chat_render import render_generation_prompt
 from halo.data.conversation import as_conversation, resolve_conversation_feature, template_column_kwargs
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
+from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import blank_conversation
 from halo.data.render_columns import (
     missing_render_column_splits,
@@ -371,6 +371,7 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
             DatasetDict({name: split}),
             process_for_grpo,
             filter_field="prompt",
+            num_proc=resolve_map_num_proc(args.dataset_num_proc),
             remove_columns=[column for column in split.column_names if column not in features],
             desc="Processing dataset for Distributed Environmental GRPO",
             cache_key_extras={

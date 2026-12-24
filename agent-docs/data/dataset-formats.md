@@ -372,8 +372,9 @@ CP is not supported, since pooling needs the complete sequence.
 ## Dataset maps
 
 `dataset_num_proc` sets the map/filter worker processes: Halo's field on the SMPO, classification,
-distillation and offline GRPO configs, TRL's own on the configs taken from TRL. Unset, Halo's
-maps run Halo's default, not one worker; how that default is derived and how ranks share it:
+distillation, offline GRPO, online GRPO and environmental GRPO configs, TRL's own on the remaining
+configs taken from TRL. Unset, Halo's maps run Halo's default, not one worker; how that default is
+derived and how ranks share it:
 [`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables).
 
 Trainer-side map/filter callables must be module-level functions taking their state through
