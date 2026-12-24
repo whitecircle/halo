@@ -149,5 +149,29 @@ def test_a_frozen_router_the_wrap_leaves_out_projects_in_fp32(family, single_ran
     _assert_router_projects_at(_forward_recording(model), model, FP32)
 
 
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "non_reentrant"])
+def test_a_router_group_recomputes_after_another_backward_resharded_it(single_rank_mesh, use_reentrant):
+    """DeepSeek-V4's EP layer reads the router weight outside the router's own forward. Two forwards, then their two
+    backwards: the end of the first reshards the router the second recomputes."""
+    config = _one_rank_config(fsdp_shard_ep1_experts=True)
+
+    def router_gradients(checkpointing: bool) -> list[torch.Tensor]:
+        model = _ep_model("deepseek_v4", config.ep_config())
+        _fsdp2_wrap(model, single_rank_mesh)
+        routers = [layer.gate for _, layer in named_ep_layers(model)]
+        assert all(isinstance(router, FSDPModule) for router in routers), "premise: each router is its own group"
+        if checkpointing:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
+            model.enable_input_require_grads()
+        rows = torch.randint(0, model.config.vocab_size, (2, 1, 24), generator=torch.Generator().manual_seed(1))
+        for loss in [model(input_ids=row, labels=row).loss for row in rows]:
+            loss.backward()
+        return [router.weight.grad.full_tensor() for router in routers]
+
+    for recomputed, plain in zip(router_gradients(True), router_gradients(False), strict=True):
+        assert plain.dtype == FP32 and plain.abs().sum() > 0
+        assert torch.equal(recomputed, plain)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -123,8 +123,12 @@ changes.
 | `halo/` area | Owning doc page(s) |
 |---|---|
 | `halo/distributed/expert_parallel/families/`, `halo/models/moe/family_specs.py` | the family's `agent-docs/models/` page, `agent-docs/models/adding-a-model.md`, `agent-docs/models/README.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/optimization/grouped-gemm.md`; the attention facts also `agent-docs/optimization/flash-attention.md`; a `weight_sync_refusal` also `agent-docs/infrastructure/rollout-servers.md` and `human-docs/supported-matrix.md` |
+| `halo/distributed/expert_parallel/families/deepseek_v4.py`, `halo/models/families/deepseek_v4.py` | `agent-docs/models/deepseek-v4.md` |
 | `halo/distributed/expert_parallel/families/zaya.py`, `halo/models/families/zaya.py` | `agent-docs/models/zaya.md` |
 | `halo/distributed/expert_parallel/families/nemotron_h.py`, `halo/models/families/nemotron_h.py` | `agent-docs/models/nemotron-h.md`, `human-docs/cookbooks/halo-nemotron-3.5-super-cookbook.md` |
+| `halo/distributed/expert_parallel/families/bailing.py`, `halo/models/families/bailing.py` | `agent-docs/models/bailing.md` |
+| `halo/distributed/expert_parallel/families/lfm2.py`, `halo/models/families/lfm2.py` | `agent-docs/models/lfm2.md` |
+| `halo/distributed/expert_parallel/families/mistral4.py`, `halo/models/families/mistral4.py` | `agent-docs/models/mistral4.md` |
 | `halo/distributed/expert_parallel/families/qwen3_next.py` | `agent-docs/models/qwen3-next.md` |
 | `halo/distributed/expert_parallel/families/muse_spark.py`, `halo/models/families/muse_spark.py` | `agent-docs/models/muse-spark.md` |
 | `halo/distributed/expert_parallel/families/step3p7.py`, `halo/models/families/step3p7.py` | `agent-docs/models/step3p7.md` |
@@ -145,6 +149,7 @@ changes.
 | `halo/models/introspection/modality.py` | `agent-docs/data/dataset-formats.md`, `agent-docs/models/README.md` |
 | `halo/models/attention/layout.py`, `halo/callbacks/model_flops.py`, `halo/models/introspection/loops.py` | `agent-docs/models/README.md`, `agent-docs/optimization/flash-attention.md`, `agent-docs/training-methods/callbacks.md`, `agent-docs/optimization/throughput-benchmarks.md` |
 | `halo/models/upstream/conversion_overrides.py`, `halo/models/row_documents.py`, `halo/models/upstream/upstream_guard.py` | `agent-docs/models/adding-a-model.md`, `agent-docs/reference/architecture.md` |
+| `halo/models/router_precision.py` | `agent-docs/models/README.md` (Load precision), `agent-docs/parallelism/expert-parallelism.md` (Precision control), the page of each family that uses it |
 | `halo/models/segment_markers.py` | `agent-docs/data/collators.md`, `agent-docs/optimization/padding-free-collator.md`, `agent-docs/training-methods/preference/smpo.md` |
 | new model support | new `agent-docs/models/<family>.md` + every family roster listed in step 8 of `agent-docs/models/adding-a-model.md` |
 

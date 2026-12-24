@@ -142,6 +142,24 @@ loads at the checkpoint's dtype; and the dense TP loader, which loads straight i
 family pins a parameter). The reward-scoring tool casts the whole model, buffers included, to its
 `--rm_dtype`.
 
+A MoE router would pick other experts than its release once its logits, its scores or its selection
+bias are rounded to bf16. The stock block (a run without EP, and every frozen reference or teacher)
+computes them as the release does, through `apply_family_patches` and, for Ling and Ring, the
+remote-class hook (`halo/models/router_precision.py`):
+
+- fp32 logits off the bf16 weight where the release computes them so: DeepSeek-V4, Inkling 2, Step-3.7.
+- fp32 scores over bf16 logits where the engines score so: LFM-2, Mistral 4.
+- Autocast off around a router that upcasts its own matmul: GLM-4.7 Lite, GLM-5 Next, Ling and Ring,
+  Muse Spark, Nemotron-H. SMPO, offline GRPO, teacher distillation and classification run a QLoRA
+  forward under bf16 autocast, which picks another expert set there for 6 to 43% of random inputs on
+  the releases' gate weights.
+- The bias pinned to FP32 where the release stores it so and transformers does not pin it: Ling and
+  Ring, LFM-2, Step-3.7. The conversion, merge and vocabulary tools load through the same pins.
+
+Muse Spark's release stores the router weight in fp32 as well, and a run casts that weight to bf16, which
+picks another expert set for about 2% of random inputs unless an EP run sets `fp32_router`
+([Muse Spark](muse-spark.md)).
+
 ## MTP heads
 
 Qwen3.5/3.6, Qwen3.8-27B, Qwen3-Next, GLM-4 MoE Lite and Nemotron-H train the head their release ships under `mtp_loss_weight` ([MTP heads](../optimization/mtp-heads.md)); other tail-bearing families refuse by name. Without it, every family drops its tail at load and exports carry none, so vLLM's MTP drafting (`method=mtp` in `VLLM_SPECULATIVE_CONFIG`) refuses them, except Ling-3.0-flash, whose remote class builds and re-exports its tail ([Bailing](bailing.md#mtp-tail)). `convert_to_bf16` and `patch_vocab` write a stored head of these families back; any other family's tail drops, with a warning naming the config field its output keeps. `reattach_vision_tower.py` carries the base's head at its weights, or keeps the one a text-only export trained.

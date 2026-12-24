@@ -13,7 +13,7 @@ from halo.distributed.expert_parallel.families.bailing import EPBailingMoELayer
 from halo.models.moe.balancing import resolve_balancing_mode
 
 NUM_EXPERTS = 8
-# The hub slot's dtype: adoption has to upcast it, so a fp32 fixture would hide that step.
+# What a bf16 build from the config gives the slot: adoption has to upcast it, so a fp32 fixture would hide that step.
 SLOT_DTYPE = torch.bfloat16
 
 

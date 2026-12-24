@@ -9,6 +9,9 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). Pipeli
 `EPLfm2MoELayer` (`halo/distributed/expert_parallel/families/lfm2.py`) replaces `Lfm2MoeSparseMoeBlock`.
 
 - Routing: sigmoid scores, plus optional `expert_bias` for top-k selection only; the selected weights come from the unbiased scores, normalized to sum 1 when `norm_topk_prob` (default), then scaled by `routed_scaling_factor`. `expert_bias` is a non-trainable buffer, so it affects selection but takes no gradient and needs no grad-sync hook.
+
+    The scores are fp32, as in vLLM and SGLang, over logits at the router weight's dtype. `apply_family_patches` makes the stock block score alike (`halo/models/families/lfm2.py`): transformers' router takes the sigmoid of bf16 logits in bf16, where scores tie, and picks another top-4 set than the EP layer for 3 to 8% of random inputs (LFM2-8B-A1B, layers 2, 13 and 23). It also pins `expert_bias`, which the releases store in fp32 and a gathered save would otherwise write in bf16 ([Load precision](README.md#load-precision)).
+
 - Storage: fused `gate_up_proj` and `down_proj` as 3D tensors. Compute runs the fused-GLU Grouped GEMM path.
 - No shared experts (the EP layer extends `EPSharedExpertsMoELayerBase` with `shared_experts=None`, so the shared leg is skipped).
 - Gathered saves write the per-expert hub layout (`experts.{i}.w{1,3,2}.weight`) via the spec's `FUSED_SPLIT_PER_EXPERT` `ExpertLayout`. Both pinned engines' per-expert loaders read those names, so either serves the export and takes the RL weight sync. SGLang 0.5.22's LFM-2 loader also reads the fused pair (`experts.gate_up_proj` / `experts.down_proj`, out-features-major as trained). See [Serving on vLLM / SGLang](../reference/checkpoints.md#serving-on-vllm--sglang).

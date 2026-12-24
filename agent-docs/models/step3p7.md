@@ -58,6 +58,8 @@ Two tokenizer facts to hold:
 
     The logits are fp32 whatever the router weight's dtype, as the release's `need_fp32_gate` asks and vLLM requires to serve it. `apply_family_patches` replaces the upstream router (`halo/models/families/step3p7.py`), which computes them in the weight's dtype: in bf16 they pick another expert set for 2 to 3% of random inputs (measured on layers 5, 20 and 40). `fp32_router` then only keeps an fp32 master of a router that trains.
 
+    The release stores the bias (`moe.router_bias`) in fp32 and transformers does not pin it, so the same call does, for every load and save ([Load precision](README.md#load-precision)). Rounded to bf16 its 288 values fall onto 10 to 12, which picks another top-8 set for 55 to 89% of random inputs on those layers.
+
 - Experts: fused `Step3p7Experts.gate_up_proj [E, 2M, H]` / `down_proj [E, H, M]` in-module. Unclamped layers take the base fused-SiLU combine.
 
     The clamped layers run a fused Triton post-activation clamped SwiGLU: SiLU first, then clamp the activated gate (`GluCombine.clamped_silu(limit, clamp_activated=True)` in `halo/kernels/fused_glu.py`, logged as `glu_combine=silu_then_clamp`). The bound is a runtime kernel argument, so per-layer limits share one kernel. It is the mirror of DeepSeek-V4/GLM-5's pre-activation clamp and not interchangeable with it.
