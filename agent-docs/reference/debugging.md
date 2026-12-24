@@ -12,7 +12,7 @@ Every helper here is opt-in and costs nothing when disabled.
 | Rank skew on a collective | TraceLens collective report | `profiler_ranks: "all"`, then `scripts/profiling/trace_report.py` |
 | Cross-rank value divergence | `assert_rank_uniform` | add the call; `strict=True` raises instead of warning |
 | Hang stack dump (every rank on the node) | `scripts/profiling/py_spy_diag.py dump` | run standalone; needs ptrace access ([py-spy](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls)) |
-| NVLink lane health (hard errors: Rx, symbol, link recovery, link integrity) | `scripts/profiling/nvlink_health.py` | run standalone; exit 1 = hard lane errors, a down link or a GPU short of links, while a failed `nvidia-smi` or an unrecognized counter layout raises |
+| NVLink lane health (hard errors: Rx, symbol, link recovery, link integrity) | `scripts/profiling/nvlink_health.py` | Run standalone. Hard errors, down links and GPUs short of links give exit 1. An inactive link without counters counts as down and has `null` for `corrected_codewords` and `correction_rate` in JSON. A failed `nvidia-smi`, an unrecognized counter layout or an active link without readable counters raises an error. |
 | NCCL watchdog timeout | `init_distributed` | `DIST_NCCL_TIMEOUT_MINUTES` (default 30) |
 | Weight-sync hang or slow sync: the transport the trainer↔rollout-server group formed on (EFA, InfiniBand, sockets, CUDA IPC, shared memory), plugin build, GB/s | `scripts/profiling/weight_sync_transport.py` | run standalone against a live server; `--expect efa` exits 1 off the fabric ([Rollout Servers](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)) |
 
