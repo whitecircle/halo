@@ -4,7 +4,6 @@ every row keeps its messages, answer and context as they loaded at any worker co
 keys would give each worker its own type for the copy, or every message every key of the file."""
 
 import json
-from functools import partial
 
 import datasets
 import pytest
@@ -15,7 +14,6 @@ PartialState()
 
 import scripts.training.grpo.environmental as env_script
 from halo.configs.grpo_environmental import EnvironmentalGRPOScriptArguments
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
 from halo.data.sources.loading import load_datasets
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
@@ -50,7 +48,7 @@ def _rows(prompt_field: str, *, keys_differ: bool) -> list[dict]:
     return rows
 
 
-def _process(tmp_path, monkeypatch, tokenizer, rows: list[dict], prompt_field: str, num_proc: int, **script_kwargs):
+def _process(tmp_path, tokenizer, rows: list[dict], prompt_field: str, num_proc: int, **script_kwargs):
     """``rows`` through the load and the map ``main()`` runs, at ``num_proc`` workers."""
     path = tmp_path / "rows.jsonl"
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -59,24 +57,20 @@ def _process(tmp_path, monkeypatch, tokenizer, rows: list[dict], prompt_field: s
         prompt_field=prompt_field,
         answer_field="solution",
         context_fields=["level"],
+        dataset_num_proc=num_proc,
         **script_kwargs,
     )
     ds = load_datasets(str(path), None, None, conversation_field=prompt_field, conversation_knob="prompt_field")
-    monkeypatch.setattr(
-        env_script, "coordinated_map_and_filter", partial(coordinated_map_and_filter, num_proc=num_proc)
-    )
     return env_script.process_dataset(args, tokenizer, ds)
 
 
 @pytest.mark.parametrize("num_proc", [1, 2], ids=["one-worker", "two-workers"])
 @pytest.mark.parametrize("keys_differ", [True, False], ids=["keys-differ-from-row-2", "uniform-keys"])
 @pytest.mark.parametrize("prompt_field", ["messages", "prompt"])
-def test_every_row_keeps_its_messages_answer_and_context(
-    tmp_path, monkeypatch, tokenizer, prompt_field, keys_differ, num_proc
-):
+def test_every_row_keeps_its_messages_answer_and_context(tmp_path, tokenizer, prompt_field, keys_differ, num_proc):
     rows = _rows(prompt_field, keys_differ=keys_differ)
 
-    mapped = _process(tmp_path, monkeypatch, tokenizer, rows, prompt_field, num_proc)
+    mapped = _process(tmp_path, tokenizer, rows, prompt_field, num_proc)
 
     for split in ("train", "test"):
         processed = mapped[split]
@@ -87,7 +81,7 @@ def test_every_row_keeps_its_messages_answer_and_context(
 
 
 @pytest.mark.parametrize("prompt_field", ["messages", "prompt"])
-def test_a_row_over_the_prompt_budget_is_dropped_with_a_thinking_part(tmp_path, monkeypatch, tokenizer, prompt_field):
+def test_a_row_over_the_prompt_budget_is_dropped_with_a_thinking_part(tmp_path, tokenizer, prompt_field):
     """The row is dropped through a blank copy of its prompt, which a ``thinking`` part must not keep counting as
     content. The long row is long in turns: this template renders no content parts."""
     question = [{"type": "text", "text": "What is 2 + 2?"}]
@@ -98,25 +92,25 @@ def test_a_row_over_the_prompt_budget_is_dropped_with_a_thinking_part(tmp_path, 
         for i in range(6)
     ]
 
-    train = _process(tmp_path, monkeypatch, tokenizer, rows, prompt_field, num_proc=1, max_prompt_length=100)["train"]
+    train = _process(tmp_path, tokenizer, rows, prompt_field, num_proc=1, max_prompt_length=100)["train"]
 
     assert train["level"][:] == [row["level"] for i, row in enumerate(rows) if i != 2]
     assert train["prompt"][:] == [row[prompt_field] for i, row in enumerate(rows) if i != 2]
 
 
 @pytest.mark.parametrize("num_proc", [1, 2], ids=["one-worker", "two-workers"])
-def test_an_answer_of_mixed_types_reads_back_as_it_loaded(tmp_path, monkeypatch, tokenizer, num_proc):
+def test_an_answer_of_mixed_types_reads_back_as_it_loaded(tmp_path, tokenizer, num_proc):
     """The loader types an answer column mixing a dict, a string and a list as ``Json``; the copy under ``answer``
     keeps each value's own type, where a type inferred from the first value cannot take the others."""
     solutions = [{"tests": ["1"]}, "exact", [1, 2], {"tests": ["2"], "checker": "exact"}]
     rows = [{"messages": _turns(None), "solution": solution, "level": "l0"} for solution in solutions]
 
-    mapped = _process(tmp_path, monkeypatch, tokenizer, rows, "messages", num_proc)
+    mapped = _process(tmp_path, tokenizer, rows, "messages", num_proc)
 
     assert mapped["train"]["answer"][:] == solutions
 
 
-def test_a_float_in_struct_typed_messages_reads_back_as_it_loaded(tmp_path, monkeypatch, tokenizer):
+def test_a_float_in_struct_typed_messages_reads_back_as_it_loaded(tmp_path, tokenizer):
     """Every message carries every key, so the loader types the messages as a struct, which holds a float exactly;
     ``Json`` would store ``1e-12`` as ``0.0`` and ``1/3`` to ten decimals."""
     arguments = {"tolerance": 1e-12, "weight": 1 / 3}
@@ -128,16 +122,16 @@ def test_a_float_in_struct_typed_messages_reads_back_as_it_loaded(tmp_path, monk
     ]
     rows = [{"messages": messages, "solution": 1e-12, "level": "l0"} for _ in range(2)]
 
-    train = _process(tmp_path, monkeypatch, tokenizer, rows, "messages", num_proc=2)["train"]
+    train = _process(tmp_path, tokenizer, rows, "messages", num_proc=2)["train"]
 
     assert train["prompt"][:] == [messages, messages]
     assert train["answer"][:] == [1e-12, 1e-12]
 
 
-def test_a_string_prompt_is_written_as_its_one_user_turn(tmp_path, monkeypatch, tokenizer):
+def test_a_string_prompt_is_written_as_its_one_user_turn(tmp_path, tokenizer):
     rows = [{"question": f"What is {i} + 2?", "solution": str(i + 2), "level": "l0"} for i in range(4)]
 
-    train = _process(tmp_path, monkeypatch, tokenizer, rows, "question", num_proc=2)["train"]
+    train = _process(tmp_path, tokenizer, rows, "question", num_proc=2)["train"]
 
     assert train.features["prompt"] == List({"role": Value("string"), "content": Value("string")})
     assert train["prompt"][:] == [[{"role": "user", "content": row["question"]}] for row in rows]
