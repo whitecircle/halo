@@ -1,5 +1,5 @@
 """Step-3.7's router patch: bitwise the upstream router on an fp32 weight, and the same fp32 routing where the run dtype
-cast the weight to bf16 or autocast is on, on the stock block and on the EP layer alike."""
+cast the weight to bf16 or autocast is on, on the router and through the EP layer."""
 
 import importlib.util
 
@@ -8,8 +8,11 @@ import torch
 import torch.nn as nn
 from transformers.models.step3p7.modeling_step3p7 import Step3p7TopKRouter
 
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.families.step3p7 import _router_forward
+from tests.common.parallelism import make_parallelism_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 
@@ -58,6 +61,17 @@ def test_every_load_routes_as_the_upstream_router_does_in_fp32(config, dtype, au
         actual = _router(config, dtype)(hidden)
     for got, want in zip(actual, expected, strict=True):
         assert got.dtype == want.dtype and torch.equal(got, want)
+
+
+def test_the_ep_layer_routes_on_the_upstream_router_s_fp32_logits(config):
+    model = tiny_family_model(TINY_MOE_FAMILIES["step3p7"])
+    apply_family_patches(config, None)
+    apply_ep_layers(model, make_parallelism_config(world_size=1, gpus_per_node=1).ep_config())
+    _, layer = named_ep_layers(model)[0]
+    layer.gate = _router(config, torch.bfloat16)
+    hidden = _hidden(config).flatten(0, 1)
+    expected = UPSTREAM_ROUTER_FORWARD(_router(config, torch.float32), hidden)[0]
+    assert torch.equal(layer._router_logits(hidden), expected)
 
 
 def test_the_gradient_reaches_a_bf16_weight_in_its_own_dtype(config):
