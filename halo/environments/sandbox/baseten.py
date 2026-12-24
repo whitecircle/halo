@@ -59,7 +59,9 @@ live_executors: "weakref.WeakSet[BasetenSandbox]" = weakref.WeakSet()
 @atexit.register
 def close_live_executors() -> None:
     for executor in list(live_executors):
-        executor.close(at_exit=True)
+        # A forked child inherits the registry, but the sandboxes in it are its parent's, which still uses them.
+        if executor.pid == os.getpid():
+            executor.close(at_exit=True)
 
 
 @dataclass(frozen=True)
@@ -321,6 +323,7 @@ class BasetenSandbox(SandboxExecutor):
         self.slots = threading.BoundedSemaphore(max_concurrency)
         self._live_sandboxes: set[Sandbox] = set()
         self._lock = threading.Lock()
+        self.pid = os.getpid()
         live_executors.add(self)
 
     def close(self, *, at_exit: bool = False) -> None:
