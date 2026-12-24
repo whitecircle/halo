@@ -11,7 +11,14 @@ import yaml
 
 from halo.model_loading.tokenizer_setup import resolve_tokenizer_subfolder_kwargs
 from tests.common.hub_seed import GATED_REPOS, example_repos, is_hub_repo, roster_repos, seed_repos
-from tests.common.models import GEMMA3_4B_IT, GEMMA4_26B_A4B, GPT_OSS_20B_PATCHED, PINNED_REVISIONS, QWEN3_0_6B
+from tests.common.models import (
+    GEMMA3_4B_IT,
+    GEMMA4_26B_A4B,
+    GPT_OSS_20B,
+    GPT_OSS_20B_PATCHED,
+    PINNED_REVISIONS,
+    QWEN3_0_6B,
+)
 from tests.common.repo import REPO_ROOT
 from tests.common.tokenizers import (
     REQUIRE_HUB_CACHE,
@@ -63,6 +70,14 @@ def test_the_seed_holds_the_roster_and_the_pins_but_no_gated_repo():
     assert roster_repos() - GATED_REPOS <= fetched
     assert not fetched & GATED_REPOS, f"the seed fetches gated repos: {fetched & GATED_REPOS}"
     assert set(PINNED_REVISIONS.items()) <= set(seed_repos())
+
+
+def test_the_seed_holds_the_revision_each_reference_row_pins():
+    """Offline, a row's config is read at its pin: the repo's main alone misses it once the repo moves on."""
+    rows = yaml.safe_load((REPO_ROOT / "scripts/benchmarks/reference/rows.yaml").read_text(encoding="utf-8"))["rows"]
+    pins = {(row["model"]["id"], row["model"]["revision"]) for row in rows}
+    assert (GPT_OSS_20B, "cc89b3e7fd423253264883a80a4fa5abc619649f") in pins, "precondition: a row pins gpt-oss-20b"
+    assert pins <= set(seed_repos()), sorted(pins - set(seed_repos()))
 
 
 def test_a_miss_skips_by_default(monkeypatch):

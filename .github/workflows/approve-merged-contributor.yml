@@ -30,12 +30,12 @@ jobs:
 
             // Commits to the `allowlist` branch — deliberately outside main's ruleset, since GitHub
             // refuses the Actions app as a bypass actor by design (see approve-contributor.yml).
-            // Retry once on a sha race (e.g. a concurrent /approve); on real failure say so on the
-            // merged PR instead of erroring silently.
+            // Retry after a random wait on a sha race (e.g. a concurrent /approve); on real failure say
+            // so on the merged PR instead of erroring silently.
             const path = '.github/APPROVED_CONTRIBUTORS';
             const branch = 'allowlist';
             let committed = false, lastErr;
-            for (let attempt = 0; attempt < 2 && !committed; attempt++) {
+            for (let attempt = 1; attempt <= 6 && !committed; attempt++) {
               let file;
               try { ({ data: file } = await github.rest.repos.getContent({ owner, repo, path, ref: branch })); }
               catch (e) { lastErr = e; break; }
@@ -52,7 +52,11 @@ jobs:
                   sha: file.sha,
                 });
                 committed = true;
-              } catch (e) { lastErr = e; }
+              } catch (e) {
+                lastErr = e;
+                if (e.status !== 409) break;
+                await new Promise((resolve) => setTimeout(resolve, Math.random() * 2000 * attempt));
+              }
             }
             if (!committed) {
               // Feedback only — a locked PR conversation must not mask the real failure below.

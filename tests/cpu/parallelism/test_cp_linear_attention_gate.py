@@ -4,7 +4,6 @@
 
 import pytest
 import torch.nn as nn
-import transformers
 from transformers import CONFIG_MAPPING
 
 from halo.distributed.context_parallel.config import CPConfigError
@@ -25,7 +24,6 @@ class _ConfigOnlyShell(nn.Module):
 
 def _default_configs():
     """That build with defaults and name one text config."""
-    transformers.logging.set_verbosity_error()
     configs = {}
     for model_type in sorted(CONFIG_MAPPING.keys()):
         try:

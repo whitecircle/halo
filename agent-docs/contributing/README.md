@@ -663,7 +663,7 @@ too, with the reason.
 1. **Get approved first and work from a signed fork branch**: the gate, the fork workflow, the
    signed-commit setup and the secrets rule are in [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 2. **Pass the gates.** `make lint`, `make format`, `make seed-hf-cache` (again when
-   `tests/common/models.py` or `examples/` gain a repo), then `make test-cpu` (plus `make test-gpu-core`
+   `tests/common/models.py`, `examples/` or `scripts/benchmarks/reference/rows.yaml` gain a repo or a revision), then `make test-cpu` (plus `make test-gpu-core`
    for GPU-affecting changes) and `make docs`. The test tiers run locally, so report their result in the
    PR.
 3. **Fill the PR template**: what and why, type of change, Proof-of-Value evidence, checklist.

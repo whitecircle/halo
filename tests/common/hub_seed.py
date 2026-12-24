@@ -2,7 +2,7 @@
 
 The repos are derived, not listed: every Hub id a shipped example trains (``model_name_or_path``
 under ``examples/``), every checkpoint constant in :mod:`tests.common.models` (where a test names what
-it loads), and the snapshots its ``PINNED_REVISIONS`` pins. A test that reads a repo outside that set
+it loads), the snapshots its ``PINNED_REVISIONS`` pins, and those the reference benchmark rows pin. A test that reads a repo outside that set
 skips, and fails under ``HALO_TEST_REQUIRE_HUB_CACHE`` (:mod:`tests.common.tokenizers`).
 
     python -m tests.common.hub_seed          # download the seed into HF_HOME
@@ -17,6 +17,7 @@ from pathlib import Path
 import yaml
 from huggingface_hub import snapshot_download
 
+from scripts.benchmarks.reference.rows import load_rows
 from tests.common import models
 from tests.common.repo import REPO_ROOT
 
@@ -67,10 +68,15 @@ def roster_repos() -> set[str]:
     }
 
 
+def reference_row_pins() -> set[tuple[str, str]]:
+    models_of_rows = [row["model"] for row in load_rows().values()]
+    return {(model["id"], model["revision"]) for model in models_of_rows if model["revision"] is not None}
+
+
 def seed_repos() -> list[tuple[str, str | None]]:
     """Every ``(repo, revision)`` to fetch; None is the repo's main."""
     latest = sorted((example_repos() | roster_repos()) - GATED_REPOS)
-    return [(repo, None) for repo in latest] + sorted(models.PINNED_REVISIONS.items())
+    return [(repo, None) for repo in latest] + sorted(set(models.PINNED_REVISIONS.items()) | reference_row_pins())
 
 
 def download() -> None:
