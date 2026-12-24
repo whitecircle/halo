@@ -7,6 +7,7 @@ import re
 import tomllib
 
 import pytest
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
 from tests.common.repo import REPO_ROOT
@@ -149,6 +150,21 @@ def test_the_image_installs_every_optional_extra_from_the_lock():
         assert all(exported == extras for exported in exports), (
             f"{name} exports the lock with extras {[sorted(e) for e in exports]}, not {sorted(extras)}"
         )
+
+
+def test_the_image_uv_meets_the_project_floor():
+    """``[tool.uv] required-version`` makes an older uv refuse the project before it reads the lock, so a Dockerfile
+    pin below it would otherwise fail only at the image build's ``uv export --locked``."""
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    floor = SpecifierSet(pyproject["tool"]["uv"]["required-version"])
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    pinned = re.findall(r"^ARG UV_VERSION=(\S+)$", dockerfile, re.MULTILINE)
+    assert len(pinned) == 1, (
+        f"expected one `ARG UV_VERSION=` in the Dockerfile, found {pinned}: the scan lost its anchor"
+    )
+    assert floor.contains(pinned[0]), (
+        f"the Dockerfile installs uv {pinned[0]}, which required-version {floor} refuses; raise UV_VERSION"
+    )
 
 
 def test_every_image_labels_its_provenance(subtests):
