@@ -123,13 +123,18 @@ class _RateLimitObservation(NamedTuple):
 class _EventPacerProtocol(Protocol):
     async def acquire(self, remaining: int) -> int: ...
 
-    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float: ...
+    async def report(
+        self, batch: object, *, rate_limited: bool, ok_count: int, sent_count: int | None = None
+    ) -> float: ...
 
 
-def _extract_observation(batch: object, *, rate_limited: bool, ok_count: int) -> _RateLimitObservation:
+def _extract_observation(
+    batch: object, *, rate_limited: bool, ok_count: int, sent_count: int | None = None
+) -> _RateLimitObservation:
     raw = getattr(batch, "rate_limit", None)
     header = raw if raw is not None and raw.limit > 0 else None
-    sent_count = len(getattr(batch, "results", ()))
+    if sent_count is None:
+        sent_count = len(getattr(batch, "results", ()))
     if header is None:
         return _RateLimitObservation(rate_limited=rate_limited, ok_count=ok_count, sent_count=sent_count)
     return _RateLimitObservation(
@@ -211,15 +216,18 @@ class _EventPacerState:
                     self._pace_window = self._window
 
         if rate_limited:
-            if now < self._rate_limit_blocked_until:
+            # Without a header, a rejection of more events than the limit now allows is of a request sent before it fell.
+            stale = not has_header and self._limit is not None and sent_count > self._limit
+            if stale or now < self._rate_limit_blocked_until:
                 return max(0.0, self._blocked_until - now)
             self._clean_windows = 0
             self._last_clean_window = None
             self._rate_limit_streak += 1
             was_unlimited = self._limit is None
             if has_header:
-                if was_unlimited and sent_count > self._cap:
-                    self._limit = self._cap
+                if sent_count > self._cap:
+                    # A request over the limit is rejected however little else was sent, so it shows no contention.
+                    self._limit = min(self._limit or self._cap, self._cap)
                     jitter_max = _PACER_JITTER_RANGE_S[1]
                 else:
                     if was_unlimited:
@@ -315,9 +323,13 @@ class _EventPacer(_EventPacerState):
                 _log_throttle_wait(wait, events, first_blocked=first_blocked)
                 await asyncio.sleep(wait)
 
-    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
-        """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count."""
-        return self.record(*_extract_observation(batch, rate_limited=rate_limited, ok_count=ok_count))
+    async def report(
+        self, batch: object, *, rate_limited: bool, ok_count: int, sent_count: int | None = None
+    ) -> float:
+        """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count. The error
+        of a refused request has no results, so its caller passes ``sent_count``."""
+        observation = _extract_observation(batch, rate_limited=rate_limited, ok_count=ok_count, sent_count=sent_count)
+        return self.record(*observation)
 
 
 # Zero CPUs keeps the pacer off the environment actor pool's slots; single-threaded sync calls keep state atomic, and
@@ -346,8 +358,10 @@ class _RayEventPacer:
             _log_throttle_wait(wait, events, first_blocked=first_blocked)
             await asyncio.sleep(wait)
 
-    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
-        obs = _extract_observation(batch, rate_limited=rate_limited, ok_count=ok_count)
+    async def report(
+        self, batch: object, *, rate_limited: bool, ok_count: int, sent_count: int | None = None
+    ) -> float:
+        obs = _extract_observation(batch, rate_limited=rate_limited, ok_count=ok_count, sent_count=sent_count)
         return float(await self._call("record", *obs))
 
     async def _call(self, method: str, *args: Any) -> Any:
@@ -378,9 +392,10 @@ def _resolve_pacer(region: str, api_key: str) -> _EventPacer | _RayEventPacer:
 
 
 class WhiteCircleScorer(Scorer):
-    """One request per sample, so no completion is checked against another's conversation; a conversation over
-    :data:`MAX_EVENTS_PER_REQUEST` events goes in consecutive requests under one ``external_session_id``. The key is
-    read from :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK client."""
+    """Each sample is its own conversation under one ``external_session_id``, so no completion is checked against
+    another's. Its events go in order, the ones the verdict reads checked and the context before them stored with
+    ``skip``, in requests of one kind and at most :data:`MAX_EVENTS_PER_REQUEST` events. The key is read from
+    :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK client."""
 
     term_type = WhiteCircleTerm
     term: WhiteCircleTerm
@@ -411,7 +426,11 @@ class WhiteCircleScorer(Scorer):
             deadline = (
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
             )
-            results = await self._send_conversation(client, events, deadline)
+            checked = set(policy_ids)
+            # Context after the last checked event informs no check, so it is not sent.
+            while events[-1].event_id not in checked:
+                events.pop()
+            results = await self._send_conversation(client, events, checked, deadline)
             events_by_id = {event.event_id: event for event in events if event.event_id is not None}
             return self._verdict([results.get(event_id) for event_id in policy_ids], events_by_id)
         except Exception as e:
@@ -423,7 +442,7 @@ class WhiteCircleScorer(Scorer):
             await client.close()
 
     async def _send_conversation(
-        self, client: AsyncWhiteCircle, events: Sequence[Event], deadline: float
+        self, client: AsyncWhiteCircle, events: Sequence[Event], checked: set[str], deadline: float
     ) -> dict[str, EventResult]:
         try:
             async with asyncio.timeout(deadline):
@@ -433,9 +452,43 @@ class WhiteCircleScorer(Scorer):
                     results: dict[str, EventResult] = {}
                     idx = 0
                     while idx < len(events):
-                        take = await self._pacer.acquire(len(events) - idx)
+                        # One kind per request: the events the verdict reads are checked, context is only stored.
+                        # ``skip=None`` keeps the key out of a checked request.
+                        context = events[idx].event_id not in checked
+                        run_end = idx + 1
+                        while run_end < len(events) and (events[run_end].event_id not in checked) == context:
+                            run_end += 1
+                        take = await self._pacer.acquire(run_end - idx)
                         chunk = events[idx : idx + take]
-                        batch = await client.events.check_many(chunk, external_session_id=session)
+                        try:
+                            batch = await client.events.check_many(
+                                chunk, external_session_id=session, skip=context or None
+                            )
+                        except self._wc.RateLimitError as e:
+                            reported = getattr(e, "rate_limit", None)
+                            if not context or (reported is None and _RATE_LIMIT_NOTE not in e.message.lower()):
+                                raise
+                            # The Event limit refuses a context request whole and stores none of it, so the session
+                            # stays and only this request is sent again.
+                            cooldown = await self._pacer.report(
+                                e, rate_limited=True, ok_count=0, sent_count=len(chunk)
+                            )
+                            # A refusal uses up a retry unless the request was over the limit; with no limit
+                            # reported, only one event is sure to have been within it.
+                            if len(chunk) <= max(1, reported.limit if reported is not None else 1):
+                                if attempt >= self.term.max_retries:
+                                    raise
+                                attempt += 1
+                            logger.warning(
+                                "%s: Event limit refused %d context events; resending them (%d of %d retries used, "
+                                "wait %.2fs)",
+                                self.term.owner,
+                                len(chunk),
+                                attempt,
+                                self.term.max_retries,
+                                cooldown,
+                            )
+                            continue
                         rate_limited = [result for result in batch.results if _is_rate_limited(result)]
                         cooldown = await self._pacer.report(
                             batch,
