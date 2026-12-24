@@ -1,6 +1,6 @@
-"""``optimizer_meta.pt``: the rank count and topology fingerprint vouching for a shard set. Shards are raw local views
-that restore only into the layout that wrote them, so a differing fingerprint drops them (a warm restart, or a raise
-under PP)."""
+"""``optimizer_meta.pt``: the rank count and topology fingerprint vouching for a shard set, and the table placing its
+shards. Shards are raw local views: under a differing fingerprint they are remapped through the table, or dropped (a
+warm restart, or a raise under PP)."""
 
 from __future__ import annotations
 
@@ -74,17 +74,24 @@ class OptimizerStateFingerprint:
         """The saved form, ``use_hsdp`` under ``hsdp``: the key every 1.x ``optimizer_meta.pt`` carries."""
         return {("hsdp" if name == "use_hsdp" else name): value for name, value in asdict(self).items()}
 
-    def mismatches(self, saved: Mapping[str, Any]) -> list[str]:
+    def mismatched_keys(self, saved: Mapping[str, Any]) -> list[str]:
         """Keys where ``saved`` differs from this fingerprint; empty means layout-compatible. A key either side lacks
         is a mismatch, except ``expert_replica_size``: a meta without it holds expert moments on every rank, restorable
         anywhere."""
         live = self.to_dict()
         saved = {"expert_replica_size": live["expert_replica_size"], **saved}
-        absent = "<absent>"
         return [
-            f"{name}: saved={saved.get(name, absent)!r} current={live.get(name, absent)!r}"
+            name
             for name in [*live, *(name for name in saved if name not in live)]
             if name not in saved or name not in live or saved[name] != live[name]
+        ]
+
+    def mismatches(self, saved: Mapping[str, Any]) -> list[str]:
+        """:meth:`mismatched_keys`, each with both values."""
+        live, absent = self.to_dict(), "<absent>"
+        return [
+            f"{name}: saved={saved.get(name, absent)!r} current={live.get(name, absent)!r}"
+            for name in self.mismatched_keys(saved)
         ]
 
 
@@ -98,6 +105,8 @@ class SavedOptimizerMeta:
     num_ranks: int = -1
     fingerprint: dict | None = None
     pp_stage_partition: object | None = None
+    # The table of ``optimizer_remap.gather_placements``; None where the save placed no shards.
+    placements: dict | None = None
 
 
 def read_optimizer_meta(checkpoint: str, *, shard_any: bool) -> SavedOptimizerMeta:
@@ -117,6 +126,7 @@ def read_optimizer_meta(checkpoint: str, *, shard_any: bool) -> SavedOptimizerMe
             num_ranks=saved_ranks,
             fingerprint=fingerprint if isinstance(fingerprint, dict) else None,
             pp_stage_partition=meta.get("pp_stage_partition"),
+            placements=meta.get("placements"),
         )
     except Exception as e:
         logger.warning(f"[rank {get_global_rank()}] Unreadable {OPTIMIZER_META_FILE} at {meta_path}: {e}")
@@ -139,10 +149,12 @@ def capture_pp_stage_partition(stage, parallelism_config) -> list[list[int] | No
     return partition
 
 
-def write_optimizer_meta(output_dir: str, parallelism_config, optimizer, pp_stage_partition) -> None:
+def write_optimizer_meta(output_dir: str, parallelism_config, optimizer, pp_stage_partition, placements) -> None:
     """Staged, so an interrupted write leaves no meta rather than a truncated one."""
     fingerprint = OptimizerStateFingerprint.capture(parallelism_config, optimizer, get_global_world_size())
     meta = {"num_ranks": get_global_world_size(), "fingerprint": fingerprint.to_dict()}
     if pp_stage_partition is not None:
         meta["pp_stage_partition"] = pp_stage_partition
+    if placements is not None:
+        meta["placements"] = placements
     atomic_torch_save(os.path.join(output_dir, OPTIMIZER_META_FILE), lambda: meta)

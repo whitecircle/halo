@@ -141,7 +141,7 @@ gradient_accumulation_steps: 8
 
 **Order.** Sample `i` is a pure function of `i`, the sources, `max_length` and the seed (`data_seed`, else `seed`). A step reads `G` rows: `per_device_train_batch_size × gradient_accumulation_steps × data-parallel size`. Under pipeline parallelism the accumulation is the microbatch count, which splits the per-device batch, so `G` leaves it out. The run holds `max_steps × G` samples, and the sequential sampler gives step `t` samples `[t·G, (t+1)·G)`, split across data-parallel ranks. Tensor- and pipeline-parallel siblings read the same rows ([Data Loading](../parallelism/data-loading.md)).
 
-**Resume.** A resume skips the `t` trained steps as `t·G` samples and reads the rows of the uninterrupted run, so it must keep `G`. Another data-parallel size reads the same rows when the per-device batch or the accumulation makes up for it; exact optimizer resume still needs the same world size.
+**Resume.** A resume skips the `t` trained steps as `t·G` samples and reads the rows of the uninterrupted run, so it must keep `G`. Another data-parallel size reads the same rows when the per-device batch or the accumulation makes up for it. The optimizer state follows it to another world size unless EP, ETP or PP is on ([Checkpoints](../reference/checkpoints.md#resuming-under-another-layout)).
 
 **Fingerprint.** The mix's fingerprint holds the order version, `max_length`, the seed, `G` as `rows_per_step`, and per source its quota, token width, files and a digest of 16 evenly spaced windows. Each checkpoint carries it in `trainer_state.json`, under `stateful_callbacks` as `TokenMixCheckpointCallback`. The save publishes that file last, so every checkpoint a resume can pick holds the fingerprint, wherever the run stopped. A resume whose live run differs in any field raises before the model load and names each change. Paths and `max_steps` stay out of it, so moved folders or a longer run resume.
 
@@ -187,7 +187,7 @@ train_on_completions_only: false   # matches the text-mode artifact
 
 `warmup_steps` reads as on [SFT](sft.md#learning-rate-and-global-batch-size). `max_grad_norm` clips on the global gradient norm reduced across all DP/EP/TP shards ([clipping](../reference/trainer-architecture.md#ep-aware-gradient-clipping)).
 
-Under `bf16` with a stock AdamW, AdamWBF16 with stochastic rounding is the optimizer unless accelerate manages DDP ([BF16 Optimizer](../optimization/bf16-optimizer.md)). Checkpoints write as HF-standard safetensors sharded at `save_max_shard_size`; exact optimizer resume needs the same world size ([Checkpoints](../reference/checkpoints.md)).
+Under `bf16` with a stock AdamW, AdamWBF16 with stochastic rounding is the optimizer unless accelerate manages DDP ([BF16 Optimizer](../optimization/bf16-optimizer.md)). Checkpoints write as HF-standard safetensors sharded at `save_max_shard_size`; under EP, ETP or PP an exact optimizer resume needs the same world size ([Checkpoints](../reference/checkpoints.md#resuming-under-another-layout)).
 
 For MoE pre-training, router balancing matters from step 0: [`BalancingBiasCallback`](callbacks.md#balancingbiascallback) implements DeepSeek-V3's aux-loss-free bias update.
 
