@@ -57,7 +57,7 @@ def test_a_push_credits_its_duration_and_closes_the_window():
     assert trainer._sync_weights_to_engine_fenced() is True
     assert manager.paused_seconds >= _SYNC_S
     assert _window_closed(manager), "the window must close, or the credit grows forever"
-    assert trainer._weight_version == manager.weight_version == 1, "a push advances both weight versions"
+    assert trainer._weight_version == manager.weight_version == 1, "the manager tags with the trainer's count"
 
 
 def test_a_declined_step_credits_nothing():
@@ -101,19 +101,25 @@ def test_cleanup_closes_the_score_only_clients_sessions():
     assert trainer._engine_rescore_clients is None
 
 
-def test_cleanup_restarts_the_count_for_the_next_runs_manager():
-    """A second train() builds a manager that counts from 0. A count carried over would add this run's pushes to every
-    staleness the next run logs."""
+def test_a_second_runs_manager_takes_the_trainers_count_at_its_opening_push():
+    """A second train() builds a new manager and pushes before its first round. Episodes it tagged from 0 would log the
+    first run's pushes as staleness."""
     trainer = _Trainer(None, "pushed")
+    trainer._sync_weights_to_engine_fenced()
     trainer._sync_weights_to_engine_fenced()
     trainer._weight_sync_client = None
     trainer._loop = None
     trainer._prefetch_thread = None
     trainer._engine_rescore_clients = None
-
     trainer._cleanup_async_components()
 
-    assert trainer._weight_version == _manager().weight_version == 0
+    trainer._rollout_manager = _manager()
+    trainer._adapter_sync = None
+    trainer._prefetch_enabled = False
+    trainer._resumed_prefetch_rounds = []
+    trainer._start_rollout_generation()
+
+    assert trainer._rollout_manager.weight_version == trainer._weight_version == 3
 
 
 if __name__ == "__main__":

@@ -461,8 +461,8 @@ class RolloutManager:
         # Credited back to in-flight deadlines. Actors in their own processes read a Ray copy fed alongside.
         self._pause_clock = EnginePauseClock()
         self._actor_pause_clock = None
-        # Weight pushes since launch, the version each episode is tagged with; the trainer thread writes it.
-        self._weight_version = 0
+        # The trainer's count of weight pushes, which it sets after each sync; every episode is tagged with it.
+        self.weight_version = 0
 
         logger.info(
             f"RolloutManager: {self.num_workers} workers, "
@@ -477,18 +477,10 @@ class RolloutManager:
 
     def end_engine_pause(self, seconds: float) -> None:
         """Credit the ``seconds`` the forwarding rank measured, not this rank's estimate: the pause is the servers',
-        timed where the push ran. Positive ``seconds`` is a push that moved weights (the forwarding rank sends 0 for a
-        sync that pushed nothing), which advances :attr:`weight_version`."""
+        timed where the push ran."""
         self._pause_clock.end(seconds)
         if self._actor_pause_clock is not None:
             self._actor_pause_clock.end.remote(seconds)
-        if seconds > 0:
-            self._weight_version += 1
-
-    @property
-    def weight_version(self) -> int:
-        """Weight pushes since this manager started, one per train()."""
-        return self._weight_version
 
     @property
     def paused_seconds(self) -> float:
@@ -634,7 +626,7 @@ class RolloutManager:
         async def _run(idx: int, prompt: str, ctx: dict | None):
             async with sem:
                 # Tagged once the episode holds its slot: an episode queued behind the cap has not sampled yet.
-                dispatched = self._weight_version
+                dispatched = self.weight_version
                 try:
                     with self._episode_config() as (config, adapter):
                         results[idx] = await self._play_leased(prompt, ctx, config, adapter)
@@ -644,7 +636,7 @@ class RolloutManager:
                 # An adapter episode leases one version for its whole length, so no push reaches its turns.
                 versions[idx] = (
                     dispatched,
-                    dispatched if self._adapter_versions is not None else self._weight_version,
+                    dispatched if self._adapter_versions is not None else self.weight_version,
                 )
 
         # Paired before the first task starts, so a length mismatch submits no episode.

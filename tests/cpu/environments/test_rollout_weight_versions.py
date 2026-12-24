@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Each episode carries the weight version it started under and the one it returned under, counted by the manager from
-the pushes the trainer reports."""
+"""Each episode carries the weight version it started under and the one it returned under, read from the push count the
+trainer sets on the manager."""
 
 from __future__ import annotations
 
@@ -68,24 +68,10 @@ def _received(manager: RolloutManager, prompt: str) -> asyncio.Event:
 
 
 async def _push(manager: RolloutManager, pushed: asyncio.Event, after: asyncio.Event) -> None:
-    """One push once ``after`` is set, then the held episodes go on."""
+    """One push once ``after`` is set, counted as the trainer's sync counts it, then the held episodes go on."""
     await after.wait()
-    manager.begin_engine_pause()
-    manager.end_engine_pause(0.01)
+    manager.weight_version += 1
     pushed.set()
-
-
-def test_only_a_push_that_moved_weights_advances_the_version():
-    async def scenario():
-        manager = _manager()
-        manager.begin_engine_pause()
-        manager.end_engine_pause(0.0)
-        assert manager.weight_version == 0, "a sync that pushed nothing"
-        manager.begin_engine_pause()
-        manager.end_engine_pause(1.5)
-        assert manager.weight_version == 1
-
-    asyncio.run(scenario())
 
 
 def test_a_push_mid_episode_tags_the_episode_as_crossing_it():

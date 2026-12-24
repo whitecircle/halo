@@ -130,8 +130,10 @@ lands, so a server stops serving for as long as the gather runs (minutes at 397B
 together ([single vs multi-server](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)).
 
 - **vLLM** is paused with `/pause?mode=keep`: in-flight generations (the prefetched rounds) freeze and
-  resume under the new weights, the staleness the sampling-logprob IS ratio corrects. vLLM's
-  default `abort` would hand every in-flight request back as a fragment with an ordinary stop reason.
+  resume under the new weights, the staleness the sampling-logprob IS ratio corrects. The pause's
+  default `clear_cache=True` preempts the running requests, so they recompute their KV under the new
+  weights when they resume. vLLM's default `abort` would hand every in-flight request back as a
+  fragment with an ordinary stop reason.
 - **SGLang** is paused with `{"mode": "retract"}`: in-flight requests return to its queue with the
   tokens they hold and resume with their KV rebuilt under the new weights; the post-update cache flush
   skips that queue while paused. `abort` would drop them, and re-issuing them from scratch keeps the
