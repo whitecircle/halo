@@ -46,6 +46,7 @@ from halo.trainers.grpo.rollout.adapter_sync import (
     resolve_adapter_serving,
     resolve_launch_base,
 )
+from halo.trainers.grpo.rollout.draft_acceptance import DraftAcceptance
 from halo.trainers.grpo.rollout.engine_preflight import verify_adapter_servers
 from halo.trainers.grpo.rollout.push_parity import verify_first_push_parity
 from halo.trainers.grpo.rollout.weight_push import base_push_refusal, pushes_base, sync_trainer_weights
@@ -99,6 +100,8 @@ class AsyncRolloutMixin:
     _adapter_versions: AdapterVersions | None = None
     _adapter_routes: AdapterRoutes | None = None
     _adapter_sync: AdapterSync | None = None
+    # The main process's alone, beside its weight-sync client.
+    _draft_acceptance: DraftAcceptance | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
 
@@ -309,6 +312,8 @@ class AsyncRolloutMixin:
                 topology=config.rollout_sync_topology,
             )
             self._weight_sync_client.init_communicator(device=self.accelerator.device)
+            pool = self._weight_sync_client
+            self._draft_acceptance = DraftAcceptance(lambda: pool.server_clients)
         if self._adapter_sync is not None:
             self._adapter_sync.servers = AdapterServers(
                 config.get_server_urls(),
@@ -674,6 +679,7 @@ class AsyncRolloutMixin:
             except Exception as e:  # teardown must not mask the run's own outcome
                 logger.warning(f"Error closing the {self._rollout_engine_name} weight-sync client: {e}")
             self._weight_sync_client = None
+        self._draft_acceptance = None
 
         if self._engine_rescore_clients is not None:
             for client in self._engine_rescore_clients:

@@ -118,6 +118,12 @@ class WeightSyncPool:
         group = self.group
         return self._clients[0] if group is None else group.leader
 
+    @property
+    def server_clients(self) -> list[WeightSyncClientBase]:
+        """One client per server, a group's members included."""
+        group = self.group
+        return list(self._clients) if group is None else group.members
+
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None:
         """Narrow every client's co-load groups to the pushed model, rebuilt clients included."""
         self._co_load_module_names = tuple(module_names)

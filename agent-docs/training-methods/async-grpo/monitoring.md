@@ -16,6 +16,7 @@ Async GRPO metrics are namespaced by the question they answer. The rollout, `sam
 | `sampling/*` | engine/trainer agreement | `is_correction_active`, `is_weights_from_loss_forward`, `logratio_mean`, `is_ratio_mean` / `is_ratio_max`, `is_ratio_extreme_frac`, `is_ess_frac`, `is_correction_coverage`, `is_masked_frac`, `sampler_certain_frac`, `update_skipped`, `degenerate_group_frac`, `maxrl_zero_mean_group_frac`, `invalid_episode_frac`, `rows_over_cap_frac`, `forced_close_frac`, `untrainable_rows_frac`, `untrainable_rows_trained_frac`, `untrainable_turns_rowless_frac`, `zero_gradient_round` |
 | `score_centering/*` | the centered gradient under `score_centering_top_k` | `active_frac`, `sampler_head_mass_mean`, `tail_ratio_mean`, `weight_zero_frac`, `correction_mean` ([Score centering](objective.md#score-centering)) |
 | `routing/*` | MoE [routing replay](objective.md#routing-replay) | `replay_flip_rate`; under R3 ([rollout replay](objective.md#routing-replay)), the capture shape classes `rollout_full_frac`, `rollout_engine_omits_last_frac`, `rollout_completion_only_frac`, `rollout_unresolved_frac`, plus `rollout_prompt_len_mismatch_frac` |
+| `rollout/*` | speculative decoding, on servers that draft | `spec_acceptance`, `spec_draft_tokens` ([below](#rollout)) |
 | unnamespaced | TRL loss internals | `clip_ratio/*`, `cispo_clip_ratio` (under `loss_type: cispo`), `step_time` |
 
 Environments add task-specific `outcome/*` and `reward/*` keys through their `rollout_metrics` hook.
@@ -68,6 +69,23 @@ Environments add task-specific `outcome/*` and `reward/*` keys through their `ro
 |---|---|
 | `rollout_unresolved_frac` | The R3 shape class that says replay is degrading; a rank whose routed rows are all unresolved fails the step |
 | `rollout_prompt_len_mismatch_frac` | Rows whose engine prompt length differs from the trainer's: their completion still replays, their prompt routes naturally. A subset of `full` and `engine_omits_last`, not a class of its own |
+
+### `rollout/*`
+
+Logged while a vLLM server runs [speculative decoding](../../infrastructure/rollout-servers.md#throughput), by online GRPO too. A server that reports no draft counters adds nothing, and with none that does, neither key is logged.
+
+| Metric | Meaning |
+|---|---|
+| `spec_acceptance` | Drafted tokens the target accepted over those drafted, across every server. The sync leaves the MTP layer at its launch weights, so it can fall as the policy trains, and the speedup with it. It also falls when the policy itself grows less certain, so read it beside `entropy` |
+| `spec_draft_tokens` | Tokens drafted, across every server |
+
+The main process reads the servers' counters once per round, after every rank has collected its episodes, and logs the change since its last reading. The counters are per server, not per request, so a reading covers everything the servers drafted in between:
+
+- **Without prefetch**, that is the round itself, drafted on one set of weights.
+- **Under prefetch**, it is what the servers drafted during one step, for every round then in flight (up to `prefetch_depth`), mostly later rounds than the one the step trains on. A weight push lands inside the interval, so its effect shows in part at its own step and in full at the next. `spec_draft_tokens` swings from step to step, as rounds that generate side by side finish together.
+- **An eval round** logs under `eval_`. Under prefetch it also counts the training rounds generating beside it.
+
+A server that does not answer is left out of that reading with a warning, and its next one covers both.
 
 ### Slices
 

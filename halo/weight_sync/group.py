@@ -86,6 +86,11 @@ class WeightSyncGroup(UpdateStream):
         return list(zip(self._offsets, self._engine_worlds, strict=True))
 
     @property
+    def members(self) -> list[WeightSyncClientBase]:
+        """One client per server, in rank order."""
+        return list(self._members)
+
+    @property
     def leader(self) -> WeightSyncClientBase:
         """The client that owns the transport."""
         return self._members[0]

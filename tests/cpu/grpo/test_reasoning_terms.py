@@ -453,6 +453,7 @@ class _Round:
     _collect_and_score_rollouts = DistributedAsyncEnvironmentalGRPOTrainer._collect_and_score_rollouts
     _phase_timers = PhaseTimedMixin._phase_timers
     _tool_call_watch = None
+    _draft_acceptance = None
     _extract_prompts_and_contexts = DistributedAsyncEnvironmentalGRPOTrainer._extract_prompts_and_contexts
     eval_split_rows = DistributedAsyncEnvironmentalGRPOTrainer.eval_split_rows
 
