@@ -54,7 +54,7 @@ class OnlineGRPOScriptArguments(
     reasoning_effort: ReasoningEffortChoice | None = field(
         default=None,
         metadata={
-            "help": "Chat-template reasoning-effort steer (low/medium/high) or 'random' (sampled per prompt); "
+            "help": "Chat-template reasoning-effort steer (low/medium/high) or 'random' (drawn from each prompt's text); "
             "unset = no steer. Passed via chat_template_kwargs, so it needs a template that reads reasoning_effort, "
             "like gpt-oss harmony."
         },
