@@ -16,7 +16,7 @@
 
 <br/>
 
-The Halo Competition is over. We received more than 1,500 high-quality submissions, and the results are announced on the competition Discord. Thank you to everyone who took part, and to the partners who ran tracks with us and gave the compute and credits.
+The Halo Competition is over. We received more than 1,500 high-quality submissions, and [the results are on X](https://x.com/whitecircle/status/2135803666317603012). Thank you to everyone who took part, and to the partners who ran tracks with us and gave the compute and credits.
 
 No new submission is accepted. New work on Halo starts from [`main`](https://github.com/whitecircle/halo), not from this branch.
 
