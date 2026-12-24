@@ -311,7 +311,8 @@ def test_the_client_takes_trl_s_constructor_keywords():
 def test_online_grpo_replaces_each_trl_method_the_surface_walk_skips():
     """The walk may skip a TRL method's client calls only while the trainer installs its own version."""
     host = object.__new__(DistributedOnlineGRPOTrainer)
-    host.vllm_generation = types.SimpleNamespace()
+    client = types.SimpleNamespace(base_url="http://engine", read_draft_counts=lambda: None)
+    host.vllm_generation = types.SimpleNamespace(vllm_client=client)
     host.parallelism_config = types.SimpleNamespace(has_ep_group=False, is_tp_mode=False, is_expert_tp_mode=False)
 
     DistributedOnlineGRPOTrainer._install_weight_sync(host)

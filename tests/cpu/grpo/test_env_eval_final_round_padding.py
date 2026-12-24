@@ -100,6 +100,7 @@ class _EvalRound:
     _collect_and_score_rollouts = _Trainer._collect_and_score_rollouts
     _phase_timers = PhaseTimedMixin._phase_timers
     _tool_call_watch = None
+    _draft_acceptance = None
     _tokenizer = None  # read only for thinking text, which the stub rollouts carry none of
     _extract_prompts_and_contexts = _Trainer._extract_prompts_and_contexts
 

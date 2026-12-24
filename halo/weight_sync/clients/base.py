@@ -119,6 +119,13 @@ class ServedBase(NamedTuple):
     revision: str | None
 
 
+class DraftCounts(NamedTuple):
+    """A server's running totals under speculative decoding, since it launched."""
+
+    accepted: float
+    drafted: float
+
+
 def pick_launch_facts(source: Mapping[str, Any], facts: Mapping[str, tuple[str, ...]]) -> dict[str, object]:
     """``name`` → the value at each key path in ``source``, leaving out a path the reply does not carry."""
     found: dict[str, object] = {}
@@ -526,6 +533,10 @@ class WeightSyncClientBase(UpdateStream, ABC):
     @abstractmethod
     def read_server_flags(self) -> ServerFlags:
         """The flags this server reports; raises on a transport or decode error."""
+
+    def read_draft_counts(self) -> DraftCounts | None:
+        """``None`` for a server that reports no draft counters; raises on a transport error."""
+        return None
 
     def reports_sampled_token_ids(self) -> bool | None:
         """Whether a turn carries the ids it sampled, ``None`` where the request itself asks for them."""

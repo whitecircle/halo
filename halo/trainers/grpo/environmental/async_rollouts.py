@@ -46,6 +46,7 @@ from halo.trainers.grpo.rollout.adapter_sync import (
     resolve_adapter_serving,
     resolve_launch_base,
 )
+from halo.trainers.grpo.rollout.draft_acceptance import DraftAcceptance
 from halo.trainers.grpo.rollout.engine_preflight import verify_adapter_servers
 from halo.trainers.grpo.rollout.push_parity import verify_first_push_parity
 from halo.trainers.grpo.rollout.weight_push import base_push_refusal, pushes_base, sync_trainer_weights
@@ -99,6 +100,8 @@ class AsyncRolloutMixin:
     _adapter_versions: AdapterVersions | None = None
     _adapter_routes: AdapterRoutes | None = None
     _adapter_sync: AdapterSync | None = None
+    # The main process's alone.
+    _draft_acceptance: DraftAcceptance | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
 
@@ -298,13 +301,14 @@ class AsyncRolloutMixin:
             return
 
         config = self.async_config
+        client_cls = resolve_weight_sync_client(config.rollout_backend)
         # A base no push carries needs no group: the servers only load adapters, over HTTP.
         if self._pushes_base:
             # A pool at any server count, so a server restarted between syncs is recovered on one URL too.
             self._weight_sync_client = WeightSyncPool(
                 server_configs=config.rollout_server_configs or [{"url": config.rollout_server_url}],
                 connection_timeout=config.rollout_connection_timeout,
-                client_cls=resolve_weight_sync_client(config.rollout_backend),
+                client_cls=client_cls,
                 base_group_port=config.rollout_group_port,
                 topology=config.rollout_sync_topology,
             )
@@ -312,9 +316,15 @@ class AsyncRolloutMixin:
         if self._adapter_sync is not None:
             self._adapter_sync.servers = AdapterServers(
                 config.get_server_urls(),
-                client_cls=resolve_weight_sync_client(config.rollout_backend),
+                client_cls=client_cls,
                 connection_timeout=config.rollout_connection_timeout,
             )
+        self._draft_acceptance = DraftAcceptance(
+            [
+                client_cls(base_url=url, connection_timeout=config.rollout_connection_timeout)
+                for url in config.get_server_urls()
+            ]
+        )
 
     def _start_rollout_generation(self):
         """COLLECTIVE. Push the trainer's weights to the engines, then start the prefetch thread; idempotent."""
@@ -674,6 +684,7 @@ class AsyncRolloutMixin:
             except Exception as e:  # teardown must not mask the run's own outcome
                 logger.warning(f"Error closing the {self._rollout_engine_name} weight-sync client: {e}")
             self._weight_sync_client = None
+        self._draft_acceptance = None
 
         if self._engine_rescore_clients is not None:
             for client in self._engine_rescore_clients:
