@@ -259,6 +259,7 @@ Every tool here refuses an input it cannot express, rather than writing a plausi
 | Script | Description |
 |--------|-------------|
 | `scripts/before_training/prepare_dataset.py` | Pre-process SFT or raw-text datasets: tokenization, packing, sharding. `--mode chat` (default) applies the chat template; `--mode text` tokenizes `--text_field` directly and appends EOS per document — the (continued) pre-training path. The output holds `train` and `test` (an input with no `test` bakes its `validation` split as `test`); any other input split is left out with a warning. A `--conversation_field` / `--text_field` / `--tools_field` / `--reasoning_effort_field` / `--images_field` the run reads but a baked split does not carry is refused before tokenization |
+| `scripts/before_training/score_teacher_targets.py` | Score a teacher-distillation YAML's text rows with its `teacher_model` once and write the cached sampled targets into `output_dir`. More than one rank launches under `torchrun` directly ([Cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets)) |
 | `scripts/before_training/score_offline_grpo.py` | Write an offline-GRPO JSONL's `rewards` with a training YAML's `rewards` list, through the online arm's reward functions; a completion a term left unscored is dropped and counted ([White Circle → Offline GRPO](../training-methods/grpo/rewards/whitecircle.md#offline-grpo)) |
 | `scripts/before_training/create_whitecircle_policies.py` | Create the policy sets of a JSON file in a White Circle environment, select them with the `halo-grpo` condition, and print the matching `rewards:` block. Policies judge assistant output only, including tool calls, because the scorer marks tool calls as assistant output. A same-named policy is reused when it is active in `prod` mode and matches the file's rules and that targeting. An active policy that only `halo-grpo` selects whose rules match but whose targeting or mode differs is updated in place, keeping its id. A same-named policy that only `halo-grpo` selects whose rules changed or that is inactive is deleted and recreated with a new id, breaking any running job using the old id, so copy the printed block again; any other differing same-named policy stops the run before a write, and policies the file no longer names are detached and kept. `--dry-run` prints the condition action, affected environments, and policies to reuse, update, replace, create or drop ([White Circle](../training-methods/grpo/rewards/whitecircle.md)) |
 | `scripts/before_training/prepare_baxbench_prompts.py` | Write BaxBench's single-file backend tasks as GRPO prompts into `--output-dir`: `train.jsonl` and `heldout.jsonl`, split by scenario so the held-out apps are ones training never saw (`--heldout-scenarios`, default 8 of 28; `--seed` of the split, default 0) |
@@ -293,6 +294,11 @@ instead; `--save_embeddings [PATH]` keeps what it computed (default `<output_pat
 beside `--load_embeddings`. A row whose cosine similarity to an earlier row of its search block exceeds
 `--similarity_threshold` (`0.95`) is dropped, over `--dedup_steps` reshuffled passes (`3`) of `--dedup_batch_size` rows
 per block (`100000`) on `--max_workers` OpenMP threads (default: the CPUs the process may use).
+
+Text past `--model_max_length` (`512`) is dropped before embedding, so rows that differ only after it compare as
+duplicates, and the run warns with the count of rows it cut. A longer-context `--model_id` needs a matching
+`--model_max_length`, since the cap does not follow the model. A cap past a learned position table (512 positions in
+the default model) fails, while a rotary model runs past its trained length without an error.
 
 Rows in different blocks are never compared, so a duplicate pair meets with probability about `1 - (1 - batch/N)^steps` over `N` rows,
 which the run logs: at the defaults, about 27% of the pairs in a million rows. `--sample_size N` runs on a seeded

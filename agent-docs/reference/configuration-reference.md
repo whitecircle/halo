@@ -430,7 +430,8 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `teacher_model` | `str \| None` | `None` | Teacher model name or path. Required — an unset or blank value raises at parse time, not at model load. |
+| `teacher_model` | `str \| None` | `None` | Teacher model name or path. Exactly one of `teacher_model` and `teacher_targets` is set; neither, both or a blank value raises at parse time, not at model load. |
+| `teacher_targets` | `str \| None` | `None` | Directory of cached teacher targets that `scripts/before_training/score_teacher_targets.py` wrote, in place of `teacher_model`: the run loads no teacher ([Cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets)). Refuses `teacher_model_revision` and `teacher_tokenizer_subfolder`. |
 | `teacher_model_revision` | `str \| None` | `None` | Hub revision for the teacher. It is usually a different repo from the student, so it cannot share `model_revision` (one repo's commit sent to another 404s). `None` = the teacher repo's `main`. |
 | `teacher_tokenizer_subfolder` | `str \| None` | `None` | Load the teacher's tokenizer from this subfolder of `teacher_model`, at `teacher_model_revision`, for a release whose root tokenizer is remote code (a Qwen4 teacher: `tokenizer-compat`). Unset reads the teacher's root; the student's `tokenizer_subfolder` does not carry over ([Frozen references and teachers](../models/qwen4_exp.md#frozen-references-and-teachers)). |
 | `conversation_field` | `str` | `"messages"` | Dataset field with conversations; a null or blank value is refused. |
@@ -441,6 +442,15 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `train_on_completions_only` | `bool` | `True` | Mask prompt tokens, train only on assistant completions (text and VLM paths alike). |
 | `assistant_message_template` | `str \| None` | `None` | The rendered assistant-turn prefix of the model's chat template; required when `train_on_completions_only` is on (no default fits every template — a missing or mismatched marker raises at startup) and refused when it is off. |
 | `interleaved_thinking` | `bool` | `False` | Pass `clear_thinking=False` to `apply_chat_template` (GLM-family templates). Text-only: the VLM path raises (no supported VLM template has the switch). |
+
+### TeacherTargetScoringArguments
+
+**Source:** `halo/configs/distillation.py`. Read by `scripts/before_training/score_teacher_targets.py` only, beside the teacher-distillation YAML's own configs ([Cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets)).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `teacher_target_samples` | `int` | `50` | N, the tokens drawn with replacement per supervised position; in `[1, 255]`, since counts are stored as uint8. |
+| `teacher_target_seed` | `int` | `0` | Seed of the draws, combined with each row's token ids; in `[0, 2**63 − 1]`. |
 
 ## ClassificationConfig
 

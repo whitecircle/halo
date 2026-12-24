@@ -590,9 +590,9 @@ def test_the_vision_arguments_contract_is_not_vacuous():
 def test_the_teacher_load_takes_the_verdict_on_its_own_checkpoint():
     """The student's modality pins the image class, which refuses a text teacher's config."""
     tree = ast.parse((_TRAINING_DIR / "distillation/teacher_distill.py").read_text(encoding="utf-8"))
-    (load,) = _named_calls(tree, "_load_distill_teacher")
+    (load,) = _named_calls(tree, "load_distill_teacher")
     (is_vlm,) = (keyword.value for keyword in load.keywords if keyword.arg == "is_vlm")
-    assert isinstance(is_vlm, ast.Call) and is_vlm.func.id == "_teacher_takes_image_class"
+    assert isinstance(is_vlm, ast.Call) and is_vlm.func.id == "resolve_teacher_image_class"
 
 
 _INSTALLS_PROCESSING_CLASS = (
