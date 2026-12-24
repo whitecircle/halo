@@ -33,6 +33,30 @@ NUM_TRAIN_STEPS = 3
 MAX_SEQ_LENGTH = 256
 
 
+def resume_sft_config(output_dir: str, max_steps: int, save_at: int | None) -> SFTConfig:
+    return SFTConfig(
+        output_dir=output_dir,
+        max_steps=max_steps,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=2,
+        learning_rate=1e-5,
+        lr_scheduler_type="constant",
+        max_length=MAX_SEQ_LENGTH,
+        bf16=True,
+        gradient_checkpointing=False,
+        logging_steps=1,
+        eval_strategy="no",
+        save_strategy="steps" if save_at else "no",
+        save_steps=save_at or 0,
+        report_to=[],
+        logging_nan_inf_filter=False,
+        dataloader_num_workers=0,
+        dataloader_drop_last=True,
+        remove_unused_columns=False,
+        seed=SEED,
+    )
+
+
 def _native_bias_on_disk(ep_layers: list, save_dir: str) -> dict[str, bool]:
     """Each EP layer's distinctive bias is written once at fp32; found by value, since a family's hub spelling differs
     from its module path."""
