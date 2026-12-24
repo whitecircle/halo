@@ -125,8 +125,7 @@ def test_the_poll_cadence_is_kept_at_a_millisecond():
 
 @pytest.mark.parametrize(("value", "expected"), [(None, 600.0), ("2.5", 2.5)])
 def test_the_drain_deadline_is_read_once_from_the_env(monkeypatch, value, expected):
-    """A malformed or non-positive value falls back rather than raising mid-RL-step. Read in a fresh interpreter, since
-    the module latches it."""
+    """Read in a fresh interpreter, since the module latches it."""
     if value is None:
         monkeypatch.delenv("HALO_NCCL_SYNC_TIMEOUT_SECONDS", raising=False)
     else:
