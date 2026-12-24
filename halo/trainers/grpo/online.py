@@ -214,8 +214,7 @@ class DistributedOnlineGRPOTrainer(
         self.vllm_generation.sync_weights = types.MethodType(type(self)._distributed_sync_weights, self)
         config = self.parallelism_config
         if is_global_main_process():
-            client = self.vllm_generation.vllm_client
-            self._draft_acceptance = DraftAcceptance(lambda: [client])
+            self._draft_acceptance = DraftAcceptance([self.vllm_generation.vllm_client])
             logger.info(
                 "Installed distributed-aware vLLM weight sync "
                 f"(ep={config.has_ep_group}, tp={config.is_tp_mode}, "

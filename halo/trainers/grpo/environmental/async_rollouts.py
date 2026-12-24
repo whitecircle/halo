@@ -100,7 +100,7 @@ class AsyncRolloutMixin:
     _adapter_versions: AdapterVersions | None = None
     _adapter_routes: AdapterRoutes | None = None
     _adapter_sync: AdapterSync | None = None
-    # The main process's alone, beside its weight-sync client.
+    # The main process's alone.
     _draft_acceptance: DraftAcceptance | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
@@ -301,25 +301,30 @@ class AsyncRolloutMixin:
             return
 
         config = self.async_config
+        client_cls = resolve_weight_sync_client(config.rollout_backend)
         # A base no push carries needs no group: the servers only load adapters, over HTTP.
         if self._pushes_base:
             # A pool at any server count, so a server restarted between syncs is recovered on one URL too.
             self._weight_sync_client = WeightSyncPool(
                 server_configs=config.rollout_server_configs or [{"url": config.rollout_server_url}],
                 connection_timeout=config.rollout_connection_timeout,
-                client_cls=resolve_weight_sync_client(config.rollout_backend),
+                client_cls=client_cls,
                 base_group_port=config.rollout_group_port,
                 topology=config.rollout_sync_topology,
             )
             self._weight_sync_client.init_communicator(device=self.accelerator.device)
-            pool = self._weight_sync_client
-            self._draft_acceptance = DraftAcceptance(lambda: pool.server_clients)
         if self._adapter_sync is not None:
             self._adapter_sync.servers = AdapterServers(
                 config.get_server_urls(),
-                client_cls=resolve_weight_sync_client(config.rollout_backend),
+                client_cls=client_cls,
                 connection_timeout=config.rollout_connection_timeout,
             )
+        self._draft_acceptance = DraftAcceptance(
+            [
+                client_cls(base_url=url, connection_timeout=config.rollout_connection_timeout)
+                for url in config.get_server_urls()
+            ]
+        )
 
     def _start_rollout_generation(self):
         """COLLECTIVE. Push the trainer's weights to the engines, then start the prefetch thread; idempotent."""

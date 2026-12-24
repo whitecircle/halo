@@ -1,7 +1,7 @@
 """How often the rollout servers accept their own drafts, per round, under speculative decoding."""
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from halo.weight_sync.clients.base import DraftCounts, WeightSyncClientBase
 from halo.weight_sync.clients.server_calls import map_concurrently
@@ -14,10 +14,10 @@ SPEC_DRAFT_TOKENS_KEY = "rollout/spec_draft_tokens"
 
 class DraftAcceptance:
     """What the servers drafted and accepted between two reads of their counters, the first at construction. Built on
-    the main process alone, since a server's counters hold every rank's requests. ``clients`` is asked at each read, as
-    a restarted server's client is replaced."""
+    the main process alone, since a server's counters hold every rank's requests. A read is plain HTTP to the server's
+    url, so ``clients`` need no weight-sync group and outlive a server's restart."""
 
-    def __init__(self, clients: Callable[[], Sequence[WeightSyncClientBase]]):
+    def __init__(self, clients: Sequence[WeightSyncClientBase]):
         self._clients = clients
         # By server url; ``None`` for a server that does not draft, which is not asked again.
         self._last: dict[str, DraftCounts | None] = {}
@@ -31,8 +31,9 @@ class DraftAcceptance:
             metrics[SPEC_DRAFT_TOKENS_KEY].append(drafted)
 
     def _drafted_since_last_read(self) -> DraftCounts:
-        """Over every server that answers. One that fails to keeps its last reading, so the next covers both rounds."""
-        clients = [client for client in self._clients() if self._last.get(client.base_url, True) is not None]
+        """Over every server that answers. One that fails to keeps its last reading, so the next covers both rounds.
+        With none yet, the next only sets it."""
+        clients = [client for client in self._clients if self._last.get(client.base_url, True) is not None]
         accepted = drafted = 0.0
         for client, answer in zip(clients, map_concurrently(self._read, clients), strict=True):
             if isinstance(answer, Exception):
@@ -42,8 +43,8 @@ class DraftAcceptance:
             self._last[client.base_url] = answer
             if answer is None or last is None:
                 continue
-            if answer.drafted < last.drafted:
-                # Restarted, so its counters began again at zero.
+            if not 0 <= answer.accepted - last.accepted <= answer.drafted - last.drafted:
+                # No running server moves its counters so: it restarted, and they began again at zero.
                 last = DraftCounts(accepted=0.0, drafted=0.0)
             accepted += answer.accepted - last.accepted
             drafted += answer.drafted - last.drafted

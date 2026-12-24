@@ -58,6 +58,8 @@ def host(monkeypatch):
             rollout_connection_timeout=1.0,
             rollout_group_port=51216,
             rollout_sync_topology="per_server",
+            # Read for the draft counters alone, which would build a client more.
+            get_server_urls=list,
         ),
     )
     AsyncRolloutMixin._init_weight_sync_client(host)
@@ -84,7 +86,7 @@ def test_a_base_no_push_carries_forms_no_group_and_binds_the_adapter_servers(mon
 
     assert host._weight_sync_client is None
     assert isinstance(host._adapter_sync.servers, AdapterServers)
-    assert [client.base_url for client in _Client.built] == [_URL], "the HTTP-only adapter client alone"
+    assert [client.base_url for client in _Client.built] == [_URL] * 2, "the adapter client and the draft counters'"
     host._adapter_sync.servers.close()
 
 

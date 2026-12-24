@@ -123,7 +123,6 @@ class _EngineClient(RecordingSender):
         if self.FAIL:
             raise ConnectionError("the NCCL group to the engine did not form")
         super().__init__()
-        self.base_url = base_url
         self.flushes, self.closed = 0, False
         self.BUILT.append(self)
 
@@ -132,9 +131,6 @@ class _EngineClient(RecordingSender):
 
     def share_stager(self, stager) -> None:
         """The recording client stages nothing."""
-
-    def read_draft_counts(self) -> None:
-        """It does not draft."""
 
     buffer_param = RecordingSender.update_named_param
 
@@ -182,6 +178,8 @@ def _trainer_outside_train(rank: int):
         rollout_server_url="http://engine:8000",
         rollout_server_configs=None,
         rollout_connection_timeout=1.0,
+        # Read for the draft counters alone, which would build a client more.
+        get_server_urls=list,
     )
     trainer._weight_sync_client = trainer._rollout_manager = trainer._loop = None
     trainer._prefetch_thread = trainer._engine_rescore_clients = None

@@ -76,7 +76,7 @@ Logged while a vLLM server runs [speculative decoding](../../infrastructure/roll
 
 | Metric | Meaning |
 |---|---|
-| `spec_acceptance` | Drafted tokens the target accepted over those drafted, across every server. The sync leaves the MTP layer at its launch weights, so it can fall as the policy trains, and the speedup with it. It also falls when the policy itself grows less certain, so read it beside `entropy` |
+| `spec_acceptance` | Drafted tokens the target accepted over those drafted, across every server. A fall as the policy trains away from its drafter takes the speedup with it. It also falls when the policy itself grows less certain, so read it beside `entropy` |
 | `spec_draft_tokens` | Tokens drafted, across every server |
 
 The main process reads the servers' counters once per round, after every rank has collected its episodes, and logs the change since its last reading. The counters are per server, not per request, so a reading covers everything the servers drafted in between:
@@ -85,7 +85,11 @@ The main process reads the servers' counters once per round, after every rank ha
 - **Under prefetch**, it is what the servers drafted during one step, for every round then in flight (up to `prefetch_depth`), mostly later rounds than the one the step trains on. A weight push lands inside the interval, so its effect shows in part at its own step and in full at the next. `spec_draft_tokens` swings from step to step, as rounds that generate side by side finish together.
 - **An eval round** logs under `eval_`. Under prefetch it also counts the training rounds generating beside it.
 
-A server that does not answer is left out of that reading with a warning, and its next one covers both.
+With `logging_steps` above 1, both keys are plain means over the rounds, not weighted by the tokens each drafted.
+
+A server that does not answer is left out of that reading with a warning, and its next one covers both. If its very first reading fails, the next only sets the baseline, so that round leaves the server out too.
+
+A server that restarted is counted from zero. The restart shows only as a change no running server can make: a total that fell, or more tokens accepted than drafted. One that has already caught up to a possible change goes unnoticed, and that reading is wrong.
 
 ### Slices
 

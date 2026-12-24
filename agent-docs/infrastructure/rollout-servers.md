@@ -1212,7 +1212,7 @@ Rejection sampling keeps the target distribution, up to the bf16 rounding a draf
 ([Serving](../optimization/mtp-heads.md#serving), SGLang's flags too). `processed_logprobs` come from the target
 logits, and the thinking budget is enforced on the target. The drafter's embeddings and `lm_head` are the target's
 modules, so the sync updates them, and the MTP layer keeps launch weights, which only moves acceptance, logged per round
-as [`rollout/spec_acceptance`](../training-methods/async-grpo/monitoring.md#rollout). Step-3.5/3.7
+on vLLM as [`rollout/spec_acceptance`](../training-methods/async-grpo/monitoring.md#rollout). Step-3.5/3.7
 are the exception, keeping one head per draft layer, and the sync refuses Nemotron-H's family. The server base must
 store the head, and exports of a run that did not [train it](../optimization/mtp-heads.md) do not, so vLLM refuses
 them at startup. `patch_vocab` and `convert_to_bf16` write a stored Qwen3.5/3.6, Qwen3-Next, GLM-4 Lite or Nemotron-H

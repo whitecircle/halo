@@ -2,6 +2,7 @@
 """``rollout/spec_acceptance`` and ``rollout/spec_draft_tokens`` are the servers' own counters over one round: every
 server and engine summed, what was drafted before the round left out, and nothing logged where no server drafts."""
 
+import threading
 from collections import defaultdict
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -9,12 +10,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from halo.trainers.grpo import online
 from halo.trainers.grpo.environmental import async_rollouts
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.grpo.rollout.draft_acceptance import DraftAcceptance
-from halo.weight_sync.group import WeightSyncGroup
-from halo.weight_sync.pool import WeightSyncPool
+from halo.weight_sync.clients.base import DraftCounts
 from tests.common.env_grpo_batch import batch_host, episode, row
 from tests.common.fake_engines import FakeSGLangServer, FakeVLLMServer
 
@@ -31,8 +32,7 @@ def servers():
 
 
 def _acceptance(*servers) -> DraftAcceptance:
-    clients = [server.CLIENT_CLASS(base_url=server.url) for server in servers]
-    return DraftAcceptance(lambda: clients)
+    return DraftAcceptance([server.CLIENT_CLASS(base_url=server.url) for server in servers])
 
 
 def _round(acceptance: DraftAcceptance) -> dict[str, list[float]]:
@@ -79,11 +79,20 @@ def test_an_engine_that_reports_no_counters_is_never_asked():
         server.close()
 
 
-def test_a_restarted_server_counts_from_zero(servers):
-    servers[0].draft_counts = [(500, 1000)]
+@pytest.mark.parametrize(
+    "since_restart",
+    [
+        pytest.param((30, 40), id="drafted-less-than-before"),
+        pytest.param((300, 1200), id="drafted-more-accepted-less"),
+        pytest.param((1100, 1150), id="accepted-more-than-it-could-have-drafted"),
+    ],
+)
+def test_a_restarted_server_counts_from_zero(servers, since_restart):
+    servers[0].draft_counts = [(900, 1000)]
     acceptance = _acceptance(servers[0])
-    servers[0].draft_counts = [(30, 40)]
-    assert _round(acceptance) == {ACCEPTANCE: [0.75], DRAFT_TOKENS: [40.0]}
+    servers[0].draft_counts = [since_restart]
+    accepted, drafted = since_restart
+    assert _round(acceptance) == {ACCEPTANCE: [pytest.approx(accepted / drafted)], DRAFT_TOKENS: [float(drafted)]}
 
 
 def test_a_failed_read_is_warned_and_the_next_covers_both_rounds(servers, caplog):
@@ -93,29 +102,47 @@ def test_a_failed_read_is_warned_and_the_next_covers_both_rounds(servers, caplog
     servers[0].status["/metrics"] = 503
     assert _round(acceptance) == {ACCEPTANCE: [0.6], DRAFT_TOKENS: [10.0]}
     assert [r.levelname for r in caplog.records if servers[0].url in r.message] == ["WARNING"]
+    assert servers[0].count(METRICS_ROUTE) == 2, "a failed read is not retried: once at construction, once this round"
     del servers[0].status["/metrics"]
     servers[0].draft_counts = [(16, 20)]
     assert _round(acceptance) == {ACCEPTANCE: [0.8], DRAFT_TOKENS: [20.0]}
 
 
-def test_a_single_group_pool_hands_out_one_client_per_server(servers):
-    clients = [server.CLIENT_CLASS(base_url=server.url) for server in servers]
-    pool = WeightSyncPool(
-        [{"url": server.url} for server in servers],
-        connection_timeout=0.0,
-        client_cls=FakeVLLMServer.CLIENT_CLASS,
-        base_group_port=0,
-    )
-    pool._clients = clients
-    assert pool.server_clients == clients
-    pool._clients = [WeightSyncGroup(clients, nodes=["a", "b"], group_port=0, group_host=None)]
-    assert pool.server_clients == clients
+def test_a_first_reading_that_fails_leaves_the_next_to_set_the_baseline(servers):
+    """The totals from before the run would otherwise be logged as the round's."""
+    servers[0].draft_counts = [(500, 1000)]
+    servers[0].status["/metrics"] = 503
+    acceptance = _acceptance(servers[0])
+    del servers[0].status["/metrics"]
+    assert _round(acceptance) == {}
+    servers[0].draft_counts = [(506, 1010)]
+    assert _round(acceptance) == {ACCEPTANCE: [0.6], DRAFT_TOKENS: [10.0]}
 
 
-def _env_trainer(*, is_main: bool, server: FakeVLLMServer) -> DistributedAsyncEnvironmentalGRPOTrainer:
+def test_the_servers_are_read_together():
+    """Each read returns only once both have started, so one after another would log nothing."""
+    both_started = threading.Barrier(2)
+    totals = {"http://a": DraftCounts(0.0, 0.0), "http://b": DraftCounts(0.0, 0.0)}
+
+    def client(url: str) -> SimpleNamespace:
+        def read_draft_counts() -> DraftCounts:
+            both_started.wait(timeout=10)
+            return totals[url]
+
+        return SimpleNamespace(base_url=url, read_draft_counts=read_draft_counts)
+
+    acceptance = DraftAcceptance([client(url) for url in totals])
+    totals.update({"http://a": DraftCounts(3.0, 10.0), "http://b": DraftCounts(5.0, 10.0)})
+    assert _round(acceptance) == {ACCEPTANCE: [0.4], DRAFT_TOKENS: [20.0]}
+
+
+def _env_trainer(
+    *, is_main: bool, server: FakeVLLMServer, pushes_base: bool = True
+) -> DistributedAsyncEnvironmentalGRPOTrainer:
     trainer = object.__new__(DistributedAsyncEnvironmentalGRPOTrainer)
     trainer._weight_sync_client = trainer._rollout_manager = trainer._loop = None
     trainer._prefetch_thread = trainer._engine_rescore_clients = None
+    trainer._pushes_base = pushes_base
     trainer.accelerator = SimpleNamespace(is_main_process=is_main, device=torch.device("cpu"))
     trainer.async_config = SimpleNamespace(
         rollout_backend="vllm",
@@ -124,24 +151,22 @@ def _env_trainer(*, is_main: bool, server: FakeVLLMServer) -> DistributedAsyncEn
         rollout_connection_timeout=0.0,
         rollout_group_port=0,
         rollout_sync_topology="per_server",
+        get_server_urls=lambda: [server.url],
     )
     return trainer
 
 
-def test_only_the_main_process_reads_and_from_before_the_first_round(servers, monkeypatch):
+@pytest.mark.parametrize("pushes_base", [True, False], ids=["base-pushed", "adapter-only"])
+def test_only_the_main_process_reads_and_from_before_the_first_round(servers, monkeypatch, pushes_base):
     server = servers[0]
     server.draft_counts = [(500, 1000)]
-
-    def connect(pool, device):
-        pool._clients = [server.CLIENT_CLASS(base_url=server.url)]
-
-    monkeypatch.setattr(async_rollouts.WeightSyncPool, "init_communicator", connect)
-    peer = _env_trainer(is_main=False, server=server)
+    monkeypatch.setattr(async_rollouts.WeightSyncPool, "init_communicator", lambda pool, device: None)
+    peer = _env_trainer(is_main=False, server=server, pushes_base=pushes_base)
     peer._init_weight_sync_client()
     assert peer._draft_acceptance is None
     assert server.count(METRICS_ROUTE) == 0
 
-    main = _env_trainer(is_main=True, server=server)
+    main = _env_trainer(is_main=True, server=server, pushes_base=pushes_base)
     main._init_weight_sync_client()
     server.draft_counts = [(509, 1010)]
     assert _round(main._draft_acceptance) == {ACCEPTANCE: [0.9], DRAFT_TOKENS: [10.0]}
@@ -178,13 +203,28 @@ def test_an_environmental_round_is_read_once_every_rank_has_its_episodes(trainin
     assert ACCEPTANCE not in host._metrics["eval" if training else "train"]
 
 
+def _online_trainer(server: FakeVLLMServer) -> DistributedOnlineGRPOTrainer:
+    trainer = object.__new__(DistributedOnlineGRPOTrainer)
+    trainer.vllm_generation = SimpleNamespace(vllm_client=server.CLIENT_CLASS(base_url=server.url))
+    trainer.parallelism_config = SimpleNamespace(has_ep_group=False, is_tp_mode=False, is_expert_tp_mode=False)
+    return trainer
+
+
+def test_online_grpo_reads_on_the_main_process_alone(servers, monkeypatch):
+    """TRL builds a client on every rank."""
+    for is_main in (False, True):
+        monkeypatch.setattr(online, "is_global_main_process", lambda is_main=is_main: is_main)
+        trainer = _online_trainer(servers[0])
+        trainer._install_weight_sync()
+        assert (trainer._draft_acceptance is not None) == is_main
+        assert servers[0].count(METRICS_ROUTE) == int(is_main)
+
+
 @pytest.mark.parametrize("training", [True, False])
 def test_online_grpo_logs_the_generation_it_just_ran(servers, monkeypatch, training):
     server = servers[0]
     server.draft_counts = [(500, 1000)]
-    trainer = object.__new__(DistributedOnlineGRPOTrainer)
-    trainer.vllm_generation = SimpleNamespace(vllm_client=server.CLIENT_CLASS(base_url=server.url))
-    trainer.parallelism_config = SimpleNamespace(has_ep_group=False, is_tp_mode=False, is_expert_tp_mode=False)
+    trainer = _online_trainer(server)
     trainer.model = SimpleNamespace(training=training)
     trainer._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
     trainer._phase_timers = SimpleNamespace(span=lambda *args: nullcontext())
