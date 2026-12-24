@@ -221,10 +221,10 @@ body (`trainers/grpo/test_env_grpo_e2e.py --backend`, `trainers/grpo/test_online
 
 ## Ports, tolerances, reporting
 
-- **Ports** (`tests/common/ports.py`) — the launcher calls `free_port()` (a port below the kernel's
-  ephemeral range, from this xdist worker's own slice of the pool) and passes it via env, where your
-  script's `init_distributed()` reads it; a CPU test that spawns ranks or starts a server takes its port
-  from `free_port()` too. Never hardcode one ([conventions](../../agent-docs/contributing/README.md#tests)).
+- **Ports** (`tests/common/ports.py`) — the launcher passes a port from `free_port()` through the
+  environment to `init_distributed()`. A CPU test that spawns ranks or starts a server calls
+  `free_port()` too. The worker holds the socket until exit, so the listener must set
+  `SO_REUSEADDR` before binding. Never hardcode a port ([conventions](../../agent-docs/contributing/README.md#tests)).
 - **Hub files** (`tests/common/tokenizers.py`) — load a real tokenizer, processor, config or
   chat template through these helpers, and name its repo in `tests/common/models.py`. `make
   seed-hf-cache` fetches a seed derived from that module and the `examples/` configs, and an

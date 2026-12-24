@@ -265,10 +265,11 @@ are enforced by `tests/cpu/conventions/`.
 - Run GPU tests through pytest: `make test-gpu-core`, or a marker expression over the directory
   (`pytest -m "gpu and ep" tests/gpu`). Only the launcher entry points (`LAUNCHER_ENTRYPOINTS`) are
   collected under `tests/gpu/`, so no collection imports a GPU script, and no CPU test or `tests/common`
-  helper reaches one (a fixture both tiers need lives in `tests/common/`). The launcher allocates a free
-  `--master_port` per launch from `tests/common/ports.py` (a pool from 20000 to the kernel's ephemeral
-  floor, one slice per xdist worker) and points `TMPDIR` at a per-run dir under pytest's basetemp; never
-  hardcode either.
+  helper reaches one (a fixture both tiers need lives in `tests/common/`). The launcher gets `--master_port`
+  from `free_port()` in `tests/common/ports.py`. The kernel picks a port and the worker holds the socket
+  until exit. On Linux the worker sets `SO_REUSEADDR` after binding, so the listener can bind the
+  same port. On stacks that require it at bind time, such as gVisor, the worker sets it first.
+  The launcher sets `TMPDIR` to a per-run directory under pytest's basetemp. Never hardcode either.
 - Scratch goes through the launcher's `TMPDIR`: `setup_cache_dirs` for per-rank dirs,
   `shared_scratch_dir` (`tests/common/distributed.py`) for a checkpoint rank 0 writes and the peers read.
   Tagged dirs (`SCRATCH_DIR_TAG`) older than 6 h are removed at session start; checkpoint locations
@@ -312,7 +313,7 @@ cannot collide with them (the one exception is the server-side `VLLM_MODEL` belo
 | `HALO_TEST_OFFGRPO_PARALLEL` | `tp` (default, dense Qwen3) or `ep` (gpt-oss MoE) leg of `trainers/grpo/test_offline_grpo_tp_resume.py` |
 | `HALO_TEST_MAX_STEPS`, `HALO_TEST_BATCH_SIZE`, `HALO_TEST_GRAD_ACCUM`, `HALO_TEST_NUM_GENERATIONS`, `HALO_TEST_NUM_WORKERS`, `HALO_TEST_MAX_CONCURRENT`, `HALO_TEST_ROLLOUT_MAX_TOKENS`, `HALO_TEST_MAX_COMPLETION` | Step count and rollout sizing of `trainers/grpo/test_environmental_grpo_benchmarks.py`, sized for one vLLM server |
 | `HALO_TEST_BENCHMARK_DATASETS_CACHE` | A writable datasets cache holding `openai/gsm8k` (`main`), `basicv8vc/SimpleQA`, `TIGER-Lab/MMLU-Pro` and `deepmind/code_contests`, which the same suite reads instead of the empty per-run cache, so it runs offline. The `make` tiers do not forward it: pass `EXTRA_DOCKER_ENV="-e HALO_TEST_BENCHMARK_DATASETS_CACHE=..."` with a path under the mounted `$(HALO_SCRATCH)` |
-| `HALO_TEST_VLLM_GROUP_PORT` / `HALO_TEST_SGLANG_GROUP_PORT` | Pin the trainer-side group port the rollout e2e suites bind; unset, each run draws one with `free_port()` below the ephemeral range. The online-GRPO rows offset a pinned port by the row's index, a resume row rebinds for phase 2, and the re-init suite every cycle |
+| `HALO_TEST_VLLM_GROUP_PORT` / `HALO_TEST_SGLANG_GROUP_PORT` | Pin the trainer-side group port the rollout e2e suites bind; unset, each run draws one with `free_port()`. The online-GRPO rows offset a pinned port by the row's index, a resume row rebinds for phase 2, and the re-init suite every cycle |
 | `HALO_TEST_SGLANG_SERVER_URLS` / `HALO_TEST_SYNC_SERVER_CONTROL` | The SGLang servers of the `single_group` weight-sync rows (`trainers/grpo/test_single_group_sync.py`, `--backend sglang --servers N`; the vLLM rows read `HALO_TEST_VLLM_SERVER_URLS`), each serving Qwen3-0.6B; a row skips with fewer URLs than `--servers`. `trainers/grpo/test_single_group_failure.py` also needs an executable in `HALO_TEST_SYNC_SERVER_CONTROL`, called `<it> kill <index>`, `<it> restart <index>` or `<it> restart-all` and returning once the servers it touched serve again; it skips without one |
 | `HALO_TEST_VLLM_SERVER_URLS` | Comma-separated vLLM endpoints of the one-process (`*_world1`) rows of `trainers/grpo/test_online_grpo_vllm_e2e.py`, each serving the same checkpoint on its own GPU (default: `HALO_TEST_VLLM_DENSE_SERVER_URL`). An `--trainer environmental` row pushes through a `WeightSyncPool` over the first `--servers` of them and asserts the policy moved on every one; `--servers 2` skips with fewer URLs. The two-rank `--servers` row of `trainers/grpo/test_env_grpo_e2e.py` reads the same list (default: `VLLM_SERVER_URL`), each URL serving that row's checkpoint |
 | `VLLM_MODEL` | Checkpoint the running vLLM server serves, read by the rollout benchmark and not forwarded by the `make` tiers (put it in `.env` or `EXTRA_DOCKER_ENV`). It must be the model the test trains: unset, the benchmark falls back to Qwen3-0.6B |
