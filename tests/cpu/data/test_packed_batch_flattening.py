@@ -3,8 +3,6 @@
 ``_is_packed_sequence`` gates on ``batch_size == 1``, and a ``[B>1, L]`` batch with no attention_mask runs
 dense-causal across documents. Pinned against the real transformers helpers."""
 
-from unittest.mock import MagicMock
-
 import pytest
 import torch
 from transformers.modeling_flash_attention_utils import (
@@ -17,6 +15,7 @@ from halo.data.collators.packing import (
     DataCollatorWithPacking,
     flatten_packed_batch,
 )
+from tests.common.padding_tokenizer import padding_tokenizer
 
 PAD = 0
 EOS = 1
@@ -25,29 +24,6 @@ RESPONSE_TEMPLATE_IDS = [RESP_1, RESP_2]
 USER_A, USER_B, USER_C = 20, 21, 22
 ASST_A, ASST_B, ASST_C = 30, 31, 32
 IGNORE = -100
-
-
-def make_tokenizer(pad_token_id: int = PAD, eos_token_id: int = EOS) -> MagicMock:
-    tok = MagicMock()
-    tok.pad_token_id = pad_token_id
-    tok.eos_token_id = eos_token_id
-    tok.padding_side = "right"
-    tok.model_max_length = 4096
-    tok.encode.return_value = RESPONSE_TEMPLATE_IDS
-
-    def _pad(features, **kwargs):
-        max_len = max(len(f["input_ids"]) for f in features)
-        out = {"input_ids": [], "attention_mask": []}
-        for f in features:
-            ids = list(f["input_ids"])
-            mask = list(f.get("attention_mask", [1] * len(ids)))
-            pad_len = max_len - len(ids)
-            out["input_ids"].append(ids + [pad_token_id] * pad_len)
-            out["attention_mask"].append(mask + [0] * pad_len)
-        return {k: torch.tensor(v) for k, v in out.items()}
-
-    tok.pad.side_effect = _pad
-    return tok
 
 
 def _packed_row(*docs: list[int]) -> dict:
@@ -60,7 +36,7 @@ def _packed_row(*docs: list[int]) -> dict:
 
 
 def test_b2_packed_batch_satisfies_transformers_packed_detection():
-    collator = DataCollatorWithPacking(tokenizer=make_tokenizer())
+    collator = DataCollatorWithPacking(tokenizer=padding_tokenizer())
     row0 = _packed_row([USER_A, ASST_A, EOS, USER_B], [ASST_B, EOS, USER_C, ASST_C])
     row1 = _packed_row([USER_C, ASST_A, EOS, USER_A, ASST_B], [USER_B, ASST_C, EOS])
     batch = collator.torch_call([row0, row1])
@@ -78,7 +54,7 @@ def test_b2_packed_batch_satisfies_transformers_packed_detection():
 def test_flattened_batch_equals_concat_of_single_row_collations():
     """Identical input_ids, labels and position_ids streams give identical token-level CE with the same per-document
     segmentation."""
-    collator = DataCollatorWithPacking(tokenizer=make_tokenizer())
+    collator = DataCollatorWithPacking(tokenizer=padding_tokenizer())
     # Equal-length rows: no cross-row padding, so concatenation is exact.
     row0 = _packed_row([USER_A, ASST_A, EOS, USER_B], [ASST_B, EOS, USER_C, ASST_C])
     row1 = _packed_row([USER_C, ASST_A, EOS, USER_A, ASST_B], [USER_B, ASST_C, EOS])
@@ -94,7 +70,7 @@ def test_flattened_batch_equals_concat_of_single_row_collations():
 
 def test_padding_is_dropped_from_the_flattened_row():
     """Transformers' cu_seqlens derivation sees exactly the documents, no pad segments."""
-    collator = DataCollatorWithPacking(tokenizer=make_tokenizer())
+    collator = DataCollatorWithPacking(tokenizer=padding_tokenizer())
     row0 = _packed_row([USER_A, ASST_A, EOS, USER_B], [ASST_B, EOS, USER_C, ASST_C])
     row1 = _packed_row([USER_C, ASST_A, EOS, USER_A, ASST_B])  # len 5 → padded to 8, pads dropped
     batch = collator.torch_call([row0, row1])
@@ -110,7 +86,7 @@ def test_mostly_pad_row_adds_no_segments():
     """Left unflattened, every pad becomes its own length-1 segment at a fixed per-segment cost: a 34k-pad row
     measured 275x on the FA4 backward (6.9 s vs 25 ms per layer), serialized onto all ranks by FSDP's per-layer
     collectives."""
-    collator = DataCollatorWithPacking(tokenizer=make_tokenizer())
+    collator = DataCollatorWithPacking(tokenizer=padding_tokenizer())
     full = _packed_row([USER_A] * 400, [ASST_A] * 400)
     partial = _packed_row([USER_B, ASST_B, EOS])  # 3 real tokens, 797 pads
     batch = collator.torch_call([full, partial])
@@ -128,7 +104,7 @@ def test_completion_masked_packed_b2_flattened_spans():
     """Masking runs per row before flattening, so each span lands at the right global offset."""
     collator = DataCollatorForCompletionOnlyLMWithPacking(
         response_prompt_template=RESPONSE_TEMPLATE_IDS,
-        tokenizer=make_tokenizer(),
+        tokenizer=padding_tokenizer(),
     )
     doc = [USER_A, RESP_1, RESP_2, ASST_A, EOS]  # span at offsets 1..4 (boundary 0 masked)
     row0 = _packed_row(list(doc), list(doc))
@@ -145,7 +121,7 @@ def test_completion_masked_packed_b2_flattened_spans():
 
 def test_precomputed_labels_survive_b2_flattening():
     """Authoritative masks kept, boundary masking applied on top, flattened in row order."""
-    collator = DataCollatorWithPacking(tokenizer=make_tokenizer())
+    collator = DataCollatorWithPacking(tokenizer=padding_tokenizer())
     examples = [
         {"input_ids": [5, 6, 7, 8, 9, 12], "labels": [IGNORE, IGNORE, 7, 8, IGNORE, 12], "seq_lengths": [3, 3]},
         {"input_ids": [13, 14, 15], "labels": [13, IGNORE, 15], "seq_lengths": [3]},
@@ -168,7 +144,7 @@ def test_flatten_without_real_row_lengths_fails_loudly():
 
 def test_b1_single_doc_full_row_stays_dense():
     """One document with no padding is a plain increasing arange, which transformers treats as a dense row."""
-    collator = DataCollatorWithPacking(tokenizer=make_tokenizer())
+    collator = DataCollatorWithPacking(tokenizer=padding_tokenizer())
     batch = collator.torch_call([_packed_row([USER_A, ASST_A, ASST_B, EOS])])
     assert batch["input_ids"].shape == (1, 4)
     assert not bool(_is_packed_sequence(batch["position_ids"], batch["input_ids"].shape[0]))
