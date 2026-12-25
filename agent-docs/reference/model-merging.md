@@ -13,7 +13,7 @@ All checkpoints must share the architecture: every input carries the merge's ref
 
 A quantized input or base is refused before any tensor is read: one whose config declares a `quantization_config`, or whose safetensors store fp8 tensors under none (the claim [Quantized checkpoints](checkpoints.md#quantized-checkpoints) reads). A merge averages each stored tensor as a value, so it would average codes and their scales apart under the source's claim. Merge the BF16 checkpoints, and quantize the merge afterwards (`quantize_to_lowp.py`) where a quantized artifact is wanted.
 
-Floating-point tensors are merged in float32 and cast to `--dtype` (default `bfloat16`), except router-balancing tensors, which keep their source dtype (a bf16 cast quantizes away the fp32 sign steps the balancing update writes). Non-float tensors (routing tables, expert-count buffers) are copied through unchanged, and a disagreement between models raises rather than inventing an average.
+Floating-point tensors are merged in float32 and cast to `--dtype` (default `bfloat16`). Norms, router-balancing tensors and fp32-pinned weights keep more precision. Each is written at the widest dtype any input stores, `--base_model` included, and never narrower than `--dtype`. The order of `--models` does not change the result, and a `bfloat16` input merged with a `float16` one gives `float32`. Keys the model class does not build, such as an `mtp.*` head, match the pins by name. If the model cannot be built on the meta device, the merge warns and keeps only the balancing tensors. Non-float tensors (routing tables, expert-count buffers) are copied through unchanged, and a disagreement between models raises rather than inventing an average.
 
 ## Usage
 
