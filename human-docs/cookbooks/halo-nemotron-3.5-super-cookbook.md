@@ -166,10 +166,15 @@ cp examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8
 cp examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-lightning-gsm8k-ep8.yaml nemotron-lightning-grpo.yaml
 ```
 
-Both name a placeholder dataset. Point `dataset` at your scored completions, then launch your copy:
+Both name a placeholder dataset. Point `dataset` at your scored completions, then launch Super VL:
 
 ```bash
 halo launch grpo/offline nemotron-super-grpo.yaml -n 8 --output_dir=/data/checkpoints/nemotron-super-grpo
+```
+
+Or launch Lightning:
+
+```bash
 halo launch grpo/offline nemotron-lightning-grpo.yaml -n 8 --output_dir=/data/checkpoints/nemotron-lightning-grpo
 ```
 
