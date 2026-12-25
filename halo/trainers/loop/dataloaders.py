@@ -378,7 +378,8 @@ class DataParallelLoaderMixin:
             hit = persistent and key in self._eval_dataloaders
         else:
             # A cached loader keeps its dataset alive, so no other object takes over its id.
-            identity = getattr(eval_dataset, "_fingerprint", id(eval_dataset))
+            fingerprint = getattr(eval_dataset, "_fingerprint", None)
+            identity = id(eval_dataset) if fingerprint is None else fingerprint
             key = "eval" if eval_dataset is self.eval_dataset else f"eval/{identity}"
             hit = persistent and rank_consensus(key in self._eval_dataloaders).all_ok
         if hit:
