@@ -10,7 +10,7 @@ The [compatibility matrix](README.md#compatibility-matrix) lists per-axis suppor
 
 ## EP layer
 
-`EPInklingMoELayer` (`halo/distributed/expert_parallel/families/inkling.py`) claims `InklingMoE` / `model_type: inkling_mm_model`, `inkling_text`. Its routed experts are fused `gate_up_proj`/`down_proj` tensors, so the base fused-GLU storage, gather and sharded merge apply unchanged.
+`EPInklingMoELayer` (`halo/distributed/expert_parallel/families/inkling.py`) claims `InklingMoE` / `model_type: inkling_mm_model`, `inkling_text`. Its routed experts are fused `gate_up_proj`/`down_proj` tensors, so the base fused-GLU storage and gather apply unchanged. A sharded EP save of the released composite is refused, because the load renames tensors and `merge_ep_shards.py` cannot rename them back.
 
 The same is true for ETP, whose split-shard path and token-space partial-sum reduce are validated by `tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family inkling_text --expert-tp-size 2`. The manifest registers it as EP+ETP on 4 GPUs, but if you launch it by hand with `--nproc_per_node=2`, it runs pure ETP. The 2 shared experts are replicated on every ETP rank. Two family quirks keep the EP layer from subclassing GLM-4's:
 

@@ -35,7 +35,7 @@ or the job dies at startup with a process-group error.
   writes the model, except that a gathered EP save stripes its layers over the
   first rank of each node. Each rank writes its own optimizer shard.
 - **`0`: per-node local disk** (RunPod pods, ephemeral NVMe). Each node saves its own copy. Resume
-  needs no copying as long as you keep `--node_rank` the same on every node, because the optimizer
+  needs no copying as long as each node keeps the `--node_rank` it had, because the optimizer
   shards stay on the node that wrote them
   ([what has run on real machines](supported-matrix.md#validation)).
 

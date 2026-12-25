@@ -51,7 +51,7 @@ Set only the environment-specific variables; the image covers the rest:
 | `DIST_SHARED_FILESYSTEM` | `0` | RunPod pods have independent storage |
 | `HF_HOME` | `/workspace/hf_cache` | HuggingFace cache on the volume |
 
-`DIST_NCCL_TIMEOUT_MINUTES` is the one watchdog setting. [Launch Recipes → Environment variables](../parallelism/launch-recipes.md#environment-variables) lists the groups it covers and the DeepEP barrier it does not. Setting `NCCL_TIMEOUT` alone does nothing, because PyTorch does not read it.
+`DIST_NCCL_TIMEOUT_MINUTES` is the one watchdog setting. [Launch Recipes → Environment variables](../parallelism/launch-recipes.md#environment-variables) lists the groups it covers and the DeepEP barrier it does not. Setting `NCCL_TIMEOUT` does nothing, because PyTorch does not read it.
 
 ## Per-pod setup
 

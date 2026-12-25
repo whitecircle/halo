@@ -28,7 +28,7 @@ too small for real runs:
 On the host, the `make` targets mount the volume named by `HALO_SCRATCH` and put all four on it. If
 `HALO_SCRATCH` is not set, they pick the local mount other than `/` with the most free space. The compose
 `training` service uses `HALO_SCRATCH` for `TMPDIR` and `HALO_DATA_ROOT`. The vLLM compose file refuses to
-start without that variable, even for the server alone, and its HF cache follows the host's `HF_HOME`.
+start without `HALO_SCRATCH`, even for the server alone, and its HF cache follows the host's `HF_HOME`.
 Export `HALO_SCRATCH` in your shell to choose the volume yourself, since `make` does not read `.env` and a
 value set only there affects only compose.
 

@@ -67,7 +67,7 @@ These are not refusals:
 - A call to a tool with a budget of 0 (`ToolDisabled`: the
   [`leaderboard`](evaluation.md#evaluation-protocols) scratchpad, `max_test_calls: 0`) gets the same reply
   and penalty, but its turn is not flagged.
-- A submission after an accept in the same turn is returned to its budget, if the budget still admits it, and is
+- A submission after an accept in the same turn, if the budget still admits it, is returned to the budget and is
   neither paid nor charged. It is counted in `episode/tool_calls`, but not as a successful call.
 
 ## Languages

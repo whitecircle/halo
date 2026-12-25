@@ -79,8 +79,8 @@ the same file and `SGLANG_REASONING_PARSER=gemma4`.
 ## Settings that matter
 
 - **Attention.** Keep `attn_implementation: sdpa`. Halo redirects any flash label to SDPA and builds the
-  model with FlexAttention on the sliding-window layers and matmul attention on the global layers when
-  rows are short. At 16,384 tokens, full SFT runs 3.9 times as fast as with plain SDPA (EP2 on two
+  model with FlexAttention on the sliding-window layers and, when rows are short, matmul attention on
+  the global layers. At 16,384 tokens, full SFT runs 3.9 times as fast as with plain SDPA (EP2 on two
   B300s).
 - **Chat template.** The SFT, preference, self-distillation and offline GRPO recipes pin
   `gemma4-chat.jinja`. With thinking off, the hub template opens a served reply with an empty thought
