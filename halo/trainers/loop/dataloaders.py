@@ -170,8 +170,16 @@ class DataParallelLoaderMixin:
 
     def get_eval_dataloader(self, eval_dataset=None) -> DataLoader:
         if not self._needs_custom_dataloader():
-            with self._eval_batch_size_as(self._eval_loader_batch_size()):
-                return super().get_eval_dataloader(eval_dataset=eval_dataset)
+
+            def stock_build(dataset):
+                # The base keys every dataset object as "eval"; an empty dict leaves the keys to _cached_eval_dataloader.
+                with (
+                    self._eval_batch_size_as(self._eval_loader_batch_size()),
+                    _instance_override(self, "_eval_dataloaders", {}),
+                ):
+                    return super(DataParallelLoaderMixin, self).get_eval_dataloader(dataset)
+
+            return self._cached_eval_dataloader(eval_dataset, stock_build)
         # Read before the cache resolves it to a dataset.
         caller_supplied = eval_dataset is not None
 
@@ -362,18 +370,22 @@ class DataParallelLoaderMixin:
         """Env-GRPO overrides this to draw a whole rollout round."""
         return self.args.eval_batch_size
 
-    def _cached_eval_dataloader(self, eval_dataset, build, key: str | None = None) -> DataLoader:
-        """Rebuilding per ``evaluate()`` leaks a worker pool. A split-name key hits alike on every rank, keeping
-        ``build``'s collectives in lockstep; an explicit ``key`` may be process-local, so it hits only when every rank
-        holds it."""
+    def _cached_eval_dataloader(self, eval_dataset, build) -> DataLoader:
+        """Rebuilding per ``evaluate()`` leaks a worker pool. A split name hits alike on every rank, keeping ``build``'s
+        collectives in lockstep; a dataset object may be known to some ranks only, so it hits when every rank holds
+        it."""
         if eval_dataset is None and self.eval_dataset is None:
             raise ValueError("Evaluation requires an eval_dataset.")
 
         persistent = self.args.dataloader_persistent_workers
-        if key is None:
-            key = eval_dataset if isinstance(eval_dataset, str) else "eval"
+        if eval_dataset is None or isinstance(eval_dataset, str):
+            key = "eval" if eval_dataset is None else eval_dataset
             hit = persistent and key in self._eval_dataloaders
         else:
+            # A cached loader keeps its dataset alive, so no other object takes over its id.
+            fingerprint = getattr(eval_dataset, "_fingerprint", None)
+            identity = id(eval_dataset) if fingerprint is None else fingerprint
+            key = "eval" if eval_dataset is self.eval_dataset else f"eval/{identity}"
             hit = persistent and rank_consensus(key in self._eval_dataloaders).all_ok
         if hit:
             return self._eval_dataloaders[key]
