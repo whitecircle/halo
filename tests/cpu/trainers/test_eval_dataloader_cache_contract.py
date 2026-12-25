@@ -2,6 +2,7 @@
 """Eval paths must cache the prepared loader in ``_eval_dataloaders`` so the next ``evaluate()`` reuses its workers.
 Storing the pre-prepare loader hands back an unprepared one or silently re-prepares one per evaluation."""
 
+import datetime
 from types import SimpleNamespace
 
 import datasets
@@ -14,6 +15,7 @@ from halo.runtime.consensus import RankConsensus
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
+from tests.common.gloo import run_gloo_ranks
 
 _ROWS = [{"x": 1}, {"x": 2}]
 
@@ -103,6 +105,7 @@ def test_a_split_cache_hit_rebuilds_in_lockstep_and_displaces_no_live_loader(mon
     A holder keeps its own loader; if replaced, accelerate would keep its worker pool alive for the rest of the run."""
     trainer, _ = _offline_stub()
     live = _Prepared("a loader whose persistent workers are running")
+    other = SimpleNamespace(_fingerprint="fingerprint")
     if held:
         trainer._eval_dataloaders["eval/fingerprint"] = live
     monkeypatch.setattr(dataloader_mod, "rank_consensus", lambda local_ok: RankConsensus(False, True))
@@ -112,7 +115,7 @@ def test_a_split_cache_hit_rebuilds_in_lockstep_and_displaces_no_live_loader(mon
         built.append(_Prepared(dataset))
         return built[-1]
 
-    loader = DataParallelLoaderMixin._cached_eval_dataloader(trainer, _ROWS, build, key="eval/fingerprint")
+    loader = DataParallelLoaderMixin._cached_eval_dataloader(trainer, other, build)
 
     assert len(built) == 1, "a rank skipped the rebuild its peers run in lockstep"
     expected = live if held else built[0]
@@ -157,7 +160,8 @@ def test_the_test_loader_takes_the_eval_loaders_dp_sharded_body():
 
 def test_distinct_caller_supplied_eval_datasets_do_not_collide_in_cache():
     """Passing a different dataset object to ``get_eval_dataloader`` (as HF's ``evaluate(dict)`` or an ad-hoc eval
-    split does) must not reuse the cached loader for ``self.eval_dataset``."""
+    split does) must not reuse the cached loader for ``self.eval_dataset``, and an un-fingerprinted dataset must reuse
+    its own cached loader by ``id()`` instead of rebuilding and leaking workers on every call."""
     trainer, get_eval_dataloader = _mixin_stub()
     default_loader = get_eval_dataloader()
 
@@ -171,12 +175,19 @@ def test_distinct_caller_supplied_eval_datasets_do_not_collide_in_cache():
     plain_loader = DataParallelLoaderMixin.get_eval_dataloader(trainer, other_plain)
     assert plain_loader is not default_loader and plain_loader is not hf_loader
     assert plain_loader.raw.dataset is other_plain
-    assert len(trainer.builds) == 3
+    assert DataParallelLoaderMixin.get_eval_dataloader(trainer, other_plain) is plain_loader
+
+    another_plain = [{"x": 7}, {"x": 8}]
+    another_plain_loader = DataParallelLoaderMixin.get_eval_dataloader(trainer, another_plain)
+    assert another_plain_loader is not plain_loader
+    assert another_plain_loader.raw.dataset is another_plain
+    assert len(trainer.builds) == 4
 
 
 def test_stock_eval_path_also_keys_distinct_datasets_by_fingerprint():
     """When ``_needs_custom_dataloader()`` is false, HF's base ``Trainer.get_eval_dataloader`` still collides under
-    ``"eval"`` with persistent workers; the mixin's cache must separate distinct datasets there too."""
+    ``"eval"`` with persistent workers; the mixin's cache must separate distinct datasets and reuse loaders for
+    un-fingerprinted datasets there too."""
 
     class _StockBase:
         def get_eval_dataloader(self, eval_dataset=None):
@@ -205,7 +216,31 @@ def test_stock_eval_path_also_keys_distinct_datasets_by_fingerprint():
     assert loader_a.raw is ds_a and loader_b.raw is ds_b
     assert loader_b is not loader_a
     assert trainer.get_eval_dataloader(ds_a) is loader_a
-    assert len(trainer.builds) == 2
+
+    plain = [{"x": 5}, {"x": 6}]
+    plain_loader = trainer.get_eval_dataloader(plain)
+    assert plain_loader.raw is plain
+    assert trainer.get_eval_dataloader(plain) is plain_loader
+    assert len(trainer.builds) == 3
+
+
+def _presharded_original_dataset_worker(rank: int) -> None:
+    original = datasets.Dataset.from_dict({"x": list(range(2 + rank))})
+    trainer, _ = _mixin_stub()
+    trainer._dataset_presharded = True
+    trainer.eval_dataset = original
+
+    first = DataParallelLoaderMixin.get_eval_dataloader(trainer)
+    # On rank 1 (3 rows), equalization replaced self.eval_dataset with a 2-row slice while rank 0 kept original.
+    # Passing original again must still enter rank_consensus on both ranks rather than hanging.
+    second = DataParallelLoaderMixin.get_eval_dataloader(trainer, original)
+
+    assert len(first.raw.dataset) == 2
+    assert len(second.raw.dataset) == 2
+
+
+def test_presharded_original_dataset_after_equalization_does_not_hang_across_ranks():
+    run_gloo_ranks(_presharded_original_dataset_worker, 2, pg_timeout=datetime.timedelta(seconds=30))
 
 
 if __name__ == "__main__":
