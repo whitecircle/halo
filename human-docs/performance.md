@@ -2,7 +2,7 @@
 
 ## Rough numbers
 
-This is wall-clock throughput on 8× B300 with the Blackwell image, at batch 1,
+The table below gives wall-clock throughput on 8× B300 with the Blackwell image, at batch 1,
 4,096 tokens and gradient checkpointing on:
 
 | Shape | Halo 1.2.0, tok/s/GPU | vs 1.1.0 |

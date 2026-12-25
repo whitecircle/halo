@@ -239,8 +239,8 @@ conventions below are enforced by `tests/cpu/conventions/`.
 - An oracle that a test loads itself is finalized like production loads. Call `finalize_loaded_model` once its
   weights are on their device. Otherwise, transformers 5 leaves the rotary table of a remote-code family as
   uninitialized memory, and that noise in the oracle looks like the parallel run's error.
-  `tests/cpu/model_loading/test_load_finalization.py` fails a load by a family's own `trust_remote_code` that is
-  handed to a forward without the call.
+  `tests/cpu/model_loading/test_load_finalization.py` fails any function that loads by a family's own
+  `trust_remote_code` without calling `finalize_loaded_model` in a test file that runs a forward.
 - A bf16 MoE oracle only compares rows where the router's top-k margin is larger than bf16 noise. If the
   margin is within bf16 noise, the trainer and oracle can pick different experts, and later layers then
   differ by far more than any tolerance.

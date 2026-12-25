@@ -53,7 +53,7 @@ If the checkpoint is multimodal and the dataset has image data, the run is an im
   - an adapter or `modules_to_save` anywhere outside the language model and the head (a tower, a projector, Idefics' connector), or on the input embeddings, which Apertus 1.5 embeds its images with
   - a multimodal model that names no language model apart from itself (Chameleon)
   - a family whose forward takes no `mm_encoder_outputs`, which also encodes every row's images
-- If the family's forward returns no `image_outputs`, as with Emu3 and Granite 4 Vision, the reference encodes its images again from its first image forward, which logs it. It also encodes them again after a training pass with dropout active outside the language model, from a dropout layer or a float rate.
+- If the family's forward returns no `image_outputs`, as with Emu3 and Granite 4 Vision, the reference encodes its images again from its first image forward, which logs it. It also encodes them again on any training pass where dropout is active outside the language model, from a dropout layer or a float rate.
 
 ## Configuration
 
