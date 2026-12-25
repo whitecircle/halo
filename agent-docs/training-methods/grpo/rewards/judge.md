@@ -116,7 +116,7 @@ A check with `unless` does not fire where the environment establishes that episo
 
 ### Where it runs
 
-A veto judge requires an `environment` term in the same reward to gate on, so the online arm rejects one at config time (`list 'requirements' instead`).
+A veto judge requires an `environment` term in the same reward to gate, so the online arm rejects one at config time (`list 'requirements' instead`).
 
 ## Metrics
 

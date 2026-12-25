@@ -67,7 +67,7 @@ tiny-model LoRA row.
 
 ⁸ EP+CP's GPU tests are tiny-model rows.
 
-⁹ Every mode runs without gradient checkpointing.
+⁹ Every mode runs only with gradient checkpointing off.
 
 ¹⁰ PP takes the text tower only, and image data is refused.
 

@@ -63,7 +63,7 @@ Selective TP shards attention only (`q/k/v_proj` colwise, `o_proj` rowwise). Emb
 
 PP is registered at any split offset. With no exportable bias slot and the aux-loss path severed by the split, a PP run sets `moe_balancing: none` ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 
-Expert LoRA works under EP through native grouped adapters (`_init_expert_lora`), but is rejected under TP and EP+TP. With `expert_tp_size > 1`, only attention LoRA is applied, since the replicated expert adapter half would receive partial gradients.
+Expert LoRA works under EP through native grouped adapters (`_init_expert_lora`), but is rejected under TP and EP+TP. With `expert_tp_size > 1`, expert targets are refused too and only attention LoRA runs, since the replicated expert adapter half would receive partial gradients.
 
 Dense and MoE Qwen3 take `tree_packing: true` ([Tree Packing](../optimization/tree-packing.md)). A run pinned to `flash_attention_2` with `tree_full_attention` unset resolves to the `gather` form.
 

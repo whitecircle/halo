@@ -231,8 +231,8 @@ they slow an IB cluster.
 | AWS EFA | `fi_info -p efa` | `NCCL_NET_PLUGIN=ofi`, `NCCL_NET=Libfabric` |
 
 - **AWS EFA is libfabric, not Mellanox.** The `mlx5` devices are not a cross-node NCCL path on p6
-  instances, so NCCL falls back to TCP sockets there. `FI_PROVIDER=efa` and
-  `FI_EFA_USE_DEVICE_RDMA=1` are the defaults for the plugin and libfabric.
+  instances, so without the libfabric plugin NCCL falls back to TCP sockets there. `FI_PROVIDER=efa`
+  and `FI_EFA_USE_DEVICE_RDMA=1` are the defaults for the plugin and libfabric.
 
     `NCCL_PROTO=simple` is optional, but if you set it, set it on every rank of a communicator,
     including a rollout server that joins a weight-sync group

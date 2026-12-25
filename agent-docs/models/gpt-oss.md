@@ -2,7 +2,7 @@
 
 GPT-OSS is a MoE in two sizes, 20B and 120B, with **attention sinks** (per-head learnable scalars) and an interleaved expert layout. The grouped-GEMM and ETP paths de-interleave the experts at load and re-interleave them on save.
 
-The [compatibility matrix](README.md#compatibility-matrix) lists per-axis support, and every axis runs on both sizes. As with every MoE, TP goes through Halo's selective-TP path, on attention only ([Tensor Parallelism](../parallelism/tensor-parallelism.md#the-selective-tp-plan)). Under pipeline parallelism, use `bias_update` or `none` to balance, because the split severs `aux_loss`. The two-node recipe is `examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
+The [compatibility matrix](README.md#compatibility-matrix) lists per-axis support, and every axis runs on both sizes. As with every MoE, TP goes through Halo's selective-TP path, on attention only ([Tensor Parallelism](../parallelism/tensor-parallelism.md#the-selective-tp-plan)). Under pipeline parallelism, set `moe_balancing` to `bias_update` or `none`, because the split severs `aux_loss`. The two-node recipe is `examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 
 ## EP layer
 

@@ -61,8 +61,8 @@ docker run --gpus all --init --cap-add SYS_ADMIN --security-opt seccomp=unconfin
 ### Inside the jail
 
 - The jail's root is root's first subordinate uid, so the trainer must run as root. A [batch jail](#batch-jails) also maps the next one, so root's range in `/etc/subuid` and `/etc/subgid` must have at least two ids.
-- The program owns its working directory, which is mounted at `/sandbox`, and sees no other host
-  file.
+- The program owns its working directory, which is mounted at `/sandbox`, and no other
+  host file.
 - `RLIMIT_NPROC` binds per run on Linux 5.14+; an older kernel counts every jail against one uid.
 - Every directory above a bound path, `TMPDIR` included, must be searchable by other users, as `/tmp` is.
 - Keep `--init`, so the container's PID 1 reaps the processes of an actor that dies mid-run.
