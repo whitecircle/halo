@@ -78,7 +78,7 @@ Under one that cannot read the family's calls, such as the compose default `herm
 ### Hub seed
 
 `make seed-hf-cache` (`tests/common/hub_seed.py`) fetches what the CPU tier reads from the Hub into
-`HF_CACHE`: for every Hub id an `examples/` config trains, every checkpoint constant in
+`HF_CACHE`: for every Hub id an `examples/` config trains or a cookbook command names, every checkpoint constant in
 `tests/common/models.py`, the revisions its `PINNED_REVISIONS` pins and those the reference benchmark
 rows pin, the configs, tokenizers, chat templates and remote-code `*.py` files, never weights. It names any repo it cannot
 fetch. Over a seeded cache the tier runs offline, and `HALO_TEST_REQUIRE_HUB_CACHE=1` turns a Hub miss

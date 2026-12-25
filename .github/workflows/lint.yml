@@ -55,6 +55,7 @@ jobs:
         run: >-
           pytest -p no:cacheprovider
           tests/cpu/conventions/test_bench_band.py
+          tests/cpu/conventions/test_cookbook_roster.py
           tests/cpu/conventions/test_docs_link_check.py
           tests/cpu/conventions/test_env_var_catalogue.py
           tests/cpu/conventions/test_figure_manifest.py
