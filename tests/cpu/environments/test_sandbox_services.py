@@ -4,6 +4,7 @@ runner sets the session's user, so these tests need root."""
 
 import contextlib
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -171,6 +172,19 @@ def test_exit_cleanup_sends_each_delete_once(service):
     service.module.close_live_executors()
 
     assert len(service.fake.calls(service.sandbox_path, "DELETE")) == 1 and service.fake.deleted == []
+
+
+def test_forked_child_exit_leaves_its_parents_sandboxes(service):
+    sandbox = service.sandbox()
+    with sandbox.open_session() as session:
+        assert session.run("print(1)").ok
+        child = os.fork()
+        if child == 0:
+            service.module.close_live_executors()  # what the child's atexit runs
+            os._exit(0)
+        os.waitpid(child, 0)
+
+        assert service.fake.deleted == [] and session.run("print(2)").stdout == "2\n"
 
 
 def test_failed_runner_upload_deletes_the_sandbox(service):

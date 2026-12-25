@@ -322,19 +322,6 @@ def test_failed_call_deletes_the_sandbox_that_may_hold_the_program(fake):
     assert fake.deleted == ["sbx-1", "sbx-2"]
 
 
-def test_forked_child_exit_leaves_its_parents_sandboxes(fake):
-    sandbox = _sandbox(fake)
-    with sandbox.open_session() as session:
-        assert session.run("print(1)").ok
-        child = os.fork()
-        if child == 0:
-            daytona.close_live_executors()  # what the child's atexit runs
-            os._exit(0)
-        os.waitpid(child, 0)
-
-        assert fake.deleted == [] and session.run("print(2)").stdout == "2\n"
-
-
 def test_sandbox_left_undeleted_is_logged(fake, caplog):
     fake.faults["DELETE /api/sandbox/"] = [403]
     with caplog.at_level(logging.WARNING, logger=daytona.__name__):
