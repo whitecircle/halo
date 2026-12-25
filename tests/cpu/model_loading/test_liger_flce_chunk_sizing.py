@@ -64,12 +64,12 @@ def test_bf16_chunk_budget_matches_expected_halo_shapes(
 
 
 def test_fp32_row_cap_matches_logit_chunk_rows_and_respects_budget_across_shapes():
-    for hidden_size, vocab_size in ((2048, 262272), (2048, 154880), (2688, 131072), (64, 64)):
+    for hidden_size, vocab_size in ((2048, 262272), (2048, 154880), (2048, 131072), (2688, 131072), (64, 64)):
         for dtype in (torch.bfloat16, torch.float32):
             max_rows = BUDGET_BYTES // (vocab_size * dtype.itemsize)
             if dtype is torch.float32:
                 assert max_rows == logit_chunk_rows(vocab_size)
-            for tokens in (1, 128, 511, 512, 1000, 1023, 1024, 3000, 8192, 16384, 32768):
+            for tokens in (1, 128, 511, 512, 1000, 1023, 1024, 3000, 4096, 8192, 16384, 32768):
                 c_val = resolve_flce_chunk_mem_const(tokens, hidden_size, vocab_size, dtype)
                 rows = _liger_chunk_rows(tokens, hidden_size, vocab_size, c_val)
                 c1_rows = _liger_chunk_rows(tokens, hidden_size, vocab_size, 1)
@@ -85,11 +85,9 @@ def test_fp32_row_cap_matches_logit_chunk_rows_and_respects_budget_across_shapes
                     assert next_rows * vocab_size * dtype.itemsize > BUDGET_BYTES
 
 
-def test_non_positive_and_infeasible_shapes_fall_back_to_one():
-    assert resolve_flce_chunk_mem_const(0, 2048, 262272, torch.bfloat16) == 1
-    assert resolve_flce_chunk_mem_const(512, 0, 262272, torch.bfloat16) == 1
-    assert resolve_flce_chunk_mem_const(512, 2048, 0, torch.bfloat16) == 1
-    # Even C = 1 exceeds 512 MiB at 65,536 tokens in fp32 for Zaya; helper returns 1 cleanly.
+def test_infeasible_shapes_fall_back_to_one():
+    # Even C = 1 exceeds 512 MiB: 131,072 bf16 tokens on Nemotron-H (1,024 MiB) and 65,536 fp32 tokens on Zaya.
+    assert resolve_flce_chunk_mem_const(131072, 2688, 131072, torch.bfloat16) == 1
     assert resolve_flce_chunk_mem_const(65536, 2048, 262272, torch.float32) == 1
     # Even a single row exceeds 512 MiB when vocab_size * dtype.itemsize > BUDGET_BYTES.
     assert resolve_flce_chunk_mem_const(1, 2048, BUDGET_BYTES, torch.bfloat16) == 1
@@ -105,7 +103,7 @@ def test_lce_forward_sizes_chunk_mem_const_and_preserves_caller_override(monkeyp
         def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None, **kwargs):
             seen_backbone_kwargs.append(dict(kwargs))
             bsz, seq = input_ids.shape
-            hidden = torch.zeros(bsz, seq, 16, dtype=torch.bfloat16)
+            hidden = torch.empty(bsz, seq, 2048, device="meta", dtype=torch.bfloat16)
             return types.SimpleNamespace(
                 last_hidden_state=hidden,
                 past_key_values=None,
@@ -118,7 +116,7 @@ def test_lce_forward_sizes_chunk_mem_const_and_preserves_caller_override(monkeyp
             super().__init__()
             self.config = types.SimpleNamespace(output_router_logits=False)
             self.model = _Backbone()
-            self.lm_head = nn.Linear(16, 4096, bias=False, dtype=torch.bfloat16)
+            self.lm_head = nn.Linear(2048, 262272, bias=False, device="meta", dtype=torch.bfloat16)
 
         def loss_function(self, *, logits, labels, shift_labels, vocab_size, **kwargs):
             seen_unfused_loss_kwargs.append(dict(kwargs))
@@ -138,15 +136,15 @@ def test_lce_forward_sizes_chunk_mem_const_and_preserves_caller_override(monkeyp
     )
 
     model = _CausalLM().train()
-    input_ids = torch.zeros(2, 64, dtype=torch.long)
-    labels = torch.zeros(2, 64, dtype=torch.long)
+    # Real ZAYA1-8B 16,384-token shape (2 x 8,192): catches passing batch size or wrong dtype to the helper.
+    input_ids = torch.empty(2, 8192, device="meta", dtype=torch.long)
+    labels = torch.empty(2, 8192, device="meta", dtype=torch.long)
 
     model(input_ids=input_ids, labels=labels)
     model(input_ids=input_ids, labels=labels, chunk_mem_const=7)
     model(input_ids=input_ids, labels=labels, skip_logits=False, chunk_mem_const=7)
 
-    expected = resolve_flce_chunk_mem_const(128, 16, 4096, torch.bfloat16)
-    assert seen_loss_c == [expected, 7]
+    assert seen_loss_c == [4, 7]
     assert all("chunk_mem_const" not in kw for kw in seen_backbone_kwargs)
     assert seen_unfused_loss_kwargs == [{}]
 

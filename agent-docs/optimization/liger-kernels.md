@@ -309,11 +309,13 @@ unless something still needs real logits: CP mode, a subclass loss that reads `o
 with no `skip_logits` parameter.
 
 Halo's two FLCE call sites in `halo/model_loading/liger/cross_entropy.py`, `_fused_causal_lm_loss` and
-`fused_head_ce_sum`, size `chunk_mem_const` via `resolve_flce_chunk_mem_const`. The helper keeps Liger's
-post-rounding logits chunk within Halo's 512 MiB chunk budget (`LOGIT_CHUNK_ELEMENTS * 4`, measured in the
-chunk logits' dtype), and leaves an explicit caller `chunk_mem_const` untouched. Outside CP, families whose
-causal-LM forward comes from upstream Liger keep upstream's own chunking; under CP, the Ulysses wrapper
-scores through `fused_head_ce_sum` and uses the 512 MiB budget.
+`fused_head_ce_sum`, size `chunk_mem_const` via `resolve_flce_chunk_mem_const`. The helper picks a value
+whose post-rounding logits chunk stays within Halo's 512 MiB budget (`LOGIT_CHUNK_ELEMENTS * 4`, measured in
+the chunk logits' dtype). When Liger's default `chunk_mem_const = 1` chunk is already larger (for example,
+Nemotron-H at 131,072 tokens in bf16 is 1,024 MiB), it returns `1` and Liger's default chunk stays. It leaves
+an explicit caller `chunk_mem_const` untouched. Outside CP, families whose causal-LM forward comes from
+upstream Liger keep upstream's own chunking; under CP, the Ulysses wrapper scores through `fused_head_ce_sum`
+and uses the 512 MiB budget.
 
 ### fp32 logits under the CE kernel
 

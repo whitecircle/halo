@@ -182,10 +182,8 @@ def _chunk_logit_dtype(hidden: torch.Tensor, bias: torch.Tensor | None = None) -
 def resolve_flce_chunk_mem_const(tokens: int, hidden_size: int, vocab_size: int, dtype: torch.dtype) -> int:
     """``chunk_mem_const >= 1`` sizing Liger's post-rounding logits chunk to Halo's 512 MiB budget
     (``LOGIT_CHUNK_ELEMENTS`` fp32 elements, measured in ``dtype`` bytes): the single-chunk ceiling ``ceil(V / H)``
-    when ``tokens`` fits in one chunk, else the largest integer within the budget, or ``1`` when any dimension is
-    non-positive or ``chunk_mem_const = 1`` already exceeds it."""
-    if tokens <= 0 or hidden_size <= 0 or vocab_size <= 0:
-        return 1
+    when ``tokens`` fits in one chunk, else the largest integer within the budget, or ``1`` when
+    ``chunk_mem_const = 1`` already exceeds it."""
     max_rows = (LOGIT_CHUNK_ELEMENTS * torch.float32.itemsize) // (vocab_size * dtype.itemsize)
     if max_rows <= 0:
         return 1
@@ -220,7 +218,7 @@ def _fused_causal_lm_loss(
         loss_kwargs = {
             **kwargs,
             "chunk_mem_const": resolve_flce_chunk_mem_const(
-                fused_hidden_states.numel() // hidden_size if hidden_size else 0,
+                fused_hidden_states.numel() // hidden_size,
                 hidden_size,
                 vocab_size,
                 _chunk_logit_dtype(fused_hidden_states),
