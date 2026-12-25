@@ -7,6 +7,7 @@ import halo.trainers
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes
 from halo.subclass_registry import iter_subclasses
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.grpo.on_policy import GenerationRoundMixin
 
 
 def import_all_trainers() -> None:
@@ -23,6 +24,11 @@ def distributed_trainer_classes() -> list[type]:
         (cls for cls in iter_subclasses(DistributedTrainerMixin) if cls.__module__.startswith("halo.trainers")),
         key=lambda cls: cls.__name__,
     )
+
+
+def generation_round_trainer_classes() -> list[type]:
+    """The on-policy GRPO trainers: every distributed trainer that fits TRL's generation rounds to the DP rows."""
+    return [cls for cls in distributed_trainer_classes() if issubclass(cls, GenerationRoundMixin)]
 
 
 def ep_layer_class_by_model_type() -> dict[str, type]:

@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from accelerate.data_loader import BatchSamplerShard, prepare_data_loader
 from accelerate.utils import recursively_apply
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 from transformers.trainer_utils import seed_worker
 
 from halo.distributed.context_parallel.sequence_chunks import LeftPaddingGuard
@@ -110,6 +110,12 @@ def set_sampler_epoch(dataloader: DataLoader, epoch: int) -> int:
                 applied += 1
             pending.append(node)
     return applied
+
+
+def install_epoch_reseed(sampler: Sampler, seed: int) -> None:
+    """Each epoch's stamp reseeds ``sampler``'s generator with ``seed`` plus the epoch: a resumed process would
+    otherwise draw the first epoch's order."""
+    sampler.set_epoch = lambda epoch: sampler.generator.manual_seed(seed + epoch)
 
 
 def resolve_data_seed(args) -> int:
@@ -293,13 +299,12 @@ class DataParallelLoaderMixin:
 
     def _get_train_sampler(self, *args, **kwargs):
         """An empty generator slot shuffles off the rank's own torch RNG, which pipeline stages and EP ranks consume
-        differently, and accelerate's seedable sampler never wraps HF's group-by-length sampler. Each epoch's stamp
-        reseeds it with the seed plus the epoch: a resumed process would otherwise draw the first epoch's order."""
+        differently, and accelerate's seedable sampler never wraps HF's group-by-length sampler."""
         sampler = super()._get_train_sampler(*args, **kwargs)
         if getattr(sampler, "generator", _UNSET) is None:
             seed = resolve_data_seed(self.args)
             sampler.generator = torch.Generator().manual_seed(seed)
-            sampler.set_epoch = lambda epoch: sampler.generator.manual_seed(seed + epoch)
+            install_epoch_reseed(sampler, seed)
         return sampler
 
     def _prepare_dataloader(
