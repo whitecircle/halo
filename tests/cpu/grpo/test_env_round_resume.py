@@ -2,7 +2,7 @@
 """Resume a scored environmental GRPO round through Halo's sidecars and TRL's actual shuffle and split."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -11,6 +11,7 @@ from trl import GRPOTrainer
 
 from halo.checkpoint.format import prefetch_pending_filename
 from halo.configs.grpo_environmental import AsyncRolloutConfig
+from halo.trainers.grpo.environmental import async_rollouts
 from halo.trainers.grpo.environmental.loss.importance_sampling import _BreakerOptimizerSkipCallback
 from halo.trainers.grpo.environmental.rollout_routing import RolloutRouting
 from halo.trainers.grpo.environmental.step_batch import ROUTING_ROWS_KEY, BatchBuildFence
@@ -22,7 +23,9 @@ from tests.common.gloo import run_gloo_ranks
 class _RoundHost(DistributedAsyncEnvironmentalGRPOTrainer):
     """Deterministic engine responses, with scores that identify the policy that built each batch."""
 
-    def __init__(self, depth, *, steps=3, iterations=1, routing=False, ignore_skip=False, breaker=None, etp=False):
+    def __init__(
+        self, depth, *, steps=3, iterations=1, beta=0.0, routing=False, ignore_skip=False, breaker=None, etp=False
+    ):
         self.async_config = AsyncRolloutConfig(
             enable_prefetch=bool(depth),
             prefetch_depth=max(depth, 1),
@@ -39,6 +42,7 @@ class _RoundHost(DistributedAsyncEnvironmentalGRPOTrainer):
             ignore_data_skip=ignore_skip,
         )
         self.num_iterations = iterations
+        self.beta = beta
         self.num_generations = 2
         self._train_batch_size = 6 // steps
         self.state = SimpleNamespace(global_step=0)
@@ -191,13 +195,22 @@ def test_tripped_round_still_skips_the_optimizer_after_resume(tmp_path):
     assert resumed.optimizer.zero_grad.call_count == 1
 
 
-@pytest.mark.parametrize("change", ["steps", "iterations", "accumulation", "position", "layout"])
+@pytest.mark.parametrize(
+    "change",
+    ["steps", "iterations", "accumulation", "position", "layout", "beta", "routing_replay", "skip_update_masked_frac"],
+)
 def test_incompatible_buffer_rescores_at_the_resumed_offset(tmp_path, change, caplog):
     before = _RoundHost(0)
     before.train_slice(0, 7)
     before._persist_trainer_sidecars(str(tmp_path))
-    options = {"steps": 2, "iterations": 2}
-    resumed = _RoundHost(0, **({change: options[change]} if change in options else {}))
+    options = {
+        "steps": {"steps": 2},
+        "iterations": {"iterations": 2},
+        "beta": {"beta": 0.1},
+        "routing_replay": {"routing": True},
+        "skip_update_masked_frac": {"breaker": 0.5},
+    }
+    resumed = _RoundHost(0, **options.get(change, {}))
     if change == "accumulation":
         resumed.args.gradient_accumulation_steps = 4
     if change == "layout":
@@ -210,16 +223,33 @@ def test_incompatible_buffer_rescores_at_the_resumed_offset(tmp_path, change, ca
     resumed.train_slice(7, 8, tmp_path)
     assert resumed.scored == [{"steps": 18, "iterations": 6}.get(change, 12)]
     assert "buffer" in caplog.text.lower()
+    if change == "layout":
+        assert str(before._prefetch_round_layout()) in caplog.text
+        assert str(resumed._prefetch_round_layout()) in caplog.text
 
 
-def test_ignore_data_skip_restarts_with_the_epochs_first_prompts(tmp_path):
+def test_layout_change_without_a_buffer_or_pending_prompts_is_silent(tmp_path, caplog):
+    before = _RoundHost(0)
+    before.train_slice(0, 9)
+    before._persist_trainer_sidecars(str(tmp_path))
+    resumed = _RoundHost(0)
+    resumed.num_generations = 3
+    caplog.clear()
+    resumed._restore_trainer_sidecars(str(tmp_path))
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("stop_at", [8, 9], ids=["mid_round", "epoch_end"])
+def test_ignore_data_skip_drops_only_the_active_round(tmp_path, stop_at, caplog):
     before = _RoundHost(2)
-    before.train_slice(0, 8)
+    before.train_slice(0, stop_at)
     before._persist_trainer_sidecars(str(tmp_path))
     resumed = _RoundHost(2, ignore_skip=True)
-    resumed.train_slice(8, 1, tmp_path)
-    assert resumed.scored == [0]
-    assert resumed._prefetch_inflight == 1
+    resumed.train_slice(stop_at, 9, tmp_path)
+    # The two queued rounds precede the first round from the restarted loader.
+    assert resumed.scored == [6, 12, 0]
+    assert resumed._prefetch_inflight == 2
+    assert ("ignore_data_skip" in caplog.text) == (stop_at == 8)
 
 
 def _tp_resume(rank, path):
@@ -238,6 +268,23 @@ def _tp_resume(rank, path):
         resumed = _RoundHost(2, etp=etp)
         resumed.train_slice(8, 9, path)
         assert resumed.scored == [6]
+
+    # Only the leader has pending prompts, but only the follower's layout changed.
+    before = _RoundHost(2)
+    before.train_slice(0, 9)
+    before._persist_trainer_sidecars(str(path))
+    resumed = _RoundHost(2)
+    if rank == 1:
+        resumed.num_generations = 3
+    with patch.object(async_rollouts.logger, "warning") as warn:
+        resumed._restore_trainer_sidecars(str(path))
+    assert not resumed._resumed_prefetch_rounds
+    if rank == 1:
+        warn.assert_called_once()
+        assert str(before._prefetch_round_layout()) in warn.call_args.args[0]
+        assert str(resumed._prefetch_round_layout()) in warn.call_args.args[0]
+    else:
+        warn.assert_not_called()
 
 
 def test_tp_and_etp_followers_restore_or_regenerate_with_the_leader(tmp_path):

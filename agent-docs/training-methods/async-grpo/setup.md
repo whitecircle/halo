@@ -165,15 +165,20 @@ or `rollout_actor_budget`. On a multi-turn environment the round takes longer th
 
 A checkpoint stores each rank's submitted-but-untrained rounds, oldest first, as `prefetch_pending-<rank>-of-<world>.pt`, and a resume resubmits them in that order before its first round. The same file also holds the run's halting counters, so a resume at a different world size, or from a checkpoint with no file, restarts their patience at zero and logs it.
 
-If you save inside a generation round, each rank also saves its scored micro-batches in training order, even with
-prefetch off. They keep the old log-probabilities, importance ratios, replay routing and optimizer skip decision.
+By default, saves fall on a generation round boundary because `steps_per_generation` matches
+`gradient_accumulation_steps` and `num_iterations` is 1. A save inside a round also stores each rank's scored
+micro-batches in training order, even with prefetch off. They keep the old log-probabilities, importance ratios,
+replay routing and optimizer skip decision.
 Training finishes that round before it takes a pending one. The servers still sample the pending prompts again,
 so later completions can differ. Saves at round boundaries omit the batch.
 
-- With `ignore_data_skip`, the loader starts the epoch over. Halo discards both the active batch and pending prompts.
+Routing replay adds 2 bytes per recorded token per layer per selected expert. For 16 rows of 32,768 recorded
+tokens each, 48 layers and 8 experts per token, the routing data alone adds 384 MiB per rank.
+
+- With `ignore_data_skip`, the loader starts the epoch over. Halo discards the active batch but keeps pending prompts.
 - All ranks drop the batch with a warning if one rank lacks it or its [position](../../parallelism/data-loading.md#per-trainer-sampling)
   or optimizer step differs. Keep `steps_per_generation`, `num_iterations`, `gradient_accumulation_steps`,
-  `routing_replay` and `skip_update_masked_frac` unchanged to reuse it. Without a saved batch, a mid-round resume applies the offset
+  `beta`, `routing_replay` and `skip_update_masked_frac` unchanged to reuse it. Without a saved batch, a mid-round resume applies the offset
   to the first round it collects. Under prefetch that can skip rows and repeat prompts.
 - If you resume under a smaller `prefetch_depth`, the oldest rounds that fit in the new depth are resubmitted,
   with a warning, and the newer ones are not trained. If you resume under a larger one, the run starts with cold

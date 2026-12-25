@@ -15,6 +15,7 @@ from typing import Any
 
 import ray
 import torch
+from accelerate.utils import send_to_device
 from transformers import TrainerCallback
 from trl.extras.profiling import profiling_context
 
@@ -28,7 +29,7 @@ from halo.environments.rollouts.ray_actors import RolloutManager, ensure_ray_ini
 from halo.environments.rollouts.rollout_pool import RolloutPoolPlan, resolve_rollout_pool
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import broadcast_from_rank0
-from halo.runtime.consensus import DeferredRankFailure, agree_across_ranks, rank_consensus
+from halo.runtime.consensus import DeferredRankFailure, rank_consensus, rank_min
 from halo.runtime.ranks import (
     get_global_rank,
     get_global_world_size,
@@ -37,7 +38,6 @@ from halo.runtime.ranks import (
     is_global_main_process,
 )
 from halo.trainers.grpo.early_stop import GRPOEarlyStopCallback
-from halo.trainers.grpo.environmental.step_batch import ROUTING_ROWS_KEY
 from halo.trainers.grpo.rollout.adapter_sync import (
     AdapterSync,
     build_adapter_requirements,
@@ -573,6 +573,7 @@ class AsyncRolloutMixin:
             "gradient_accumulation_steps": self.args.gradient_accumulation_steps,
             "global_step": self.state.global_step,
             "position": step % (steps * self.num_iterations),
+            "beta": self.beta,
             "routing_replay": self.async_config.routing_replay,
             "skip_update_masked_frac": self.async_config.skip_update_masked_frac,
         }
@@ -635,8 +636,9 @@ class AsyncRolloutMixin:
         self._resumed_round = self._buffered_inputs = self._rollout_routing = None
         self._breaker_tripped_this_step = False
         self._resumed_prefetch_rounds = []
+        rank, world = get_global_rank(), get_global_world_size()
         payload, path = consensus_read(
-            os.path.join(checkpoint, prefetch_pending_filename(get_global_rank(), get_global_world_size())),
+            os.path.join(checkpoint, prefetch_pending_filename(rank, world)),
             partial(torch.load, map_location="cpu", weights_only=False),
             what="pending prefetch rounds",
             checkpoint=checkpoint,
@@ -659,19 +661,21 @@ class AsyncRolloutMixin:
             return
         if "halting" in payload:
             self._restore_halting_counters(payload["halting"])
-        if rank_consensus(self.args.ignore_data_skip).any_ok:
-            if is_global_main_process() and (payload.get("active_round") is not None or payload["rounds"]):
-                logger.warning("ignore_data_skip restarts the epoch. Dropping the scored buffer and pending prompts.")
-            return
-        if not rank_consensus(payload["layout"] == self._prefetch_round_layout()).all_ok:
-            if is_global_main_process():
+        layout = self._prefetch_round_layout()
+        active = rank_consensus(payload.get("active_round") is not None)
+        # Rank 0's layouts can match even when a follower's differ.
+        (mismatch,) = rank_min([rank if payload["layout"] != layout else world])
+        if mismatch < world:
+            if (active.any_ok or rank_consensus(bool(payload["rounds"])).any_ok) and rank == mismatch:
                 logger.warning(
-                    f"{checkpoint}'s layout differs on at least one rank. Dropping the scored buffer and pending "
-                    "prefetch rounds on every rank. The run opens with cold rounds."
+                    f"{path} holds layout {payload['layout']}, but rank {rank} now uses {layout}. "
+                    "All ranks discard any saved buffer and pending prompts."
                 )
             return
-        active = rank_consensus(payload.get("active_round") is not None)
-        if active.all_ok:
+        if active.any_ok and rank_consensus(self.args.ignore_data_skip).any_ok:
+            if is_global_main_process():
+                logger.warning("ignore_data_skip restarts the epoch. Dropping the active round buffer.")
+        elif active.all_ok:
             self._resumed_round = payload["active_round"]
         elif active.any_ok and is_global_main_process():
             logger.warning("Only some ranks saved the active round buffer. All ranks will regenerate it.")
@@ -699,9 +703,7 @@ class AsyncRolloutMixin:
     def _restore_active_round(self, saved: dict, skipped: int) -> None:
         """COLLECTIVE. All ranks must resume the buffer or all must enter generation together."""
         cursor = self._round_position(skipped)
-        guard = DeferredRankFailure("restoring the active environmental GRPO round")
-        valid = guard.run(partial(self._matches_round, saved, cursor))
-        if not rank_consensus(bool(valid)).all_ok or not agree_across_ranks((cursor, saved["skip_update"])):
+        if not rank_consensus(saved.get("cursor") == cursor).all_ok:
             if is_global_main_process():
                 logger.warning(
                     "The saved round buffer is incomplete or incompatible on at least one rank. "
@@ -711,27 +713,12 @@ class AsyncRolloutMixin:
                     self.num_iterations,
                 )
             return
-        inputs = saved["inputs"]
-        guard.run(partial(self._place_round_inputs, inputs))
+        guard = DeferredRankFailure("restoring the active environmental GRPO round")
+        inputs = guard.run(partial(send_to_device, saved["inputs"], self.accelerator.device, skip_keys=ROW_SPANS_KEY))
         guard.reject()
         self._buffered_inputs = inputs
         self._rollout_routing = saved["routing"]
         self._breaker_tripped_this_step = saved["skip_update"]
-
-    @staticmethod
-    def _matches_round(saved: dict, cursor: dict) -> bool:
-        return (
-            saved.get("cursor") == cursor
-            and isinstance(saved.get("skip_update"), bool)
-            and len(saved["inputs"]) == cursor["steps_per_generation"]
-            and all((ROUTING_ROWS_KEY in batch) == (saved["routing"] is not None) for batch in saved["inputs"])
-        )
-
-    def _place_round_inputs(self, inputs: list[dict]) -> None:
-        for batch in inputs:
-            for key, value in batch.items():
-                if isinstance(value, torch.Tensor) and key != ROW_SPANS_KEY:
-                    batch[key] = value.to(self.accelerator.device)
 
     def _cleanup_async_components(self):
         """Run by every rank."""
