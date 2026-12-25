@@ -465,7 +465,7 @@ in its messages is rounded the same way.
 Environment GRPO's map pins its columns too. The prompt messages go under `prompt`: a message list keeps the
 `prompt_field` column's type, a string becomes its one user turn of text, and a column of any other type goes
 in as `List(Json)`. A renamed `answer_field` is copied to `answer` at that column's type, overwriting a row's
-own `answer`. If `context_fields` names `answer`, that column is kept and the renamed one is dropped. The
+own `answer` unless `context_fields` names `answer`, in which case the row's `answer` is kept and the renamed column is dropped. The
 context fields, and a row's own `answer` when nothing is copied over it, pass through as they loaded. A float
 inside a struct-typed message stays exact, where `Json` would round it. The preference map that builds the
 `generate_eval_examples` prompts returns no prompt column, only each pair's replies and its tokenized

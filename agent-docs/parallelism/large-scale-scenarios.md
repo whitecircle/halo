@@ -92,7 +92,7 @@ These parameter counts are derived from those fields (the fused expert layout is
 | `embed_tokens` + `lm_head` (untied) | 2.03 B | FSDP2 only |
 | Vision tower | 0.45 B | FSDP2 only |
 | **Shared experts + routers `P_r`** | **0.88 B** | **nothing** — see below |
-| Non-expert `P_ne` (all five rows above + norms) | **10.25 B** | |
+| Non-expert `P_ne` (the five non-expert rows above + norms) | **10.25 B** | |
 | **Total** | **396.80 B** | |
 | Active per token (top-10 + shared + attention + head) | **17.35 B** | |
 

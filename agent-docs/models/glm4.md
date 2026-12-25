@@ -17,7 +17,7 @@ Its MLA-style attention is 256 wide in the query and key (192 + 64) and in the v
 
 ## Fused SwiGLU
 
-The `_fused_glu_mul` latch replaces the activation and the multiply with one Triton kernel on every base compute path, the ETP-sharded one included. The packed `[gate | up]` path uses it via `GluCombine.packed`, and the split-halves path via `_glu_combine`. This seam is used by every family with gated experts except GPT-OSS. By default, `_resolve_activation` latches whatever `resolve_fused_glu_mul` (`halo/kernels/fused_glu.py`) returns for the resolved activation, which is `GluCombine.silu()` for a SiLU gate, `GluCombine.gelu_tanh()` for a tanh-GELU gate (Gemma 4) and `None` otherwise.
+The `_fused_glu_mul` latch is the combine seam on every base compute path, the ETP-sharded one included. When it holds a Triton `GluCombine` kernel, it fuses the activation and the multiply: the packed `[gate | up]` path calls `GluCombine.packed`, and the split-halves path calls `_glu_combine`. Every family with gated experts uses this seam except GPT-OSS (and `moe_backend: mok`, whose megakernels run the combine directly); Inkling 2 binds its eager softcapped-SwiGLU forward to it. By default, `_resolve_activation` latches whatever `resolve_fused_glu_mul` (`halo/kernels/fused_glu.py`) returns for the resolved activation, which is `GluCombine.silu()` for a SiLU gate, `GluCombine.gelu_tanh()` for a tanh-GELU gate (Gemma 4) and `None` otherwise.
 
 There is no flag: a family opts in by having a gate the kernels implement. If a family's combine is a variant, it rebinds the same seam. DeepSeek-V4 clamps before the activation, while Step-3.7 clamps after it in its two clamped layers, and both arm their kernels off the same SiLU probe.
 

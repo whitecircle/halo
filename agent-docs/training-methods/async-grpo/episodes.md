@@ -105,7 +105,7 @@ Such a turn is handled this way:
   that the server's parser salvaged is also counted under `episode/length_cutoff_in_call_turns`.
 - The native protocol charges `length_cutoff_penalty` (default `0`) per recovered cut or empty turn
   ([Native tool-use](environments/protocols/native-tool-use.md#reward)).
-- An unproductive turn ends the episode truncated, settled like a `max_turns` overflow, if it is past the cap, on the
+- A cut or empty turn ends the episode truncated, settled like a `max_turns` overflow, if it is past the cap, on the
   episode's last turn, or on the last turn the output budget affords.
 - The rows of unproductive turns train only under a negative advantage
   ([Untrainable turns](objective.md#untrainable-turns)).

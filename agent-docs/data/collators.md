@@ -321,7 +321,7 @@ leak on dense backends, and GPT-Neo and Moshi on flash too.
     the token it closes a turn with. A template that ends a turn at the next role marker (GLM's) passes
     through the model config's terminator set.
 
-    Because the self-distillation policy runs a terminator-less span to the end of the row unless another role's turn begins first, it only refuses a setup where every span meets such a turn. An example is a marker written from the turn before (`<|im_end|>\n<|im_start|>assistant\n`) on a base checkpoint whose only terminator is `<|endoftext|>`, where each reply's own `<|im_end|>` opens the next turn. The packed and padding-free routes still accept a terminator-less template, since their policy trains the final turn. The offline bake and tree packing do not go through this probe either, so the refusal only applies to padded rows.
+    Because the self-distillation policy runs a terminator-less span to the end of the row unless another role's turn begins first, it only refuses a setup where every span meets such a turn. An example is a marker written from the turn before (`<|im_end|>\n<|im_start|>assistant\n`) on a base checkpoint whose only terminator is `<|endoftext|>`, where each reply's own `<|im_end|>` opens the next turn. The packed and padding-free routes still accept a terminator-less template, since their policy trains the final turn. The offline bake and tree packing do not go through this probe either, so a terminator-less template is refused only on padded rows.
 
 ## EOS, pad, and the response template
 
@@ -363,9 +363,7 @@ so it silently drops every thinking turn from the loss. The role token matches e
 and produces the same span for the non-thinking ones.
 
 The completion-only collators find each turn at its role token and unmask from there to that turn's first
-terminator, stopping at the next response start or at another role's turn. A turn of another role starts at
-the marker's first token, if that token is special (gpt-oss's `<|start|>`, ChatML's `<|im_start|>`) and is
-not the start of the marker itself. A plain first token (`###`) does not bound anything, because it also
+terminator, stopping at the next response start or at another role's turn. A turn of another role starts at an occurrence of the marker's first token, when that token is special (gpt-oss's `<|start|>`, ChatML's `<|im_start|>`) and the full marker does not follow it. A plain first token (`###`) does not bound anything, because it also
 starts markdown inside an answer. A first token that is itself a terminator does not bound anything either,
 because it would end each span before the reply's own terminator. A marker written from the turn before it,
 `<|im_end|>\n<|im_start|>assistant\n`, starts with such a token.
