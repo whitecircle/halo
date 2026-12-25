@@ -248,7 +248,9 @@ export TMPDIR=/local/tmp
 `HF_DATASETS_CACHE` grows without bound across config sweeps. Each distinct (function, tokenizer, knobs,
 dataset, library-version) tuple leaves a permanent `cache-*.arrow` set, plus `packed_*.arrow` for each
 packing shape, a `split-*.arrow` pair for each `test_size` split (written to the cache, never the source
-dataset, so a read-only dataset still loads) and a `transform-*` directory for each TRL preparation.
+dataset, so a read-only dataset still loads), a `transform-*` directory for each TRL preparation and a
+`flattened-*.arrow` for each split trained from
+[cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets).
 `hf cache prune` only reclaims the hub cache, so delete the directory to reclaim the rest. Every cache name
 is deterministic, so the next run rebuilds exactly what it needs.
 
