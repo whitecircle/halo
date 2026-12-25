@@ -100,9 +100,8 @@ runs as is.
 ## Pipeline parallelism across nodes
 
 PP assigns each stage a whole number of NVLink domains, and a stage spanning several domains also
-runs its own collectives across them. Two recipes are provided, each for 2 × 8 GPUs and launched as
-above, both without gradient checkpointing. They place one node in each stage, so only the boundary
-activations cross nodes:
+runs its own collectives across them. Three recipes are provided, each for 2 × 8 GPUs and launched as
+above. They place one node in each stage, so only the boundary activations cross nodes:
 
 ```bash
 torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
@@ -110,9 +109,10 @@ torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
     scripts/training/sft.py examples/sft/qwen3/qwen3-8b-multinode-pp2.yaml
 ```
 
-`examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` adds EP inside each stage. Both configs set
-`save_only_model: true`, so pass `--save_only_model=false` to resume with the optimizer. If you use
-per-node storage, merge the nodes' directories before loading the result
+`examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` adds EP inside each stage, and
+`examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-multinode-pp2.yaml` splits Muse Glimmer 30B.
+All three configs set `save_only_model: true`, so pass `--save_only_model=false` to resume with the
+optimizer. If you use per-node storage, merge the nodes' directories before loading the result
 ([Per-node PP saves](checkpoints.md#per-node-pp-saves)).
 [Parallelism](parallelism.md#pipeline-parallelism) lists what PP covers and what it refuses.
 

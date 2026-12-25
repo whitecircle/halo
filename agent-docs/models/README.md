@@ -48,7 +48,7 @@ The combined modes follow from the columns. EP+CP runs where both EP and CP run,
 
 You can train LoRA adapters under FSDP/DP and on every axis a row runs, except EP+TP, PP and hybrid CP, which reject adapters. Under TP, only dense SFT with pure TP at DP=1 accepts them. Expert adapters are also refused at `expert_tp_size > 1` ([PEFT](../optimization/peft.md)). GPU rows train every MoE family's adapters under EP (`ep1` and `ep2`) and, where CP runs, EP+CP. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H and Qwen3-Next. Muse Spark does not support expert TP.
 
-LoRA has been run on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8) and Inkling-2-Small (over its frozen quantized experts). It has also been run for 14 steps at a time on the Qwen3.8-Flash-Next release, for 30 steps at EP8 and 10 on one GPU on Qwen4-35B-A3B, and for one step on Step-3.7 Flash's experts. For the other families, LoRA has been run on tiny models.
+LoRA has been run on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8), Inkling-2-Mini (on one GPU) and Inkling-2-Small (over its frozen quantized experts). It has also been run for 14 steps at a time on the Qwen3.8-Flash-Next release, for 30 steps at EP8 and 10 on one GPU on Qwen4-35B-A3B, and for one step on Step-3.7 Flash's experts. For the other families, LoRA has been run on tiny models.
 
 ¹ The tie gate refuses the tied 0.6B, 1.7B and 4B checkpoints, and 8B and up split.
 
@@ -65,7 +65,7 @@ LoRA has been run on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B,
 ⁷ CP is only supported for Ling 2.0, and Ring-mini-linear-2.0 and Ling 3.0 are refused. The only GPU test of EP+CP is a
 tiny-model LoRA row.
 
-⁸ EP+CP's only GPU test is a tiny-model LoRA row.
+⁸ EP+CP's GPU tests are tiny-model rows.
 
 ⁹ Every mode runs without gradient checkpointing.
 

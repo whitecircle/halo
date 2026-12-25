@@ -16,7 +16,7 @@ Each decoder layer is either full softmax attention or a linear-attention block,
 |---|---|
 | `q_proj` | Double-width `num_q_heads * head_dim * 2`, chunked into `(query, gate)`; output becomes `attn_output * sigmoid(gate)` before `o_proj` |
 | RoPE | Only the first `head_dim * partial_rotary_factor` channels (default `0.25`) are rotated |
-| Heads | 16 Q heads, 2 KV heads (GQA factor 8), which caps TP at `tp_size=2` |
+| Heads | 2 KV heads on every Qwen3.5 and Qwen3.6 MoE release (16 Q heads on 35B-A3B), which caps TP at `tp_size=2`; the dense 4B, 9B and 27B have 4 |
 
 FlashAttention-4 trains this family on Blackwell through its head_dim-256 path, which takes the partial-rotary q/k as they are. A `full_determinism` run falls back to SDPA, and SFT multi-document rows use FA2 ([Flash Attention → Model-specific handling](../optimization/flash-attention.md#model-specific-handling)). The padded scripts (preference, reward, classification, teacher distillation, GRPO) use FA4 when attention is not pinned. Their shipped recipes pin `sdpa`, and the GRPO recipes pin `flash_attention_2`. The self-distillation recipe trains one row per batch, which FA4's dense kernel handles, so it leaves attention unset. The choice is based on the head widths, so Qwen3.6 and [Qwen3-Next](qwen3-next.md) resolve the same way. Qwen3.6 reuses the 3.5 classes and types (`Qwen/Qwen3.6-35B-A3B` declares `qwen3_5_moe` with a `qwen3_5_moe_text` tower).
 

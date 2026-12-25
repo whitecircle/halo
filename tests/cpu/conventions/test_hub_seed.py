@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from halo.model_loading.tokenizer_setup import resolve_tokenizer_subfolder_kwargs
-from tests.common.hub_seed import GATED_REPOS, example_repos, is_hub_repo, roster_repos, seed_repos
+from tests.common.hub_seed import GATED_REPOS, cookbook_repos, example_repos, is_hub_repo, roster_repos, seed_repos
 from tests.common.models import (
     GEMMA3_4B_IT,
     GEMMA4_26B_A4B,
@@ -64,10 +64,10 @@ def test_the_seed_holds_every_example_hub_id_and_no_local_checkpoint():
 
 
 def test_the_seed_holds_the_roster_and_the_pins_but_no_gated_repo():
-    assert example_repos() and roster_repos(), "a seed source parsed to nothing"
+    assert example_repos() and roster_repos() and cookbook_repos(), "a seed source parsed to nothing"
     assert QWEN3_0_6B in roster_repos()
     fetched = {repo for repo, revision in seed_repos() if revision is None}
-    assert roster_repos() - GATED_REPOS <= fetched
+    assert (roster_repos() | cookbook_repos()) - GATED_REPOS <= fetched
     assert not fetched & GATED_REPOS, f"the seed fetches gated repos: {fetched & GATED_REPOS}"
     assert set(PINNED_REVISIONS.items()) <= set(seed_repos())
 

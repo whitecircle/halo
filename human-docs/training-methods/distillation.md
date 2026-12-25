@@ -38,7 +38,11 @@ moves from forward KL (`distill_jsd_beta: 0`) to reverse KL (`1`).
 
 ## Self-distillation
 
-Self-distillation needs no second model and generates nothing. It runs the same weights twice per step, once on the prompt and once on the prompt plus a hint that reveals the gold answer. The hinted forward is the teacher, and the student is pulled toward it on top of an ordinary SFT loss. Use this when you don't have anything stronger than your own model, but you do have answers in the dataset.
+Self-distillation needs no second model and generates nothing. It runs the same weights twice per step, once on the
+prompt and once on the prompt plus a hint that reveals the gold answer. The hinted forward is the teacher, and the
+student is pulled toward it on top of an ordinary SFT loss. Use this when you don't have anything stronger than your own
+model, but you do have answers in the dataset. Conversations are read from the `prompt` column by default, and
+`conversation_field` names another.
 
 ```bash
 halo launch self-distill examples/distillation/qwen3_5/self-distill-qwen3.5-9b.yaml -n 8

@@ -6,7 +6,7 @@ A `mistral3` checkpoint with a dense tower is not a Mistral 4. [Ministral 3](min
 
 Online and environmental GRPO take a full-weight sync of the `ministral3` tower on both engines (`synced_dense_towers` on this spec). They refuse a `mistral` tower and `rollout_adapter_sync` on either before the load ([Rollout Servers → Construction gates](../infrastructure/rollout-servers.md#construction-gates)).
 
-The [compatibility matrix](README.md#compatibility-matrix) lists per-axis support. `tests/gpu/parallelism/test_moe_all_parallelism.py --family mistral4` runs EP8, CP8, TP8, EP8+TP2 and EP+ETP (`ep_size=2, expert_tp_size=4`), but not `ep4+etp2`, which is also legal. EP+CP (ep2+cp2) is tested on this model only in the tiny-model LoRA row `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family mistral4 --cp-size 2`. `tests/cpu/parallelism/test_mistral4_registries.py` pins the EP/CP/TP registry claims.
+The [compatibility matrix](README.md#compatibility-matrix) lists per-axis support. `tests/gpu/parallelism/test_moe_all_parallelism.py --family mistral4` runs EP8, CP8, TP8, EP8+TP2 and EP+ETP (`ep_size=2, expert_tp_size=4`), but not `ep4+etp2`, which is also legal. EP+CP (ep2+cp2) is tested on tiny models, in the LoRA row `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family mistral4 --cp-size 2` and in the `ep2_cp2` layout of `tests/gpu/parallelism/ep/test_static_fp8_layouts.py`. `tests/cpu/parallelism/test_mistral4_registries.py` pins the EP/CP/TP registry claims.
 
 ## EP layer
 

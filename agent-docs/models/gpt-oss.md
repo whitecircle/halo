@@ -78,7 +78,7 @@ GptOss attention adds a per-head learnable scalar to the attention logits before
 
 `examples/sft/gptoss/gptoss-20b-multinode-ep.yaml` is the infra-agnostic EP example for GPT-OSS 20B and the multi-node reference. `gptoss-120b-multinode-ep.yaml` is the same for 120B.
 
-The DPO, SMPO, reward, classification and offline GRPO configs pin `flash_attention_4`, so they only run on Blackwell. Their scripts also pick FA4 on Blackwell when the label is unset. On other hardware the default for an unset label is SDPA ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)), so on Hopper pass `--attn_implementation=flash_attention_3`. The self-distillation and embedding configs leave the label unset, and their scripts resolve it to FA4 on Blackwell and FA3 on Hopper.
+The DPO, SMPO, reward, classification and offline GRPO configs pin `flash_attention_4`, which only the Blackwell image carries. Their scripts also pick FA4 on Blackwell when the label is unset. On other hardware the default for an unset label is SDPA ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)), so on Hopper pass `--attn_implementation=flash_attention_3`. The self-distillation and embedding configs leave the label unset, and their scripts resolve it to FA4 on Blackwell and FA3 on Hopper.
 
 The DPO, SMPO, reward, classification, offline GRPO, self-distillation and 20B multi-node SFT configs train without gradient checkpointing, because at EP8 the activations fit to 32k tokens per rank (159 GiB, [Throughput Benchmarks](../optimization/throughput-benchmarks.md#maximizing-throughput-with-sequence-length-and-batch)). The 120B multi-node config keeps it, since it targets 80 GB parts.
 

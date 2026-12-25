@@ -49,10 +49,10 @@ The production SFT example is `examples/sft/lfm2/lfm2.5-8b-a1b-ultrachat-ep2.yam
 `LiquidAI/LFM2.5-8B-A1B` on UltraChat with EP2 and gathered Hugging Face checkpoints. It uses packed
 16,384-token rows without gradient checkpointing. A row holds about 43 GB of activations (about 70 GB on
 LFM2-24B-A2B). By computation, that fits next to the EP state on B200/B300 but not on an 80 GB GPU, where
-`--gradient_checkpointing=true` makes it fit. This shape has not run on the full-size model. Each rank still
+`--gradient_checkpointing=true` makes it fit. The recipe has not run on the full-size model. Each rank still
 sees 65,536 tokens per optimizer step, and the longer row spreads the fixed per-micro-batch cost over twice the
 tokens ([Throughput Benchmarks](../optimization/throughput-benchmarks.md) lists 35,517 tok/s/GPU at 16,384
-against 31,262 at 8,192).
+against 31,262 at 8,192, measured under another config).
 
 The path is also exercised by `tests/gpu/trainers/sft/test_sft_families.py --suite lfm2_moe`
 (`LiquidAI/LFM2-24B-A2B`, `--mode fsdp` and `--mode ep`). The LFM2.5 VL
