@@ -83,10 +83,15 @@ VLLM_TOOL_PARSER=glm47 VLLM_REASONING_PARSER=glm45 VLLM_ATTENTION_BACKEND=CUTLAS
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the template, set `dataset`, `environment_type` and `rewards`, and launch:
+In the training container, copy the template:
 
 ```bash
 cp examples/grpo/environmental/environmental-grpo-template.yaml glm47-grpo.yaml
+```
+
+Set `dataset`, `environment_type` and `rewards`, then launch:
+
+```bash
 CUDA_VISIBLE_DEVICES=4,5,6,7 halo launch grpo/environmental glm47-grpo.yaml -n 4 \
   --model_name_or_path=/data/checkpoints/glm-4.7-flash-sft/checkpoint-<step> \
   --chat_template=jinja-templates/glm/glm-native.jinja --force_chat_template=true \
@@ -110,7 +115,8 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 halo launch grpo/environmental glm47-grpo.yaml -n 4
   ↗). CP also refuses an explicit `sdpa` label.
 - **Router balancing.** The recipe sets `moe_balancing: bias_update`, which `auto` would also choose. It
   updates the router's own `e_score_correction_bias`, which is saved in every checkpoint, so the served
-  model routes on the trained bias. The router has no auxiliary loss to use instead.
+  model routes on the trained bias. The router has no auxiliary loss to use instead. Online and
+  environment GRPO turn balancing off, because a weight push carries no bias that moves.
 - **Chat templates.** SFT uses `glm-chat.jinja` for multi-turn data. `glm-instruct.jinja` raises on more
   than one assistant turn. Keep `assistant_message_template: "<|assistant|>"`: the role token alone
   matches both thinking and non-thinking turns.

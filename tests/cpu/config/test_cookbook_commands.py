@@ -215,7 +215,7 @@ def _check(page: Cookbook, launch: Launch, overrides: tuple[str, ...], tmp_path:
     config = load_cached_config(model_arguments.model_name_or_path, trust_remote_code=True)
     if converted:
         del config.quantization_config
-    check_model_shape(parallelism, config)
+    check_model_shape(parsed, parallelism, config)
 
 
 def test_every_cookbook_shows_a_command():

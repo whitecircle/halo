@@ -81,12 +81,17 @@ VLLM_TOOL_PARSER=step3p5 VLLM_REASONING_PARSER=step3p5 \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the template and set `dataset`, `environment_type` and `rewards`. Also add
+In the training container, copy the template:
+
+```bash
+cp examples/grpo/environmental/environmental-grpo-template.yaml step37-grpo.yaml
+```
+
+Set `dataset`, `environment_type` and `rewards`. Also add
 `rollout_chat_template_kwargs: {preserve_thinking: false}`, so past turns don't show the model empty `<think>`
 blocks. Then launch:
 
 ```bash
-cp examples/grpo/environmental/environmental-grpo-template.yaml step37-grpo.yaml
 CUDA_VISIBLE_DEVICES=0,1,2,3 halo launch grpo/environmental step37-grpo.yaml -n 4 \
   --model_name_or_path=stepfun-ai/Step-3.7-Flash --attn_implementation=sdpa \
   --chat_template=jinja-templates/step3p7/step3.7-reasoning-effort.jinja --force_chat_template=true \

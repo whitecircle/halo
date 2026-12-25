@@ -6,7 +6,7 @@ On EP MoE, `torch.compile` gains at most 1%, and its `reduce-overhead` mode is s
 
 ## Expert activations are not compiled
 
-No expert activation is wrapped in `torch.compile`. Every GLU combine on the roster is a Triton kernel that takes its shape-dependent and numeric arguments at runtime (`halo/kernels/fused_glu.py`): the plain SwiGLU / tanh-GELU pair, DeepSeek-V4 and GLM-5 Next's clamped SwiGLU (`GluCombine.clamped_silu`), Step-3.7 Flash's post-activation clamp (`GluCombine.clamped_silu(..., clamp_activated=True)`), and GptOss's `GluCombine.gptoss` on the loop, grouped-GEMM and ETP paths alike.
+No expert activation is wrapped in `torch.compile`. Every GLU combine on the roster except Inkling 2's eager softcapped SwiGLU is a Triton kernel that takes its shape-dependent and numeric arguments at runtime (`halo/kernels/fused_glu.py`): the plain SwiGLU / tanh-GELU pair, DeepSeek-V4 and GLM-5 Next's clamped SwiGLU (`GluCombine.clamped_silu`), Step-3.7 Flash's post-activation clamp (`GluCombine.clamped_silu(..., clamp_activated=True)`), and GptOss's `GluCombine.gptoss` on the loop, grouped-GEMM and ETP paths alike.
 
 A `torch.compile`d combine that takes a bound (or `alpha`) as a Python float re-traces it as a symbolic input once the token count goes dynamic. The inductor C++ backend then serves every later value from the first graph, so every layer after the first gets a silently wrong clamp.
 

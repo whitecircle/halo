@@ -63,11 +63,15 @@ GPU at `max_length` 4096.
 
 ### Other methods
 
-Offline GRPO trains the same attention adapters at EP8. Its `dataset` is a placeholder, so copy the recipe and
-point it at your scored completions:
+Offline GRPO trains the same attention adapters at EP8. Copy the recipe:
 
 ```bash
 cp examples/grpo/offline/muse_spark/offline-grpo-muse-spark-open-ep8.yaml muse-spark-offline-grpo.yaml
+```
+
+Its `dataset` is a placeholder. Point it at your scored completions, then launch:
+
+```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   halo launch grpo/offline muse-spark-offline-grpo.yaml -n 8 \
   --output_dir=/data/checkpoints/muse-spark-offline-grpo
