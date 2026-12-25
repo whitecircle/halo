@@ -147,7 +147,7 @@ bias are rounded to bf16. The stock block (a run without EP, and every frozen re
 computes them as the release does, through `apply_family_patches` and, for Ling and Ring, the
 remote-class hook (`halo/models/router_precision.py`):
 
-- fp32 logits off the bf16 weight where the release computes them so: DeepSeek-V4, Inkling 2, Step-3.7.
+- fp32 logits off the bf16 weight where the release computes them so: DeepSeek-V4, Inkling, Inkling 2, Step-3.7.
 - fp32 scores over bf16 logits where the engines score so: LFM-2, Mistral 4.
 - Autocast off around a router that upcasts its own matmul: GLM-4.7 Lite, GLM-5 Next, Ling and Ring,
   Muse Spark, Nemotron-H. SMPO, offline GRPO, teacher distillation and classification run a QLoRA

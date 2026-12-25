@@ -56,9 +56,9 @@ BF16_BIAS = {
 }
 ROUNDED_WEIGHTS = {
     "cohere2_moe": "the stock router takes the sigmoid of its bf16 logits in bf16",
+    "inkling_text": "the stock router returns its fp32 weights in the hidden states' dtype",
     "laguna": "the stock router returns its fp32 weights in the hidden states' dtype",
 }
-OTHER_EXPERTS = {"inkling_text": "the EP layer multiplies in the weight's dtype, the stock router in fp32"}
 
 # The releases and the engines multiply these routers in the weight's own dtype.
 BF16_LOGITS = {
@@ -356,8 +356,8 @@ def test_the_stock_block_routes_as_the_ep_layer_does(release, load, monkeypatch)
             same_weights.append(torch.equal(weights, expected_weights.float()))
             if release.differs(ROUNDED_WEIGHTS):
                 assert torch.allclose(weights, expected_weights, rtol=ROUNDING, atol=0)
-        assert all(same_experts) != release.differs(OTHER_EXPERTS)
-        assert all(same_weights) != release.differs(OTHER_EXPERTS | ROUNDED_WEIGHTS)
+        assert all(same_experts)
+        assert all(same_weights) != release.differs(ROUNDED_WEIGHTS)
 
 
 if __name__ == "__main__":

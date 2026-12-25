@@ -20,9 +20,7 @@ That includes ETP, whose split-shard path and token-space partial-sum reduce are
 
     The 2 shared experts are one batched FFN over raw 3-D weights, not `nn.Linear` projections, so [low precision](../optimization/low-precision-moe-kernels.md) never reaches them: under `lowp_precision` they train in bf16, and the load logs a warning naming them. The routed experts and the two dense layers take the format.
 
-- **Selection vs gating split.** Selection runs on `sigmoid(routed_logits) + e_score_correction_bias` (a learned routing bias the family ships); `moe_balancing: bias_update` adds its balancing bias on top for selection only, while the returned weights stay derived from the unbiased logits.
-
-    The release multiplies the router in fp32 and the EP layer in the router weight's dtype, so on a bf16 router the EP layer picks another top-k set than the stock block for about 1 to 2% of random inputs. `fp32_router` closes that wherever no FSDP2 group casts the router ([Precision control](../parallelism/expert-parallelism.md#precision-control)).
+- **Selection vs gating split.** Selection runs on `sigmoid(routed_logits) + e_score_correction_bias` (a learned routing bias the family ships), over logits multiplied in fp32 as the release does; `moe_balancing: bias_update` adds its balancing bias on top for selection only, while the returned weights stay derived from the unbiased logits.
 
     The causal-LM loss never reads `router_logits`, so there is no aux-loss path and `moe_balancing: auto` resolves to `bias_update`.
 
