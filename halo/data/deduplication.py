@@ -350,6 +350,7 @@ def run_deduplication(args: argparse.Namespace) -> int:
             if len(embeddings) != len(texts):
                 logger.error(f"Embeddings count ({len(embeddings)}) doesn't match texts count ({len(texts)})")
                 return 1
+            embeddings = _normalize_embeddings(np.asarray(embeddings, dtype=np.float32))
         else:
             embeddings = compute_embeddings(
                 texts=texts,
