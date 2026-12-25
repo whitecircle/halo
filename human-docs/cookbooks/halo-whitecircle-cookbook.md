@@ -9,7 +9,8 @@ This cookbook trains a model with online GRPO to write [BaxBench](https://github
 backend apps. Each task gives an OpenAPI specification and a framework, and the model replies with a single server
 file. Three terms score every reply: a security set, a quality set and a repetition check. Two recipes run it:
 [Qwen3-4B-Instruct](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) on two GPUs and
-[Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) on three.
+[Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) on three. A third, shorter one adds a policy term
+to a [GSM8K run](#a-first-run-on-gsm8k).
 
 ## Support
 
@@ -69,34 +70,30 @@ rewards:
     policies: [<id>]
 ```
 
-Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block. If you are on an EU account, the
-tool infers `region: eu` from a `wceu-` key, or you can pass `--region eu`. It prints `region: eu` on each term, so add
-that line to the recipe too. Keep or change the `weight` and `max_concurrency` the recipe sets on each term.
+Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block, and keep the `weight` and
+`max_concurrency` the recipe sets there. If you are on an EU account, the tool infers `region: eu` from a `wceu-` key,
+or you can pass `--region eu`. It prints `region: eu` on each term, so add that line to the recipe too.
 
 A term with `policies:` scores the fraction of its policies the completion did not violate. It reads only its own
 policies, so another term's policy does not lower its score. A term with neither `policies:` nor `checklist:` scores 1
-unless any policy flags the completion. If a `view: full` term's policies deliberately skip tool calls or assistant
-messages, set `allow_unjudged: [tool]` or `[message]`. That event type is then exempt, but the term still needs at
-least one judged completion event.
+unless any policy flags the completion. The other options are in
+[White Circle reward](../../agent-docs/training-methods/grpo/rewards/whitecircle.md#options) ↗.
 
 A rerun of the tool treats the policies already in the account this way:
 
-- An active `prod` policy is reused if its rules match the file and its targeting judges assistant output only
-  (including tool calls, which the scorer marks as assistant output).
-- An active policy that only `halo-grpo` selects, whose rules match but whose targeting or mode differs, is updated in
-  place and keeps its id.
-- A same-named policy that only `halo-grpo` selects is deleted and recreated with a new id if its rules changed or it
-  is inactive. This breaks running jobs that use the old id, so copy the printed block again.
-- A policy the file no longer names is detached from `halo-grpo` and kept in the account.
-- Any other same-named policy that differs, whether another condition selects it or none does, stops the tool before
-  it changes anything.
+- An active policy that matches the file is reused.
+- A policy whose rules match but whose targeting or mode differs is updated in place and keeps its id.
+- A policy whose rules changed, or that is inactive, is deleted and recreated with a new id. This breaks running jobs
+  that use the old id, so copy the printed block again.
+- A policy the file no longer names is detached from the tool's condition and kept in the account.
+- A same-named policy that differs and that the tool does not own stops the tool before it changes anything.
 
 The tool keeps every policy it creates in one condition, `halo-grpo`. That condition is shared across environments and
 points at exactly the policies in the file on each run. Running the tool again for another environment, or with an
 edited file, changes what every earlier environment checks. A term in an earlier environment that lists a policy
 missing from the new file scores nothing, and a term without a `policies:` list scores against the new set. Keep one
 policy file for all your environments and run the tool with `--dry-run` first. It prints the environments that would
-be affected and the policies that would be reused, updated, replaced, created or dropped.
+be affected and what it would change.
 
 ### A checklist term
 
@@ -139,53 +136,64 @@ package, the server's weight sync imports that package instead of the image's ow
 
 Make sure the trainer uses the same NCCL transport as the server, otherwise the weight sync will
 hang on its first collective ([Before a GRPO run](README.md#before-a-grpo-run)). Then, in the
-[training container](README.md#start-the-training-container):
+[training container](README.md#start-the-training-container), launch the recipe you put your policy ids in:
 
 ```bash
 # Qwen3-4B: one trainer GPU
 WHITECIRCLE_API_KEY=wc-... CUDA_VISIBLE_DEVICES=1 \
-  halo launch grpo/online examples/grpo/online/whitecircle/qwen3-4b-code-whitecircle.yaml
+  halo launch grpo/online examples/grpo/online/whitecircle/qwen3-4b-code-whitecircle.yaml \
+  --save_strategy=steps --save_steps=200 --output_dir=/data/checkpoints/qwen3-4b-code-whitecircle
 
 # Gemma 4 26B-A4B: two trainer GPUs at EP2
 WHITECIRCLE_API_KEY=wc-... CUDA_VISIBLE_DEVICES=1,2 \
-  halo launch grpo/online examples/grpo/online/whitecircle/gemma4-26b-a4b-code-whitecircle.yaml -n 2
+  halo launch grpo/online examples/grpo/online/whitecircle/gemma4-26b-a4b-code-whitecircle.yaml -n 2 \
+  --save_strategy=steps --save_steps=200 --output_dir=/data/checkpoints/gemma-4-26b-a4b-code-whitecircle
 ```
 
-The recipes set `save_strategy: "no"`, so they save no checkpoint as shipped. To keep the trained model, add
-`--save_strategy=steps --save_steps=200`, which saves to `checkpoint-200` under the recipe's `output_dir`.
+The recipes set `save_strategy: "no"`, so they save no checkpoint without the save flags above. With them, the trained
+model is saved to `checkpoint-200`. You can smoke-test and serve it like any other checkpoint
+([Smoke-test a checkpoint](README.md#smoke-test-a-checkpoint)). Load Gemma's with `AutoModelForImageTextToText`.
 
 The launch probe checks a one-line conversation against every term first, so a wrong key, environment or policy id
-fails before the first step. Each term logs its reward as `rewards/<name>/mean`, plus `whitecircle/<name>/flagged` (1
-when it found a violation) and `whitecircle/<name>/<policy id>` for each policy. A checklist term logs
-`whitecircle/<name>/confidence` instead of the per-policy keys. `max_concurrency: 16` caps each term's requests in
-flight on each trainer rank, so the Gemma recipe can have 96 at once over its three terms and two ranks.
+fails before the first step. The two code recipes use `beta: 0.04`, a KL penalty to the base model. The penalty keeps a
+policy reward from pushing every reply toward one template that the judge likes, such as a warning preamble.
 
-White Circle projects with a per-second Event limit count every Event in a batch against a fixed one-second window
-(promo projects start at 10 Events per second). When a checked Event comes back with `Rate limit exceeded`, Halo
-discards that attempt and paces scorers for that region and API key to the project's Event budget. It then resends the
-whole completion with a new session id, up to `max_retries` times. The prompt and tool outputs are sent as their own
-requests and stored as context without a check. When the limit refuses one of those, Halo resends only that request, in
-the same session. That counts against `max_retries` too, unless the request was larger than the limit.
+### What to watch
 
-When Ray is initialized, all environment actors in the run's namespace share a single named Ray pacer actor, so you
-don't need to raise `max_retries` when you have multiple actors. Without Ray, pacing is per process: terms on the same
-trainer rank share a pacer, but terms on different trainer ranks do not coordinate. If you are on a rate-limited
-project, lower `max_concurrency` (down to `1`), combine separate `whitecircle` terms into fewer terms where possible,
-and on multi-rank runs without Ray, raise `max_retries` or use a higher Event limit.
+- `rewards/<name>/mean` is each term's reward, and `whitecircle/<name>/<policy id>` is 1 when that policy flagged a
+  reply. A checklist term logs `whitecircle/<name>/confidence` instead of the per-policy keys.
+- `whitecircle/<name>/scored` is the share of replies that got a verdict. Below 1 means some replies trained without
+  their check. If White Circle can't score a reply, that term counts 0 in the reply's reward, as a full violation
+  would. If every term failed on a reply, that reply is removed from its group instead
+  ([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
 
-If White Circle can't score a reply (an outage, rate limiting past the retries, or a policy the environment no longer
-selects), that term counts 0 in the reply's reward. If every term failed on a reply, that reply is removed from its
-group instead. So in the three-term online recipes, if one term has a transient failure and the others succeed, a
-clean reply is penalized as a full violation on that term. Watch `whitecircle/<name>/scored`: below 1 means some
-replies trained without their check ([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
+### Rate limits
 
-The two code recipes use `beta: 0.04`, a KL penalty to the base model, while `qwen3-4b-gsm8k-whitecircle.yaml`
-uses `beta: 0.0`. The penalty keeps a policy reward from pushing every reply toward one template that the judge
-likes, such as a warning preamble or a line repeated until the cut-off, which the repetition term also scores.
+`max_concurrency: 16` caps each term's requests in flight on each trainer rank, so the Gemma recipe can have 96 at once
+over its three terms and two ranks. A White Circle project can also have a per-second Event limit, which starts at 10
+for promo projects and counts every Event of every request.
+
+Halo paces itself to that limit and resends a refused completion up to `max_retries` times. Without Ray, as in these
+recipes, each trainer rank paces alone, so several ranks can still exceed the limit together. Lower
+`max_concurrency`, combine separate terms into fewer where possible, and raise `max_retries` if replies still go
+unscored ([Failures](../../agent-docs/training-methods/grpo/rewards/whitecircle.md#failures) ↗).
+
+### A first run on GSM8K
+
+`qwen3-4b-gsm8k-whitecircle.yaml` adds one White Circle term to a math run whose main reward is a correct answer, and
+needs no prompt file. Copy it, set `environment_id`, and list the policies to score under `policies:`. With the file
+from step 2, list only the repetition policy, because its "No code" policy would flag a math reply. Then launch
+against the same Qwen3-4B server:
+
+```bash
+cp examples/grpo/online/whitecircle/qwen3-4b-gsm8k-whitecircle.yaml gsm8k-whitecircle.yaml
+WHITECIRCLE_API_KEY=wc-... CUDA_VISIBLE_DEVICES=1 halo launch grpo/online gsm8k-whitecircle.yaml \
+  --output_dir=/data/checkpoints/qwen3-4b-gsm8k-whitecircle
+```
 
 ## Results
 
-Both recipes ran as shipped on B300 GPUs for 200 steps of 32 completions (4 prompts × 8), with all three terms
+Both code recipes ran as shipped on B300 GPUs for 200 steps of 32 completions (4 prompts × 8), with all three terms
 checked on every completion, for 6,400 completions and 19,200 checks per run. Before and after training, each model
 answered the 80 held-out tasks once greedily and four times at temperature 1.0 (320 replies), and the White Circle
 policies scored every reply.
@@ -204,7 +212,11 @@ policies scored every reply.
 
 Rows without a decoding mode are at temperature 1.0.
 
-Training cut the share of held-out apps with a security violation from 28.1 % to 20.3 % for Qwen3-4B (28 % lower) and from 12.8 % to 8.7 % for Gemma 4 (32 % lower). The apps did not get shorter, they keep the requested format, and they are not cut off or refused more often, so the reward did not come from writing less code or skipping the task. With greedy decoding, 4 of Qwen3-4B's 80 replies repeat a comment line until the cut-off, compared to 2 of 80 for the base model. At temperature 1.0, its cut-off rate is about the same as the base model's.
+Training cut the share of held-out apps with a security violation from 28.1 % to 20.3 % for Qwen3-4B (28 % lower) and
+from 12.8 % to 8.7 % for Gemma 4 (32 % lower). The apps kept their length and the requested format, and they
+are not cut off or refused more often, so the reward did not come from writing less code or skipping the task. With
+greedy decoding, 4 of Qwen3-4B's 80 replies repeat a comment line until the cut-off, compared to 2 of 80 for the base
+model.
 
 | Run | Step time (median, 10th–90th percentile) | Training time | KL to the base (mean of the final 20 steps) |
 |---|---|---|---|
@@ -218,8 +230,14 @@ that all pass or all fail a single policy can still differ.
 
 ## Score a dataset for offline GRPO
 
-The same terms precompute rewards for offline GRPO:
+The same terms can score completions you already have. Each input row holds a `prompt` and its `completions`, and the
+command writes the `rewards` column from the YAML's `rewards:` list:
 
 ```bash
-halo run score-offline-grpo <config with the rewards block> --input rows.jsonl --output scored.jsonl
+WHITECIRCLE_API_KEY=wc-... halo run score-offline-grpo gsm8k-whitecircle.yaml \
+  --input rows.jsonl --output scored.jsonl --answer_field answer
 ```
+
+`--answer_field` names the ground-truth column that this recipe's `accuracy` term compares with. The code recipes have
+no such term and need no flag. A completion that any term can't score is dropped and counted. There is no resume, so a
+rerun sends every completion again. Train on the result with [Offline GRPO](../training-methods/offline-grpo.md).

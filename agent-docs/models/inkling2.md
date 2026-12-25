@@ -29,7 +29,7 @@ bf16 experts use the base fused-GLU storage, gather and sharded merge, including
 
 `frozen_quantized_experts: true` keeps each rank's slice of the release's packed experts in their shipped precision as a frozen base, with or without expert LoRA over it. The contract it shares with every family (requirements, loading, the refused gathers, export) is under [Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks).
 
-A run saves its adapters, which can resume a Halo run and serve on vLLM over the release ([Serving a saved adapter](#serving-a-saved-adapter)). They have no merged export, and `merge_peft_adapters.py` refuses an adapter that rewrites a tensor the base stores packed (the release's `w13_weight` / `w2_weight`), because folding a delta into packed values gives no weight.
+A run saves its adapters, which can resume a Halo run and serve on vLLM over the release ([Serving a saved adapter](#serving-a-saved-adapter)). Expert adapters have no merged export. `merge_peft_adapters.py` refuses an adapter that rewrites a tensor the base stores packed (the release's `w13_weight` / `w2_weight`), because folding a delta into packed values gives no weight. With `--streaming` it folds an adapter that rewrites no packed tensor, such as an attention-only one, into the release.
 
 The release stores this layout per layer and projection, where `w13_weight` is the interleaved gate/up and `w2_weight` the down projection:
 
@@ -98,9 +98,8 @@ CUDA_VISIBLE_DEVICES=0,1 halo launch grpo/environmental examples/grpo/environmen
 
 The server is `halo:vllm-0.34.0rc1.dev1133`, the tag `Dockerfile.vllm` builds on vLLM's Inkling 2 build ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)), run by `docker-compose.vllm.yml`. `make up-vllm-inkling2` sets `VLLM_IMAGE` to it with the Inkling 2 flags. `halo:vllm-0.32.0`, the tag every other family is served from, has no Inkling 2 model.
 
-The configs set five things for this model:
+The configs set four things for this model:
 
-- `pad_token: "<|endoftext|>"` is set because the release's tokenizer names no pad token and environmental GRPO pads its batch rows.
 - `rollout_reasoning_end_token: "<|end_message|>"` is what the server's `inkling` reasoning parser forces as the close when a thinking cap binds ([Forced reasoning closes](../training-methods/async-grpo/objective.md#forced-reasoning-closes)). The default `</think>` is plain text to this tokenizer, so a run that adds a cap raises at trainer construction. Neither example sets a cap.
 - The training shape ([Memory on two B300s](#memory-on-two-b300s)) uses `per_device_train_batch_size: 1` and `gradient_accumulation_steps: 4`, so each rank trains on four trajectories per step, one group of `num_generations: 4`. `packed_microbatch_tokens: 8192` packs the step's turn rows into at most four micro-batches. `max_train_row_tokens: 4096` is half that budget, so any two rows fit in the same micro-batch and a rank's eight rows fit in the four. A row over the cap leaves the batch, and without a cap a round that needs more than four is rebalanced into four that exceed the budget. The packing requires `use_chunked_grpo_logprobs: true`.
 - Attention LoRA targets the text tower alone (`'.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'`), since the vision tower's attention also names `q_proj`, `k_proj` and `v_proj`. vLLM packs `wq_du`, `wk_dv`, `wv_dv` and `wr_du` into its `qkvr` layer and serves `wo_ud` apart.

@@ -10,8 +10,8 @@ the multi-token-prediction head that a release ships ([MTP heads](optimization/m
 
 Because the trainers are subclasses of TRL and Transformers trainers, you can train any model on the Hub with
 the same `TrainingArguments`, Accelerate FSDP configs, and PEFT/LoRA. The only checkpoint conversion is a
-one-time BF16 dequantization of the FP8 releases: DeepSeek-V4, GLM-5 Next, and Mistral 4
-([Models](models/README.md)).
+one-time BF16 dequantization of the FP8 releases: always for DeepSeek-V4 and GLM-5 Next, and for Mistral 4
+only when you train it without expert parallelism ([Models](models/README.md)).
 
 Start with the guides below, or jump to [Training Methods](training-methods/README.md), [Parallelism](parallelism/README.md), [Models](models/README.md), [Data](data/README.md), [Optimization](optimization/README.md), [Infrastructure](infrastructure/README.md), [Contributing](contributing/README.md), or the [Reference](reference/README.md).
 

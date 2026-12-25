@@ -80,10 +80,10 @@ under a parser that cannot read the family's calls, such as the compose default 
 
 `make seed-hf-cache` (`tests/common/hub_seed.py`) downloads what the CPU tier reads from the Hub into
 `HF_CACHE`: configs, tokenizers, chat templates and remote-code `*.py` files, never weights. It covers
-every Hub id an `examples/` config trains, every checkpoint constant in `tests/common/models.py`, the
-revisions its `PINNED_REVISIONS` pins and those the reference benchmark rows pin. It names any repo it
-cannot fetch. With a seeded cache the tier runs offline, and `HALO_TEST_REQUIRE_HUB_CACHE=1` makes a Hub
-miss a failure rather than a skip:
+every Hub id an `examples/` config trains or a cookbook command names, every checkpoint constant in
+`tests/common/models.py`, the revisions its `PINNED_REVISIONS` pins and those the reference benchmark rows
+pin. It names any repo it cannot fetch. With a seeded cache the tier runs offline, and
+`HALO_TEST_REQUIRE_HUB_CACHE=1` makes a Hub miss a failure rather than a skip:
 
 ```bash
 make seed-hf-cache

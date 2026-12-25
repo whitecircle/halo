@@ -86,6 +86,8 @@ its memory-validated shape.
 
 - No lazy load of the Command A+ checkpoint has been checked against `from_pretrained`, so lazy loading
   is off (`supports_lazy_loading=False` on its spec) and every load routes through `from_pretrained`.
+  Each rank admitted at a time stages the whole expert set in host memory, and `max_concurrent_loading` bounds
+  how many do ([ParallelismArguments](../reference/configuration-reference.md#parallelismconfig)).
 - A gathered save writes the hub namespace
   ([Checkpoints](../reference/checkpoints.md#serving-on-vllm--sglang)): the SigLIP tower under
   `model.vision_tower.vision_model.*`, the text tower under `model.language_model.*`, no
@@ -113,4 +115,4 @@ its memory-validated shape.
 
 ## Configs
 
-`examples/sft/cohere2_moe/command-a-plus-ultrachat-ep.yaml` runs text-only SFT of the VLM checkpoint at `ep8`. At `max_length: 1024` it peaks at about 255 GiB of the B300's 267.7 GiB, and 4096 OOMs when DeepEP resizes its elastic buffer. It pins `model_revision` to the layout these numbers hold for and leaves attention unset, so the loader picks FA4 on Blackwell (128-wide heads, sliding window included). This shape has not been run on this release.
+`examples/sft/cohere2_moe/command-a-plus-ultrachat-ep.yaml` runs text-only SFT of the VLM checkpoint at `ep8`. Under `flash_attention_2`, `max_length: 1024` peaked at about 255 GiB of the B300's 267.7 GiB, and 4096 ran out of memory when DeepEP resized its elastic buffer. The recipe pins `model_revision` to the layout these numbers hold for and leaves attention unset, so the loader picks FA4 on Blackwell (128-wide heads, sliding window included). This shape has not been run under FA4.

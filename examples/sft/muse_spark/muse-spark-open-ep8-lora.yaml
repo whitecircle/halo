@@ -1,11 +1,11 @@
 # Muse Spark Open (muse_spark: 822B parameters, 799B of them routed experts, bf16) — EP=8 LoRA SFT of the text tower's
 # attention on UltraChat 200K, one 8x B300 node. EP=8 is the one size whose bf16 experts fit: 186 GiB of experts per
-# GPU, about 229 GiB with the rest of the model read whole at load. Measured on 8x B300 with expandable segments on (one or two runs per figure):
-# the load takes about 61 s with the shards in the page cache, steps run at about 1,020 to 1,030 attended tokens/s per
-# GPU, and the peak is 265,000 to 270,000 MiB of the card's 275,040. With packing: true, 4096-token rows fit with 950 to
-# 2,330 MiB to spare and 8192-token rows run out of memory. A full fine-tune (use_peft: false) is not refused: it loads,
-# then runs out of memory in the first backward. The composite loads whole (no text-only class exists); its vision and
-# audio towers stay frozen and see no row. See agent-docs/models/muse-spark.md.
+# GPU, about 229 GiB with the rest of the model read whole at load. Measured on 8x B300 with expandable segments on
+# (one or two runs per figure): the load takes about 61 s with the shards in the page cache, steps run at about 1,020
+# to 1,030 attended tokens/s per GPU, and the peak is 265,000 to 270,000 MiB of the card's 275,040. With packing: true,
+# 4096-token rows fit with 950 to 2,330 MiB to spare and 8192-token rows run out of memory. A full fine-tune
+# (use_peft: false) is not refused: it loads, then runs out of memory in the first backward. The composite loads whole
+# (no text-only class exists); its vision and audio towers stay frozen and see no row. See agent-docs/models/muse-spark.md.
 # Launch: torchrun --nproc_per_node=8 scripts/training/sft.py <this config>
 
 # --- Model ---

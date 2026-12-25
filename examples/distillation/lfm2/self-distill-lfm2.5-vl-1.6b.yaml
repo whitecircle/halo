@@ -1,5 +1,5 @@
 # LFM2.5-VL SDPG-style self-distillation for VLM SFT — see agent-docs/training-methods/distillation/self-distillation.md.
-# Dataset: raw VLM conversations carrying the privileged answer field.
+# Dataset: raw VLM conversations in the prompt column (conversation_field names another), carrying the privileged answer field.
 # Launch: torchrun --nproc_per_node=8 scripts/training/distillation/self_distill.py <this config>
 
 model_name_or_path: LiquidAI/LFM2.5-VL-1.6B
