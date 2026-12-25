@@ -143,9 +143,9 @@ family pins a parameter). The reward-scoring tool casts the whole model, buffers
 `--rm_dtype`.
 
 A MoE router would pick other experts than its release once its logits, its scores or its selection
-bias are rounded to bf16. The stock block (a run without EP, and every frozen reference or teacher)
-computes them as the release does, through `apply_family_patches` and, for Ling and Ring, the
-remote-class hook (`halo/models/router_precision.py`):
+bias are rounded to bf16. The stock block (every frozen reference or teacher, and a run without EP
+under `use_grouped_gemm: false`) computes them as the release does, through `apply_family_patches`
+and, for Ling and Ring, the remote-class hook (`halo/models/router_precision.py`):
 
 - fp32 logits off the bf16 weight where the release computes them so: DeepSeek-V4, Inkling 2, Step-3.7.
 - fp32 scores over bf16 logits where the engines score so: LFM-2, Mistral 4.
