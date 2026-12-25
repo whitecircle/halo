@@ -1,6 +1,7 @@
 # Training Methods
 
-Every method is YAML-driven, runs through the same distributed parallelism system, and ships example configs under `examples/`.
+Every method is YAML-driven and runs through the same distributed parallelism system, with example configs under
+`examples/`.
 
 ## Methods at a glance
 
@@ -18,23 +19,33 @@ Every method is YAML-driven, runs through the same distributed parallelism syste
 | [Distillation](distillation/README.md) | `DistributedTeacherDistillationTrainer`, `DistributedSelfDistillationTrainer`, `DistributedSDPGTrainer` | SFT conversations (`conversation_field`), or `prompt`, `answer` (online SDPG) | Compress a teacher, or self-distill from a privileged hint (offline or online SDPG) |
 | [Embedding](embedding.md) | `EmbeddingTrainer` | text pairs or triplets, optional `label` / `score` | Retrieval and similarity models, 10 SBERT losses and Matryoshka |
 
-Family overviews: [Preference](preference/README.md) · [GRPO](grpo/README.md).
+The [Preference](preference/README.md) and [GRPO](grpo/README.md) pages give an overview of each family.
 
-Column types and per-script defaults: [Dataset Formats](../data/dataset-formats.md#required-columns-by-method). Scripts and their flags: [Scripts Reference](../reference/scripts-reference.md). Undecided: [Choosing a method](../../human-docs/choosing-a-method.md).
+For the column types and per-script defaults, see
+[Dataset Formats](../data/dataset-formats.md#required-columns-by-method), and for the scripts and their
+flags, see the [Scripts Reference](../reference/scripts-reference.md). If you have not yet chosen a method,
+see [Choosing a method](../../human-docs/choosing-a-method.md).
 
 ## Vision-language support
 
-SFT, DPO, KTO, SMPO, offline GRPO, both off-policy distillation scripts and reward modeling (on families with a sequence-classification head) take images, PaliGemma only through SFT and distillation; classification, embedding and the rest of the GRPO family are text-only. One script serves both modalities, and a text-only dataset on a multimodal checkpoint trains through the text pipeline.
+SFT, DPO, KTO, SMPO, offline GRPO and both off-policy distillation scripts all take images, as does reward
+modeling on families with a sequence-classification head. PaliGemma takes images only through SFT and
+distillation. Classification, embedding and the rest of the GRPO family are text-only. One script handles
+both modalities, and a text-only dataset on a multimodal checkpoint trains through the text pipeline.
 
-Per-method rules: [Modality support](../reference/trainer-architecture.md#modality-support). `text_only_model: true` loads a multimodal checkpoint through its text-only sibling ([field reference](../reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags)).
+[Modality support](../reference/trainer-architecture.md#modality-support) gives the rules per method.
+`text_only_model: true` loads a multimodal checkpoint through its text-only sibling
+([field reference](../reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags)).
 
 ## Parallelism support
 
-No trainer refuses EP, TP or ETP. CP and PP are declare-to-enable per trainer (`SUPPORTS_CP`, `PP_REFUSAL`); [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) tables which trainers admit each and their limits.
+No trainer refuses EP, TP or ETP. CP and PP are declare-to-enable per trainer (`SUPPORTS_CP`, `PP_REFUSAL`). [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) lists which trainers allow each and their limits.
 
 ## Experiment tracking
 
-Every script reports to the backend named by `report_to`, logging loss, learning rate and gradient norm automatically. The toolkit callbacks add throughput, MoE expert load, eval-time generations and parameter stats ([Training Callbacks](callbacks.md)).
+Every script reports to the backend named by `report_to` and logs loss, learning rate and gradient norm
+automatically. Halo's callbacks add throughput, MoE expert load, eval-time generations and parameter stats
+([Training Callbacks](callbacks.md)).
 
 ```yaml
 report_to: wandb        # wandb | clearml | tensorboard | none
