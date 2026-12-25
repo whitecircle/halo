@@ -14,9 +14,9 @@ Start it from a shell inside the container, with your own subscription or API ke
 cd /workspace && claude
 ```
 
-Describe the task. The `parallelism`, `optimize`, `debug`, `docs`, `voice` and `visuals` skills will
-trigger on their own when relevant. The rest only run when you name them: `/launch`, `/checkpoints`,
-`/data`, `/add-model`, `/rl-setup`, `/write-tests`.
+Describe the task. The `parallelism`, `optimize`, `debug`, `docs`, `docs-benchmark`, `voice` and
+`visuals` skills will trigger on their own when relevant. The rest only run when you name them:
+`/launch`, `/checkpoints`, `/data`, `/add-model`, `/rl-setup`, `/write-tests`.
 
 | Skill | What it does |
 | --- | --- |
@@ -30,6 +30,7 @@ trigger on their own when relevant. The rest only run when you name them: `/laun
 | `add-model` | integrates a new model family (EP layer, registries, tests) |
 | `write-tests` | writes CPU/GPU tests that actually fail when behavior breaks |
 | `docs` | maintains `agent-docs/`, this guide and `skills/` under the style charter |
+| `docs-benchmark` | writes and owns JSON doc-retrieval test suites in your agent harness, checked live in CI inside a sandboxed `pi` harness |
 | `voice` | keeps machine-writing patterns out of text people read (PRs, issues, commits, release notes, this guide), with a pattern catalog and a scanner that counts them |
 | `visuals` | writes a doc figure or a White Circle social graphic as an HTML page in the shared figure style and renders it to a PNG |
 

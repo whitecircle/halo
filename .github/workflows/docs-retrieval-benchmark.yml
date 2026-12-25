@@ -1,0 +1,152 @@
+name: docs-retrieval-benchmark
+
+# Reusable workflow (`workflow_call`) and Halo CI workflow (`pull_request` / `workflow_dispatch`) for
+# multi-model agentic documentation retrieval benchmarking and live regression checking. Test cases are
+# written and owned in the user's coding-agent harness via `skills/docs-benchmark/SKILL.md`, then checked
+# on every run inside a bubblewrap-sandboxed `pi` (`@mariozechner/pi-coding-agent`) harness over OpenRouter.
+
+on:
+  workflow_call:
+    inputs:
+      queries_file:
+        description: "Path to the committed JSON test-case file authored with the docs-benchmark skill"
+        required: true
+        type: string
+      doc_paths:
+        description: "Space- or comma-separated doc paths relative to repo root, or 'auto'"
+        required: false
+        type: string
+        default: "auto"
+      models:
+        description: "Comma-separated OpenRouter model IDs to compare inside pi"
+        required: false
+        type: string
+        default: "google/gemini-helium,openai/gpt-6.3-astra,openai/gpt-6-luna,anthropic/claude-haiku-5.5"
+      base_ref:
+        description: "Optional base git ref/SHA to compare against HEAD"
+        required: false
+        type: string
+        default: ""
+      repetitions:
+        description: "Repeated trials per (model, revision, query)"
+        required: false
+        type: number
+        default: 2
+      thinking:
+        description: "pi thinking level: off, minimal, low, medium, high, or xhigh"
+        required: false
+        type: string
+        default: "medium"
+      min_accuracy:
+        description: "Minimum required answer accuracy percentage per model on HEAD (0 disables)"
+        required: false
+        type: number
+        default: 70
+      max_accuracy_drop:
+        description: "Maximum allowed accuracy drop in percentage points from base to HEAD"
+        required: false
+        type: number
+        default: 10
+      concurrency:
+        description: "Concurrent sandboxed pi episodes"
+        required: false
+        type: number
+        default: 6
+    secrets:
+      OPENROUTER_API_KEY:
+        description: "OpenRouter API key required for the benchmarked models"
+        required: true
+
+  workflow_dispatch:
+    inputs:
+      queries_file:
+        description: "Path to the committed JSON test-case file"
+        required: false
+        type: string
+        default: "skills/docs-benchmark/halo_queries.json"
+      doc_paths:
+        description: "Space- or comma-separated doc paths relative to repo root, or 'auto'"
+        required: false
+        type: string
+        default: "README.md agent-docs human-docs"
+      models:
+        description: "Comma-separated OpenRouter model IDs to compare inside pi"
+        required: false
+        type: string
+        default: "google/gemini-helium,openai/gpt-6.3-astra,openai/gpt-6-luna,anthropic/claude-haiku-5.5"
+      base_ref:
+        description: "Optional base git ref/SHA to compare against HEAD (e.g. main or HEAD~1)"
+        required: false
+        type: string
+        default: ""
+      repetitions:
+        description: "Repeated trials per (model, revision, query)"
+        required: false
+        type: number
+        default: 2
+      thinking:
+        description: "pi thinking level: off, minimal, low, medium, high, or xhigh"
+        required: false
+        type: string
+        default: "medium"
+      min_accuracy:
+        description: "Minimum required answer accuracy percentage per model on HEAD (0 disables)"
+        required: false
+        type: number
+        default: 70
+      max_accuracy_drop:
+        description: "Maximum allowed accuracy drop in percentage points from base to HEAD"
+        required: false
+        type: number
+        default: 10
+      concurrency:
+        description: "Concurrent sandboxed pi episodes"
+        required: false
+        type: number
+        default: 6
+
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    paths:
+      - "README.md"
+      - "agent-docs/**"
+      - "human-docs/**"
+      - "skills/docs-benchmark/**"
+      - ".github/actions/docs-retrieval-benchmark/**"
+      - ".github/workflows/docs-retrieval-benchmark.yml"
+
+concurrency:
+  group: docs-retrieval-benchmark-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run sandboxed pi docs retrieval benchmark
+        uses: ./.github/actions/docs-retrieval-benchmark
+        with:
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          queries-file: ${{ github.event_name == 'pull_request' && 'skills/docs-benchmark/halo_queries.json' || inputs.queries_file }}
+          doc-paths: ${{ github.event_name == 'pull_request' && 'README.md agent-docs human-docs' || inputs.doc_paths || 'auto' }}
+          models: ${{ inputs.models || 'google/gemini-helium,openai/gpt-6.3-astra,openai/gpt-6-luna,anthropic/claude-haiku-5.5' }}
+          base-ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.base_ref }}
+          head-ref: ${{ github.event_name == 'pull_request' && github.sha || 'worktree' }}
+          repetitions: ${{ inputs.repetitions || 2 }}
+          thinking: ${{ inputs.thinking || 'medium' }}
+          min-accuracy: ${{ inputs.min_accuracy != '' && inputs.min_accuracy || 70 }}
+          max-accuracy-drop: ${{ inputs.max_accuracy_drop != '' && inputs.max_accuracy_drop || 10 }}
+          concurrency: ${{ inputs.concurrency || 6 }}
