@@ -19,6 +19,7 @@ from halo.trainers.distillation.self_distillation import DistributedSelfDistilla
 from halo.trainers.metrics import world_metrics
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.sft import DistributedSFTTrainer
+from tests.common.hinted_rows import supervised_rows
 
 VOCAB = 13
 EOS = 2
@@ -29,20 +30,6 @@ HINT = [11, 12, 11]
 # Per row: (prompt, response); responses end in EOS, one carries a mid-response EOS too.
 ROWS = [([5, 6, 7], [8, 9, EOS]), ([4, 3], [10, EOS, 6, 7, EOS]), ([9, 9, 9, 9], [3, EOS])]
 WEIGHTS = torch.tensor([0.5, 2.0, 1.25])
-
-
-def _branch(rows, hinted):
-    """Right-padded ``(input_ids, attention_mask, labels)``, labels on the response tokens only."""
-    sequences = [prompt + (HINT if hinted else []) + response for prompt, response in rows]
-    width = max(map(len, sequences))
-    ids = torch.zeros(len(rows), width, dtype=torch.long)
-    mask = torch.zeros_like(ids)
-    labels = torch.full_like(ids, LABEL_IGNORE_INDEX)
-    for row, (sequence, (_, response)) in enumerate(zip(sequences, rows, strict=True)):
-        ids[row, : len(sequence)] = torch.tensor(sequence)
-        mask[row, : len(sequence)] = 1
-        labels[row, len(sequence) - len(response) : len(sequence)] = torch.tensor(response, dtype=torch.long)
-    return ids, mask, labels
 
 
 class _PositionTable(nn.Module):
@@ -89,8 +76,8 @@ def _stored(trainer, train_eval: str = "train") -> dict:
 
 
 def _inputs():
-    ids, mask, labels = _branch(ROWS, hinted=False)
-    teacher_ids, teacher_mask, teacher_labels = _branch(ROWS, hinted=True)
+    ids, mask, labels = supervised_rows(ROWS)
+    teacher_ids, teacher_mask, teacher_labels = supervised_rows(ROWS, hint=HINT)
     return {
         "input_ids": ids,
         "attention_mask": mask,
@@ -243,8 +230,8 @@ def test_the_masked_gather_matches_a_per_row_reference_loop():
     """Random logits and offsets, an EOS-only row (no OPD tokens) and an empty one: value and gradient."""
     generator = torch.Generator().manual_seed(0)
     rows = [([1, 2], [3, 4, EOS]), ([5], [EOS]), ([6, 7, 8], [9, 3, 3, 4, EOS]), ([5, 5], [])]
-    _, _, labels = _branch(rows, hinted=False)
-    _, _, teacher_labels = _branch(rows, hinted=True)
+    _, _, labels = supervised_rows(rows)
+    _, _, teacher_labels = supervised_rows(rows, hint=HINT)
     student = torch.randn(len(rows), labels.size(1), VOCAB, generator=generator).requires_grad_(True)
     teacher = torch.randn(len(rows), teacher_labels.size(1), VOCAB, generator=generator)
     weights = torch.rand(len(rows), generator=generator)
@@ -262,8 +249,8 @@ def test_the_masked_gather_matches_a_per_row_reference_loop():
 def test_misaligned_branches_raise_instead_of_pairing_different_tokens(totals_match):
     """Per row, not in total: counts that differ with equal totals would pair rows across samples without any raise."""
     trainer = _trainer(opd_exclude_eos=False)
-    _, _, labels = _branch(ROWS, hinted=False)
-    _, _, teacher_labels = _branch(ROWS, hinted=True)
+    _, _, labels = supervised_rows(ROWS)
+    _, _, teacher_labels = supervised_rows(ROWS, hint=HINT)
     first_supervised = int((teacher_labels[0] != LABEL_IGNORE_INDEX).nonzero()[0])
     teacher_labels[0, first_supervised - 1] = 5
     if totals_match:
@@ -277,7 +264,7 @@ def test_misaligned_branches_raise_instead_of_pairing_different_tokens(totals_ma
 def test_one_mask_on_both_sides_skips_the_count_check(monkeypatch):
     """The reference term uses one mask for both sides, so comparing it with itself is a wasted host sync."""
     trainer = _trainer()
-    _, _, labels = _branch(ROWS, hinted=False)
+    _, _, labels = supervised_rows(ROWS)
     logits = torch.zeros(len(ROWS), labels.size(1), VOCAB)
     compared = []
     real_equal = torch.equal

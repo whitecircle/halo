@@ -70,6 +70,7 @@ from halo.models.peft_targets import lora_target_paths
 from halo.models.segment_markers import packing_isolation_is_measured
 from halo.models.upstream.seq_cls_heads import MuseGlimmerForSequenceClassification
 from halo.trainers.parallelism.pipeline_rules import reject_pp_vlm
+from tests.common.cp_model import one_rank_cp
 from tests.common.equivalence.cp_equivalence import reference_flash_attn
 from tests.common.gloo import run_gloo_ranks
 from tests.common.liger_appliers import liger_applier
@@ -393,7 +394,7 @@ def test_the_hub_path_pattern_is_refused_under_cp():
     """Ministral 3's form of the regex, which names no wrapper level: under CP PEFT would adapt the MLP alone."""
     model = _model()
     model.config._attn_implementation = model.config.text_config._attn_implementation = "flash_attention_2"
-    wrapper = UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(model)
     hub_form = (
         r".*language_model\.layers\.\d+\."
         r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"

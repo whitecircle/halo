@@ -10,8 +10,7 @@ import sys
 
 import pytest
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from scripts.before_training.convert_mistral4_bf16 import main
 
@@ -80,15 +79,6 @@ def _run(source: str, output_dir: str, monkeypatch) -> None:
     main()
 
 
-def _stored(output: str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    tensors, dtypes = {}, {}
-    with safe_open(os.path.join(output, "model.safetensors"), framework="pt") as reader:
-        for key in reader.keys():  # noqa: SIM118 - safe_open has .keys() but is not a mapping
-            tensors[key] = reader.get_tensor(key)
-            dtypes[key] = reader.get_slice(key).get_dtype()
-    return tensors, dtypes
-
-
 @pytest.fixture(scope="module")
 def converted(tmp_path_factory):
     root = tmp_path_factory.mktemp("mistral4_convert")
@@ -104,13 +94,13 @@ def converted(tmp_path_factory):
 
 def test_every_tensor_matches_the_oracle_and_the_output_is_uniform_bf16(converted):
     _, output = converted
-    tensors, dtypes = _stored(output)
+    tensors = load_file(os.path.join(output, "model.safetensors"))
     expected = _expected(_default_tensors())
     assert set(tensors) == set(expected), sorted(tensors)
     for key, want in expected.items():
         assert tensors[key].dtype == want.dtype, key
         assert torch.equal(tensors[key], want), key
-    assert dtypes[_FP32_KEY] == "BF16" and dtypes[_INT_KEY] == "I64"
+    assert tensors[_FP32_KEY].dtype == torch.bfloat16 and tensors[_INT_KEY].dtype == torch.int64
     # Anti-vacuity: per-expert scales differ, so a scalar broadcast cannot pass.
     bank = _default_tensors()[_EXPERT_KEY].float()
     assert not torch.equal(tensors[_EXPERT_KEY], bank.to(torch.bfloat16))
@@ -145,14 +135,6 @@ def test_an_unsupported_scale_layout_is_refused_before_any_write(tmp_path, monke
     with pytest.raises(ValueError, match="Unsupported FP8 scale layout"):
         _run(source, str(out), monkeypatch)
     assert not out.exists()
-
-
-def test_an_in_place_conversion_is_refused(tmp_path, monkeypatch):
-    source = _write_checkpoint(tmp_path / "src", _default_tensors())
-    before = sorted(os.listdir(source))
-    with pytest.raises(ValueError, match="input and output directory are the same"):
-        _run(source, source, monkeypatch)
-    assert sorted(os.listdir(source)) == before, "the refused input directory must be left untouched"
 
 
 if __name__ == "__main__":

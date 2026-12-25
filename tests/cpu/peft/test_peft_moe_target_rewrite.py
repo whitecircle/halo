@@ -14,11 +14,10 @@ from peft.tuners.tuners_utils import BaseTunerLayer
 from transformers import PreTrainedModel, Qwen3Config, Qwen3ForCausalLM
 
 from halo.configs.script_arguments import ModelArguments
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.parallel.peft_setup import build_peft_config
+from tests.common.cp_model import one_rank_cp
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -35,7 +34,7 @@ def _moe(family: str, *, layout: str) -> torch.nn.Module:
         apply_ep_layers(model, single_process_ep_config(experts_fsdp_managed=False))
     elif layout == "ulysses":
         model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-        model = UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+        model = one_rank_cp(model)
     return model
 
 

@@ -25,11 +25,11 @@ from halo.checkpoint.parallel.optimizer import OptimizerShardStore
 from halo.checkpoint.parallel.resume_weights import load_resume_weights
 from halo.checkpoint.parallel.sidecars import restore_lr_scheduler
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, weights_read_from
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.tensor_parallel.plain_params import register_hand_sliced
 from tests.common.checkpoint_io import load_context
+from tests.common.cp_model import one_rank_cp
 from tests.common.models import TINY_QWEN3_CONFIG, TINY_QWEN3_MOE_CONFIG
 from tests.common.parallelism import make_parallelism_config
 
@@ -516,7 +516,7 @@ def _cp_policy(checkpoint: str, *, read_from: str | None) -> UlyssesModel:
     inner.save_pretrained(checkpoint)
     # Built eager (flash-attn cannot instantiate on CPU) but declaring what the CP validator reads.
     inner.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-    model = UlyssesModel(inner, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    model = one_rank_cp(inner)
     setattr(model, LOADED_WEIGHTS_FROM_ATTR, read_from)
     model.config._name_or_path = "org/base-model"
     return model
