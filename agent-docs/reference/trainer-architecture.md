@@ -49,13 +49,14 @@ SFT and the trainers above fold theirs once per log.
 The offline GRPO trainer, the embedding trainer, and the online and async GRPO trainers keep their own
 `log`. The offline GRPO trainer reads the train/eval bucket off `model.training`, where the mixin
 tests `"loss" in logs`. The embedding trainer puts its eval metrics in `output.metrics` for best-model
-tracking. Its `eval_embed/*` values are rank 0's per-batch means, and they count the repeated rows of
-a padded final round ([Embedding](../training-methods/embedding.md#what-to-watch)). The two on-policy
-trainers decouple the completions table from the metric drain.
+tracking. Its `eval_embed/*` values are row-weighted world means. They are reduced inside `evaluation_loop`,
+because transformers compares checkpoints on every rank, and they count the repeated rows of a padded final
+round ([Embedding](../training-methods/embedding.md#what-to-watch)). The two on-policy trainers decouple the
+completions table from the metric drain.
 
 `WorldMetrics` (`metrics/world_metrics.py`) is the one cross-rank metric accumulator. `StoredMetricsMixin`,
-the SFT loss metrics, offline GRPO's sign metrics and the GRPO step and rollout metrics all record rank-local
-sums into it. A flush folds each column where it was recorded (a tensor's on its device, using the same
+the SFT loss metrics, the embedding trainer's eval metrics, offline GRPO's sign metrics and the GRPO step and
+rollout metrics all record rank-local sums into it. A flush folds each column where it was recorded (a tensor's on its device, using the same
 arithmetic Python's `sum`, `max` and `min` use on a list), then reduces over the `(key, kind)` layout the
 ranks agreed on last. A single float64 SUM all-reduce carries each rank's fit verdict, the keys it holds and
 the summed columns. A single MAX all-reduce carries the maxes and negated mins. One host read brings both

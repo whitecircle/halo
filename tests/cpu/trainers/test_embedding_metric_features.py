@@ -1,17 +1,34 @@
 #!/usr/bin/env python
 """The embedding metrics read the sentence embeddings the loss forward already computed, with no second encode.
-The forwards run anchors alone, candidates column-major, cached losses by chunk, so rows lie group after group."""
+The forwards run anchors alone, candidates column-major, cached losses by chunk, so rows lie group after group.
+An evaluation reports their row-weighted mean over the world, one value on every rank."""
+
+import datetime
+import itertools
+import math
+import os
+from collections.abc import Iterable
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
-from sentence_transformers import SentenceTransformer
+import torch.distributed as dist
+from datasets import Dataset
+from sentence_transformers import SentenceTransformer, SentenceTransformerTrainer
 from sentence_transformers.models import Pooling
 from sentence_transformers.sentence_transformer import losses
 from transformers import Qwen3Config, Qwen3Model
 
+from halo.configs.embedding import EmbeddingConfig
+from halo.distributed import fsdp, mesh
 from halo.trainers.embedding.preloaded_transformer import PreloadedTransformer
 from halo.trainers.embedding.trainer import _METRIC_MAX_SAMPLES, EmbeddingTrainer, _group_heads, _group_samples
+from halo.trainers.metrics.world_metrics import WorldMetrics
+from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_QWEN3_CONFIG
+from tests.common.parallelism import make_parallelism_config
 from tests.common.repo import probe_findings
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -21,6 +38,9 @@ _COLUMNS = {
     "positive": ["bravo alpha", "charlie delta", "foxtrot", "golf hotel alpha"],
     "negative": ["hotel", "echo echo", "alpha golf bravo charlie", "delta"],
 }
+_PAIR = ("anchor", "positive")
+_WORLD = 2
+_PG_TIMEOUT = datetime.timedelta(seconds=120)
 
 
 def test_the_trainer_imports_no_deprecated_sentence_transformers_path():
@@ -43,10 +63,10 @@ def _pipeline() -> SentenceTransformer:
     return model.eval()
 
 
-def _inputs(model: SentenceTransformer, columns: tuple[str, ...]) -> dict:
+def _inputs(model: SentenceTransformer, columns: tuple[str, ...], texts: dict[str, list[str]] = _COLUMNS) -> dict:
     inputs = {}
     for column in columns:
-        for key, value in model[0].preprocess(_COLUMNS[column]).items():
+        for key, value in model[0].preprocess(texts[column]).items():
             inputs[f"{column}_{key}"] = value
     return inputs
 
@@ -54,7 +74,8 @@ def _inputs(model: SentenceTransformer, columns: tuple[str, ...]) -> dict:
 def _eval_trainer(model: SentenceTransformer, loss) -> EmbeddingTrainer:
     trainer = object.__new__(EmbeddingTrainer)
     trainer.model, trainer.model_wrapped, trainer.loss = model, None, loss
-    trainer._in_eval_loop, trainer._eval_embedding_accum = True, {}
+    trainer._in_eval_loop, trainer._eval_embedding_accum = True, []
+    trainer._eval_world_metrics = WorldMetrics()
     return trainer
 
 
@@ -108,9 +129,7 @@ def test_eval_metrics_come_from_the_loss_forward_without_a_second_one(loss_name)
 
     assert len(forwards) == 2 * loss_forwards, "the metrics must add no forward of their own"
     expected = _reference_metrics(model, inputs, columns)
-    assert trainer._eval_embedding_accum.keys() == expected.keys()
-    for key, value in expected.items():
-        assert trainer._eval_embedding_accum[key] == [pytest.approx(value, rel=1e-4, abs=1e-5)], key
+    assert trainer._eval_embedding_accum == [(4, pytest.approx(expected, rel=1e-4, abs=1e-5))]
 
 
 def test_group_heads_take_each_groups_leading_rows_across_chunks():
@@ -138,6 +157,158 @@ def test_group_samples_count_padded_rows_and_packed_sequences():
         "label": torch.zeros(3),
     }
     assert _group_samples(inputs) == [3, 3]
+
+
+def _pairs(rows: int, seed: int) -> dict[str, list[str]]:
+    """Distinct texts, so no two candidates tie, and unrelated columns, so the ranking differs from batch to batch."""
+    texts = [" ".join(words) for words in itertools.permutations(_WORDS, 3)]
+    order = torch.randperm(len(texts), generator=torch.Generator().manual_seed(seed)).tolist()
+    return {"anchor": [texts[i] for i in order[:rows]], "positive": [texts[i] for i in order[rows : 2 * rows]]}
+
+
+def _score_batches(self, dataloader, description, prediction_loss_only, ignore_keys, metric_key_prefix):
+    """transformers' loop without its per-batch gather, so the ranks may hold different batches."""
+    for inputs in dataloader:
+        with torch.no_grad():
+            self.compute_loss(self.model, dict(inputs), return_outputs=True)
+    return SimpleNamespace(metrics={f"{metric_key_prefix}_loss": 0.0})
+
+
+def _evaluate(trainer: EmbeddingTrainer, batches: Iterable[dict], prefix: str) -> dict[str, float]:
+    with patch.object(SentenceTransformerTrainer, "evaluation_loop", _score_batches):
+        return trainer.evaluation_loop(batches, "Evaluation", metric_key_prefix=prefix).metrics
+
+
+def _expected_means(model: SentenceTransformer, batches: list[dict], prefix: str) -> dict[str, float]:
+    """The row-weighted mean of each metric over the batches that define it; one row has no std."""
+    scored = [(inputs["anchor_input_ids"].size(0), _reference_metrics(model, inputs, _PAIR)) for inputs in batches]
+    expected = {f"{prefix}_loss": 0.0}
+    for key in {key for _, metrics in scored for key in metrics}:
+        values = [(rows, metrics[key]) for rows, metrics in scored if key in metrics]
+        expected[f"{prefix}_{key}"] = sum(rows * value for rows, value in values) / sum(rows for rows, _ in values)
+    return expected
+
+
+# Per evaluation, the rows of each batch on rank 0 and on rank 1. Only 12 rows define recall@10, and one row no std.
+_BATCH_ROWS_BY_RANK = {
+    "ragged": ([12, 1], [3]),
+    "rank_without_a_batch": ([], [5, 4]),
+    "one_row_batches": ([1], [1]),
+    "no_batch": ([], []),
+}
+
+
+def _ragged_ranks_worker(rank: int) -> None:
+    model = _pipeline()
+    trainer = _eval_trainer(model, losses.MultipleNegativesRankingLoss(model))
+    for seed, (prefix, rows_by_rank) in enumerate(_BATCH_ROWS_BY_RANK.items()):
+        by_rank = [
+            [_inputs(model, _PAIR, _pairs(rows, 100 * seed + 10 * peer + index)) for index, rows in enumerate(batches)]
+            for peer, batches in enumerate(rows_by_rank)
+        ]
+        metrics = _evaluate(trainer, by_rank[rank], prefix)
+        expected = _expected_means(model, [inputs for batches in by_rank for inputs in batches], prefix)
+        assert metrics == pytest.approx(expected, rel=1e-4, abs=1e-5), f"{prefix}: {metrics}, expected {expected}"
+        assert (f"{prefix}_embed/recall@10" in metrics) == (12 in rows_by_rank[0]), prefix
+        ranks = [None] * _WORLD
+        dist.all_gather_object(ranks, metrics)
+        assert ranks[0] == ranks[1], f"{prefix}: {ranks}"
+
+
+def test_ranks_holding_different_batches_and_keys_report_one_row_weighted_mean():
+    run_gloo_ranks(_ragged_ranks_worker, _WORLD, pg_timeout=_PG_TIMEOUT)
+
+
+def test_one_process_weighs_batches_by_rows_and_drops_an_evaluation_that_raised():
+    model = _pipeline()
+    trainer = _eval_trainer(model, losses.MultipleNegativesRankingLoss(model))
+    batches = [_inputs(model, _PAIR, _pairs(rows, seed)) for seed, rows in enumerate((4, 1))]
+
+    def interrupted():
+        yield _inputs(model, _PAIR, _pairs(6, seed=2))
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _evaluate(trainer, interrupted(), "eval")
+    metrics = _evaluate(trainer, batches, "eval")
+
+    assert math.isfinite(metrics["eval_embed/std"])
+    assert metrics == pytest.approx(_expected_means(model, batches, "eval"), rel=1e-4, abs=1e-5)
+
+
+def _best_model_worker(rank: int, root: str) -> None:
+    args = EmbeddingConfig(
+        output_dir=os.path.join(root, "run"),
+        use_cpu=True,
+        bf16=False,
+        use_liger_kernel=False,
+        gradient_checkpointing=False,
+        max_length=16,
+        max_steps=3,
+        learning_rate=1e-3,
+        per_device_train_batch_size=4,
+        per_device_eval_batch_size=4,
+        eval_strategy="steps",
+        eval_steps=1,
+        save_strategy="steps",
+        save_steps=1,
+        logging_steps=1,
+        load_best_model_at_end=True,
+        metric_for_best_model="first_embed/mrr",
+        greater_is_better=True,
+        report_to="none",
+        disable_tqdm=True,
+    )
+    # The data-parallel FSDP2 wrap of a two-rank run, on the CPU mesh gloo runs.
+    with patch.object(fsdp, "build_dp_mesh", partial(mesh.build_dp_mesh, device_type="cpu")):
+        trainer = EmbeddingTrainer(
+            model=_pipeline(),
+            args=args,
+            train_dataset=Dataset.from_dict(_pairs(32, seed=0)),
+            eval_dataset={
+                "first": Dataset.from_dict(_pairs(16, seed=1)),
+                "second": Dataset.from_dict(_pairs(8, seed=2)),
+            },
+            parallelism_config=make_parallelism_config(world_size=_WORLD, gpus_per_node=_WORLD, rank=rank),
+        )
+    trainer.train()
+
+    own_mrr = []
+    compute = EmbeddingTrainer._compute_embedding_metrics
+
+    def recording(heads):
+        metrics = compute(heads)
+        own_mrr.append(metrics["embed/mrr"])
+        return metrics
+
+    with patch.object(EmbeddingTrainer, "_compute_embedding_metrics", staticmethod(recording)):
+        evaluated = trainer.evaluate(Dataset.from_dict(_pairs(16, seed=3)))
+
+    reported = [
+        {key: value for key, value in entry.items() if "embed/" in key or key.endswith("_loss")}
+        for entry in trainer.state.log_history
+        if any(key.startswith("eval_") for key in entry)
+    ]
+    ranks = [None] * _WORLD
+    dist.all_gather_object(ranks, (own_mrr, evaluated["eval_embed/mrr"], reported, trainer.state.best_metric))
+    checkpoints = [None] * _WORLD
+    dist.all_gather_object(checkpoints, trainer.state.best_model_checkpoint)
+
+    own, evaluated_mrr, reported, best_metric = zip(*ranks, strict=True)
+    assert [len(batches) for batches in own] == [2, 2]
+    assert sum(own[0]) != sum(own[1]), "premise: the ranks' own shards score differently"
+    assert evaluated_mrr == pytest.approx([sum(own[0] + own[1]) / 4] * _WORLD), f"own {own}, reported {evaluated_mrr}"
+    assert reported[0] == reported[1], reported
+    first = [entry["eval_first_embed/mrr"] for entry in reported[0] if "eval_first_embed/mrr" in entry]
+    assert len(first) == 3
+    assert sum("eval_second_embed/mrr" in entry and "eval_second_loss" in entry for entry in reported[0]) == 3
+    assert best_metric == (max(first), max(first))
+    assert checkpoints[0] == checkpoints[1]
+    assert checkpoints[0].endswith(f"checkpoint-{first.index(max(first)) + 1}")
+
+
+def test_every_rank_of_a_training_run_ranks_its_checkpoints_on_one_value(tmp_path):
+    run_gloo_ranks(_best_model_worker, _WORLD, str(tmp_path), pg_timeout=_PG_TIMEOUT)
 
 
 if __name__ == "__main__":
