@@ -90,7 +90,9 @@ covers the two shuffles accelerate's seedable sampler does not reach:
 Each epoch reseeds the generator with the seed plus the epoch, so a resumed run draws the order of the
 epoch it resumes into. This holds wherever the sampler keeps the generator: under `group_by_length`,
 and for a `RandomSampler` under `use_seedable_sampler: false` at any data-parallel size. The on-policy
-GRPO trainers' `RepeatSampler` uses its own generator, seeded with `seed`.
+GRPO trainers' `RepeatSampler` uses its own generator, seeded with `seed` and never `data_seed`, and each
+epoch reseeds it with `seed` plus the epoch. Under `shuffle_dataset: false` it has no generator and reads the
+rows in dataset order.
 
 `group_by_length` measures every row's `input_ids` in Python on each rank, at each launch and
 resume. On a Xeon Platinum 8559C, one process takes about 7 minutes per million 2,048-token rows and

@@ -23,6 +23,7 @@ from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config,
 from halo.trainers.construction.training_args_overrides import disable_trl_liger
 from halo.trainers.grpo.grpo_rules import reject_unhonored_trl_options, reject_unread_reference
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_model
+from halo.trainers.loop.dataloaders import install_epoch_reseed
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +40,18 @@ class GenerationRoundMixin:
         return self._train_batch_size * self.args.steps_per_generation
 
     def _get_train_sampler(self, dataset: Dataset | None = None) -> Sampler:
+        """``RepeatSampler`` seeds its generator once, and holds none when unshuffled."""
+        if self._needs_custom_dataloader():
+            sampler = self._build_dp_rate_sampler(self.train_dataset if dataset is None else dataset)
+        else:
+            sampler = super()._get_train_sampler(dataset)
+        if sampler.shuffle:
+            install_epoch_reseed(sampler, sampler.seed)
+        return sampler
+
+    def _build_dp_rate_sampler(self, dataset: Dataset) -> RepeatSampler:
         """TRL's ``generation_batch_size`` geometry is world-rate, while this loader consumes ``data_parallel_size``
         batches per fetch, so each round would re-roll only the leading ``dp/world`` fraction of a prompt block."""
-        if not self._needs_custom_dataloader():
-            return super()._get_train_sampler(dataset)
-        if dataset is None:
-            dataset = self.train_dataset
         consumers = 1 if self._dataset_presharded else self.parallelism_config.data_parallel_size
         per_rank_rows = self._train_loader_batch_size()
         completions_per_round = per_rank_rows * consumers

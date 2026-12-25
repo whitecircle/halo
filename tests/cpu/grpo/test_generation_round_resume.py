@@ -15,13 +15,11 @@ import torch
 from transformers import Trainer
 from trl import GRPOTrainer
 
-from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
-from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
-from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
+from tests.common.rosters import generation_round_trainer_classes
 
 _TRAINERS = pytest.mark.parametrize(
     "trainer_cls",
-    [DistributedOnlineGRPOTrainer, DistributedAsyncEnvironmentalGRPOTrainer, DistributedSDPGTrainer],
+    generation_round_trainer_classes(),
     ids=lambda cls: cls.__name__,
 )
 # The keywords the epoch loop below reads, which transformers' outer loop passes to ``_run_epoch``.
