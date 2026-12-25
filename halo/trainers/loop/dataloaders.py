@@ -374,7 +374,7 @@ class DataParallelLoaderMixin:
 
         persistent = self.args.dataloader_persistent_workers
         if eval_dataset is None or isinstance(eval_dataset, str):
-            key = eval_dataset or "eval"
+            key = "eval" if eval_dataset is None else eval_dataset
             hit = persistent and key in self._eval_dataloaders
         else:
             # A cached loader keeps its dataset alive, so no other object takes over its id.
