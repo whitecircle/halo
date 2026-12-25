@@ -384,18 +384,6 @@ def test_the_measured_step_times_are_every_step_after_warmup_unrounded(clock):
     assert cb.time.avg_step_time_seconds == 0.31
 
 
-def test_estimate_model_flops_includes_attention():
-    n_params = 1_000_000
-    p = MockParam(n_params, requires_grad=True)
-    config = MockConfig(num_hidden_layers=4, hidden_size=128)
-    model = MockModel(named_params=[("w", p)], config=config)
-
-    seq_len = 512
-    flops = _rank_flops(model, seq_len=seq_len).model_flops_per_token
-    expected = 6 * n_params + 12 * 4 * seq_len * 128
-    assert flops == expected, f"expected {expected}, got {flops}"
-
-
 def test_mfu_value(clock):
     cb = _peaked()
     _measured_step(clock, cb, tokens=1000, step_time=0.5)

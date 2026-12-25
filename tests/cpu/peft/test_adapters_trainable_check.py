@@ -14,9 +14,7 @@ from peft import IA3Config, LoraConfig, PeftModel, get_peft_model
 from torch import nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.parallel.peft_setup import (
@@ -28,6 +26,7 @@ from halo.model_loading.parallel.peft_setup import (
 from halo.models.introspection.unwrapping import plain_adapter_key
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from tests.common.cp_model import one_rank_cp
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -61,7 +60,7 @@ def _under_ulysses(peft_config: LoraConfig, **config) -> PeftModel:
     """``cp_size=1`` still wraps and patches every attention layer, so the names are the real CP ones."""
     inner = _tiny_qwen3(**config)
     inner.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-    wrapper = UlyssesModel(inner, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(inner)
     model, _ = build_peft_model(wrapper, peft_config, _ARGS)
     return model
 
