@@ -335,6 +335,8 @@ normal.
 
 - **Trade-off:** HSDP keeps one parameter replica per domain, so it uses more memory than 1D
   full-shard. Use it when inter-node DP bandwidth, not per-GPU memory, is the bottleneck.
+- **Checkpoint size:** each replica saves its own optimizer shards
+  ([Checkpoints](../reference/checkpoints.md#warm-restart-vs-exact-resume-torchrun)).
 - **Single domain:** HSDP is a no-op there. `is_hsdp` stays False and the mesh falls back to 1D.
 
 ```bash

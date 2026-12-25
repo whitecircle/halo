@@ -762,6 +762,13 @@ at once, which is what the low-RAM warning estimates. The throttle also staggers
 keeps its state until the collective apply, so a node holds all of the copies whatever `max_concurrent_loading` is
 set to. The warning under-counts there, and lowering `max_concurrent_loading` does not help.
 
+**FSDP2 replicas keep a copy each.** Nothing deduplicates FSDP2's shards, so on a shared filesystem each extra replica
+adds one more copy of its moments. The sizes below are for AdamW, which keeps two moments per parameter. `use_hsdp`
+writes them once per NVLink domain: at R domains a full fine-tune's checkpoint is 1 + 2R times its weights, where 1D
+FSDP2's is 3 times. Several EP groups over several domains shard the non-expert parameters inside each group, so those
+moments are written once per EP group. At G groups and a non-expert share f of the parameters the checkpoint is
+3 + 2f(G − 1) times its weights.
+
 Every restore verdict is rank-uniform, so all ranks restore, warm-restart or raise together:
 
 - **Fingerprint mismatch** gives a warm restart, with a warning naming each differing key (`saved='<absent>'` for
@@ -809,10 +816,18 @@ The estimate counts:
 - the adapters alone where a PEFT or native expert-LoRA save writes only those, with the expert adapters at the
   full expert count that their gather writes;
 - under `merge_expert_lora_on_save`, the merged model plus the unmerged adapters it resumes from;
-- two moments per trainable parameter unless `save_only_model`.
+- unless `save_only_model`, the optimizer state each rank writes, counted as AdamW's: two moments per trainable element
+  of its own shard, at the parameter's dtype, without the expert moments it leaves to the replica group's writer. One
+  all-reduce sums them, over the world on a shared filesystem and per node on node-local ones, so every
+  [replica's copy](#warm-restart-vs-exact-resume-torchrun) counts. For a run without per-rank shards, the check counts
+  the one state the save rank writes.
 
-Below 1.1x the check warns, and below 1.0x it raises on every rank. Per-rank optimizer shards divide over the nodes
-of a node-local filesystem, but a sharded EP save is counted whole there, which is an upper bound.
+Below 1.1x the check warns. Below 1.0x it raises on every rank when the run builds AdamWBF16 or the stock AdamW. Muon,
+FlashAdamW and SGD keep less than two moments, and the state of an optimizer the caller passes in is unknown. A run on
+one of these is refused only when its weights alone do not fit, and warned when the whole estimate does not. A sharded EP
+save and a PP save split the weights over the nodes of a node-local filesystem, but the check counts them whole there,
+which is an upper bound. fp32 master weights are written at fp32 while the check sizes the weights at the run dtype, so
+it under-counts such a run: the checkpoint of a small EP2 model with fp32 masters is 1.21 times the estimate.
 `save_strategy: "no"` skips the check. If the shell cannot build the model, the check warns that it could not size
 it.
 
