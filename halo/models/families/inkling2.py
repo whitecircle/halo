@@ -20,11 +20,10 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.router_precision import biased_topk_router_forward
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
-# ``Inkling2TopKRouter``'s renormalization floor.
-_TOPK_WEIGHT_NORM_EPS = 1e-20
 # Kept for the parity tests: this module is the only one that replaces them.
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
@@ -46,18 +45,6 @@ class _PendingMessages:
     block_states: torch.Tensor
     partial_block_states: torch.Tensor
     queries: torch.Tensor
-
-
-def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
-    that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
-    flat = hidden_states.float().reshape(-1, self.hidden_dim)
-    logits = F.linear(flat, self.weight.float())
-    scores = self.score_fn(logits)
-    indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
-    weights = scores.gather(1, indices)
-    weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
-    return logits, weights * self.routed_scaling_factor, indices
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
@@ -341,7 +328,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         return getattr(modeling, f"{prefix}{name}")
 
     router = cls("TopKRouter")
-    if router.forward is _router_forward:
+    if router.forward is biased_topk_router_forward:
         return
     upstream = {
         "relative_distance": modeling.get_relative_distance,
@@ -349,7 +336,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
     }
-    verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
+    verify_upstream_parameters(router.forward, ("self", "hidden_states"), "biased_topk_router_forward")
     verify_upstream_parameters(
         upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
@@ -367,7 +354,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
-    patch_layer_forward(router, _router_forward)
+    # Upstream pins the router's weight to fp32; the toolkit trains it at the run dtype, as FSDP2 takes one dtype per
+    # shard group.
+    patch_layer_forward(router, biased_topk_router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(

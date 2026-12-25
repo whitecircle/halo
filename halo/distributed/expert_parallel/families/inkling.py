@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.models.moe.family_specs import INKLING
+from halo.models.router_precision import fp32_router_logits
 
 
 class EPInklingMoELayer(EPMoELayerBase):
@@ -69,8 +70,11 @@ class EPInklingMoELayer(EPMoELayerBase):
         flat = hidden_states.view(-1, H)
 
         # Re-run the projection instead of calling ``self.gate``: the balancing bias enters between the logits and the
-        # top-k, and the joint normalisation needs the shared logits.
-        topk_indices, topk_weights, shared_gammas = self._route_joint(self._linear_router_logits(flat).float())
+        # top-k, and the joint normalisation needs the shared logits. ``_router_input`` unshards a router in its own FSDP2
+        # group, which a checkpoint recompute can reach resharded.
+        topk_indices, topk_weights, shared_gammas = self._route_joint(
+            fp32_router_logits(self.gate, self._router_input(flat))
+        )
 
         # Routing runs in fp32, but the shared FFN is a bf16 bmm: an fp32 gamma promotes its
         # activations and mismatches ``down_proj``. Stock HF's gammas carry the input dtype.

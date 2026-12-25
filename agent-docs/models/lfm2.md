@@ -8,7 +8,7 @@ The [compatibility matrix](README.md#compatibility-matrix) lists per-axis suppor
 
 `EPLfm2MoELayer` (`halo/distributed/expert_parallel/families/lfm2.py`) replaces `Lfm2MoeSparseMoeBlock`.
 
-- Routing uses sigmoid scores, plus an optional `expert_bias`, which only affects top-k selection. The weights of the selected experts come from the unbiased scores, normalized to sum 1 when `norm_topk_prob` is on (default), then scaled by `routed_scaling_factor`. `expert_bias` is a non-trainable buffer, so it takes no gradient and does not need a grad-sync hook.
+- Routing uses sigmoid scores, plus an optional `expert_bias`, which only affects top-k selection. The weights of the selected experts come from the unbiased scores, normalized to sum 1 when `norm_topk_prob` is on (default), then scaled by `routed_scaling_factor`. `expert_bias` is a non-trainable buffer, so it takes no gradient and does not need a grad-sync hook. The scores are fp32, as in vLLM and SGLang, over logits at the router weight's dtype. `apply_family_patches` makes the stock block score the same way (`halo/models/families/lfm2.py`): transformers' router takes the sigmoid of bf16 logits in bf16, where scores tie, and picks another top-4 set than the EP layer for 3 to 8% of random inputs (LFM2-8B-A1B, layers 2, 13 and 23). It also pins `expert_bias`, which the releases store in fp32 and a gathered save would otherwise write in bf16 ([Load precision](README.md#load-precision)).
 - `gate_up_proj` and `down_proj` are stored as fused 3D tensors, and compute uses the fused-GLU Grouped GEMM
   path.
 - The family has no shared experts. The EP layer is an `EPSharedExpertsMoELayerBase` subclass with `shared_experts=None`, so it skips the shared leg.

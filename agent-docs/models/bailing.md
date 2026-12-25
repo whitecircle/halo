@@ -53,10 +53,17 @@ The file's SDPA and eager paths build their causal mask from `attention_mask` al
 
 `EPBailingMoELayer` (`halo/distributed/expert_parallel/families/bailing.py`) replaces `BailingMoeV2SparseMoeBlock`.
 
-- `BailingMoeV2Gate` does sigmoid scoring, group-limited top-k, expert bias and normalization.
+- `BailingMoeV2Gate` does sigmoid scoring, group-limited top-k, expert bias and normalization, all in fp32 on the stock block too ([Router precision](#router-precision)).
 - The routed experts are `BailingMoeV2MLP` modules, one per expert, stacked into 3D tensors at init and transposed to matmul convention (`gate_proj [E, H, M]`, `up_proj [E, H, M]`, `down_proj [E, M, H]`). They compute through 3-call Grouped GEMM.
 - The shared experts are replicated per rank and added after the DeepEP combine. `HALO_EP_SHARED_OVERLAP` opts in to computing them on a side stream during the dispatch.
 - At load, the lazy loader materializes only this rank's expert range and `_adopt_expert_params` stacks it into a 3D slice. On save, the family's `SEPARATE_GLU` expert layout gathers, transposes back to `F.linear` convention, and re-splits to per-expert `experts.{i}.{gate,up,down}_proj.weight`.
+
+## Router precision
+
+The modeling file casts the gate's matmul to fp32 and the releases store `gate.expert_bias` in fp32, but the file protects neither, so `patch_remote_bailing_router` (`halo/models/families/bailing.py`) does, through the [remote-class funnel](#remote-code-compatibility):
+
+- It declares the bias in transformers' `_keep_in_fp32_modules_strict`. Every load, frozen and quantized ones included, then holds it in fp32 ([Load precision](README.md#load-precision)), and saves and resumes keep it. A checkpoint that stores it in bf16 loads it upcast. Rounded to bf16, the bias picks another top-8 set for up to 1.2% of random inputs on Ling-3.0-tiny and up to 8.2% on Ring-mini-linear-2.0, and for none on Ling-mini-2.0 (three layers each).
+- It runs the gate with autocast off, as the EP layer does. A QLoRA forward's bf16 autocast would take the matmul and the scores to bf16 and pick another set for 8 to 43% of random inputs on the same layers.
 
 ## CP wrapper
 
@@ -104,7 +111,7 @@ On Blackwell, the KDA path shares the delta-rule state kernel, which fla autotun
 
 Bailing is aux-loss-free by design (`moe_router_enable_expert_bias: true`; Ling 3.0 also declares `topk_method: noaux_tc`). No modeling variant computes a load-balancing loss, and the config has no `router_aux_loss_coef`. The family's native mechanism is the gate's persistent `expert_bias` buffer, which is added to the sigmoid scores for selection only, so the combine weights stay unbiased.
 
-`EPBailingMoELayer` passes that buffer to `BalancingBiasCallback`. Under `moe_balancing: bias_update` (or `auto`, which resolves there whenever the EP layer is applied), the callback applies the DeepSeek-V3 sign-updates to `expert_bias` itself. The buffer is upcast to fp32 at enable, so the add does not round the 1e-3 steps away.
+`EPBailingMoELayer` passes that buffer to `BalancingBiasCallback`. Under `moe_balancing: bias_update` (or `auto`, which resolves there whenever the EP layer is applied), the callback applies the DeepSeek-V3 sign-updates to `expert_bias` itself. A loaded bias is already fp32 ([Router precision](#router-precision)), and enabling balancing upcasts the bf16 bias of a from-scratch build, so the add does not round the 1e-3 steps away.
 
 The EP layer exposes it as a live property, so callback updates and the `router_balancing_biases.pt` resume-restore always reach the buffer the gate reads. The buffer is part of the checkpoint, so a gathered save exports the final bias and a served checkpoint routes on it.
 
