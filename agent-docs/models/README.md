@@ -43,7 +43,7 @@ The combined modes follow the columns: EP+CP runs where EP and CP both do, EP+TP
 
 LoRA adapters train under FSDP/DP and on every axis a row runs, with a dense SFT-only exception for pure TP with DP=1; EP+TP, PP and hybrid CP reject adapters, as do trainers outside SFT under TP. Expert adapters are also refused at `expert_tp_size > 1` ([PEFT](../optimization/peft.md)). GPU rows train every MoE family's adapters under EP (`ep1` and `ep2`) and, where CP runs, EP+CP. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H and Qwen3-Next; Muse Spark takes no expert TP.
 
-LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8) and Inkling-2-Small (over its frozen quantized experts). It also ran for 14 steps at a time on the Qwen3.8-Flash-Next release, for 30 steps at EP8 and 10 on one GPU on Qwen4-35B-A3B, and for one step on Step-3.7 Flash's experts. The other families' LoRA ran on tiny models.
+LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8), Inkling-2-Mini (on one GPU) and Inkling-2-Small (over its frozen quantized experts). It also ran for 14 steps at a time on the Qwen3.8-Flash-Next release, for 30 steps at EP8 and 10 on one GPU on Qwen4-35B-A3B, and for one step on Step-3.7 Flash's experts. The other families' LoRA ran on tiny models.
 
 ¹ The tied 0.6B, 1.7B and 4B checkpoints are refused by the tie gate; 8B and up split.
 
@@ -59,7 +59,7 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ⁷ Ling 2.0 only; Ring-mini-linear-2.0 and Ling 3.0 are refused. EP+CP's only GPU test is a tiny-model LoRA row.
 
-⁸ EP+CP's only GPU test is a tiny-model LoRA row.
+⁸ EP+CP's GPU tests are tiny-model rows.
 
 ⁹ Without gradient checkpointing, in every mode.
 

@@ -105,11 +105,10 @@ On 2×8 GPUs, `ep8 + tp2` forms two EP groups and is rejected at config time;
 
 ## Pipeline parallelism across nodes
 
-PP gives each stage a whole number of NVLink domains. In the two recipes
+PP gives each stage a whole number of NVLink domains. In the recipes
 below that is one node per stage, so only the boundary activations cross
-nodes; a stage of several domains runs its own collectives across them too. Two
-recipes ship, each for 2 × 8 GPUs and launched as above, both without gradient
-checkpointing:
+nodes; a stage of several domains runs its own collectives across them too. Three
+recipes ship, each for 2 × 8 GPUs and launched as above:
 
 ```bash
 torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
@@ -118,7 +117,8 @@ torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
 ```
 
 `examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` adds EP inside each
-stage. Both set `save_only_model: true`, so pass `--save_only_model=false` to
+stage, and `examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-multinode-pp2.yaml`
+splits Muse Glimmer 30B. All three set `save_only_model: true`, so pass `--save_only_model=false` to
 resume with the optimizer. On per-node storage, merge the nodes' directories
 before you load the result
 ([Per-node PP saves](checkpoints.md#per-node-pp-saves)). What PP covers and

@@ -1,8 +1,8 @@
 # Gemma 4 MoE Cookbook
 
 [Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) has 128 routed experts and picks
-eight per token. The checkpoint takes text and images; the recipes train on text. Its router sits
-outside the expert block, and its global attention layers use a 512-wide head that no flash kernel
+eight per token. The checkpoint takes text and images, and the shipped recipes train on text. Its router
+sits outside the expert block, and its global attention layers use a 512-wide head that no flash kernel
 supports.
 
 ## Support
@@ -11,7 +11,12 @@ Modes: the Gemma 4 MoE row of the [Supported Matrix](../supported-matrix.md#mode
 [Rollout engines](../supported-matrix.md#rollout-engines).
 
 - **Checkpoint:** `google/gemma-4-26B-A4B-it`.
-- **GPUs:** eight at EP8, 16 experts per GPU, at 32,768 tokens.
+- **GPUs:** eight at EP8, 16 experts per GPU, at 32,768 tokens. Online and environment GRPO train on two
+  to four GPUs beside the rollout servers.
+- **What ran:** the SFT, DPO, SMPO and reward recipes made short runs on the full checkpoint, and SFT at EP2 ran three
+  steps on two B300s with 16,384-token rows. Embedding ran only as a benchmark config built from its recipe. Async
+  GRPO ran on both engines at ep1, with and without LoRA, and at EP2. Online GRPO ran on vLLM at EP2. The
+  self-distillation and offline GRPO recipes have no run on record, and image rows ran on tiny models only.
 
 ## Recipes
 
@@ -26,10 +31,11 @@ halo launch sft examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml -n 8 \
 
 ### Other layouts
 
-Add one of these to the full fine-tune command:
+Add one of these to the full fine-tune command; a flag it already sets takes the new value.
 
+- EP2 on two B300s, with shorter rows: `-n 2 --expert_parallel_size=2 --max_length=16384`
 - Pure ETP8, to shard every expert instead of placing whole experts: `--expert_parallel_size=1 --expert_tensor_parallel_size=8`
-- A 4-way expert split: `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
+- EP4 + ETP2, for a 4-way expert split: `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
 
 ### LoRA
 
@@ -43,12 +49,78 @@ halo launch sft examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml -n 8 \
 These targets adapt the language model only. The vision tower's projections share the names, but PEFT
 can't adapt their wrapper class, so Halo skips them with a warning. `all-linear` adapts the tower too.
 
+### Images
+
+Copy the SFT recipe and point its `dataset` at rows with images. The images sit in the message content or
+in a column that `images_field` names. Images can't be packed, so turn packing off:
+
+```bash
+cp examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml gemma4-images.yaml
+halo launch sft gemma4-images.yaml -n 8 --packing=false \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-images
+```
+
+Rows with and without images can share a dataset. Add `--freeze_vision_tower=true` to train only the text
+layers on them. The DPO, SMPO, reward, self-distillation and offline GRPO scripts read image rows too; the
+row format is in [Dataset Formats](../../agent-docs/data/dataset-formats.md#sft-vlm) ↗.
+
+### Other methods
+
+All of these run at EP8. The preference and reward recipes train on 4,096-token pairs, and the DPO recipe
+trains LoRA adapters:
+
+```bash
+halo launch dpo examples/preference/gemma4/dpo-gemma4-26b-a4b-tulu3-prefmix-ep.yaml -n 8 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-dpo
+halo launch smpo examples/preference/gemma4/smpo-gemma4-26b-a4b-tulu3-prefmix-ep.yaml -n 8 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-smpo
+halo launch reward/reward-model examples/reward/gemma4/rm-gemma4-26b-a4b-skywork-pref80k-ep.yaml -n 8 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-reward
+halo launch embedding examples/embedding/gemma4/embedding-gemma4-26b-a4b-gooaq-ep.yaml -n 8 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-embedding
+halo launch self-distill examples/distillation/gemma4/self-distill-gemma4-26b-a4b.yaml -n 8 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-self-distill
+cp examples/grpo/offline/gemma4/offline-grpo-gemma4-26b-a4b-gsm8k.yaml gemma4-offline-grpo.yaml
+halo launch grpo/offline gemma4-offline-grpo.yaml -n 8 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-offline-grpo
+```
+
+- **Reward.** The recipe trains without gradient checkpointing and reserves 96 GiB per GPU. On 80 GB GPUs
+  add `--gradient_checkpointing=true`.
+- **Embedding.** The recipe shows the EP path. A dense embedding model is the practical default.
+- **Self-distillation.** The run stops on a row longer than `max_length`, 16,384 tokens in the recipe.
+- **Offline GRPO.** `dataset` holds a placeholder. Set it to your scored completions before you launch.
+
+Method pages: [Preference](../training-methods/preference.md),
+[Reward and classification](../training-methods/reward-and-classification.md),
+[Embedding](../training-methods/embedding.md), [Distillation](../training-methods/distillation.md),
+[Offline GRPO](../training-methods/offline-grpo.md).
+
 ### GRPO
 
-The shipped recipes train on code contests. Read [Before a GRPO run](README.md#before-a-grpo-run) first.
-This one is a full fine-tune at EP4 with two vLLM servers on GPUs 4–7.
+Read [Before a GRPO run](README.md#before-a-grpo-run) first. Online GRPO trains single-turn math against a
+rule-based reward. On the host, serve the model on GPU 0:
 
-On the host, start the servers on the SFT checkpoint:
+```bash
+VLLM_MODEL=google/gemma-4-26B-A4B-it VLLM_CUDA_DEVICES=0 \
+  docker compose -f docker-compose.vllm.yml up -d vllm-server
+```
+
+In the training container, train at EP2 on GPUs 1–2:
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2 halo launch grpo/online \
+  examples/grpo/online/gemma4/online-grpo-gemma4-26b-a4b-dapo-math.yaml -n 2 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-online-grpo
+```
+
+To train code against White Circle policies the same way, see the
+[White Circle cookbook](halo-whitecircle-cookbook.md), which runs
+`examples/grpo/online/whitecircle/gemma4-26b-a4b-code-whitecircle.yaml`.
+
+The environment GRPO recipes train on code contests. This one is a full fine-tune at EP4 with two vLLM servers
+on GPUs 4–7. On the host, stop the server above, which holds GPU 0 and port 8000, then start these on the SFT
+checkpoint:
 
 ```bash
 export VLLM_MODEL=/data/checkpoints/gemma-4-26b-a4b-sft/checkpoint-<step>
@@ -70,9 +142,9 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-grpo
 ```
 
-The other configs in `examples/grpo/environmental/gemma4/vllm/` switch to LoRA or to ep1. The `sglang/`
-configs (ep1) run on SGLang: serve them on ports 30000 and 30001 with `SGLANG_CHAT_TEMPLATE` on the same
-file and `SGLANG_REASONING_PARSER=gemma4`.
+The other configs in `examples/grpo/environmental/gemma4/vllm/` switch to LoRA or to ep1. The ep1 configs in
+`examples/grpo/environmental/gemma4/sglang/` run on SGLang: serve them on ports 30000 and 30001 with
+`SGLANG_CHAT_TEMPLATE` on the same file and `SGLANG_REASONING_PARSER=gemma4`.
 
 ## Settings that matter
 
@@ -92,15 +164,20 @@ file and `SGLANG_REASONING_PARSER=gemma4`.
 - **No router balancing.** Keep `moe_balancing: none`. Gemma 4 has no auxiliary loss, and an explicit
   bias mode raises.
 - **RL.** The environment GRPO recipes set `use_chunked_grpo_logprobs: true` for the 262k-token
-  vocabulary. vLLM needs `VLLM_TOOL_PARSER=gemma4`; `hermes` leaves the tool calls as text, and the
-  run stops by its second round.
+  vocabulary. Their vLLM servers need `VLLM_TOOL_PARSER=gemma4`; `hermes` leaves the tool calls as text, and
+  the run stops by its second round.
 
 ## Limits
 
-- No CP or TP: Gemma 4 attention has no wrapper for either. No pipeline parallelism: a stage cut would
-  break its per-layer embeddings and shared key-value layers.
+- No CP or TP: Gemma 4 attention has no wrapper for either.
+- No pipeline parallelism: Gemma 4 models can carry per-layer embeddings and shared key-value layers, which
+  a stage cut would break.
 - `padding_free` is refused, since no variable-length kernel serves this attention. Use `packing`.
-- No routing replay on either engine. Don't set `VLLM_ENABLE_R3` or `SGLANG_ENABLE_R3`.
+- Image runs refuse `packing` and `train_on_last_assistant_only`. Audio rows are refused, because the 26B-A4B
+  has no audio input.
+- Embedding, online GRPO and environment GRPO train on text only.
+- No routing replay: Halo refuses `routing_replay` for Gemma 4 on both engines. Don't set `VLLM_ENABLE_R3` or
+  `SGLANG_ENABLE_R3`.
 
 ## Export and serve
 
@@ -111,7 +188,6 @@ with SGLang on port 30000:
 
 ```bash
 SGLANG_MODEL="$HALO_SCRATCH/checkpoints/gemma-4-26b-a4b-sft/checkpoint-<step>" \
-SGLANG_CUDA_DEVICES=0,1,2,3 SGLANG_TP=4 \
   docker compose -f docker-compose.sglang.yml up -d sglang-server
 ```
 
@@ -121,5 +197,6 @@ SGLang weight sync needs this repo's SGLang image, which patches the Gemma 4 rou
 
 - [Gemma 4 model notes](../../agent-docs/models/gemma4.md) ↗: the attention path and its benchmarks, the
   precision flags, why CP and TP are missing
-- [Async GRPO with Environments](../training-methods/async-grpo-environments.md)
+- [Online GRPO](../training-methods/online-grpo.md) and
+  [Async GRPO with Environments](../training-methods/async-grpo-environments.md)
 - [Model card](https://huggingface.co/google/gemma-4-26B-A4B-it)

@@ -16,7 +16,6 @@
 
 # --- Model ---
 model_name_or_path: thinkingmachines/Inkling-2-Mini
-pad_token: "<|endoftext|>"  # the release's tokenizer names no pad (nor eos) token, and packed rows still pad the tail
 moe_balancing: none  # the experts are frozen, so there is no routing to balance
 
 # --- LoRA (the default r=16, alpha 32, on the text tower's attention, the vision tower's also names q/k/v_proj) ---
