@@ -29,18 +29,36 @@ from halo.checkpoint.format import (
     ROUTER_BALANCING_BIASES_FILE,
     prefetch_pending_filename,
 )
-from halo.checkpoint.reading import iter_checkpoint_shard_entries
+from halo.checkpoint.reading import iter_checkpoint_shard_entries, iter_checkpoint_tensors
 from halo.checkpoint.tools import model_merge as mm
 from halo.checkpoint.writing import resolve_checkpoint_write_threads
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
+from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.checkpoint_io import mark_resume_adapter
 from tests.common.inkling2 import write_tiny_inkling2_release
 from tests.common.models import TINY_QWEN3_CONFIG
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_MOE_FAMILIES,
+    TINY_MOE_VLM_FAMILIES,
+    fill_release_scale_bias,
+    tiny_family_model,
+)
 
 _WORKING_SET_NUMEL = 1 << 20
 # The ops also allocate a few 0-d results (norms, the slerp dot).
 _SCALAR_SLACK_BYTES = 4096
+_BALANCING_SLOTS = {
+    name: spec.balancing_slot.attrs[0]
+    for name in (*TINY_MOE_FAMILIES, *TINY_MOE_VLM_FAMILIES)
+    if (spec := find_moe_family_spec(name)).balancing_slot is not None
+}
+
+
+def _refuse_meta_shell(monkeypatch) -> None:
+    def refuse(*_args, **_kwargs):
+        raise MetaShellBuildError("cannot build on meta")
+
+    monkeypatch.setattr(mm, "build_config_meta_shell", refuse)
 
 
 def _write_tiny_checkpoint(path: Path, tensors: dict[str, torch.Tensor], config=None) -> Path:
@@ -343,8 +361,9 @@ def test_end_to_end_linear_merge_qwen3_5():
         )
 
 
-def test_balancing_biases_keep_their_trained_dtype():
-    """ALF biases are trained fp32 and near-tied top-k picks flip under a bf16 round-trip."""
+@pytest.mark.parametrize("stored", [torch.float32, torch.bfloat16])
+def test_balancing_biases_keep_their_stored_dtype(stored):
+    """ALF biases are trained fp32 and near-tied top-k picks flip under a bf16 round-trip; GPT-OSS ships its in bf16."""
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         a, b, out = Path(tmp) / "a", Path(tmp) / "b", Path(tmp) / "merged"
         for path, seed in ((a, 0), (b, 1)):
@@ -352,7 +371,7 @@ def test_balancing_biases_keep_their_trained_dtype():
             _write_tiny_checkpoint(
                 path,
                 {
-                    "model.layers.0.mlp.gate.e_score_correction_bias": torch.randn(4, dtype=torch.float32),
+                    "model.layers.0.mlp.gate.e_score_correction_bias": torch.randn(4, dtype=stored),
                     "model.layers.0.mlp.down.weight": torch.randn(4, 4, dtype=torch.float32),
                 },
             )
@@ -364,10 +383,31 @@ def test_balancing_biases_keep_their_trained_dtype():
         merged = load_file(str(out / "model.safetensors"))
         assert merged["model.layers.0.mlp.down.weight"].dtype == torch.bfloat16, "--dtype must still apply to weights"
         bias = merged["model.layers.0.mlp.gate.e_score_correction_bias"]
-        assert bias.dtype == torch.float32, "balancing biases must export at trained dtype, not --dtype"
-        expected = 0.5 * load_file(str(a / "model.safetensors"))["model.layers.0.mlp.gate.e_score_correction_bias"]
-        expected += 0.5 * load_file(str(b / "model.safetensors"))["model.layers.0.mlp.gate.e_score_correction_bias"]
-        assert torch.allclose(bias, expected)
+        assert bias.dtype == stored, "balancing biases must export at their stored dtype, not --dtype"
+        inputs = [load_file(str(path / "model.safetensors")) for path in (a, b)]
+        expected = sum(0.5 * tensors["model.layers.0.mlp.gate.e_score_correction_bias"].float() for tensors in inputs)
+        assert torch.allclose(bias, expected.to(stored))
+
+
+@pytest.mark.parametrize("shell_builds", [True, False])
+@pytest.mark.parametrize("family", sorted(_BALANCING_SLOTS))
+def test_the_bias_is_found_under_the_name_a_release_stores(family, shell_builds, tmp_path, monkeypatch):
+    """DeepSeek-V4 stores it as ``ffn.gate.bias`` and Step-3.7 as ``moe.router_bias``, where only the renames
+    transformers loads the family with tell it from a weight ``--dtype`` casts."""
+    model = tiny_family_model({**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}[family]).to(torch.bfloat16)
+    filled = fill_release_scale_bias(model, _BALANCING_SLOTS[family])
+    source, output = str(tmp_path / "source"), str(tmp_path / "merged")
+    model.save_pretrained(source)
+    stored = {key: tensor for key, tensor in iter_checkpoint_tensors(source) if tensor.dtype == torch.float32}
+    assert len(stored) == len(filled), "premise: the source stores its biases, and nothing else, in fp32"
+    if not shell_builds:
+        _refuse_meta_shell(monkeypatch)
+
+    mm.merge_models([source, source], output, method="linear", allow_missing_tokenizer=True, verbose=False)
+
+    merged = dict(iter_checkpoint_tensors(output, predicate=stored.__contains__))
+    for key, bias in stored.items():
+        assert torch.equal(merged[key], bias), key
 
 
 def test_a_base_only_key_names_the_model_that_lacks_it():
@@ -813,11 +853,7 @@ def test_norms_keep_fp32_unless_the_model_cannot_be_built(shell_builds, tmp_path
         tensors = load_file(str(path / "model.safetensors"))
         save_file({**tensors, _BIAS: torch.randn(4)}, str(path / "model.safetensors"))
     if not shell_builds:
-
-        def refuse(*_args, **_kwargs):
-            raise MetaShellBuildError("cannot build on meta")
-
-        monkeypatch.setattr(mm, "build_config_meta_shell", refuse)
+        _refuse_meta_shell(monkeypatch)
 
     with caplog.at_level("WARNING", logger=mm.logger.name):
         merged = _merge(tmp_path / "merged", models)
@@ -830,19 +866,14 @@ def test_norms_keep_fp32_unless_the_model_cannot_be_built(shell_builds, tmp_path
     assert warned is not shell_builds
 
 
-def test_step3p7_router_bias_keeps_fp32(tmp_path):
-    """Step-3.7's router bias, ``moe.router_bias``, is no fp32 pin: its live name matches the balancing-key check."""
-    models = [tmp_path / "a", tmp_path / "b"]
-    for seed, path in enumerate(models):
-        torch.manual_seed(seed)
-        tiny_family_model(TINY_MOE_FAMILIES["step3p7"]).to(torch.bfloat16).save_pretrained(path)
-        tensors = load_file(str(path / "model.safetensors"))
-        biases = {key: tensor.float() for key, tensor in tensors.items() if key.endswith("moe.router_bias")}
-        assert biases, "the tiny Step-3.7 stores no moe.router_bias"
-        save_file({**tensors, **biases}, str(path / "model.safetensors"))
+def test_an_attention_the_host_lacks_does_not_stop_the_merge(tmp_path):
+    """A merge runs no forward, so the attention ``config.json`` names is not needed to build the model on meta."""
+    source = tmp_path / "source"
+    Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG)).save_pretrained(source)
+    config = json.loads((source / "config.json").read_text())
+    (source / "config.json").write_text(json.dumps({**config, "attn_implementation": "not_installed"}))
 
-    merged = _merge(tmp_path / "merged", models)
-    assert not [key for key in biases if merged[key].dtype != torch.float32]
+    assert _merge(tmp_path / "merged", [source, source])["model.norm.weight"].dtype == torch.float32
 
 
 def test_keys_the_model_does_not_build_match_the_pins_by_name(tmp_path):

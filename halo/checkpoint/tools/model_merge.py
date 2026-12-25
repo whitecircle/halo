@@ -15,7 +15,8 @@ from typing import NamedTuple
 
 import torch
 from safetensors import safe_open
-from transformers import AutoConfig
+from transformers import AutoConfig, PretrainedConfig
+from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import finalize_exported_config
@@ -37,7 +38,7 @@ from halo.model_loading.model_preparation import (
     resolve_build_config,
 )
 from halo.model_loading.quantization_routes import find_quantization_claim
-from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
+from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_model_types, config_sources
 from halo.models.introspection.param_roles import (
     declared_fp32_pins,
     fp32_pin_matches,
@@ -376,16 +377,32 @@ def _reject_quantized_input(source: str) -> None:
     )
 
 
+def _balancing_keys(keys: list[str], config: PretrainedConfig) -> set[str]:
+    """The ``keys`` storing a router-balancing tensor, read through the renames transformers loads the family with, as a
+    release may spell one its own way (DeepSeek-V4's ``ffn.gate.bias``)."""
+    conversions = [
+        entry
+        for model_type in config_model_types(config)
+        for entry in get_checkpoint_conversion_mapping(model_type) or ()
+    ]
+    renamed = build_key_plan(keys, (), conversions, None).renamed_by_key
+    return {key for key, name in renamed.items() if is_balancing_state_key(name)}
+
+
 def _preserved_dtype_keys(
     ref_keys: list[str], config_source: str, out_dtype: torch.dtype, *, trust_remote_code: bool
 ) -> frozenset[str]:
     """The stored keys of the shipped model's norms, balancing tensors and fp32 pins, and the keys it does not build
     (an ``mtp.*`` head) that match a pin by name. Balancing keys by name alone when the model cannot be built."""
-    by_name = {key for key in ref_keys if is_balancing_state_key(key)}
+    config = resolve_build_config(config_source, revision=None, trust_remote_code=trust_remote_code)
+    by_name = _balancing_keys(ref_keys, config)
     try:
-        config = resolve_build_config(config_source, revision=None, trust_remote_code=trust_remote_code)
         shell = build_config_meta_shell(
-            resolve_auto_model_class(config), config, out_dtype, trust_remote_code=trust_remote_code
+            resolve_auto_model_class(config),
+            config,
+            out_dtype,
+            trust_remote_code=trust_remote_code,
+            attn_implementation="eager",  # no forward runs, and the one the config names may be missing here
         )
     except MetaShellBuildError as e:
         logger.warning(f"{e} Only balancing tensors keep their dtype; norms and fp32 pins follow --dtype.")

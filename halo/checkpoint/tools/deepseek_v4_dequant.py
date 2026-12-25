@@ -1,4 +1,4 @@
-"""Convert a DeepSeek-V4 FP8/FP4 hub release to a uniform BF16 checkpoint through transformers' dequantizing loader."""
+"""Convert a DeepSeek-V4 FP8/FP4 hub release to a BF16 checkpoint through transformers' dequantizing loader."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from halo.checkpoint.tools.offline_export import (
     save_full_checkpoint,
 )
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
+from halo.model_loading.dtype import cast_parameters_to_run_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,8 @@ def convert_deepseek_v4_checkpoint(
     trust_remote_code: bool = False,
     max_shard_size: str = DEFAULT_MAX_SHARD_SIZE,
 ) -> None:
-    """Dequantize ``model_id`` (FP8 dense + FP4 experts) through transformers' loader and save it uniform BF16."""
+    """Dequantize ``model_id`` (FP8 dense + FP4 experts) through transformers' loader and save it with every parameter
+    in BF16 and the routers' selection bias as the release stores it."""
     source = resolve_checkpoint_source(model_id, revision)
 
     # A per-rank EP save reuses the ordinary index filename with partial slices, so from_pretrained would randomly
@@ -79,10 +81,9 @@ def convert_deepseek_v4_checkpoint(
     )
     _restore_parallel_plans(model.config)
 
-    non_bf16 = {p.dtype for p in model.parameters() if p.dtype != torch.bfloat16}
-    if non_bf16:
-        logger.info(f"Flattening residual dtypes {non_bf16} to uniform BF16 (fp32-kept norms/HC modules)")
-        model = model.to(torch.bfloat16)
+    # The parameters transformers pins to fp32 (norms, sinks, hyper-connections). Not the buffers: one is the routers'
+    # selection bias, whose experts lie closer together than a bf16 step.
+    cast_parameters_to_run_dtype(model, torch.bfloat16)
 
     remaining_quantized = [n for n, p in model.named_parameters() if not p.is_floating_point()]
     if remaining_quantized:
