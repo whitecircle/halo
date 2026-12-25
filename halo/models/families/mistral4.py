@@ -5,8 +5,7 @@ import torch
 import torch.nn.functional as F
 from transformers.models.mistral4 import modeling_mistral4
 
-from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import patch_upstream_forward
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -27,8 +26,4 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 def apply_mistral4_patches() -> None:
     """Idempotent."""
-    router = modeling_mistral4.Mistral4TopkRouter
-    if router.forward is _router_forward:
-        return
-    verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
-    patch_layer_forward(router, _router_forward)
+    patch_upstream_forward(modeling_mistral4.Mistral4TopkRouter, _router_forward)

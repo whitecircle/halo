@@ -6,10 +6,9 @@ import torch
 import torch.nn.functional as F
 from transformers.models.step3p7 import modeling_step3p7
 
-from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.moe.family_specs import STEP3P7
 from halo.models.router_precision import ensure_selection_bias_pinned, fp32_router_logits
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import patch_upstream_forward
 
 # At import, so a load that applies no family patch, as the offline tools' do, reads the pin too.
 ensure_selection_bias_pinned(modeling_step3p7.Step3p7PreTrainedModel, STEP3P7)
@@ -26,8 +25,4 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 def apply_step3p7_patches() -> None:
     """Idempotent."""
-    router = modeling_step3p7.Step3p7TopKRouter
-    if router.forward is _router_forward:
-        return
-    verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
-    patch_layer_forward(router, _router_forward)
+    patch_upstream_forward(modeling_step3p7.Step3p7TopKRouter, _router_forward)

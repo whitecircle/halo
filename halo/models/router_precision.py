@@ -21,6 +21,20 @@ def fp32_router_logits(router: nn.Module, flat: torch.Tensor) -> torch.Tensor:
         return F.linear(flat.float(), router.weight.float())
 
 
+def topk_weights(router: nn.Module, scores: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """The selected experts' scores, normalized to ``router``'s scaling factor."""
+    weights = scores.gather(1, indices)
+    return weights / (weights.sum(dim=-1, keepdim=True) + 1e-20) * router.routed_scaling_factor
+
+
+def biased_topk_router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """transformers' forward of a top-k router with a selection bias, on fp32 logits."""
+    logits = fp32_router_logits(self, hidden_states.reshape(-1, self.hidden_dim))
+    scores = self.score_fn(logits)
+    indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
+    return logits, topk_weights(self, scores, indices), indices
+
+
 def install_autocast_off(router: type) -> None:
     """Run ``router``'s upstream forward with autocast off, which would take the matmul it upcasts, and the scores, to
     bf16. Idempotent. Only for a router that upcasts: with autocast off, one that multiplies in the weight's dtype gets

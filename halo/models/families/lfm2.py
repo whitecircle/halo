@@ -6,10 +6,9 @@ import torch
 import torch.nn.functional as F
 from transformers.models.lfm2_moe import modeling_lfm2_moe
 
-from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.moe.family_specs import LFM2
 from halo.models.router_precision import ensure_selection_bias_pinned
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import patch_upstream_forward
 
 # At import, so a load that applies no family patch, as the offline tools' do, reads the pin too.
 ensure_selection_bias_pinned(modeling_lfm2_moe.Lfm2MoePreTrainedModel, LFM2)
@@ -31,8 +30,4 @@ def _router_forward(
 
 def apply_lfm2_patches() -> None:
     """Idempotent."""
-    router = modeling_lfm2_moe.Lfm2MoeTopKRouter
-    if router.forward is _router_forward:
-        return
-    verify_upstream_parameters(router.forward, ("self", "hidden_states", "expert_bias"), "_router_forward")
-    patch_layer_forward(router, _router_forward)
+    patch_upstream_forward(modeling_lfm2_moe.Lfm2MoeTopKRouter, _router_forward)
