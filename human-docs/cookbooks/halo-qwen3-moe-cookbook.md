@@ -1,13 +1,13 @@
 # Qwen3 MoE Cookbook
 
 [Qwen3-30B-A3B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507) has 128 routed
-experts and picks eight per token. Qwen3 MoE has the broadest parallelism coverage in Halo, which makes it
-the reference MoE family.
+experts and activates eight per token. Qwen3 MoE is the reference MoE family in Halo, as it has the
+broadest parallelism coverage.
 
 ## Support
 
-Modes: the Qwen3 MoE row of the [Supported Matrix](../supported-matrix.md#model-families); online RL:
-[Rollout engines](../supported-matrix.md#rollout-engines).
+See the Qwen3 MoE row of the [Supported Matrix](../supported-matrix.md#model-families) for every mode,
+and [Rollout engines](../supported-matrix.md#rollout-engines) for the online RL runs on each engine.
 
 - **Checkpoint:** `Qwen/Qwen3-30B-A3B-Instruct-2507`, pinned below.
 - **GPUs:** four at EP4, 32 experts per GPU.
@@ -70,7 +70,7 @@ Each of these runs on the same four GPUs. Add one to the launch command:
 - EP4 + TP2, when attention memory is the limit: `--tensor_parallel_size=2`
 - Pure ETP4, to shard every expert instead of placing whole experts: `--expert_parallel_size=1 --expert_tensor_parallel_size=4`
 
-On eight GPUs, launch with `-n 8 --expert_parallel_size=8`. EP4 on eight GPUs is rejected at startup.
+On eight GPUs, launch with `-n 8 --expert_parallel_size=8`. EP4 is rejected at startup on eight GPUs.
 
 ### LoRA
 
@@ -81,15 +81,15 @@ halo launch sft qwen3-moe-sft.yaml -n 4 \
   --output_dir=/data/checkpoints/qwen3-30b-a3b-lora
 ```
 
-To adapt the experts as well, add `gate_proj,up_proj,down_proj`. Under EP they train as grouped expert
-adapters: `--merge_expert_lora_on_save=true` saves a merged checkpoint, and without it
-`halo run merge-peft-adapters` merges the saved adapter afterwards.
+To train the experts too, add `gate_proj,up_proj,down_proj`. Under EP they train as grouped expert
+adapters. Set `--merge_expert_lora_on_save=true` to save a merged checkpoint, or run
+`halo run merge-peft-adapters` on the saved adapter afterwards.
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. This setup serves the SFT checkpoint from
-vLLM on GPUs 0–1 and trains on GPUs 2–3. A run saves its model in step directories under `output_dir`, so
-the SFT checkpoint is the last `/data/checkpoints/qwen3-30b-a3b-sft/checkpoint-<step>`.
+Read [Before a GRPO run](README.md#before-a-grpo-run) first. This setup runs vLLM on GPUs 0–1 to serve
+your SFT checkpoint, and trains on GPUs 2–3. Your SFT checkpoint is the last step directory under your
+SFT run's `output_dir`, `/data/checkpoints/qwen3-30b-a3b-sft/checkpoint-<step>`.
 
 On the host:
 
@@ -109,36 +109,37 @@ CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental qwen3-moe-grpo.yaml -n 2
   --output_dir=/data/checkpoints/qwen3-30b-a3b-grpo
 ```
 
-Add `--expert_parallel_size=2` to shard the experts across the two trainer GPUs. On SGLang, add
-`--rollout_backend=sglang --rollout_server_url=http://localhost:30000` and start the server with
+To shard the experts across the two trainer GPUs, add `--expert_parallel_size=2`. For SGLang, add
+`--rollout_backend=sglang --rollout_server_url=http://localhost:30000` and launch the server with
 `SGLANG_ENABLE_R3=1 SGLANG_TOOL_PARSER=qwen25`.
 
 ## Settings that matter
 
 - **Attention.** Leave `attn_implementation` unset. Halo picks FA4 on Blackwell and FA3 (or FA2) on
   Hopper.
-- **Router balancing.** `aux_loss` uses the checkpoint's `router_aux_loss_coef` (0.001). The router has no
-  bias slot, so `bias_update` raises. `bias_update_transient` balances training only, and exported
-  checkpoints serve without the bias.
+- **Router balancing.** `aux_loss` uses the checkpoint's `router_aux_loss_coef`, which is 0.001 here.
+  `bias_update` raises because the router has no bias slot. `bias_update_transient` only balances during
+  training, and exported checkpoints are served without the bias.
 - **Tool parser.** Qwen3 tool calls parse with vLLM's default `hermes` parser. On SGLang, set
-  `SGLANG_TOOL_PARSER=qwen25`: the default `auto` cannot read the 2507 chat template and turns the parser off
-  with one log line, which the trainer refuses at startup on a tool-using environment
+  `SGLANG_TOOL_PARSER=qwen25`. The default `auto` cannot read the 2507 chat template, so it turns the parser off with
+  one log line, and the trainer then refuses to start on a tool-using environment
   ([Tool parsers on SGLang](../../agent-docs/infrastructure/rollout-servers.md#tool-parsers-on-sglang) ↗).
 
 ## Limits
 
-- Pipeline parallelism passes tiny-model GPU tests and a 20-step Qwen3-30B-A3B run at `pp2` × `ep4`, and
-  needs `moe_balancing: none`, since the stage split drops the aux loss and the router has no bias slot.
+- Pipeline parallelism passes GPU tests on tiny models and a 20-step run of Qwen3-30B-A3B at `pp2` ×
+  `ep4`. It requires `moe_balancing: none`, since the stage split drops the aux loss and the router has
+  no bias slot.
 - The general limits apply: LoRA is refused under TP, EP+TP and PP, and expert adapters are refused once
   `expert_tensor_parallel_size > 1`.
 
 ## Export and serve
 
 The gathered save writes the hub's per-expert layout, which transformers, vLLM and SGLang read
-directly. Smoke-test it with `AutoModelForCausalLM` ([snippet](README.md#smoke-test-a-checkpoint)).
-Both pinned engines have served the hub checkpoint and taken its weight sync, but neither has served a
-trained Qwen3-30B-A3B export, so check the first one you serve. Serve it from the
-[host](README.md#serve-from-the-host) with SGLang on port 30000:
+directly. You can smoke-test it with `AutoModelForCausalLM`
+([snippet](README.md#smoke-test-a-checkpoint)). Both pinned engines have served the hub checkpoint and
+taken its weight sync, but neither has served a trained Qwen3-30B-A3B export, so check the first one
+you serve. To serve it from the [host](README.md#serve-from-the-host), run SGLang on port 30000:
 
 ```bash
 SGLANG_MODEL="$HALO_SCRATCH/checkpoints/qwen3-30b-a3b-sft/checkpoint-<step>" \

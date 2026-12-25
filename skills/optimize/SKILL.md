@@ -52,7 +52,7 @@ Mention these only to confirm, not as new advice:
   GEMMs, so batch is a leading EP lever. Judge it by tok/s/GPU. Achieved TFLOPS is plain MFU times the MFU
   reference peak, and it compares only configurations with the same parameters per rank
   ([Metrics](../../agent-docs/optimization/throughput-benchmarks.md#metrics),
-  [Throughput benchmarks](../../agent-docs/optimization/throughput-benchmarks.md#maximizing-throughput-sequence--batch)).
+  [Throughput benchmarks](../../agent-docs/optimization/throughput-benchmarks.md#maximizing-throughput-with-sequence-length-and-batch)).
 - **MoE/EP, fits without GC →** turn **gradient checkpointing off**, the largest single lever in the EP
   feature A/B, at a much larger activation footprint
   ([the A/B](../../agent-docs/optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)).

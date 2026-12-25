@@ -1,15 +1,14 @@
 # ZAYA1 Cookbook
 
-[ZAYA1-8B](https://huggingface.co/Zyphra/ZAYA1-8B) has 16 routed experts and picks one per token. Its
-attention runs a convolution over the sequence (CCA). ZAYA1 is native in transformers, so hub `main`
-loads with no revision pin and no remote code. It is the most constrained family in Halo.
+[ZAYA1-8B](https://huggingface.co/Zyphra/ZAYA1-8B) routes each token to one of its 16 experts, and
+its attention uses a convolution over the sequence (CCA). It is native in transformers, so hub
+`main` loads without a revision pin or remote code. It is the most constrained model family in Halo.
 
 ## Support
 
-Modes: the Zaya (ZAYA1) row of the [Supported Matrix](../supported-matrix.md#model-families); online RL:
-[Rollout engines](../supported-matrix.md#rollout-engines).
-
-Every mode runs without gradient checkpointing.
+See the Zaya (ZAYA1) row of the [Supported Matrix](../supported-matrix.md#model-families) for the modes,
+which all run without gradient checkpointing. Online RL is not supported
+([Rollout engines](../supported-matrix.md#rollout-engines)).
 
 - **Checkpoint:** `Zyphra/ZAYA1-8B` at hub `main`.
 - **GPUs:** one for plain training, eight at EP8 (two experts per GPU).
@@ -34,11 +33,11 @@ halo launch sft examples/sft/zaya/zaya-1-8b-ultrachat-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/zaya1-8b-sft-ep8
 ```
 
-Both recipes pack 16,384-token rows at gradient accumulation 4. Three steps on eight B300s peaked at 66 GiB
-reserved per GPU under EP8 and 80 GiB under plain FSDP2. Zaya cannot use gradient checkpointing, so other shapes
-need their own fit, computed rather than measured:
+Both recipes pack 16,384-token rows with gradient accumulation 4. Three steps on eight B300s peaked at 66 GiB
+reserved per GPU under EP8 and 80 GiB under plain FSDP2. Zaya does not support gradient checkpointing, so other
+shapes need their own fit. The fits below are computed, not measured:
 
-- **One GPU:** a B200 or B300, since a run on 16,384-token rows needs about 102–124 GB. Zaya's state of about 72 GB leaves an 80 GB GPU no room for a useful row.
+- **One GPU:** you need a B200 or B300, since a run on 16,384-token rows needs about 102–124 GB. Zaya's state is about 72 GB, so an 80 GB GPU has no room for a useful row.
 - **Eight 80 GB GPUs:** the EP8 recipe as shipped, or plain FSDP2 with
   `-n 8 --max_length=8192 --gradient_accumulation_steps=8`.
 - **Long context at EP8:** `--max_length=32768 --gradient_accumulation_steps=2`. The fused loss never builds the
@@ -60,42 +59,48 @@ halo launch sft examples/sft/zaya/zaya-1-8b-ultrachat.yaml \
 
 ### GRPO
 
-Online and async GRPO are not available for this family (see [Limits](#limits)). Offline GRPO trains on
-pre-generated, scored completions and needs no server: see [Offline GRPO](../training-methods/offline-grpo.md).
+ZAYA1 can't train with online or async GRPO ([Limits](#limits)), so use
+[Offline GRPO](../training-methods/offline-grpo.md) instead, which trains on pre-generated, scored
+completions and doesn't need a server.
 
 ## Settings that matter
 
 - **Gradient checkpointing stays off.** Halo refuses it in every mode, so keep
-  `gradient_checkpointing: false`. Recomputing CCA's convolutions faults in cuDNN in Halo's CUDA 13.2
-  images.
-- **Router balancing.** `auto` picks `bias_update`, which updates the router's own `balancing_biases`
-  after each step, so the final bias ships in every checkpoint. `router_balancing_rate` sets the step
-  size. ZAYA1 has no auxiliary loss, which is why the recipes set `output_router_logits: false`.
-- **Packing.** The recipes pack, and each packed document stays isolated: attention, the CCA
-  convolution and the delayed value projection all restart at every document boundary.
+  `gradient_checkpointing: false`. Recomputing CCA's convolutions causes a cuDNN fault in Halo's
+  CUDA 13.2 images.
+- **Router balancing.** `auto` selects `bias_update`, which updates the router's own
+  `balancing_biases` after each step, so the final bias is saved in every checkpoint.
+  `router_balancing_rate` is the step size. ZAYA1 has no auxiliary loss, which is why the recipes set
+  `output_router_logits: false`.
+- **Packing.** The recipes pack documents, and each packed document is isolated from the others:
+  attention, the CCA convolution and the delayed value projection all restart at every document
+  boundary.
 
 ## Limits
 
 - No gradient checkpointing, in any mode.
-- No CP or TP. CCA's sequence convolution breaks a sequence split, and its attention has no TP plan.
-- No pipeline parallelism: a stage cut would sever the fp32 residual stream and the router state each
-  layer passes to the next.
-- No online RL. vLLM 0.32.0 has no native ZAYA1 class, and SGLang 0.5.22's loader reads only the legacy
-  per-expert layout, so Halo refuses weight sync to either engine at startup, before it loads the model.
+- CP and TP are not supported, since the sequence convolution in CCA breaks a sequence split and the
+  attention has no TP plan.
+- Pipeline parallelism is not supported, since a stage cut would break the fp32 residual stream and
+  the router state that each layer passes to the next.
+- Online RL is not supported. vLLM 0.32.0 has no native ZAYA1 class and SGLang 0.5.22's loader reads
+  only the legacy per-expert layout, so Halo refuses weight sync to either engine at startup, before it
+  loads the model.
 - No routing replay.
 - The legacy checkpoint `Zyphra/ZAYA1-8B-legacy` doesn't load. Start from hub `main`.
 
 ## Export and serve
 
-The gathered save writes the two native fused expert tensors per layer, which `from_pretrained` reads
-back. `save_sharded_ep: true` works as well, and `halo run merge-ep-shards` rebuilds the same layout.
+The gathered save writes the two native fused expert tensors per layer, which `from_pretrained` then
+loads. You can also use `save_sharded_ep: true` and rebuild the same layout with
+`halo run merge-ep-shards`.
 
-Neither pinned engine serves a Halo export. vLLM has only its generic transformers backend, which is
-untested on this family, and SGLang's loader reads only the legacy layout. Run inference with
-transformers and `AutoModelForCausalLM` ([snippet](README.md#smoke-test-a-checkpoint)).
+You can't serve a Halo export with either pinned engine. vLLM only has its generic transformers
+backend, which is untested on this family, and SGLang's loader only reads the legacy layout. Use
+transformers with `AutoModelForCausalLM` ([snippet](README.md#smoke-test-a-checkpoint)).
 
 ## Reference
 
-- [Zaya model notes](../../agent-docs/models/zaya.md) ↗: the router state, the GC refusal, packing
+- [Zaya model notes](../../agent-docs/models/zaya.md) ↗: the router state, the gradient-checkpointing refusal, packing
 - [Offline GRPO](../training-methods/offline-grpo.md)
 - [Model card](https://huggingface.co/Zyphra/ZAYA1-8B)

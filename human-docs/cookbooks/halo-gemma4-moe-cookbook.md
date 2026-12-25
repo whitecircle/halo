@@ -1,14 +1,15 @@
 # Gemma 4 MoE Cookbook
 
-[Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) has 128 routed experts and picks
-eight per token. The checkpoint takes text and images; the recipes train on text. Its router sits
-outside the expert block, and its global attention layers use a 512-wide head that no flash kernel
-supports.
+[Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) routes each token to eight of
+its 128 experts. The checkpoint accepts text and images, but the recipes train on text. Its router
+sits outside the expert block, and its global attention layers use a 512-wide head, which no flash
+kernel supports.
 
 ## Support
 
-Modes: the Gemma 4 MoE row of the [Supported Matrix](../supported-matrix.md#model-families); online RL:
-[Rollout engines](../supported-matrix.md#rollout-engines).
+See the Gemma 4 MoE row of the [Supported Matrix](../supported-matrix.md#model-families) for the modes,
+and [Rollout engines](../supported-matrix.md#rollout-engines) for what online RL has run on vLLM and
+SGLang.
 
 - **Checkpoint:** `google/gemma-4-26B-A4B-it`.
 - **GPUs:** eight at EP8, 16 experts per GPU, at 32,768 tokens.
@@ -40,13 +41,14 @@ halo launch sft examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-lora
 ```
 
-These targets adapt the language model only. The vision tower's projections share the names, but PEFT
-can't adapt their wrapper class, so Halo skips them with a warning. `all-linear` adapts the tower too.
+These targets only adapt the language model. The vision tower's projections share the names, but PEFT
+can't adapt their wrapper class, so Halo skips them with a warning. Use `all-linear` to adapt the
+tower too.
 
 ### GRPO
 
-The shipped recipes train on code contests. Read [Before a GRPO run](README.md#before-a-grpo-run) first.
-This one is a full fine-tune at EP4 with two vLLM servers on GPUs 4–7.
+The shipped recipes train on code contests, so read [Before a GRPO run](README.md#before-a-grpo-run)
+first. The recipe below is a full fine-tune at EP4, using two vLLM servers on GPUs 4–7.
 
 On the host, start the servers on the SFT checkpoint:
 
@@ -71,43 +73,44 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
 ```
 
 The other configs in `examples/grpo/environmental/gemma4/vllm/` switch to LoRA or to ep1. The `sglang/`
-configs (ep1) run on SGLang: serve them on ports 30000 and 30001 with `SGLANG_CHAT_TEMPLATE` on the same
-file and `SGLANG_REASONING_PARSER=gemma4`.
+configs (ep1) run on SGLang, so serve them on ports 30000 and 30001 with `SGLANG_CHAT_TEMPLATE` set to
+the same file and `SGLANG_REASONING_PARSER=gemma4`.
 
 ## Settings that matter
 
 - **Attention.** Keep `attn_implementation: sdpa`. Halo redirects any flash label to SDPA and builds the
-  model with FlexAttention on the sliding-window layers and matmul attention on short global layers. At
-  16,384 tokens, full SFT runs 3.9 times as fast as on plain SDPA (EP2 on two B300s).
+  model with FlexAttention on the sliding-window layers and matmul attention on the global layers when
+  rows are short. At 16,384 tokens, full SFT runs 3.9 times as fast as with plain SDPA (EP2 on two
+  B300s).
 - **Chat template.** The SFT, preference, self-distillation and offline GRPO recipes pin
   `gemma4-chat.jinja`. With thinking off, the hub template opens a served reply with an empty thought
-  channel but trains each reply without it; this file writes the channel in training too. Keep it for
-  the 26B-A4B and 31B. E2B and E4B keep their stock template, which has no such gap
+  channel but trains each reply without one, so this file makes training write the channel too. Use
+  it for the 26B-A4B and 31B. The E2B and E4B keep their stock template, which has no such gap
   ([details](../../agent-docs/models/gemma4.md#training-chat-template)).
-- **Batch size.** Keep `per_device_train_batch_size: 1` and scale with `gradient_accumulation_steps`.
-  Packing builds a dense mask over the whole batch, and its memory grows with the square of
+- **Batch size.** Keep `per_device_train_batch_size: 1` and use `gradient_accumulation_steps` to
+  scale. Packing builds a dense mask over the whole batch, so its memory grows with the square of
   `batch size × max_length`.
 - **Precision.** `fp32_experts: true` is the recipe default. `fp32_non_ep_params` is refused under EP,
   and `fp32_router` does nothing, because the router sits outside the EP layer.
 - **No router balancing.** Keep `moe_balancing: none`. Gemma 4 has no auxiliary loss, and an explicit
   bias mode raises.
-- **RL.** The environment GRPO recipes set `use_chunked_grpo_logprobs: true` for the 262k-token
-  vocabulary. vLLM needs `VLLM_TOOL_PARSER=gemma4`; `hermes` leaves the tool calls as text, and the
-  run stops by its second round.
+- **RL.** The environment GRPO recipes set `use_chunked_grpo_logprobs: true` because of the
+  262k-token vocabulary. You also need `VLLM_TOOL_PARSER=gemma4` for vLLM, because `hermes` leaves
+  the tool calls as text and the run stops by its second round.
 
 ## Limits
 
-- No CP or TP: Gemma 4 attention has no wrapper for either. No pipeline parallelism: a stage cut would
-  break its per-layer embeddings and shared key-value layers.
+- There is no CP or TP, since Gemma 4 attention has no wrapper for either, and no pipeline
+  parallelism, since a stage cut would break its per-layer embeddings and shared key-value layers.
 - `padding_free` is refused, since no variable-length kernel serves this attention. Use `packing`.
-- No routing replay on either engine. Don't set `VLLM_ENABLE_R3` or `SGLANG_ENABLE_R3`.
+- There is no routing replay on either engine, so don't set `VLLM_ENABLE_R3` or `SGLANG_ENABLE_R3`.
 
 ## Export and serve
 
-Gathered saves write the fused expert pair that both engines read. Smoke-test with
-`AutoModelForImageTextToText` and `AutoProcessor`, which take images too
-([snippet](README.md#smoke-test-a-checkpoint)). Serve from the [host](README.md#serve-from-the-host)
-with SGLang on port 30000:
+Gathered saves are written as the fused expert pair that both engines read. You can smoke-test them
+with `AutoModelForImageTextToText` and `AutoProcessor`, which also accept images
+([snippet](README.md#smoke-test-a-checkpoint)). To serve from the
+[host](README.md#serve-from-the-host), run SGLang on port 30000:
 
 ```bash
 SGLANG_MODEL="$HALO_SCRATCH/checkpoints/gemma-4-26b-a4b-sft/checkpoint-<step>" \
