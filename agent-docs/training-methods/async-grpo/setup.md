@@ -165,14 +165,22 @@ or `rollout_actor_budget`. On a multi-turn environment the round takes longer th
 
 A checkpoint stores each rank's submitted-but-untrained rounds, oldest first, as `prefetch_pending-<rank>-of-<world>.pt`, and a resume resubmits them in that order before its first round. The same file also holds the run's halting counters, so a resume at a different world size, or from a checkpoint with no file, restarts their patience at zero and logs it.
 
-- A save on a generation boundary (every save by default, since `steps_per_generation` equals the accumulation steps) resumes onto the batches an uninterrupted run would train. A save inside a round that feeds several optimizer steps resumes at the same micro-step of it, on the round the resume collects first: without prefetch, a new rollout of the same prompts, and with prefetch, the oldest resubmitted round ([Data loading](../../parallelism/data-loading.md#per-trainer-sampling)). Under prefetch, the resume also submits the batch it starts on, whose prompts the newest resubmitted round already holds, so those prompts are trained on twice.
+If you save inside a generation round, each rank also saves its scored micro-batches in training order, even with
+prefetch off. They keep the old log-probabilities, importance ratios, replay routing and optimizer skip decision.
+Training finishes that round before it takes a pending one. The servers still sample the pending prompts again,
+so later completions can differ. Saves at round boundaries omit the batch.
+
+- With `ignore_data_skip`, the loader starts the epoch over. Halo discards both the active batch and pending prompts.
+- All ranks drop the batch with a warning if one rank lacks it or its [position](../../parallelism/data-loading.md#per-trainer-sampling)
+  or optimizer step differs. Keep `steps_per_generation`, `num_iterations`, `gradient_accumulation_steps`,
+  `routing_replay` and `skip_update_masked_frac` unchanged to reuse it. Without a saved batch, a mid-round resume applies the offset
+  to the first round it collects. Under prefetch that can skip rows and repeat prompts.
 - If you resume under a smaller `prefetch_depth`, the oldest rounds that fit in the new depth are resubmitted,
   with a warning, and the newer ones are not trained. If you resume under a larger one, the run starts with cold
   rounds until the pipeline is full.
 - If there is no file for this world size, or it was drawn under another group size, round size or DP slice,
   the resume starts with cold rounds: those batches are skipped and the next ones train twice.
-- Under TP or ETP, only the leader of each group prefetches. A follower's file holds no rounds, and a resume gives it
-  none to resubmit, even if the checkpoint's file held some.
+- Under TP or ETP only the leader submits prompts. Followers still restore their own scored micro-batches.
 - If a file is present on only some ranks (a non-shared filesystem under a different rank-to-node placement, or a torn copy), the resume raises. Resume with the same placement that saved it, or delete the `prefetch_pending-*` files for cold rounds, which also resets the halting counters the files carry.
 
 ![One rollout server (compose default, prefetch unset): the push pauses the engine, so step time is sync + round + update](../../assets/diagrams/environmental_grpo_single_server.png)

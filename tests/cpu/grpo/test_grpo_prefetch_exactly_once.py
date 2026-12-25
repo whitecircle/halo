@@ -69,7 +69,8 @@ class _Host(AsyncRolloutMixin, StepBatchMixin, RolloutMetricsMixin, Checkpointin
         self.parallelism_config = types.SimpleNamespace(data_parallel_size=1, get_data_parallel_rank=lambda: 0)
         # profiling_context reads these on the acquire path; report_to=[] makes it a no-op.
         self.state = types.SimpleNamespace(global_step=0)
-        self.args = types.SimpleNamespace(report_to=[])
+        self.args = types.SimpleNamespace(report_to=[], ignore_data_skip=False)
+        self._buffered_inputs = None
         self._group_random_effort = False
         self._batch_errors = BatchBuildFence()
         self._batch_errors.reject = self._counted_reject
@@ -1068,7 +1069,8 @@ class _SteppingHost(_T):
         self.num_generations = 1
         self._train_batch_size = 1
         self.state = types.SimpleNamespace(global_step=0)
-        self.args = types.SimpleNamespace(report_to=[], steps_per_generation=1)
+        self.args = types.SimpleNamespace(report_to=[], steps_per_generation=1, ignore_data_skip=False)
+        self._buffered_inputs = None
         self._tokenizer = None
         self._group_random_effort = False
         self._batch_errors = BatchBuildFence()

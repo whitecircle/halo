@@ -151,9 +151,9 @@ A round is `steps_per_generation × num_iterations` consecutive batches, and TRL
 from a counter that no checkpoint stores. A resume skips the batches of the steps already trained,
 `(global_step mod optimizer steps per epoch) × gradient_accumulation_steps` of the resumed epoch.
 `GenerationRoundMixin` starts the counter at that count, so a save inside a round resumes at the same micro-step of
-it. The round itself is not saved. Its remaining micro-steps train on the round the resume generates first, and every
-later round starts on the batch an uninterrupted run starts it on. Under `ignore_data_skip`, nothing is skipped and
-the counter starts at 0, the start of a round.
+it. Online GRPO and SDPG use that offset on the first round they generate.
+[Environmental GRPO](../training-methods/async-grpo/setup.md#prefetch-across-a-resume) can finish the saved batch.
+Under `ignore_data_skip`, nothing is skipped and the counter starts at 0, the start of a round.
 
 **Offline GRPO** uses `MultiGroupSampler` (`halo/trainers/grpo/offline/group_sampler.py`). Because
 advantages are pre-computed per example at tokenization time (`compute_group_advantages` normalizes a
