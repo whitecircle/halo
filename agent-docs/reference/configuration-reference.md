@@ -757,6 +757,9 @@ These are the fields `scripts/after_training/calibrate_lowp.py` parses beside an
 | `calibration_rows` | `int` | `512` | Rows of the train split, after tokenization and packing, the pass runs, drawn without replacement. Must be `> 0`, at most the split's row count, and a multiple of the data-parallel rank count times `per_device_eval_batch_size`. |
 | `calibration_seed` | `int` | `0` | Seed of the draw that picks the rows. |
 | `calibration_baseline` | `str \| None` | `None` | Directory of an earlier pass; the loss increase against it is logged and recorded under `baseline`. Refused when its rows (`fingerprint`), its label settings or its `per_device_eval_batch_size` differ, or when rank 0 cannot read it. |
+| `calibration_gptq_format` | `"mxfp4" \| "nvfp4" \| None` | `None` | Round every weight the `lowp_*` scope quantizes to this format by GPTQ, from the Hessians of the pass's forward, for `quantize_to_lowp.py --rounding gptq` ([GPTQ rounding](../optimization/low-precision-moe-kernels.md#gptq-rounding)). Needs `lowp_precision: bf16`. |
+| `calibration_gptq_min_tokens` | `int` | `128` | Calibration tokens an expert must receive for GPTQ to round it. An expert with fewer is rounded to nearest by the export. Must be `>= 1`. |
+| `calibration_gptq_budget_gib` | `float` | `24.0` | GiB of Hessians a rank may hold over the pass. A model that needs more on any rank is refused before the forward. Must be `> 0`. |
 
 ## YAML shape
 

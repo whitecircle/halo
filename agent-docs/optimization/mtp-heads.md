@@ -98,7 +98,7 @@ A resume writes the bytes of a run that never stopped. It reads the checkpoint's
 | `merge_ep_shards` | Merged with the trunk's experts into the gathered save's bytes. A family whose export writes trunk copies refuses `save_sharded_ep`, and Nemotron-H refuses it for its trunk's names. |
 | `merge_models` | Merged when every input carries it, refused when only some do, except for a base's under `task_arithmetic` or `ties` that no fine-tune stores, which the merge leaves out. |
 | `reattach_vision_tower` | The export's head replaces the base's whole, at the composite's level. If it has none, the base's is carried with a warning, which offers a `head_only` fit only when the family has a head spec. |
-| `unfuse_moe_experts`, `quantize_to_lowp` | The head is streamed with the trunk, and `quantize_to_lowp` quantizes its projections like the trunk's, as post-training quantization, since no QAT forward runs the head. It also refuses the head under a keep window and with `--calibration`, since no calibration pass observes it ([Exporting the scales](low-precision-moe-kernels.md#exporting-the-scales)). |
+| `unfuse_moe_experts`, `quantize_to_lowp` | The head is streamed with the trunk, and `quantize_to_lowp` quantizes its projections like the trunk's, as post-training quantization, since no QAT forward runs the head. It also refuses the head under a keep window and with `--calibration`, since no calibration pass observes it ([Exporting the scales](low-precision-moe-kernels.md#exporting-the-scales)). Under `--rounding gptq` the head keeps round-to-nearest, counted in the manifest's `round_to_nearest_modules` ([GPTQ rounding](low-precision-moe-kernels.md#gptq-rounding)). |
 
 ## Serving
 
