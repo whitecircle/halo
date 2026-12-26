@@ -507,10 +507,10 @@ def test_a_peer_without_the_fingerprint_raises_on_every_rank(tmp_path, monkeypat
     asked: list[bool] = []
 
     def peer_lacks_the_fingerprint(local):
-        # Calls 1-3 are the shard-presence probe and the meta's torn and rank-count gates; call 4 is the fingerprint
-        # question, the only one the peer answers differently.
+        # Calls 1-4 are the shard-presence probe, the changed-layout question and the meta's torn and rank-count gates;
+        # call 5 is the fingerprint question, the only one the peer answers differently.
         asked.append(local)
-        return RankConsensus(False, True) if len(asked) == 4 else RankConsensus(local, local)
+        return RankConsensus(False, True) if len(asked) == 5 else RankConsensus(local, local)
 
     monkeypatch.setattr(optimizer_mod, "rank_consensus", peer_lacks_the_fingerprint)
     restore = _Recorder()
@@ -519,7 +519,7 @@ def test_a_peer_without_the_fingerprint_raises_on_every_rank(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="no topology fingerprint"):
         OptimizerShardStore(_ctx(model, optimizer)).load(str(tmp_path))
 
-    assert asked[3] is True, "this rank's own meta carried a fingerprint; only the peer's did not"
+    assert asked[4] is True, "this rank's own meta carried a fingerprint; only the peer's did not"
     assert restore.calls == []
 
 

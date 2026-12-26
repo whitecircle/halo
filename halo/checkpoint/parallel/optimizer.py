@@ -46,6 +46,7 @@ from halo.runtime.collectives import barrier, broadcast_from_rank0
 from halo.runtime.consensus import (
     DeferredRankFailure,
     RankConsensus,
+    agree_across_ranks,
     gather_rank_reasons,
     gathered_failure_summary,
     rank0_verdict,
@@ -308,27 +309,32 @@ class OptimizerShardStore:
     def _remaps(self, saved: SavedOptimizerMeta) -> bool:
         """COLLECTIVE. Whether the shards were written under another layout and every rank can rebuild its whole state
         from them. Rank 0 logs the verdict where the layout changed; every other case is the gates'."""
-        if not self._places_shards:
-            return False
         ctx = self.ctx
         live = OptimizerStateFingerprint.capture(ctx.parallelism_config, ctx.optimizer, get_global_world_size())
         changed = live.mismatched_keys(saved.fingerprint) if saved.fingerprint is not None else []
-        refusal = (
-            remap_refusal(saved.placements, changed, self.model, len(ctx.optimizer.param_groups))
-            if changed
-            else f"{OPTIMIZER_META_FILE} records no other layout"
-        )
-        refused = gathered_failure_summary(
-            gather_rank_reasons(refusal), "Remapping the saved optimizer state onto this run's layout"
-        )
-        if changed and is_global_main_process():
-            if refused is None:
+        if not rank_consensus(bool(changed)).any_ok:
+            return False
+        # A non-shared filesystem holds one meta per node, and a node may keep another run's under the same step.
+        if not agree_across_ranks((saved.fingerprint, saved.placements)):
+            refusal = (
+                f"the ranks read different {OPTIMIZER_META_FILE} files, or some found none, so the nodes hold "
+                "different saves"
+            )
+        elif not self._places_shards:
+            refusal = "this run uses EP, ETP or PP, and only runs without them can take over another layout's state"
+        else:
+            # Deferred, since a malformed table raising on one rank would strand its peers in the gather.
+            check = DeferredRankFailure(f"Checking the table of {OPTIMIZER_META_FILE}")
+            refusal = check.run(partial(remap_refusal, saved.placements, changed, self.model)) or check.reason
+        refusals = [reason for reason in gather_rank_reasons(refusal) if reason]
+        if is_global_main_process():
+            if refusals:
+                logger.warning(f"The saved optimizer state is not remapped onto this run's layout: {refusals[0]}.")
+            else:
                 logger.info(
                     f"Remapping the optimizer state onto this run's layout: {live.mismatches(saved.fingerprint)}"
                 )
-            else:
-                logger.warning(refused)
-        return refused is None
+        return not refusals
 
     def _gate_saved_shards(
         self, checkpoint: str, saved: SavedOptimizerMeta, shards: RankConsensus, *, pp_strict: bool
@@ -544,7 +550,7 @@ class OptimizerShardStore:
         _warn_if_low_host_ram(self.ctx.optimizer, f"remapping the optimizer shards of {checkpoint}", max_concurrent)
         guard = DeferredRankFailure(f"Remapping the optimizer shards of {checkpoint}")
         with joined_node_load(f"Reading the optimizer shards of {checkpoint} for a remap", max_concurrent):
-            osd = guard.run(partial(read_remapped_state, checkpoint, saved.placements, self.model))
+            osd = guard.run(partial(read_remapped_state, checkpoint, saved.placements, self.model, self.ctx.optimizer))
         return osd, guard.reason
 
     def _read_shard(self, shard_path: str) -> tuple[object | None, str | None]:

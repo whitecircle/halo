@@ -20,6 +20,7 @@ from halo.checkpoint.format import OPTIMIZER_META_FILE, optimizer_shard_filename
 from halo.distributed.mesh import MeshDim, mesh_dim_names, model_tp_mesh
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_dims
 from halo.log import KEY_PREVIEW_COUNT
+from halo.models.introspection.unwrapping import plain_adapter_key
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import get_global_world_size
 
@@ -127,7 +128,7 @@ def shard_placement(model: nn.Module, osd: Mapping[str, Any]) -> dict[str, Any]:
     # Aligned with the shapes and one object per distinct slice, so the pickled table stays small on a wide world.
     distinct: dict[Slice, Slice] = {}
     held = [distinct.setdefault(slices[fqn][1], slices[fqn][1]) if fqn in osd["state"] else None for fqn in shapes]
-    return {"param_groups": len(osd["param_groups"]), "shapes": shapes, "held": held}
+    return {"shapes": shapes, "held": held}
 
 
 def gather_placements(local: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -139,15 +140,12 @@ def gather_placements(local: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if any(placement is None or placement["shapes"] != placements[0]["shapes"] for placement in placements):
         return None
     return {
-        "param_groups": placements[0]["param_groups"],
         "shapes": placements[0]["shapes"],
         "ranks": [placement["held"] for placement in placements],
     }
 
 
-def remap_refusal(
-    placements: Mapping[str, Any] | None, changed: Collection[str], model: nn.Module, param_groups: int
-) -> str | None:
+def remap_refusal(placements: Mapping[str, Any] | None, changed: Collection[str], model: nn.Module) -> str | None:
     """Why a checkpoint whose fingerprint differs in ``changed`` cannot be read back in full onto ``model``; None when
     it can. Rank-local, from the table alone."""
     if fixed := sorted(set(changed) - REMAPPABLE_FIELDS):
@@ -157,13 +155,12 @@ def remap_refusal(
             f"{OPTIMIZER_META_FILE} places no shards: an earlier release wrote it, or an EP, ETP or PP run, or an "
             "optimizer whose state is not shaped like its parameters"
         )
-    if placements["param_groups"] != param_groups:
-        return f"it was saved with {placements['param_groups']} param group(s) and this run has {param_groups}"
     try:
-        live = {name: shape for name, (shape, _) in trainable_slices(model).items()}
+        live = {plain_adapter_key(name): shape for name, (shape, _) in trainable_slices(model).items()}
     except ValueError as error:
         return str(error)
-    shapes = placements["shapes"]
+    # CP spells the names below its wrapper one level deeper, so both sides are compared without it.
+    shapes = {plain_adapter_key(name): shape for name, shape in placements["shapes"].items()}
     if unmatched := sorted(name for name in live.keys() | shapes.keys() if shapes.get(name) != live.get(name)):
         return (
             f"{len(unmatched)} parameter(s) are trained by only one of this run and the checkpoint's, or have another "
@@ -214,35 +211,39 @@ def _shards_to_read(checkpoint: str, ranks: list[dict[str, Slice]], live: dict[s
         raise FileNotFoundError(
             f"this rank's slices also sit in {[optimizer_shard_filename(rank) for rank in absent[:KEY_PREVIEW_COUNT]]} "
             f"({len(absent)} shard(s)), absent from {checkpoint} on this node. A non-shared output filesystem leaves "
-            "each shard on the node that wrote it: copy every node's optimizer_shard_*.pt into this directory on "
-            "every node, or resume from a shared filesystem"
+            f"each shard on the node that wrote it: copy every node's optimizer_shard_*.pt and {OPTIMIZER_META_FILE} "
+            "into this directory on every node, or resume from a shared filesystem"
         )
     return dict(sorted(reads.items()))
 
 
-def read_remapped_state(checkpoint: str, placements: Mapping[str, Any], model: nn.Module) -> dict[str, Any]:
-    """The host state this rank's own shard would hold had ``model``'s layout written ``checkpoint``. Rank-local, over
-    memory-mapped shards, so host memory holds this rank's state alone; raises on a missing or torn shard."""
-    params = dict(model.named_parameters())
+def read_remapped_state(
+    checkpoint: str, placements: Mapping[str, Any], model: nn.Module, optimizer: torch.optim.Optimizer
+) -> dict[str, Any]:
+    """The host state this rank's own shard would hold had ``model``'s layout written ``checkpoint``, under the live
+    ``optimizer``'s param groups. Rank-local, over memory-mapped shards, so host memory holds this rank's state alone;
+    raises on a missing or torn shard."""
+    params, slices = dict(model.named_parameters()), trainable_slices(model)
+    # Keyed without the CP levels, which the run and the checkpoint spell differently when one of them has CP on.
+    live_names = {plain_adapter_key(name): name for name in slices}
+    saved_names = {plain_adapter_key(name): name for name in placements["shapes"]}
     ranks = [
-        {name: theirs for name, theirs in zip(placements["shapes"], held, strict=True) if theirs is not None}
+        {name: theirs for name, theirs in zip(saved_names, held, strict=True) if theirs is not None}
         for held in placements["ranks"]
     ]
-    live = {name: held for name, (_, held) in trainable_slices(model).items()}
+    live = {name: slices[live_name][1] for name, live_name in live_names.items()}
     state: dict[str, dict[str, Any]] = {}
     covered: Counter[tuple[str, str]] = Counter()
-    param_groups = None
     for rank, names in _shards_to_read(checkpoint, ranks, live).items():
         path = os.path.join(checkpoint, optimizer_shard_filename(rank))
         try:
             shard = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         except Exception as error:
             raise RuntimeError(f"Unreadable optimizer shard {path}: {type(error).__name__}: {error}") from error
-        param_groups = param_groups or shard["param_groups"]
         for name in names:
             mine, theirs = live[name], ranks[rank][name]
-            restored = state.setdefault(name, {})
-            for key, value in shard["state"][name].items():
+            restored = state.setdefault(live_names[name], {})
+            for key, value in shard["state"][saved_names[name]].items():
                 if not torch.is_tensor(value) or not value.dim():
                     restored.setdefault(key, value.clone() if torch.is_tensor(value) else value)
                     continue
@@ -253,7 +254,7 @@ def read_remapped_state(checkpoint: str, placements: Mapping[str, Any], model: n
                     )
                 if key not in restored:
                     restored[key] = torch.empty(tuple(map(_length, mine)), dtype=source.dtype)
-                covered[name, key] += _copy_shared(restored[key], mine, source, theirs)
+                covered[live_names[name], key] += _copy_shared(restored[key], mine, source, theirs)
 
     for name, restored in state.items():
         data = params[name].data
@@ -269,4 +270,10 @@ def read_remapped_state(checkpoint: str, placements: Mapping[str, Any], model: n
                 meta = data._spec.tensor_meta._replace(dtype=value.dtype)
                 spec = DTensorSpec(data.device_mesh, data.placements, tensor_meta=meta)
                 restored[key] = DTensor(value, spec, requires_grad=False)
-    return {"state": state, "param_groups": param_groups or []}
+    # The saved groups need not fit: CP on or off can sort the parameters into other weight-decay groups,
+    # and a stateless optimizer (SGD without momentum) leads no parameter to a shard.
+    name_of = {param: name for name, param in params.items()}
+    param_groups = [
+        {**group, "params": [name_of[param] for param in group["params"]]} for group in optimizer.param_groups
+    ]
+    return {"state": state, "param_groups": param_groups}

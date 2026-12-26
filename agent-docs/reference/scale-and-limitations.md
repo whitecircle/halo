@@ -27,7 +27,7 @@ rejected at config time, before any rank math runs.
 | Raw-text data prep + document packing | `--mode text` (per-doc EOS, bfd/wrapped packing) |
 | Step-based training (`max_steps`) + WSD/long-cosine LR | Standard HF Trainer knobs; see [Pre-training](../training-methods/pretraining.md) |
 | Sharded HF checkpoints (`save_max_shard_size`) | All gathered saves (FSDP2/CP/EP/TP) auto-shard; large models don't write one monolithic file |
-| Exact optimizer-state resume (all sharded modes) | Per-rank optimizer shards (`optimizer_shard_XXXXX.pt`) for every FSDP2-wrapped run (DP, EP, EP+CP, EP+TP, EP+ETP, CP, PP) and pure TP, gated by a topology fingerprint. Without EP, ETP or PP, the state also resumes on another world size, HSDP, TP or CP layout ([Checkpoints & Resume](checkpoints.md#resuming-under-another-layout)) |
+| Exact optimizer-state resume (all sharded modes) | Per-rank optimizer shards (`optimizer_shard_XXXXX.pt`) for every FSDP2-wrapped run (DP, EP, EP+CP, EP+TP, EP+ETP, CP, PP) and pure TP, gated by a topology fingerprint. Without EP, ETP or PP, the state also resumes on another world size, HSDP, TP or CP layout that writes such shards ([Checkpoints & Resume](checkpoints.md#resuming-under-another-layout)) |
 | Gradient clipping across DP/EP/TP shards | Global grad-norm reduced over all shard groups (correct, rank-consistent) |
 | Profiling / flame graphs / memory snapshots | See [Debugging & Profiling](debugging.md) |
 

@@ -33,7 +33,7 @@ Read the script's `--help` before running it — don't guess the flags.
   themselves; the base keeps feeding the DPO/KTO/SDPG reference and the dataset-compat check, so
   repointing it yourself moves the reference onto trained weights. Exact resume needs the saved topology
   fingerprint, except that a run without EP, ETP or PP remaps its optimizer state onto another world size, HSDP, TP
-  or CP layout. Any other mismatch warm-restarts, and under PP it raises. Per-mode table and every restore verdict:
+  or CP layout. One GPU or DDP refuses per-rank shards. Any other mismatch warm-restarts, and under PP it raises. Per-mode table and every restore verdict:
   `agent-docs/reference/checkpoints.md#resume-by-parallelism-mode` and
   `#warm-restart-vs-exact-resume-torchrun`.
 - **A per-rank sharded checkpoint is NOT directly loadable.** Every loader refuses `metadata.format`

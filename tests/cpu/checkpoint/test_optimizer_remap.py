@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """A resume under another world size, HSDP, TP or CP layout rebuilds every rank's optimizer state from the old shards, on
-gloo ranks. The oracle is the layout's own sharding: each saved moment is a function of its weight, so a restored one
-must equal that function of whatever slice of the weight the live rank holds."""
+gloo ranks. The oracle is the layout's own sharding: each weight encodes its global indices and each saved moment is a
+function of its weight, so a restored one must equal that function of whatever slice of the weight the live rank holds."""
 
 from __future__ import annotations
 
@@ -11,16 +11,20 @@ import json
 import logging
 import os
 import shutil
+import time
+import zlib
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from peft import LoraConfig, get_peft_model
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.distributed.tensor.placement_types import _StridedShard
 
+import halo.checkpoint.parallel.optimizer as optimizer_store
 from halo.checkpoint.format import OPTIMIZER_META_FILE, optimizer_shard_filename
 from halo.checkpoint.parallel.optimizer import OptimizerShardStore
 from halo.checkpoint.parallel.optimizer_remap import (
@@ -29,11 +33,16 @@ from halo.checkpoint.parallel.optimizer_remap import (
     shard_placement,
     trainable_slices,
 )
+from halo.distributed.context_parallel.config import CPConfig
+from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
+from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
 from halo.distributed.tensor_parallel.parallelize_attention import shard_sinks_param
+from halo.model_loading.parallel.peft_setup import apply_cp_adapter_trainability
+from halo.models.introspection.unwrapping import plain_adapter_key, unwrap_toolkit_wrappers
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.dtensor import to_local
 from tests.common.checkpoint_io import shard_store_context
@@ -43,9 +52,7 @@ from tests.common.parallelism import make_parallelism_config
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 
 PG_TIMEOUT = datetime.timedelta(seconds=120)
-STEP = 7
 HEADS = 4
-SINKS = "model.layers.0.self_attn.sinks"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -66,7 +73,7 @@ class Layout:
 
 DP2, DP3, DP4 = Layout(dp=2), Layout(dp=3), Layout(dp=4)
 TP2, DP2_TP2, DP3_TP2 = Layout(tp=2), Layout(dp=2, tp=2), Layout(dp=3, tp=2)
-HSDP, DP4_CP2 = Layout(dp=4, domains=2), Layout(dp=4, cp=2)
+HSDP, DP4_CP2, DP4_CP4 = Layout(dp=4, domains=2), Layout(dp=4, cp=2), Layout(dp=4, cp=4)
 CHANGES = [
     (DP4, DP2),
     (DP2, DP4),
@@ -76,6 +83,8 @@ CHANGES = [
     (HSDP, DP2),
     (DP4, HSDP),
     (DP4, DP4_CP2),
+    (DP4_CP2, DP2),
+    (DP4_CP2, DP4_CP4),
     (DP3_TP2, DP2_TP2),
     (DP2_TP2, DP3),
 ]
@@ -84,7 +93,7 @@ MODELS = ("dense", "ep1")
 OPTIMIZERS = ("AdamW", "AdamWBF16")
 
 
-def _config(layout: Layout):
+def _config(layout: Layout, **overrides):
     return make_parallelism_config(
         world_size=layout.world,
         gpus_per_node=layout.world // layout.domains,
@@ -92,6 +101,30 @@ def _config(layout: Layout):
         tp_size=layout.tp,
         cp_size=layout.cp,
         use_hsdp=layout.domains > 1,
+        **overrides,
+    )
+
+
+def _name_code(name: str) -> int:
+    """A number of the parameter's own, the same whether CP wraps it or not."""
+    return zlib.crc32(plain_adapter_key(name).encode()) % 997
+
+
+def _encode_indices(model: nn.Module) -> None:
+    """Every weight from its global index, in values bf16 holds exactly: a moment read from another index differs."""
+    for name, param in model.named_parameters():
+        code = (torch.arange(param.numel()) * 7 + _name_code(name)) % 251
+        param.data.copy_(code.view_as(param))
+
+
+def _trainable(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
+    return [(name, param) for name, param in model.named_parameters() if param.requires_grad]
+
+
+def _never_stepped(name: str, optimizer: torch.optim.Optimizer) -> bool:
+    """The parameter these tests leave without a gradient, and any under an optimizer that keeps no state."""
+    return isinstance(optimizer, torch.optim.SGD) or (
+        name.endswith("sinks") and isinstance(optimizer, torch.optim.AdamW)
     )
 
 
@@ -99,8 +132,9 @@ def _build(kind: str, layout: Layout, dtype: torch.dtype, **overrides) -> nn.Mod
     """COLLECTIVE. The same weights in every layout, sharded by production's own TP and FSDP2 code."""
     torch.manual_seed(0)
     ignored: list[nn.Parameter] = []
+    overrides = {"num_hidden_layers": 1, "num_key_value_heads": HEADS, **overrides}  # As many as the largest CP size.
     if kind == "ep1":
-        model = tiny_family_model(TINY_MOE_FAMILIES["qwen3_moe"], overrides={"num_hidden_layers": 1, **overrides})
+        model = tiny_family_model(TINY_MOE_FAMILIES["qwen3_moe"], overrides=overrides)
         config = EPConfig(
             ep_size=1,
             stage_world_size=layout.world,
@@ -111,11 +145,22 @@ def _build(kind: str, layout: Layout, dtype: torch.dtype, **overrides) -> nn.Mod
         apply_ep_layers(model, config)
         ignored = [param for _, layer in named_ep_layers(model) for param in layer.parameters()]
     else:
-        overrides = {"num_hidden_layers": 1, "vocab_size": 97, "tie_word_embeddings": False, **overrides}
+        overrides = {"vocab_size": 97, "tie_word_embeddings": False, **overrides}
         model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"], overrides=overrides)
         # GPT-OSS's per-head sinks, the one parameter TP slices by hand rather than as a DTensor.
         model.model.layers[0].self_attn.sinks = nn.Parameter(torch.randn(HEADS))
+    if layout.cp > 1:
+        model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
+        cp_config = CPConfig(
+            layout.cp, stage_world_size=layout.world, stage_base_rank=0, nvlink_domain_size=layout.world
+        )
+        model = UlyssesModel(model, cp_config)
+    if kind == "lora":
+        model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj", "v_proj"]))
+        if layout.cp > 1:
+            apply_cp_adapter_trainability(model)
     model.to(dtype)
+    _encode_indices(model)
     if layout.tp > 1:
         names = ("dp", "tp") if layout.dp > 1 else ("tp",)
         shape = (layout.dp, layout.tp) if layout.dp > 1 else (layout.tp,)
@@ -136,10 +181,12 @@ def _build(kind: str, layout: Layout, dtype: torch.dtype, **overrides) -> nn.Mod
 
 
 def _optimizer(name: str, model: nn.Module, *, groups: int = 1) -> torch.optim.Optimizer:
-    named = list(model.named_parameters())
+    named = _trainable(model)
     split = [named[index::groups] for index in range(groups)]
     if name == "AdamWBF16":
         return AdamWBF16([{"params": part} for part in split], lr=1e-3, use_triton=False)
+    if name == "SGD":
+        return torch.optim.SGD([param for _, param in named], lr=1e-3)
     return torch.optim.AdamW([{"params": [param for _, param in part]} for part in split], lr=1e-3, foreach=False)
 
 
@@ -148,20 +195,21 @@ def _moments(weight: torch.Tensor) -> dict[str, torch.Tensor]:
 
 
 def _fill(model: nn.Module, optimizer: torch.optim.Optimizer) -> None:
-    for name, param in model.named_parameters():
-        if name.endswith("sinks") and isinstance(optimizer, torch.optim.AdamW):
-            continue  # A parameter that never received a gradient carries no state.
-        step = STEP if isinstance(optimizer, AdamWBF16) else torch.tensor(float(STEP))
+    for name, param in _trainable(model):
+        if _never_stepped(name, optimizer):
+            continue
+        step = _name_code(name)
+        step = step if isinstance(optimizer, AdamWBF16) else torch.tensor(float(step))
         optimizer.state[param] = {"step": step, **_moments(param.detach().clone())}
 
 
 def _wrong_state(model: nn.Module, optimizer: torch.optim.Optimizer) -> list[str]:
     wrong = []
-    for name, param in model.named_parameters():
-        if name.endswith("sinks") and isinstance(optimizer, torch.optim.AdamW):
+    for name, param in _trainable(model):
+        if _never_stepped(name, optimizer):
             continue
         state = optimizer.state[param]
-        if int(state["step"]) != STEP:
+        if int(state["step"]) != _name_code(name):
             wrong.append(f"{name}: step {state['step']}")
         for key, expected in _moments(param.detach()).items():
             value = state[key]
@@ -181,6 +229,8 @@ def _dtype(optimizer: str) -> torch.dtype:
 def _cases(*layouts: Layout) -> list[tuple[str, str]]:
     # The attention-only toy has no TP plan for the MoE family's experts.
     kinds = MODELS if all(layout.tp == 1 for layout in layouts) else MODELS[:1]
+    # PEFT wraps outside CP, which adds a level of its own to every name.
+    kinds += ("lora",) if any(layout.cp > 1 for layout in layouts) else ()
     return [(kind, optimizer) for kind in kinds for optimizer in OPTIMIZERS]
 
 
@@ -194,11 +244,11 @@ def _save_worker(rank: int, root: str, saved: Layout, cases: list[tuple[str, str
         OptimizerShardStore(shard_store_context(model, optimizer, _config(saved))).save(directory)
 
 
-def _write_record(root: str, rank: int, record: dict) -> None:
+def _write_record(root: str, rank: int, record: dict | list) -> None:
     Path(root, f"record.{rank}").write_text(json.dumps(record))
 
 
-def _read_records(root: str, world: int) -> list[dict]:
+def _read_records(root: str, world: int) -> list[dict | list]:
     return [json.loads(Path(root, f"record.{rank}").read_text()) for rank in range(world)]
 
 
@@ -206,13 +256,15 @@ def _load_worker(rank: int, root: str, live: Layout, cases: list[tuple[str, str]
     record = {}
     for kind, name in cases:
         model = _build(kind, live, _dtype(name))
-        optimizer = _optimizer(name, model)
+        # Two groups for the save's one: they belong to this run, and the moments go by name.
+        optimizer = _optimizer(name, model, groups=2)
         directory = os.path.join(root, f"{kind}-{name}")
         OptimizerShardStore(shard_store_context(model, optimizer, _config(live))).load(directory)
         wrong = _wrong_state(model, optimizer) if optimizer.state else ["warm-restarted"]
         placements = torch.load(os.path.join(directory, OPTIMIZER_META_FILE), weights_only=False)["placements"]
-        restored = set(read_remapped_state(directory, placements, model)["state"])
-        expected = {param for param, _ in model.named_parameters()} - ({SINKS} if name == "AdamW" else set())
+        inner = unwrap_toolkit_wrappers(model)
+        restored = set(read_remapped_state(directory, placements, inner, optimizer)["state"])
+        expected = {param for param, _ in _trainable(inner) if not _never_stepped(param, optimizer)}
         if restored != expected:
             wrong.append(f"read state for other parameters: {sorted(restored ^ expected)}")
         record[f"{kind}-{name}"] = wrong
@@ -239,6 +291,16 @@ def _truncate(directory: Path) -> None:
     shard.write_bytes(shard.read_bytes()[:1000])
 
 
+def _double_a_moment(directory: Path) -> None:
+    """The slice the table names, then rows it does not."""
+    path = directory / optimizer_shard_filename(3)
+    shard = torch.load(path, weights_only=False)
+    state = next(state for name, state in shard["state"].items() if "q_proj.weight" in name)
+    moment = to_local(state["exp_avg"])
+    state["exp_avg"] = torch.cat([moment, moment])
+    torch.save(shard, path)
+
+
 def _hide_a_slice(meta: dict) -> None:
     held = meta["placements"]["ranks"][1]
     held[next(index for index, name in enumerate(meta["placements"]["shapes"]) if "q_proj" in name)] = None
@@ -249,6 +311,7 @@ def _hide_a_slice(meta: dict) -> None:
 FAILURES = {
     "missing": (lambda d: (d / optimizer_shard_filename(3)).unlink(), "copy every node's optimizer_shard_"),
     "truncated": (_truncate, "Unreadable optimizer shard"),
+    "resized": (_double_a_moment, "not what it recorded"),
     "gap": (lambda d: _edit_meta(d, _hide_a_slice), "the saved shards cover"),
 }
 # A change no remap spans: the warm restart of a run without the remap, whose warning now says why.
@@ -259,7 +322,6 @@ GATES = {
         lambda d: _edit_meta(d, lambda m: m["fingerprint"].update(optimizer_class="Muon")),
         "optimizer_class changed",
     ),
-    "param_groups": (lambda d: _edit_meta(d, lambda m: m["placements"].update(param_groups=2)), "2 param group(s)"),
     "global_shape": (
         lambda d: _edit_meta(d, lambda m: m["placements"]["shapes"].update({"lm_head.weight": (96, 32)})),
         "another global shape",
@@ -272,7 +334,17 @@ GATES = {
         lambda d: _edit_meta(d, lambda m: m["placements"]["shapes"].update({"since_frozen.weight": (4, 4)})),
         "since_frozen.weight",
     ),
+    "malformed_table": (lambda d: _edit_meta(d, lambda m: m.update(placements={})), "KeyError"),
+    "into_expert_parallel": (lambda d: None, "this run uses EP, ETP or PP"),
+    # Rank 1 has frozen a parameter, so the table fits rank 0 alone, whose own verdict must not stand.
+    "one_rank_refuses": (lambda d: None, "trained by only one"),
 }
+# Nodes that kept another run's checkpoint under the same step: rank 1 reads this one, and either could be remapped.
+PEER_SAVES = {
+    "peer_fingerprint": lambda meta: meta["fingerprint"].update(world_size=8),
+    "peer_table": lambda meta: meta["placements"]["ranks"].reverse(),
+}
+GATES |= dict.fromkeys(PEER_SAVES, (lambda d: None, "different saves"))
 
 
 def _spoiled_worker(rank: int, root: str) -> None:
@@ -285,10 +357,13 @@ def _spoiled_worker(rank: int, root: str) -> None:
     for name in (*FAILURES, *GATES):
         for opted_in in (False, True):
             messages.clear()
+            model.lm_head.weight.requires_grad_((name, rank) != ("one_rank_refuses", 1))
             optimizer = _optimizer("AdamW", model)
-            context = shard_store_context(model, optimizer, _config(DP2), allow_optimizer_warm_restart=opted_in)
+            config = _config(DP2, **({"ep_size": 2} if name == "into_expert_parallel" else {}))
+            context = shard_store_context(model, optimizer, config, allow_optimizer_warm_restart=opted_in)
+            directory = f"{name}-rank1" if name in PEER_SAVES and rank == 1 else name
             try:
-                OptimizerShardStore(context).load(os.path.join(root, name))
+                OptimizerShardStore(context).load(os.path.join(root, directory))
                 raised = None
             except RuntimeError as error:
                 raised = str(error)
@@ -303,6 +378,9 @@ def spoiled(tmp_path_factory):
     for name, (spoil, _) in {**FAILURES, **GATES}.items():
         shutil.copytree(root / "dense-AdamW", root / name)
         spoil(root / name)
+    for name, edit in PEER_SAVES.items():
+        shutil.copytree(root / "dense-AdamW", root / f"{name}-rank1")
+        _edit_meta(root / f"{name}-rank1", edit)
     run_gloo_ranks(_spoiled_worker, DP2.world, str(root), pg_timeout=PG_TIMEOUT)
     return _read_records(str(root), DP2.world)
 
@@ -338,6 +416,69 @@ def test_a_replica_on_this_nodes_disk_stands_in_for_one_that_is_not(tmp_path):
     _delete_one_domain(tmp_path)
     run_gloo_ranks(_load_worker, DP2.world, str(tmp_path), DP2, cases, pg_timeout=PG_TIMEOUT)
     assert _read_records(str(tmp_path), DP2.world) == [{"dense-AdamW": []}] * DP2.world
+
+
+def _stateless_worker(rank: int, root: str) -> None:
+    model = _build("dense", DP2, torch.float32)
+    optimizer = _optimizer("SGD", model)
+    OptimizerShardStore(shard_store_context(model, optimizer, _config(DP2))).load(os.path.join(root, "dense-SGD"))
+    _write_record(root, rank, [len(group["params"]) for group in optimizer.param_groups] + [len(optimizer.state)])
+
+
+def test_an_optimizer_without_state_resumes_on_another_layout(tmp_path):
+    """SGD without momentum saves param groups alone, so no parameter leads the read to a shard."""
+    cases = [("dense", "SGD")]
+    run_gloo_ranks(_save_worker, DP4.world, str(tmp_path), DP4, cases, pg_timeout=PG_TIMEOUT)
+    run_gloo_ranks(_stateless_worker, DP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    placements = torch.load(tmp_path / "dense-SGD" / OPTIMIZER_META_FILE, weights_only=False)["placements"]
+    assert _read_records(str(tmp_path), DP2.world) == [[len(placements["shapes"]), 0]] * DP2.world
+
+
+def _throttled_worker(rank: int, root: str) -> None:
+    model = _build("dense", DP2, torch.float32)
+    config = _config(DP2, max_concurrent_loading=1)
+    lock = os.path.join(root, "reading")
+
+    def alone(*args):
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL))
+        time.sleep(0.5)
+        os.unlink(lock)
+        return read_remapped_state(*args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(optimizer_store, "read_remapped_state", alone)
+        optimizer = _optimizer("AdamW", model)
+        OptimizerShardStore(shard_store_context(model, optimizer, config)).load(os.path.join(root, "dense-AdamW"))
+    _write_record(root, rank, _wrong_state(model, optimizer))
+
+
+def test_a_node_reads_as_many_remaps_at_once_as_it_loads(tmp_path):
+    """``max_concurrent_loading: 1``: a second rank reading meanwhile finds the first one's lock and fails the resume."""
+    run_gloo_ranks(_save_worker, DP4.world, str(tmp_path), DP4, [("dense", "AdamW")], pg_timeout=PG_TIMEOUT)
+    run_gloo_ranks(_throttled_worker, DP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    assert _read_records(str(tmp_path), DP2.world) == [[]] * DP2.world
+
+
+UNPLACED = {"ep": {"ep_size": 2}, "etp": {"expert_tp_size": 2}, "pp": {"pp_size": 2}}
+
+
+def _table_worker(rank: int, root: str) -> None:
+    model = nn.Linear(4, 3, bias=False)
+    model.layer_range = (0, 1)  # What a PP save reads off its stage.
+    optimizer = _optimizer("AdamW", model)
+    _fill(model, optimizer)
+    for name, sizes in {"placed": {}, **UNPLACED}.items():
+        directory = os.path.join(root, name)
+        os.makedirs(directory)
+        config = make_parallelism_config(world_size=4, gpus_per_node=2, **sizes)
+        OptimizerShardStore(shard_store_context(model, optimizer, config)).save(directory)
+
+
+def test_expert_and_pipeline_shards_are_not_placed(tmp_path):
+    """Their experts and stage-local names mean nothing under the global names a table records."""
+    run_gloo_ranks(_table_worker, 1, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    metas = {name: torch.load(tmp_path / name / OPTIMIZER_META_FILE) for name in ("placed", *UNPLACED)}
+    assert [name for name, meta in metas.items() if "placements" in meta] == ["placed"]
 
 
 @pytest.mark.parametrize(
