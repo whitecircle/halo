@@ -25,7 +25,7 @@ def _asymmetric_eval_log_worker(rank: int) -> None:
     host._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
     host._pp_runner = None
     host._pp_stage_group = None
-    host._live_min_log_prob = None
+    host.min_log_prob = None
     logged: list[dict[str, float]] = []
 
     if rank == 0:
@@ -51,8 +51,8 @@ def _pp_asymmetric_eval_log_worker(rank: int) -> None:
     host._pp_runner = object()
     host._pp_stage_group = stage_groups[stage]
     host._pp_chain_group = chain_groups[replica]
-    host._pp_last_stage_rank = 2 + replica
-    host._live_min_log_prob = None
+    host.parallelism_config = SimpleNamespace(pp_chain_ranks=lambda: [replica, 2 + replica])
+    host.min_log_prob = None
     logged: list[dict[str, float]] = []
 
     # Only one of the two last-stage replicas records; rank 3 (last stage) and ranks 0, 1 (first stage) record nothing.
