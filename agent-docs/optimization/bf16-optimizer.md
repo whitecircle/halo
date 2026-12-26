@@ -31,7 +31,7 @@ A resumed run restores `step` along with the optimizer state, so it rounds exact
 
 ## Fused launch
 
-On sm_100 and sm_103 (B200, B300), one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches regardless of how many parameters there are. Each launch goes out as soon as its 256 parameters are collected, while the host builds the rest. On any other GPU, including Hopper, each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
+On sm_90, sm_100 and sm_103 (H100, H200, B200, B300), one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches regardless of how many parameters there are. Each launch goes out as soon as its 256 parameters are collected, while the host builds the rest. On any other GPU, each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
 
 Each step copies a table to the device, pinned and non-blocking, with one row per tensor holding its local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor, which it finds by binary search over the first-program column (8 probes at the cap). The block's index within its tensor keys the Philox counter, so every element draws the noise a launch over its tensor alone would, and the result is bit-identical to stepping each tensor in its own launch.
 
@@ -54,6 +54,10 @@ The host bookkeeping (`state["step"]` and first-step state) still moves until `s
 Measured on Halo 1.1.0 or earlier, except for the fused launch.
 
 The fused launch matches one tensor per launch bit for bit. It gains 4.1% under FSDP2, 2.1% at ep1 and 1.5% at ep8, and changes ep2 by −0.1% (Halo 1.2.0, 8× B300, 4,096-token sequences). The fixed launch table compiles no variant mid-run, so the worst ep8 step is 1.01× the median, against 1.44–1.48× on a table that grows.
+
+On H200 and H100 (Hopper image, `test_adamw_bf16_fused.py`), 256 per launch cuts `qwen3_8b_fsdp8` GPU time against the scalar-argument per-parameter oracle from 4.69 ms to 4.00 ms on H200 and from 6.14 ms to 5.45 ms on H100. On `qwen3_8b_fsdp64` it cuts GPU time from 1.53 ms to 0.60 ms on H200 and from 1.79 ms to 0.79 ms on H100.
+
+With `defer_grad_scale` and `skip_next_step_if` both active, `AdamWBF16` at 256 per launch runs back to back on GPU in 4.07 ms on H200 and 5.54 ms on H100 for `qwen3_8b_fsdp8`. At `TABLE_SIZE = 1`, staging the two pinned tables once per tensor leaves those steps host-bound at 33.57 ms on H200 and 39.87 ms on H100. On a 2,688-tensor 4.13B-parameter unstacked per-expert shape, 256 per launch takes 16.35 ms on H200 and 22.19 ms on H100, against 231.39 ms and 261.86 ms host-bound at `TABLE_SIZE = 1`.
 
 On GPT-OSS-20B, an AdamWBF16 step takes 31.8 ms against 62.0 ms for `adamw_torch_fused` (−49%), with the same 134.2 GB peak memory and the same bf16 (4B) state dtype. The model has 24 layers, 32 experts and 20.91B parameters, of which about 14B are trainable with the first 8 layers frozen. The run is on one B300 (SM103) in the Blackwell image.
 
@@ -129,7 +133,7 @@ torchrun --nproc_per_node=1 tests/gpu/optimizers/test_adamw_bf16.py
 # Fused launch vs per-tensor launches, bit for bit, incl. FSDP2 shards, resume and Qwen3-8B scale (2 GPUs)
 torchrun --nproc_per_node=2 tests/gpu/optimizers/test_adamw_bf16_fused.py
 
-# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100 and sm_103 (CPU)
+# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100, sm_103 and sm_120 (CPU)
 python tests/cpu/optimizers/test_adamw_bf16_fused_launch.py
 
 # The device skip flag on every path of AdamWBF16 and Muon, interpreted for the Triton ones (CPU)

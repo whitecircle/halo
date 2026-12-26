@@ -73,8 +73,8 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
-_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
+_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103, 120))
+# The Hopper and Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
 _CAPABILITIES = ((9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
 _TENSOR_OP = re.compile(r"^\s*(?:(%[\w.]+) = )?(\w+\.\w+)\b(.*)$")
@@ -99,12 +99,13 @@ _SPECIALIZATIONS = (
     ("bf16", False, (True, False, True, False, False), False),
     ("bf16", True, (False, False, False, False, False), True),
 )
-# sm103 compiles the multi-tensor launch of sm100 under another target string, so one cell builds it there.
+# sm_103 compiles the multi-tensor launch of sm_100 under another target string, and sm_120 covers the lone-tensor
+# table (TABLE_SIZE = 1) outside the allowlist, so one cell builds each.
 _COMPILED_CELLS = [
     (*specialization, target)
     for specialization in _SPECIALIZATIONS
     for target in _TARGETS
-    if target.arch != 103 or specialization == _SPECIALIZATIONS[0]
+    if target.arch not in (103, 120) or specialization == _SPECIALIZATIONS[0]
 ]
 
 
@@ -342,20 +343,21 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
 @pytest.mark.parametrize(
     ("parameter", "major_minor", "named_step"),
     [
+        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (12, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
-    ids=["sm103", "sm90", "off_cuda"],
+    ids=["sm90", "sm103", "sm120", "off_cuda"],
 )
 def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
@@ -371,7 +373,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (12, 0)], ids=["sm100", "sm90", "sm120"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -407,13 +409,14 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        multi = major_minor in {(9, 0), (10, 0)}
+        if multi:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if multi else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches
@@ -435,7 +438,7 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 @pytest.mark.parametrize("deferred", [False, True], ids=["plain", "clip_and_guard"])
 def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(monkeypatch, capability, deferred):
     """An EP rank whose local experts get no tokens holds no gradient, so the count moves per step. Run on sm_103;
-    elsewhere every launch steps one tensor."""
+    outside the allowlist every launch steps one tensor."""
     capability((10, 3))
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     kernel = adamw_bf16._adam_bf16_sr_kernel
