@@ -9,8 +9,6 @@ labels: bug
      Question / support (a how-to), or Documentation (a docs error). Opening a PR needs an accepted
      issue + maintainer approval — see CONTRIBUTING.md; unapproved PRs are auto-closed. -->
 
-- [ ] I'm taking part in the Halo Competition
-
 ## Summary
 
 <!-- One or two sentences. -->

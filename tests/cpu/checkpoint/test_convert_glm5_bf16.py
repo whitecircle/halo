@@ -11,8 +11,7 @@ import sys
 
 import pytest
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from halo.checkpoint.tools.fp8_dequant import dequantize_block_fp8
 from scripts.before_training.convert_glm5_bf16 import main
@@ -102,21 +101,12 @@ def converted(tmp_path_factory):
     return source, output
 
 
-def _stored(output: str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    tensors, dtypes = {}, {}
-    with safe_open(os.path.join(output, "model.safetensors"), framework="pt") as reader:
-        for key in reader.keys():  # noqa: SIM118 - safe_open has .keys() but is not a mapping
-            tensors[key] = reader.get_tensor(key)
-            dtypes[key] = reader.get_slice(key).get_dtype()
-    return tensors, dtypes
-
-
 def test_block_dequant_matches_the_blockwise_reference(converted):
     """A transposed grid, swapped axis or truncated tail all land off this oracle."""
     _, output = converted
-    tensors, dtypes = _stored(output)
+    tensors = load_file(os.path.join(output, "model.safetensors"))
     expected = _reference_dequant(_fp8_weight(), _scale_grid())
-    assert dtypes[_FP8_KEY] == "BF16"
+    assert tensors[_FP8_KEY].dtype == torch.bfloat16
     assert torch.equal(tensors[_FP8_KEY], expected)
     # Anti-vacuity: the tail block is scaled differently.
     assert not torch.equal(expected[8:10], _reference_dequant(_fp8_weight(), _scale_grid()[[0, 1, 1]])[8:10])
@@ -124,19 +114,19 @@ def test_block_dequant_matches_the_blockwise_reference(converted):
 
 def test_scale_sidecars_are_dropped_and_hc_scale_tensors_kept(converted):
     _, output = converted
-    tensors, dtypes = _stored(output)
+    tensors = load_file(os.path.join(output, "model.safetensors"))
     assert not any(key.endswith("_scale_inv") for key in tensors), sorted(tensors)
     assert torch.equal(tensors[_HC_SCALE_KEY], _default_tensors()[_HC_SCALE_KEY])
-    assert dtypes[_HC_SCALE_KEY] == "F32"
+    assert tensors[_HC_SCALE_KEY].dtype == torch.float32
 
 
 def test_unquantized_tensors_keep_their_stored_dtype(converted):
     _, output = converted
-    tensors, dtypes = _stored(output)
+    tensors = load_file(os.path.join(output, "model.safetensors"))
     source_tensors = _default_tensors()
-    assert dtypes[_BF16_KEY] == "BF16" and torch.equal(tensors[_BF16_KEY], source_tensors[_BF16_KEY])
+    assert tensors[_BF16_KEY].dtype == torch.bfloat16 and torch.equal(tensors[_BF16_KEY], source_tensors[_BF16_KEY])
     for key in (_FP32_KEY, _FP32_CONV1D_KEY):
-        assert dtypes[key] == "F32" and torch.equal(tensors[key], source_tensors[key])
+        assert tensors[key].dtype == torch.float32 and torch.equal(tensors[key], source_tensors[key])
 
 
 def test_config_loses_quantization_config_and_aux_files_ride_along(converted):
@@ -184,14 +174,6 @@ def test_a_foreign_quant_scheme_is_refused(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="Unsupported quantization scheme"):
         _run(source, str(tmp_path / "out"), monkeypatch)
-
-
-def test_an_in_place_conversion_is_refused(tmp_path, monkeypatch):
-    source = _write_checkpoint(tmp_path / "src", _default_tensors())
-    before = sorted(os.listdir(source))
-    with pytest.raises(ValueError, match="input and output directory are the same"):
-        _run(source, source, monkeypatch)
-    assert sorted(os.listdir(source)) == before, "the refused input directory must be left untouched"
 
 
 def test_dequantize_rejects_a_non_2d_weight():

@@ -9,8 +9,6 @@ labels: question
      Use Bug report. Proposing a change? Use Feature request / proposal. Idle issues are auto-closed
      by the stale bot — comment to keep yours active; a maintainer can reopen a closed one. -->
 
-- [ ] I'm taking part in the Halo Competition
-
 ## What are you trying to do?
 
 <!-- The goal, not just the error. -->

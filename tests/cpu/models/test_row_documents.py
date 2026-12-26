@@ -4,9 +4,10 @@
 import kernels
 import pytest
 import torch
+from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.row_documents import RowDocument, row_documents
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import patch_upstream_forward, verify_upstream_parameters
 
 CPU = torch.device("cpu")
 
@@ -107,6 +108,38 @@ def test_the_guard_reads_the_init_use_kernelized_func_replaced():
     verify_upstream_parameters(Mixer.__init__, ("self", "config", "layer_idx"), "patch_mixer")
     with pytest.raises(RuntimeError, match=r"Mixer.__init__ takes \('self', 'config', 'layer_idx'\).*patch_mixer"):
         verify_upstream_parameters(Mixer.__init__, ("self", "config"), "patch_mixer")
+
+
+@pytest.mark.parametrize("base", [torch.nn.Module, GradientCheckpointingLayer])
+def test_an_upstream_forward_is_replaced_once(base):
+    """A checkpointed layer's class holds its forward inside transformers' wrapper, and is still seen as patched."""
+
+    class Router(base):
+        def forward(self, hidden_states):
+            return hidden_states
+
+    def replacement(self, hidden_states):
+        return hidden_states + 1
+
+    patch_upstream_forward(Router, replacement)
+    patched = Router.forward
+    assert Router()(torch.zeros(1)).item() == 1
+    patch_upstream_forward(Router, replacement)
+    assert Router.forward is patched
+
+
+def test_an_upstream_forward_that_moved_is_not_replaced():
+    class Router(torch.nn.Module):
+        def forward(self, hidden_states, input_ids):
+            return hidden_states
+
+    def replacement(self, hidden_states):
+        return hidden_states + 1
+
+    upstream = Router.forward
+    with pytest.raises(RuntimeError, match="replacement.*re-derive"):
+        patch_upstream_forward(Router, replacement)
+    assert Router.forward is upstream
 
 
 if __name__ == "__main__":

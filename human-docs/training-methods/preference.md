@@ -1,18 +1,19 @@
 # Preference Tuning
 
-Three methods learn from human or model judgments of which answer is better. SMPO and DPO read
-`chosen`/`rejected` pairs; KTO reads unpaired thumbs-up/down labels. All three move the policy itself.
-If you want a scorer to reuse later, train a [reward model](reward-and-classification.md) on the same
+SMPO, DPO and KTO all train on human or model judgments of which answer is better. SMPO and DPO use
+`chosen`/`rejected` pairs, while KTO uses unpaired thumbs-up and thumbs-down labels. All three train the policy
+itself. If you want a scorer to reuse later, train a [reward model](reward-and-classification.md) on the same
 pairs instead.
 
 ## Which one
 
-- **SMPO** holds no reference model, so one model sits in memory instead of two. Its margin loss reaches
-  exactly zero once a pair is far enough apart, and a built-in SFT anchor keeps generation quality from
-  drifting. Start here unless you have a reason not to.
-- **DPO** keeps the policy close to a frozen reference through a KL term. Pick it when staying close to
-  a specific checkpoint is the point, and budget for the second model.
-- **KTO** takes one completion per row with a boolean label. Pick it when you never collected pairs.
+- **SMPO** needs no reference model, so one model is in memory instead of two. Its margin loss is
+  exactly zero once a pair is far enough apart, and it has a built-in SFT anchor to keep generation
+  quality from drifting. Start here unless you have a reason not to.
+- **DPO** keeps the policy close to a frozen reference through a KL term. Choose it if staying close to
+  a specific checkpoint is the goal and you have memory for the second model.
+- **KTO** takes one completion per row with a boolean label, and is the right choice if you never
+  collected pairs.
 
 ## Data
 
@@ -29,11 +30,11 @@ KTO reads one completion and a label, renamed with `completion_field` and `label
 {"prompt": [{"role": "user", "content": "What is 2+2?"}], "completion": [{"role": "assistant", "content": "4"}], "label": true}
 ```
 
-KTO also trains on text `chosen`/`rejected` pairs: it splits each pair into a desirable and an undesirable
-row. Image rows have to be unpaired already.
+KTO also trains on text `chosen`/`rejected` pairs, splitting each pair into a desirable and an undesirable
+row. Image rows must already be unpaired.
 
-Only SMPO splits `max_length` into a prompt and a completion share. DPO and KTO truncate prompt plus
-completion together, so filter over-long prompts out of the dataset
+Only SMPO splits `max_length` between prompt and completion. DPO and KTO truncate prompt and completion together, so
+filter out over-long prompts from the dataset
 ([Sequence length](../../agent-docs/reference/configuration-reference.md#sequence-length-caps-vs-generation-budgets) ↗).
 
 ## Run
@@ -44,35 +45,30 @@ halo launch dpo  examples/preference/qwen3_5/dpo-qwen3.5-9b-tulu3-prefmix.yaml -
 halo launch kto  examples/preference/qwen3_5/kto-qwen3.5-9b-kto-mix-14k.yaml -n 8
 ```
 
-These recipes are dense; the MoE ones under `examples/preference/gptoss/`,
-`examples/preference/gemma4/` and `examples/preference/nemotron_h/` run expert parallelism. SMPO alone also takes context parallelism. All
-three take pipeline parallelism, where DPO and KTO need precomputed reference log-probs. KTO under pipeline
-parallelism runs only `loss_type: apo_zero_unpaired`, text-only, with a `ref_logps` column already in the dataset
-([Supported matrix](../supported-matrix.md#training-methods)).
+These recipes are dense. The MoE recipes are in `examples/preference/gptoss/`, `examples/preference/gemma4/` and `examples/preference/nemotron_h/` and run expert parallelism. SMPO alone also supports context parallelism. All three support pipeline parallelism, but DPO and KTO need precomputed reference log-probs there. KTO under pipeline parallelism only supports `loss_type: apo_zero_unpaired`, text-only, with a `ref_logps` column already in the dataset ([Supported matrix](../supported-matrix.md#training-methods)).
 
 - **SMPO**: `target_margin` is the log-probability gap a pair should reach, and `chosen_sft_ratio` splits
   the anchor between the chosen and rejected sides.
-- **DPO** holds a reference model beside the policy. With `use_peft: true` the reference is the base
-  model with the adapter switched off. Otherwise a second full model stays resident, a whole unsharded copy on every
-  rank. Under expert or tensor parallelism, `precompute_ref_log_probs: true` scores the reference once
-  before step 1 instead.
-  KTO follows the same rules.
-- **KTO**'s `kto` loss builds each row's KL term from its batch neighbors, so it needs
-  `per_device_train_batch_size` of 2 or more. When the labels are skewed, set `desirable_weight` and
-  `undesirable_weight` to the inverse label ratio.
+- **DPO** keeps a reference model next to the policy. With `use_peft: true`, the reference is the base model with
+  the adapter disabled. Otherwise it is a second full model, an unsharded copy on every rank. Under expert or tensor
+  parallelism, set `precompute_ref_log_probs: true` to score the reference once before step 1. KTO follows the same
+  rules.
+- **KTO**'s `kto` loss needs `per_device_train_batch_size` of at least 2, because it derives the KL
+  term for each row from the other rows in the batch. If your labels are imbalanced, set
+  `desirable_weight` and `undesirable_weight` to the inverse label ratio.
 
 ## What to watch
 
-- `rewards/accuracies` (DPO and SMPO) is the share of pairs scored in the right order. 0.5 is chance,
-  and it should climb early. `rewards/margins` is the gap between the two scores, and it rises as
-  the pairs separate.
-- `logps/chosen` and `logps/rejected` falling together means the model makes both answers less likely,
-  which degrades generation. Lower the learning rate or anchor harder: raise `chosen_sft_ratio` on SMPO,
-  use `loss_type: [sigmoid, sft]` on DPO.
+- `rewards/accuracies` (DPO and SMPO) is the share of pairs scored in the right order. Chance is
+  0.5, and the share should go up early. `rewards/margins` is the difference between the two scores,
+  and it should go up as the pairs separate.
+- If `logps/chosen` and `logps/rejected` fall together, the model is making both answers less likely,
+  which hurts generation. Try a lower learning rate or more anchoring, e.g. a higher `chosen_sft_ratio`
+  on SMPO or `loss_type: [sigmoid, sft]` on DPO.
 - A NaN loss on SMPO usually means the log-prob clips (`min_log_prob`, `lower_clip_percentile`) were
   turned off.
 
-Every knob and loss type, and resuming a precompute run:
-[SMPO](../../agent-docs/training-methods/preference/smpo.md) ↗ ·
-[DPO](../../agent-docs/training-methods/preference/dpo.md) ↗ ·
-[KTO](../../agent-docs/training-methods/preference/kto.md) ↗.
+The reference pages for [SMPO](../../agent-docs/training-methods/preference/smpo.md) ↗,
+[DPO](../../agent-docs/training-methods/preference/dpo.md) ↗ and
+[KTO](../../agent-docs/training-methods/preference/kto.md) ↗ describe every knob and loss type, and
+how to resume a precompute run.

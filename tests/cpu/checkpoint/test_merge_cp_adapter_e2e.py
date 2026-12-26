@@ -22,12 +22,11 @@ from halo.checkpoint.parallel.adapters import _cp_normalized_config, save_peft_a
 from halo.checkpoint.sidecars import PROVENANCE_GPT_OSS_SINKS, apply_training_sidecars
 from halo.checkpoint.tools.adapter_merge import merge_peft_adapter
 from halo.configs.script_arguments import ModelArguments
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.model_loading.parallel.peft_setup import build_peft_config
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from tests.common.checkpoint_io import save_context
+from tests.common.cp_model import one_rank_cp
 from tests.common.parallelism import make_parallelism_config
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -64,7 +63,7 @@ def _train_cp_adapter(base_dir: Path, adapter_dir: Path) -> dict[str, torch.Tens
     process group."""
     inner = Qwen3ForCausalLM.from_pretrained(base_dir, dtype=torch.float32)
     inner.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-    wrapper = UlyssesModel(inner, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(inner)
     peft_model = get_peft_model(wrapper, LoraConfig(r=_LORA_R, lora_alpha=_LORA_ALPHA, target_modules=_TARGETS))
 
     # lora_B initializes to zero, so an untrained adapter merges to a no-op and every check would pass on a merge that
@@ -138,7 +137,7 @@ def test_cp_saved_exclusions_are_spelled_for_a_plain_model():
         attention.q_proj = Gemma4ClippableLinear(
             SimpleNamespace(use_clipped_linears=False), attention.q_proj.in_features, attention.q_proj.out_features
         )
-        wrapper = UlyssesModel(inner, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+        wrapper = one_rank_cp(inner)
         model_config = ModelArguments(
             model_name_or_path=str(base),
             use_peft=True,

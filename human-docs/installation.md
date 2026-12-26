@@ -1,13 +1,12 @@
 # Installation
 
-Halo runs inside a Docker (or rootless Podman) image that holds the whole Python
-stack: PyTorch 2.11 (CUDA 13), Transformers, TRL, Flash Attention and DeepEP.
-Don't `pip install` the training stack on the host; the compiled kernels exist
-only in the image.
+Halo runs in a Docker (or rootless Podman) image with the full Python stack, including PyTorch 2.11
+(CUDA 13), Transformers, TRL, Flash Attention, and DeepEP. Don't `pip install` the training stack on
+the host, since the compiled kernels only exist in the image.
 
-For a host-side CLI and Python SDK that checks your setup, pulls the right
-image, and launches containers for you without compiling any ML dependencies,
-install `whitehalo`:
+If you want a CLI and Python SDK on the host, install `whitehalo`. It checks
+your setup, pulls the right image and launches containers for you, without
+compiling any ML dependencies:
 
 ```bash
 pip install whitehalo
@@ -16,15 +15,13 @@ whitehalo setup
 whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
 ```
 
-See [The `whitehalo` launcher and Python SDK](whitehalo.md) for Python SDK
-usage, rootless Podman, and agent-native JSON mode. The manual steps below
-show the underlying repo + Docker workflow directly.
+See [The `whitehalo` launcher and Python SDK](whitehalo.md) for the SDK, rootless Podman and the
+JSON mode for agents. The manual steps below do the same work with the repo and Docker directly.
 
-The host needs an NVIDIA driver R580 or newer
-([Docker](../agent-docs/infrastructure/docker.md) ↗), Docker with the NVIDIA
-Container Toolkit (or rootless Podman with NVIDIA CDI), and git. The images are
-x86_64 only, so Grace-based GB200/GB300 hosts (aarch64) need an arm64 build,
-which the Dockerfile does not provide.
+You need an NVIDIA driver R580 or newer on the host
+([Docker](../agent-docs/infrastructure/docker.md) ↗), Docker with the NVIDIA Container Toolkit (or
+rootless Podman with NVIDIA CDI), and git. The images are x86_64 only, so Grace-based GB200/GB300
+hosts (aarch64) need an arm64 build, which the Dockerfile does not support.
 
 ## 1. Clone the repo
 
@@ -43,8 +40,13 @@ Pick the image that matches your GPUs:
 | --- | --- | --- |
 | B200 / B300 | `halo:blackwell` | Flash Attention 4 + 2 |
 | H100 / H200 | `halo:hopper` | Flash Attention 3 + 2 |
-| A100, RTX 3090 / 4090 (single GPU, LoRA/QLoRA) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP; not validated |
+| A100, RTX 3060 / 3090 / 4090 (single GPU, LoRA/QLoRA) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP; not validated |
 | RTX PRO 6000, RTX 50-series (no expert parallelism) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP, which needs NVLink between the GPUs; not validated |
+
+On a 12 GB card you can run the [Qwen3-4B QLoRA recipe](../examples/sft/qwen3/qwen3-4b-ultrachat-qlora.yaml)
+as is, and the [LoRA recipe](../examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml) with the settings in its
+header. One person ran both on an RTX 3060, once each, and they peaked at 7.7 and 10.0 GiB
+([#255](https://github.com/whitecircle/halo/issues/255)).
 
 Pull a prebuilt image from Amazon ECR Public (no login or AWS account needed) and
 give it the local name:
@@ -59,22 +61,24 @@ docker pull public.ecr.aws/whitecircle/halo:hopper
 docker tag public.ecr.aws/whitecircle/halo:hopper halo:hopper
 ```
 
-Don't skip the retag: this guide, the `make` targets and the compose files use
-the local name. They default to `halo:blackwell`. On Hopper, pass
-`IMAGE=halo:hopper` to `make` and set `TRAIN_IMAGE=halo:hopper` for compose.
+Don't skip the retag, because this guide, the `make` targets and the compose files use the local
+name. They default to `halo:blackwell`. On Hopper, pass `IMAGE=halo:hopper` to `make` and set
+`TRAIN_IMAGE=halo:hopper` for compose.
 
 - `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.1` and
   `:hopper-1.3.1` pin it.
 - There is no `latest` tag, so a Hopper host can't pull a Blackwell image by
   mistake.
+- `:blackwell-1.3.1` is a 14.3 GB download and `:hopper-1.3.1` a 14.6 GB one. Unpacked,
+  the Blackwell image takes 30.5 GB of the disk that holds Docker's data directory.
 - The RL rollout servers are in the same repository, as `:vllm-0.32.0` and
   `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`.
   Inkling 2's server is `:vllm-0.34.0rc1.dev1133`, pinned as `:vllm-0.34.0rc1.dev1133-1.3.1`.
 
-A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
-moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.
-If you mix them across the move to transformers 5.26.0, `import halo` fails in both directions: a checkout
-on that pin fails on a 1.3.0 image, and an older checkout fails on an image built on the pin.
+A published image contains its release's dependencies, so use it with the checkout of that release's tag.
+`main` moves ahead of the published images between releases, and a checkout of `main` needs an image built
+from it. Mixing the two across the move to transformers 5.26.0 makes `import halo` fail in both directions:
+a checkout on that pin fails on a 1.3.0 image, and an older checkout fails on an image built on the pin.
 
 To build from source (no token or registry login):
 
@@ -82,8 +86,10 @@ To build from source (no token or registry login):
 make build-blackwell     # or: make build-hopper
 ```
 
-The first build is slow: DeepEP, DeepGEMM (Blackwell) and Flash Attention
-(Hopper) compile from source.
+The first build is slow because it compiles DeepEP from source in both images, plus DeepGEMM and
+Mixture-of-Kittens in the Blackwell one and Flash Attention in the Hopper one. Mixture-of-Kittens,
+the kernels behind `moe_backend: mok`, is not in the published images of 1.3.1 and earlier, and it
+is built for B300 alone, so that setting needs B300 GPUs and an image you built yourself.
 
 ## 3. Create a `.env` file
 
@@ -100,30 +106,28 @@ AWS_SECRET_ACCESS_KEY=...
 AWS_DEFAULT_REGION=...
 ```
 
-Leave out any key you don't need. A run on a public model with no tracking works
-with an empty file. Keep each comment on a line of its own, because
-`docker run --env-file` reads everything after `=` as the value.
+You can omit any key you don't need, and a run on a public model without tracking works with an
+empty file. Keep each comment on its own line, as `docker run --env-file` reads everything after `=`
+as the value.
 
-Halo never loads `.env` itself. A `docker run` you type needs `--env-file .env`.
-`make train` and the `training` service in `docker-compose.vllm.yml` pass it for
-you.
+Halo never loads `.env` itself. A `docker run` you type needs `--env-file .env`, but `make train`
+and the `training` service in `docker-compose.vllm.yml` pass it for you.
 
 ## 4. Point caches at a large disk
 
-Model weights, dataset caches and checkpoints add up to hundreds of gigabytes,
-and the root filesystem is usually small. Find your large volume and check its
-size. A path named `/mnt` can still sit on the root disk.
+Model weights, dataset caches and checkpoints can add up to hundreds of gigabytes, and the root
+filesystem is usually too small to hold them. Find your large volume and check its size. Note that a
+path called `/mnt` may still be on the root disk.
 
 ```bash
 df -h                             # find the volume with real space
 findmnt -T /mnt -no TARGET,AVAIL  # the filesystem that actually holds /mnt
 ```
 
-The container takes that volume through `HF_HOME`, `HF_DATASETS_CACHE`,
-`TMPDIR` and `HALO_DATA_ROOT` ([what each holds](environment-variables.md#paths)).
-Checkpoints go to the recipe's `output_dir` instead, which is relative to the
-repo root (`checkpoints/<run>`). Clone the repo onto that volume, or pass
-`--output_dir=/path/to/large-volume/checkpoints/<run>` at launch.
+The container points `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT`
+([what each holds](environment-variables.md#paths)) at that volume, but checkpoints go to the
+recipe's `output_dir`, which is relative to the repo root (`checkpoints/<run>`). Either clone the
+repo onto that volume or pass `--output_dir=/path/to/large-volume/checkpoints/<run>` at launch.
 
 ## 5. Start a container
 
@@ -140,28 +144,28 @@ docker run --rm -it --gpus all \
     halo:blackwell bash
 ```
 
-- `--ipc=host`, `--shm-size=128g` and the two ulimits serve NCCL across GPUs, a rollout
-  server in a second container and the environment sandbox. If you run one process on one
-  GPU, you need none of them, with two exceptions. Raise `--shm-size` when the batches your
-  DataLoader workers hold at once (workers × prefetch factor) outgrow docker's 64 MB
-  `/dev/shm`, and keep the stack ulimit when an environment grades compiled programs in the
-  local sandbox ([what each flag does](../agent-docs/infrastructure/docker.md#standard-training-launch) ↗).
-- `--cap-add=SYS_PTRACE` lets py-spy attach to a hung run. Without it, that works
-  only on hosts where `kernel.yama.ptrace_scope` is 0.
+- `--ipc=host`, `--shm-size=128g` and the two ulimits are for NCCL across GPUs, a rollout server in a
+  second container and the environment sandbox. You don't need any of them for one process on one GPU,
+  except to raise `--shm-size` when the batches your DataLoader workers hold at once (workers × prefetch
+  factor) outgrow docker's 64 MB `/dev/shm`, and to keep the stack ulimit when an environment grades
+  compiled programs in the local sandbox
+  ([what each flag does](../agent-docs/infrastructure/docker.md#standard-training-launch) ↗).
+- `--cap-add=SYS_PTRACE` lets you attach py-spy to a hung run. Without it, you can only do that on
+  hosts where `kernel.yama.ptrace_scope` is 0.
 - For an RL run, add `--network host` so the trainer can reach a rollout server
   that compose started on the same host.
 - Drop `-v ~/.aws:/root/.aws` unless you read S3 through your AWS profile.
 
-`make train` runs the same command for you, with `--network host` and without
-`--cap-add=SYS_PTRACE`. It mounts the volume named by `HALO_SCRATCH`, or, when
-that is unset, the local mount other than `/` with the most free space:
+`make train` runs the same command, but with `--network host` and without `--cap-add=SYS_PTRACE`. It
+mounts the volume named by `HALO_SCRATCH`, or when that is unset, the local mount other than `/`
+with the most free space:
 
 ```bash
 make train CONFIG=examples/sft/qwen3/qwen3-4b-ultrachat.yaml NPROC=8
 ```
 
-If your Docker default runtime rejects `--gpus` (for example `sysbox-runc`), add
-`DOCKER_RUNTIME=nvidia` to any `make` target.
+If your Docker default runtime rejects `--gpus` (e.g. `sysbox-runc`), set `DOCKER_RUNTIME=nvidia` on
+any `make` target.
 
 ## 6. Verify
 
@@ -179,10 +183,9 @@ for your GPU architecture, or a missing NVIDIA Container Toolkit. See
 
 ## Next steps
 
-[Quickstart](quickstart.md) launches your first run, and
-[Writing a config](configuration.md) shows what to change in it. Image
-internals, the multi-container RL setup and registry publishing are in
-[Docker](../agent-docs/infrastructure/docker.md) ↗. A build outside the image is
-unsupported; [DeepEP](../agent-docs/infrastructure/deepep.md) ↗ and
-[Flash Attention](../agent-docs/optimization/flash-attention.md) ↗ carry the pins
-it would need.
+Start with [Quickstart](quickstart.md) to run your first job, then
+[Writing a config](configuration.md) to change it. See
+[Docker](../agent-docs/infrastructure/docker.md) ↗ for image internals, the multi-container RL setup
+and registry publishing. Building outside the image is unsupported, but
+[DeepEP](../agent-docs/infrastructure/deepep.md) ↗ and
+[Flash Attention](../agent-docs/optimization/flash-attention.md) ↗ list the pins you'd need.

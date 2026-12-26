@@ -76,6 +76,7 @@ from halo.trainers.embedding.preloaded_transformer import (
     PreloadedTransformer,
     patch_sentence_transformer_gradient_checkpointing,
 )
+from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +233,9 @@ class EmbeddingTrainer(DistributedTrainerMixin, SentenceTransformerTrainer):
         self._embedding_metrics: dict[str, float] = {}
         self._last_metrics_step: int = -1
         self._in_eval_loop: bool = False
-        self._eval_embedding_accum: dict[str, list[float]] = {}
+        # Per eval batch: the rows its metrics average, and the metrics.
+        self._eval_embedding_accum: list[tuple[int, dict[str, float]]] = []
+        self._eval_world_metrics = WorldMetrics()
         self._warned: set[str] = set()
         self._configure_distributed_modes()
         backbone = self._backbone_model()
@@ -285,8 +288,7 @@ class EmbeddingTrainer(DistributedTrainerMixin, SentenceTransformerTrainer):
             return result
         metrics = self._compute_embedding_metrics(heads)
         if is_eval:
-            for k, v in metrics.items():
-                self._eval_embedding_accum.setdefault(k, []).append(v)
+            self._eval_embedding_accum.append((heads[0].size(0), metrics))
         else:
             self._embedding_metrics = metrics
         return result
@@ -305,9 +307,10 @@ class EmbeddingTrainer(DistributedTrainerMixin, SentenceTransformerTrainer):
         ignore_keys: list[str] | None = None,
         metric_key_prefix: str = "eval",
     ):
-        """The eval loop, with the embedding metrics captured every batch averaged into its output."""
+        """COLLECTIVE. The eval loop, with each embedding metric's row-weighted world mean in its output. transformers
+        picks the best checkpoint and stops early from each rank's own copy, so every rank must hold the same value."""
         self._in_eval_loop = True
-        self._eval_embedding_accum = {}
+        self._eval_embedding_accum = []
         try:
             output = super().evaluation_loop(
                 dataloader, description, prediction_loss_only, ignore_keys, metric_key_prefix
@@ -315,10 +318,14 @@ class EmbeddingTrainer(DistributedTrainerMixin, SentenceTransformerTrainer):
         finally:
             self._in_eval_loop = False
 
-        for k, values in self._eval_embedding_accum.items():
-            output.metrics[f"{metric_key_prefix}_{k}"] = sum(values) / len(values)
+        for rows, metrics in self._eval_embedding_accum:
+            for k, v in metrics.items():
+                self._eval_world_metrics.mean(k, v, rows)
+        # TP and ETP siblings repeat their replica's rows, every replica equally often, so the mean is unchanged.
+        for k, v in self._eval_world_metrics.flush().items():
+            output.metrics[f"{metric_key_prefix}_{k}"] = v
 
-        self._eval_embedding_accum = {}
+        self._eval_embedding_accum = []
         return output
 
     def _backbone_model(self) -> nn.Module:
@@ -341,15 +348,15 @@ class EmbeddingTrainer(DistributedTrainerMixin, SentenceTransformerTrainer):
 
     @staticmethod
     def _compute_embedding_metrics(embeddings: list[torch.Tensor]) -> dict[str, float]:
-        """``embed/norm`` and ``embed/std``; 2+ groups add ``embed/cos_sim``, ``embed/mrr`` and
+        """``embed/norm``, and ``embed/std`` over 2+ rows; 2+ groups add ``embed/cos_sim``, ``embed/mrr`` and
         ``embed/recall@{1,3,10}``, 3+ groups ``embed/neg_cos_sim`` and ``embed/triplet_margin``."""
         normed = [F.normalize(e, p=2, dim=1) for e in embeddings]
         anchor_n = normed[0]
 
-        metrics: dict[str, torch.Tensor] = {
-            "embed/norm": embeddings[0].norm(dim=1).mean(),
-            "embed/std": embeddings[0].std(dim=0).mean(),
-        }
+        metrics: dict[str, torch.Tensor] = {"embed/norm": embeddings[0].norm(dim=1).mean()}
+        # One row has no deviation, and in an evaluation its NaN would become every rank's mean.
+        if embeddings[0].size(0) > 1:
+            metrics["embed/std"] = embeddings[0].std(dim=0).mean()
 
         if len(normed) >= 2:
             cos_sim = (anchor_n * normed[1]).sum(dim=1)

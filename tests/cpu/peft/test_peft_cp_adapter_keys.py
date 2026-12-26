@@ -10,14 +10,11 @@ import pytest
 import torch
 from peft import LoraConfig, PeftModel, get_peft_model
 from peft.utils import get_peft_model_state_dict
-from transformers import AutoConfig, AutoModelForCausalLM
 
 from halo.checkpoint.parallel.adapters import live_adapter_tensors, remap_adapter_keys_to_live
-from halo.distributed.context_parallel.config import CPConfig
-from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.introspection.unwrapping import plain_adapter_key
+from tests.common.cp_model import one_rank_cp, tiny_cp_qwen3
 
 _LORA_KWARGS = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj", "v_proj"], "bias": "none"}
 
@@ -26,29 +23,9 @@ def _plain_keys(state: dict) -> dict:
     return {plain_adapter_key(key): value for key, value in state.items()}
 
 
-def _tiny_qwen3():
-    config = AutoConfig.for_model(
-        "qwen3",
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=48,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        max_position_embeddings=32,
-        tie_word_embeddings=False,
-        attn_implementation="eager",
-    )
-    torch.manual_seed(0)
-    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
-    # Built eager (flash-attn cannot instantiate on CPU) but declaring what the CP validator reads.
-    model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-    return model
-
-
 def _cp_peft_model() -> PeftModel:
     """``PeftModel(LoraModel(UlyssesModel(Qwen3)))``, the runtime order. ``cp_size=1`` still patches attention."""
-    wrapper = UlyssesModel(_tiny_qwen3(), CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(tiny_cp_qwen3())
     return get_peft_model(wrapper, LoraConfig(**_LORA_KWARGS))
 
 
@@ -75,7 +52,7 @@ def test_root_state_dict_matches_named_parameters_spelling():
 def test_saver_normalization_yields_vanilla_keys():
     """Keys equal the same LoRA's on the unwrapped model, so a CP-trained adapter loads for non-CP inference."""
     cp_saved = _plain_keys(get_peft_model_state_dict(_cp_peft_model()))
-    vanilla_keys = set(get_peft_model_state_dict(get_peft_model(_tiny_qwen3(), LoraConfig(**_LORA_KWARGS))))
+    vanilla_keys = set(get_peft_model_state_dict(get_peft_model(tiny_cp_qwen3(), LoraConfig(**_LORA_KWARGS))))
     assert set(cp_saved) == vanilla_keys
 
 
@@ -116,9 +93,9 @@ def test_resume_remap_recovers_live_keys():
 
 def test_resume_remap_covers_modules_to_save_buffers():
     """A live map from ``named_parameters()`` alone leaves a router's balancing bias unexpected, at its init."""
-    model = _tiny_qwen3()
+    model = tiny_cp_qwen3()
     model.lm_head.register_buffer("balancing_bias", torch.zeros(model.config.vocab_size))
-    wrapper = UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(model)
     peft_model = get_peft_model(wrapper, LoraConfig(modules_to_save=["lm_head"], **_LORA_KWARGS))
 
     saved = _plain_keys(get_peft_model_state_dict(peft_model))
@@ -138,7 +115,7 @@ def test_resume_remap_covers_modules_to_save_buffers():
 def test_resume_remap_covers_embedding_adapters():
     """PEFT's embedding ``ParameterDict`` live name ends in a trailing ``.default``; replacing ``".default."`` alone
     would let the embedding adapter silently resume at initialization."""
-    wrapper = UlyssesModel(_tiny_qwen3(), CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(tiny_cp_qwen3())
     peft_model = get_peft_model(wrapper, LoraConfig(**{**_LORA_KWARGS, "target_modules": ["embed_tokens"]}))
     live_embedding = {
         name for name, _ in peft_model.named_parameters() if "lora_embedding_" in name and name.endswith(".default")
@@ -157,7 +134,7 @@ def test_resume_remap_covers_embedding_adapters():
 
 def test_resume_remap_covers_dora_magnitudes():
     """PEFT saves a DoRA magnitude as ``…lora_magnitude_vector``, without the adapter name and the live ``.weight``."""
-    wrapper = UlyssesModel(_tiny_qwen3(), CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(tiny_cp_qwen3())
     peft_model = get_peft_model(wrapper, LoraConfig(**{**_LORA_KWARGS, "use_dora": True}))
     saved = _plain_keys(get_peft_model_state_dict(peft_model))
     magnitudes = [key for key in saved if key.endswith("lora_magnitude_vector")]

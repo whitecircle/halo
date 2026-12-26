@@ -1,6 +1,6 @@
 """The one-document varlen sweep: an unpacked one-row batch with the collator's varlen set vs without it, plus a GC
-step and a host-read probe. Entry points rebind process-global state, so each runs in a fresh interpreter per case and
-reports through one ``FINDINGS:`` line."""
+step and a host-read probe. Entry points rebind process-global state, so each case runs in a fresh interpreter and reports
+through one ``FINDINGS:`` line; :func:`sweep_findings` shares one between a family's three sweeps."""
 
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
@@ -9,6 +9,7 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 from halo.data.collators.collator_rules import supports_one_document_varlen_set
 from halo.data.collators.factory import select_data_collator
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from tests.common import packed_flash_varlen
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.packed_flash_varlen import (
     GC_MODES,
@@ -24,12 +25,13 @@ from tests.common.packed_flash_varlen import (
     AttentionHostReads,
     checkpointed_then_plain,
     install_reference_flash,
-    padding_tokenizer,
+    mask_probe_findings,
     recording_step,
     tensors_equal,
     use_flash,
     with_varlen_boundaries,
 )
+from tests.common.padding_tokenizer import padding_tokenizer
 from tests.common.tiny_models import tiny_family_model
 
 # As a tokenized dataset hands it to the collator.
@@ -115,6 +117,17 @@ def family_findings(name: str) -> list[str]:
                 f"window/softcap {window}/{softcap} where the dense call had {dense_window}/{dense_softcap}"
             )
     return [*findings, f"{REACH_PREFIX}{len(varlen)}"]
+
+
+def sweep_findings(name: str) -> list[str]:
+    """The findings of the packed-row set, the one-document set and the mask probe over ``name``, each entry behind its
+    sweep's name: one interpreter for the three."""
+    sweeps = {
+        "packed": packed_flash_varlen.family_findings,
+        "one_document": family_findings,
+        "mask_probe": mask_probe_findings,
+    }
+    return [f"{sweep}={entry}" for sweep, findings in sweeps.items() for entry in findings(name)]
 
 
 def step_findings(name: str, gc_mode: str) -> list[str]:

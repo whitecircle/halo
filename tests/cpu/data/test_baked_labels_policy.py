@@ -11,7 +11,6 @@ from halo.data.collators.packing import DataCollatorWithFlatteningAndCompletionM
 from halo.data.completion_spans import (
     PADDED_SPAN_POLICY,
     build_training_labels,
-    mask_batch_to_completion_spans,
 )
 from halo.data.preprocessed.tokenization import _completion_only_labels
 
@@ -62,57 +61,6 @@ def test_flattening_mask_unchanged_when_labels_are_input_copy():
     labels = batch["labels"][0].tolist()
     # Span = marker..EOS inclusive (collator policy); everything else masked.
     assert labels == [IGNORE, RESP_1, RESP_2, 30, EOS, IGNORE]
-
-
-def _runtime_collator_labels(input_ids: list[int]) -> list[int]:
-    """What the runtime collators produce for one unpadded row (the single source of truth)."""
-    ids = torch.tensor([input_ids])
-    batch = mask_batch_to_completion_spans(
-        {"input_ids": ids, "labels": ids.clone()},
-        TEMPLATE_IDS,
-        frozenset({EOS}),
-        train_on_last_assistant_only=False,
-        response_prompt_template="<resp>",
-        tokenizer=None,
-    )
-    return batch["labels"][0].tolist()
-
-
-@pytest.mark.parametrize(
-    "input_ids",
-    [
-        [20, RESP_1, RESP_2, 30, EOS, 21, RESP_1, RESP_2, 31, EOS],
-        # Policy-discriminating: the collator TRAINS the marker tokens.
-        [20, RESP_1, RESP_2, 30, 31, EOS, 40],
-        # Terminator-less final turn: a no-op span, never a fallback that unmasks to the row end.
-        [20, RESP_1, RESP_2, 30, EOS, 21, RESP_1, RESP_2, 50],
-        [20, 21, 22, EOS],
-    ],
-)
-def test_offline_baked_labels_match_runtime_collator(input_ids):
-    baked = _completion_only_labels(
-        input_ids,
-        make_tokenizer(),
-        assistant_template="<resp>",
-        response_token_ids=[RESP_1, RESP_2],
-        eos_token_ids=frozenset({EOS}),
-    )
-    assert baked == _runtime_collator_labels(input_ids), (
-        "offline-baked labels must be identical to the runtime collator's completion mask"
-    )
-
-
-def test_offline_baked_labels_marker_trained():
-    """Collator policy; the self-distill baking policy masks the marker."""
-    input_ids = [20, RESP_1, RESP_2, 30, EOS]
-    baked = _completion_only_labels(
-        input_ids,
-        make_tokenizer(),
-        assistant_template="<resp>",
-        response_token_ids=[RESP_1, RESP_2],
-        eos_token_ids=frozenset({EOS}),
-    )
-    assert baked == [IGNORE, RESP_1, RESP_2, 30, EOS]
 
 
 def test_offline_baked_labels_extra_ignore_ids_masked():

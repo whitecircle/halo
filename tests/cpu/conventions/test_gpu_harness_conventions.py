@@ -150,8 +150,8 @@ def _launches() -> list[tuple[str, str, TestSpec]]:
 
 
 def test_every_manifest_marker_is_registered():
-    """``tests/conftest.py`` registers ``ALL_MARKERS`` and nothing else, and pytest only warns on an
-    unregistered mark, so a typo would silently drop its row from every selection by that marker."""
+    """``tests/conftest.py`` registers ``ALL_MARKERS`` and nothing else, so under ``--strict-markers`` a typo in one
+    row's markers fails the GPU tier's collection; this names the row on the CPU tier first."""
     assert MANIFEST, "the manifest is empty, so the marker scan checks nothing"
     unregistered = sorted(
         f"{rel} [{args}]: {marker}"

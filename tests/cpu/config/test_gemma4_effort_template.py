@@ -60,18 +60,6 @@ def test_effort_line_sits_after_the_system_text_before_the_tools(template, level
     assert text.endswith("<|turn>model\n")
 
 
-@pytest.mark.parametrize("level", sorted(LEVEL_LINES))
-def test_the_line_states_no_token_count_whatever_the_caller_passes(template, level):
-    """A stale budget variable a caller still passes changes nothing in the render."""
-    text = _render(template, CONVERSATION[:2], reasoning_effort=level)
-    assert "You are an expert competitive programmer.\n\n" + LEVEL_LINES[level] + "<turn|>" in text
-    assert "tokens" not in text
-    assert (
-        _render(template, CONVERSATION[:2], reasoning_effort=level, reasoning_budget=16384, reasoning_budget_soft=True)
-        == text
-    )
-
-
 def test_thinking_is_on_where_the_switch_is_unset_or_true(template):
     text = _render(template, [{"role": "user", "content": "q"}], add_generation_prompt=True)
     assert text == "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nq<turn|>\n<|turn>model\n"

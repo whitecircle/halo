@@ -5,7 +5,6 @@ do not concatenate, or a type a later writer batch does not cast to. Pinned to t
 every row keeps its messages as they loaded at any worker count, a struct's floats included."""
 
 import json
-from functools import partial
 
 import datasets
 import pytest
@@ -17,7 +16,6 @@ PartialState()
 import scripts.training.grpo.online as online_script
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.data.conversation import template_column_kwargs
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
 from halo.data.sources.loading import load_datasets
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
@@ -90,7 +88,6 @@ def _one_key_set(num_rows: int) -> list[dict]:
 
 def _process(
     tmp_path,
-    monkeypatch,
     tokenizer,
     rows: list[dict],
     num_proc: int,
@@ -101,7 +98,8 @@ def _process(
     path = tmp_path / "rows.jsonl"
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     args = OnlineGRPOScriptArguments(
-        dataset=str(path), **{"prompt_field": "prompt", "system_prompt": system_prompt} | script_kwargs
+        dataset=str(path),
+        **{"prompt_field": "prompt", "system_prompt": system_prompt, "dataset_num_proc": num_proc} | script_kwargs,
     )
     ds = load_datasets(
         str(path),
@@ -111,18 +109,15 @@ def _process(
         conversation_knob="prompt_field",
         template_columns=template_column_kwargs(args),
     )
-    monkeypatch.setattr(
-        online_script, "coordinated_map_and_filter", partial(coordinated_map_and_filter, num_proc=num_proc)
-    )
     return ds, online_script.process_dataset(args, tokenizer, ds)
 
 
 @pytest.mark.parametrize("num_proc", [1, 2], ids=["one-worker", "two-workers"])
 @pytest.mark.parametrize("shape", list(_ROWS))
-def test_every_row_keeps_its_messages_at_any_worker_count(tmp_path, monkeypatch, tokenizer, shape, num_proc):
+def test_every_row_keeps_its_messages_at_any_worker_count(tmp_path, tokenizer, shape, num_proc):
     rows = _ROWS[shape]
 
-    loaded, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc)
+    loaded, mapped = _process(tmp_path, tokenizer, rows, num_proc)
 
     train = mapped["train"]
     assert train.features["conversation"] == loaded["train"].features["prompt"]
@@ -135,14 +130,12 @@ def test_every_row_keeps_its_messages_at_any_worker_count(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("num_proc", [1, 2], ids=["one-worker", "two-workers"])
 @pytest.mark.parametrize("system_prompt", [None, "Be brief."], ids=["no-system-prompt", "system-prompt"])
-def test_floats_in_messages_of_one_key_set_read_back_as_they_loaded(
-    tmp_path, monkeypatch, tokenizer, system_prompt, num_proc
-):
+def test_floats_in_messages_of_one_key_set_read_back_as_they_loaded(tmp_path, tokenizer, system_prompt, num_proc):
     """The prompt loads as a struct that holds the added system turn too, so ``conversation`` stays that struct and
     each float reads back as it loaded."""
     rows = _one_key_set(4)
 
-    loaded, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc, system_prompt)
+    loaded, mapped = _process(tmp_path, tokenizer, rows, num_proc, system_prompt)
 
     assert loaded["train"]["prompt"][:] == [row["prompt"] for row in rows]
     system = [{"role": "system", "content": system_prompt, "tool_calls": None}] if system_prompt else []
@@ -160,28 +153,28 @@ _SYSTEM_TURN_SHAPES = {
 
 
 @pytest.mark.parametrize("shape", list(_SYSTEM_TURN_SHAPES))
-def test_the_system_turn_takes_json_only_where_the_prompt_type_cannot_hold_it(tmp_path, monkeypatch, tokenizer, shape):
+def test_the_system_turn_takes_json_only_where_the_prompt_type_cannot_hold_it(tmp_path, tokenizer, shape):
     prompt, feature = _SYSTEM_TURN_SHAPES[shape]
     rows = [{"prompt": prompt, "answer": str(i)} for i in range(4)]
 
-    _, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc=1, system_prompt="Be brief.")
+    _, mapped = _process(tmp_path, tokenizer, rows, num_proc=1, system_prompt="Be brief.")
 
     turns = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
     assert mapped["train"].features["conversation"] == feature
     assert mapped["train"]["conversation"][:] == [[{"role": "system", "content": "Be brief."}, *turns]] * len(rows)
 
 
-def test_content_parts_without_a_system_prompt_keep_their_struct(tmp_path, monkeypatch, tokenizer):
+def test_content_parts_without_a_system_prompt_keep_their_struct(tmp_path, tokenizer):
     rows = [{"prompt": _PARTS_PROMPT, "answer": str(i)} for i in range(4)]
 
-    loaded, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc=1)
+    loaded, mapped = _process(tmp_path, tokenizer, rows, num_proc=1)
 
     assert mapped["train"].features["conversation"] == loaded["train"].features["prompt"] != List(Json())
     assert mapped["train"]["conversation"][:] == [_PARTS_PROMPT] * len(rows)
 
 
 @pytest.mark.parametrize("num_proc", [1, 2], ids=["one-worker", "two-workers"])
-def test_a_string_of_json_text_in_json_typed_content_reads_back_the_string(tmp_path, monkeypatch, tokenizer, num_proc):
+def test_a_string_of_json_text_in_json_typed_content_reads_back_the_string(tmp_path, tokenizer, num_proc):
     """Content that is text in some rows and parts in others loads as a ``Json`` field of the message struct, which
     holds the system turn, and a dataset list types text content beside it the same. ``datasets`` would store a str
     of JSON text there as the value it parses to."""
@@ -193,12 +186,11 @@ def test_a_string_of_json_text_in_json_typed_content_reads_back_the_string(tmp_p
         paths.append(str(tmp_path / f"{name}.jsonl"))
         (tmp_path / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     system_prompt = '{"task": "math"}'
-    args = OnlineGRPOScriptArguments(dataset=paths, prompt_field="prompt", system_prompt=system_prompt)
+    args = OnlineGRPOScriptArguments(
+        dataset=paths, prompt_field="prompt", system_prompt=system_prompt, dataset_num_proc=num_proc
+    )
     ds = load_datasets(
         paths, args.test_size, args.dataset_ratio, conversation_field="prompt", conversation_knob="prompt_field"
-    )
-    monkeypatch.setattr(
-        online_script, "coordinated_map_and_filter", partial(coordinated_map_and_filter, num_proc=num_proc)
     )
 
     mapped = online_script.process_dataset(args, tokenizer, ds)
@@ -211,11 +203,11 @@ def test_a_string_of_json_text_in_json_typed_content_reads_back_the_string(tmp_p
     assert [by_answer[text] for text in texts] == [[system, {"role": "user", "content": text}] for text in texts]
 
 
-def test_a_prompt_field_of_another_name_types_the_conversation(tmp_path, monkeypatch, tokenizer):
+def test_a_prompt_field_of_another_name_types_the_conversation(tmp_path, tokenizer):
     """The recipes' shape: a string column the map reads and removes."""
     rows = [{"question": f"What is {i} + 2?", "answer": str(i + 2)} for i in range(4)]
 
-    _, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc=2, prompt_field="question")
+    _, mapped = _process(tmp_path, tokenizer, rows, num_proc=2, prompt_field="question")
 
     train = mapped["train"]
     assert train.features["conversation"] == List({"role": Value("string"), "content": Value("string")})
@@ -223,25 +215,25 @@ def test_a_prompt_field_of_another_name_types_the_conversation(tmp_path, monkeyp
     assert train["conversation"][:] == [[{"role": "user", "content": row["question"]}] for row in rows]
 
 
-def test_a_row_over_the_prompt_budget_is_dropped_beside_a_turn_without_content(tmp_path, monkeypatch, tokenizer):
+def test_a_row_over_the_prompt_budget_is_dropped_beside_a_turn_without_content(tmp_path, tokenizer):
     """The dropped row's blank conversation keeps the null content of its tool-call turn, which ``""`` beside the
     other turns' part lists would not fit. The long row is long in turns: this template renders no content parts."""
     turns = [{"role": "user", "content": _PARTS}, {"role": "assistant", "content": None}]
     rows = [{"prompt": turns * (40 if i == 2 else 1) + _PARTS_PROMPT, "answer": str(i)} for i in range(6)]
 
-    loaded, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc=1, max_prompt_length=100)
+    loaded, mapped = _process(tmp_path, tokenizer, rows, num_proc=1, max_prompt_length=100)
 
     assert mapped["train"].features["conversation"] == loaded["train"].features["prompt"]
     assert mapped["train"]["answer"][:] == [row["answer"] for i, row in enumerate(rows) if i != 2]
 
 
-def test_a_row_over_the_prompt_budget_is_dropped_with_a_thinking_part(tmp_path, monkeypatch, tokenizer):
+def test_a_row_over_the_prompt_budget_is_dropped_with_a_thinking_part(tmp_path, tokenizer):
     """A ``thinking`` part is text to a template, so its row is dropped like any other over the budget."""
     reply = [{"type": "thinking", "thinking": "Two and two."}, {"type": "text", "text": "4"}]
     turns = [{"role": "user", "content": _PARTS}, {"role": "assistant", "content": reply}]
     rows = [{"prompt": turns * (40 if i == 2 else 1) + _PARTS_PROMPT, "answer": str(i)} for i in range(6)]
 
-    loaded, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc=1, max_prompt_length=100)
+    loaded, mapped = _process(tmp_path, tokenizer, rows, num_proc=1, max_prompt_length=100)
 
     assert mapped["train"].features["conversation"] == loaded["train"].features["prompt"]
     assert mapped["train"]["answer"][:] == [row["answer"] for i, row in enumerate(rows) if i != 2]

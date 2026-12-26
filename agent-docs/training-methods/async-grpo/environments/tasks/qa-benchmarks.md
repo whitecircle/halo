@@ -1,13 +1,13 @@
 # QA Benchmark Environments
 
-Two registry names cover question answering with rule-based rewards (`halo/environments/tasks/qa.py`). Both speak native tool calls, so a tool-carrying variant needs a tool-call parser on the server ([Tool calls](../../episodes.md#tool-calls)).
+There are two registry names for question answering with rule-based rewards (`halo/environments/tasks/qa.py`). Both use native tool calls, so a tool-carrying variant needs a tool-call parser on the server ([Tool calls](../../episodes.md#tool-calls)).
 
 | Name | Task | Shape |
 |---|---|---|
 | `qa_search` | Factual QA with web search (SimpleQA, GAIA, TriviaQA, PopQA) | A factory preset over `NativeToolUseEnvironment`: search tools, a research-assistant prompt, a required `answer` column |
 | `exam_qa` | Multiple-choice or open-ended exams (MMLU-Pro, GPQA, MMLU, ARC) | `ExamQAEnvironment`, closed-book by default |
 
-Shipped recipe: `examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-exam-qa-full-ep4.yaml`.
+The shipped `exam_qa` recipes are `examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-exam-qa-full-ep4.yaml` and the Qwen4, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer ones in their families' folders ([Shipped recipes](../../setup.md#shipped-recipes)).
 
 ## Configuration
 
@@ -26,25 +26,25 @@ environment_kwargs:
 | `open_book` | `false` | `exam_qa` only: registers the search tool. Setting `search_backend` or a tool reward knob (`tool_success_reward`, `tool_error_penalty`, `tool_reward_cap`) closed-book raises |
 | `system_prompt` | class prompt | Replaces the built-in instructions |
 
-A sixth backend, `mock`, returns fabricated snippets and is refused unless `HALO_ALLOW_MOCK_SEARCH=1`. Its results earn `tool_success_reward`, so training on it teaches the policy that invented evidence works.
+There is a sixth backend, `mock`, which returns fabricated snippets and is refused unless you set `HALO_ALLOW_MOCK_SEARCH=1`. Its results earn `tool_success_reward`, so training on it teaches the policy that invented evidence works.
 
 ## Tools
 
-- `web_search` takes a query and an optional `max_results` (5) and returns titles, snippets and URLs. It is always on `qa_search`, and on `exam_qa` under `open_book`.
-- `python` is on `qa_search` under `include_python_tools`.
+- `web_search` takes a query and an optional `max_results` (5) and returns titles, snippets and URLs. It is always available on `qa_search`, and on `exam_qa` when `open_book` is set.
+- `python` is available in `qa_search` when `include_python_tools` is set.
 
 ## Reward
 
 Grading is all-or-nothing, 1 or 0 (`halo/rewards/graders/matching.py`), weighted by the reward's `environment` term ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
 
 1. `exact_match` compares case-insensitively, after normalization.
-2. `numeric_match` compares every number in the response with the one value the expected answer states (`$18` and `18 dollars` expect 18). The tolerance is `rtol=0.01` / `atol=1e-6`. A gold written as an integer caps the band at half a unit (0.5, or 0.005 for an integer percent), so it accepts no other integer (`895` grades wrong for `902`). The capped band is half-open, so a value exactly halfway rounds up and pays one gold (`902.5` grades right for `903` and wrong for `902`). A non-finite gold matches nothing. Percentages are divided by 100, and `3,500` or `10\,000` read as one number.
+2. `numeric_match` compares every number in the response against the one value the expected answer states, so `$18` and `18 dollars` both expect 18. It uses `rtol=0.01` and `atol=1e-6`. If the gold is written as an integer, the band is capped at half a unit (0.5, or 0.005 for an integer percent), so it accepts no other integer: `895` is wrong for `902`. The capped band is half-open, so a value exactly halfway rounds up and matches only one gold: `902.5` is right for `903` and wrong for `902`. A non-finite gold matches nothing. Percentages are divided by 100, and `3,500` or `10\,000` are read as one number.
 
-A float tells neighboring integer golds apart below 2^53 in magnitude, and integer percents below about 7.0e15%. A gold that a dataset rounded to an integer is graded as exact too, so `1497` grades wrong for `1500 J`. In WebInstruct-verified's train split, 4,734 of the 62,688 `Float` golds that state one finite value are written as integers.
+Below 2^53 in magnitude, a float can tell neighboring integer golds apart, and below about 7.0e15% it can do the same for integer percents. A gold that a dataset rounded to an integer is graded as exact too, so `1497` is marked wrong for `1500 J`. In the train split of WebInstruct-verified, 4,734 of the 62,688 `Float` golds that state one finite value are written as integers.
 
-There is no fuzzy or substring matcher: "7" must not match "17".
+There is no fuzzy or substring matcher, because "7" must not match "17".
 
-Online GRPO's `accuracy` term grades the same row differently: a strict boxed exact match that splits `####` and strips `,`/`$` ([Online GRPO → Rewards](../../../grpo/online.md#rewards)).
+Online GRPO's `accuracy` term grades the same row differently, by a strict boxed exact match that splits `####` and strips `,` and `$` ([Online GRPO → Rewards](../../../grpo/online.md#rewards)).
 
 ### One committed value
 
@@ -55,26 +55,26 @@ The response must commit to one value. These grade 0:
 - a number inside arithmetic, a power, root, constant or function (`1/2`, `10^3`, `\sqrt{2}`, `2\pi`, `log 2`), or joined to a variable (`1/x`, `n+1`);
 - a stated bound (`x < 3`).
 
-Not operands: a power after a letter is a unit exponent (`9.8 m/s^2`), and a digit after a letter is part of a token
-(`H2O`), not a number. A number before a letter reads as a number plus a unit, so `2x` is not caught, nor are word
-forms (`square root of 2`). An exponent belongs to its number under either sign (`1.5e+3`, `1.5e-3`), while
-`2e + 3`, written with spaces, is an expression.
+A power after a letter is a unit exponent, and a digit after a letter is part of a token, so these are not operands
+(`9.8 m/s^2`, `H2O`). A number before a letter is treated as a number plus a unit, so `2x` is not caught, nor are word
+forms like `square root of 2`. An exponent belongs to its number under either sign (`1.5e+3`, `1.5e-3`), but `2e + 3`,
+with spaces, is an expression.
 
 ### Normalization
 
-- Reads `\boxed{42}`, a lone `**42**`, and leading "The answer is" / "Therefore". Several bold spans (`**7** or **8**`) stay a hedge.
-- Takes the rightmost `\boxed{...}` and matches braces by depth, so `\boxed{\frac{1}{2}}` survives.
-- Does not split a GSM8K-style `#### N` suffix: reduce such an `answer` column to the final value before training.
+- Normalization reads `\boxed{42}`, a lone `**42**`, and leading "The answer is" / "Therefore". Several bold spans (`**7** or **8**`) stay a hedge.
+- It takes the rightmost `\boxed{...}` and matches braces by depth, so `\boxed{\frac{1}{2}}` survives.
+- It does not split a GSM8K-style `#### N` suffix, so reduce such an `answer` column to the final value before training.
 
 ### Multiple choice
 
-A row with `choices` switches `exam_qa` to letter grading and appends the choices to the prompt, each led by its letter. A choice already labeled with its own letter (`"B: Jupiter"`) is shown as written; more than ten choices are refused.
+If a row has `choices`, `exam_qa` switches to letter grading and appends the choices to the prompt, each one prefixed with its letter. A choice that is already labeled with its own letter (`"B: Jupiter"`) is shown as written. More than ten choices are refused.
 
-- The response's letter (A–J) is extracted and compared to the expected one. The forms are tried in this order and the first one present decides: "The answer is A", "Answer: A" ending its line (also "**Answer:** A"), `\boxed{A}`, "(A)", "A.", "Option A", a bare "A".
-- In prose only an uppercase letter standing alone counts ("the answer is a tie" and "the answer is definitely C" name no choice), and after "Answer:" only a letter that ends its line ("Answer: A close look…", "Answer: I, II and III" and "Answer: H2O" name no choice, and "Answer: B - Jupiter" is not read). A boxed, bracketed or bare letter may be lowercase.
+- The letter (A–J) is extracted from the response and compared to the expected one. The following forms are tried in order, and the first one present is used: "The answer is A" or `The answer is \boxed{A}`, "Answer: A" or "**Answer:** A" at the end of a line, `\boxed{A}`, "(A)", "A.", "Option A", and a bare "A". If several "answer is" forms name a letter, the last one is used, even if it is in a condition or on a wrong option: "The answer is A. If the answer is C, the units would not match." and "The answer is A. A common wrong answer is C." are both read as C.
+- In prose, only an uppercase letter standing alone counts, so "the answer is a tie" and "the answer is definitely C" do not name a choice. After "Answer:", only a letter that ends its line counts, so "Answer: A close look…", "Answer: I, II and III" and "Answer: H2O" do not name a choice, and "Answer: B - Jupiter" is not read. A boxed, bracketed or bare letter may be lowercase.
 - `answer` may be that letter or a 0-based int index into `choices` (MMLU ships the index).
-- A digit string raises: convert ARC's numeric `answerKey` labels (`"1"`–`"5"`, 1-based) to letters when preparing the data.
-- Anything else, an out-of-range index included, raises at episode start.
+- A digit string raises, so convert ARC's numeric `answerKey` labels (`"1"`–`"5"`, 1-based) to letters when preparing the data.
+- Anything else, including an out-of-range index, raises at episode start.
 
 ## Dataset
 
@@ -95,7 +95,7 @@ python scripts/environments/inference/eval_env.py --env_type exam_qa \
     --base_url http://localhost:8000/v1 --model <served-name> --num_examples 100
 ```
 
-Flags, output files and the `--training_config` contract: [Evaluation](../../evaluation.md).
+[Evaluation](../../evaluation.md) covers the flags, output files and the `--training_config` contract.
 
 ## Related pages
 

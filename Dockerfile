@@ -25,7 +25,7 @@ ENV PYTHONDONTWRITEBYTECODE=1
 
 # uv installs the locked set into the system interpreter — NGC's split /usr vs /usr/local layout
 # rejects `uv sync`; --break-system-packages opts past PEP 668.
-ARG UV_VERSION=0.10.12
+ARG UV_VERSION=0.13.15
 ENV UV_SYSTEM_PYTHON=1
 ENV UV_BREAK_SYSTEM_PACKAGES=1
 ENV UV_LINK_MODE=copy

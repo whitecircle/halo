@@ -36,6 +36,7 @@ from tests.common.distributed import group_max_abs_diff
 from tests.common.ep_stubs import gloo_ep_dispatch
 from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import single_process_ep_config
+from tests.common.routing_ties import partner_noise
 from tests.common.tiny_models import (
     TINY_MOE_FAMILIES,
     TINY_UNWRAPPED_COMPOSITE_FAMILIES,
@@ -130,25 +131,6 @@ def _on_cpu():
         yield
 
 
-def _partner_noise(index: int, adds: bool):
-    """A decoder pre-hook adding, on a partner other than its TP group's first, the same seeded noise to the layer's
-    input at every call."""
-    noise: dict[int, torch.Tensor] = {}
-
-    def add_noise(module, args, kwargs):
-        if not adds:
-            return None
-        hidden = args[0] if args else kwargs["hidden_states"]
-        if index not in noise:
-            draw = torch.randn(hidden.shape, generator=torch.Generator().manual_seed(SEED + index))
-            noise[index] = PARTNER_NOISE * hidden.detach().std() * draw.to(hidden)
-        if args:
-            return (hidden + noise[index], *args[1:]), kwargs
-        return args, {**kwargs, "hidden_states": hidden + noise[index]}
-
-    return add_noise
-
-
 def _agreement_hooks(blocks: list[torch.nn.Module]) -> int:
     """The input-agreement pre-hooks ``blocks`` hold."""
     return sum(hasattr(hook, "agreed_group") for block in blocks for hook in block._forward_pre_hooks.values())
@@ -161,7 +143,9 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
         blocks = layers or [block for _, block in ep_claimed_blocks(model)]
         enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
         for index, decoder in enumerate(model.model.layers):
-            decoder.register_forward_pre_hook(_partner_noise(index, rank != 0), with_kwargs=True)
+            decoder.register_forward_pre_hook(
+                partner_noise(index, {}, rank != 0, scale=PARTNER_NOISE, seed=SEED), with_kwargs=True
+            )
         picks: dict[int, list[torch.Tensor]] = {index: [] for index in range(len(blocks))}
         if layers:
             for layer in layers:
@@ -243,7 +227,9 @@ def _replica_worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> N
         tp_ranks = tuple(dist.get_process_group_ranks(partners))
         is_lead = rank == tp_ranks[0]
         for index, decoder in enumerate(model.model.layers):
-            decoder.register_forward_pre_hook(_partner_noise(index, not is_lead), with_kwargs=True)
+            decoder.register_forward_pre_hook(
+                partner_noise(index, {}, not is_lead, scale=PARTNER_NOISE, seed=SEED), with_kwargs=True
+            )
         own: list[torch.Tensor] = []
         agreed: list[torch.Tensor] = []
         for block in blocks:

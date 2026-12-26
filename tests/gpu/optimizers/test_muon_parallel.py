@@ -1,14 +1,15 @@
 #!/usr/bin/env python
-"""Muon through ``DistributedSFTTrainer`` under EP2, TP2 and expert TP2, on a tiny Qwen3-MoE: train, then save, exact
-resume and export.
+"""Muon through ``DistributedSFTTrainer`` under EP2, TP2, expert TP2, FSDP2 at ep1 and two expert-replica layouts, on a
+tiny Qwen3-MoE: train, then save, exact resume and export.
 
-Stochastic rounding is keyed by step and name, never rank, so replicated parameters must end bitwise equal across
-ranks.
+Stochastic rounding is keyed by step and name, never rank, so replicated parameters, and the expert copies of several
+EP groups, must end bitwise equal across ranks.
 """
 
 import argparse
 import math
 import os
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -41,12 +42,33 @@ POISON_STEP = 4
 SAVE_STEP = 3
 LEARNING_RATE = 2e-3
 MAX_LENGTH = 128
-MODES = {"ep2": {"ep_size": 2}, "tp2": {"tp_size": 2}, "etp2": {"expert_tp_size": 2}}
+
+
+class _Mode(NamedTuple):
+    """The run's ``ParallelismConfig`` fields on ``world_size`` ranks. ``whole_copies``: some parameter sits whole on
+    every rank, which FSDP2 at ep1 leaves none of. ``expert_replicas``: two EP groups each hold all the experts, so every
+    expert has two copies (an expert_replica_size of 2) and one rank's optimizer shard carries the moments both share."""
+
+    fields: dict
+    world_size: int
+    whole_copies: bool = True
+    expert_replicas: bool = False
+
+
+MODES = {
+    "ep2": _Mode({"ep_size": 2}, 2),
+    "tp2": _Mode({"tp_size": 2}, 2),
+    "etp2": _Mode({"expert_tp_size": 2}, 2),
+    "ep1": _Mode({}, 2, whole_copies=False),
+    "ep1_whole": _Mode({"fsdp_shard_ep1_experts": False}, 2, expert_replicas=True),
+    "ep2_dp2": _Mode({"ep_size": 2}, 4, expert_replicas=True),
+}
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--mode", choices=sorted(MODES), required=True)
 ARGS = parser.parse_args()
-FIELDS = MODES[ARGS.mode]
+MODE = MODES[ARGS.mode]
+FIELDS = MODE.fields
 
 
 def sft_args(output_dir: str, *, max_steps: int = TOTAL_STEPS, save_every: int | None = None) -> SFTConfig:
@@ -95,7 +117,21 @@ def replicated_parameter_spread(model) -> tuple[int, float]:
     return len(replicated), spread
 
 
-@gpu_test_main(exact_world_size=2, prefix=f"muon_parallel_{ARGS.mode}")
+def expert_replica_spread(model) -> tuple[int, float]:
+    """COLLECTIVE over each EP layer's expert-replica group. ``(expert tensors compared, largest spread)`` across the EP
+    groups that each hold a whole copy of this rank's experts; ``(0, nan)`` where no EP group or FSDP2 holds them so."""
+    layers = ep_layers(model)
+    config = layers[0].ep_config if layers else None
+    if config is None or config.experts_fsdp_managed or not config.needs_expert_grad_sync:
+        return 0, float("nan")
+    experts = [param for layer in layers for _, param in layer.expert_named_params()]
+    spread = max_or_nan(
+        (group_max_abs_diff(param, config.expert_replica_group) for param in experts), default=float("nan")
+    )
+    return len(experts), spread
+
+
+@gpu_test_main(exact_world_size=MODE.world_size, prefix=f"muon_parallel_{ARGS.mode}")
 def run(ctx):
     torch.cuda.set_device(ctx.device)
     if FIELDS.get("ep_size", 1) > 1:
@@ -149,7 +185,12 @@ def run(ctx):
     finite = [loss for loss in losses if math.isfinite(loss)]
     checks["loss_descended_over_the_finite_steps"] = len(finite) >= TOTAL_STEPS - 1 and finite[-1] < finite[0]
     count, spread = replicated_parameter_spread(trainer.model)
-    checks["replicated_parameters_bitwise_equal"] = count > 0 and spread == 0.0
+    if MODE.whole_copies:
+        checks["replicated_parameters_bitwise_equal"] = count > 0 and spread == 0.0
+    if MODE.expert_replicas:
+        expert_count, expert_spread = expert_replica_spread(trainer.model)
+        checks["expert_replicas_bitwise_equal"] = expert_count > 0 and expert_spread == 0.0
+        log(f"  {ARGS.mode}: {expert_count} expert tensors across the EP groups, spread {expert_spread:.2e}")
     log(
         f"  {ARGS.mode}: Muon leg {len(muon)}, scalar leg {len(scalar)}; step {CONTROL_STEP} moved "
         f"{len(moved & muon)}/{len(moved & scalar)}, step {POISON_STEP} moved {sorted(skipped)[:3]}; losses {losses}; "

@@ -2,16 +2,14 @@
 on one rank (``.numpy()`` on bf16/fp8) inside the ``all_gather_object`` would hang peers."""
 
 import datetime
-import json
 import logging
-import os
 
 import pytest
 import torch
 import torch.distributed as dist
 
 from halo.runtime.consensus import _value_digest, assert_rank_uniform
-from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo import gloo_rank_results
 
 WORLD_SIZE = 2
 PG_TIMEOUT = datetime.timedelta(seconds=90)
@@ -37,11 +35,11 @@ def _outcome(recorder: _Recorder, value, label: str, **kwargs) -> dict[str, obje
     return {"error": error, "warnings": list(recorder.messages)}
 
 
-def _worker(rank: int, tmp_dir: str) -> None:
+def _worker(rank: int) -> dict[str, dict]:
     recorder = _Recorder()
     logging.getLogger("halo.runtime.consensus").addHandler(recorder)
     divergent_shape = tuple(torch.zeros(2, 4 + rank).shape)
-    outcomes = {
+    return {
         label: _outcome(recorder, value, label, **kwargs)
         for label, value, kwargs in (
             ("agree", {"step": 3}, {"strict": True}),
@@ -51,14 +49,10 @@ def _worker(rank: int, tmp_dir: str) -> None:
             ("default", divergent_shape, {}),
         )
     }
-    with open(os.path.join(tmp_dir, f"rank{rank}.json"), "w") as handle:
-        json.dump(outcomes, handle)
 
 
-def test_divergence_raises_or_warns_on_every_rank_and_agreement_passes(tmp_path):
-    run_gloo_ranks(_worker, WORLD_SIZE, str(tmp_path), pg_timeout=PG_TIMEOUT)
-    for rank in range(WORLD_SIZE):
-        outcomes = json.loads((tmp_path / f"rank{rank}.json").read_text())
+def test_divergence_raises_or_warns_on_every_rank_and_agreement_passes():
+    for rank, outcomes in enumerate(gloo_rank_results(_worker, WORLD_SIZE, pg_timeout=PG_TIMEOUT)):
         for label in ("agree", "same_shape"):
             assert outcomes[label] == {"error": None, "warnings": []}, f"rank {rank} {label}: {outcomes[label]}"
         expected = f"[assert_rank_uniform:strict] {_DIVERGENCE}"

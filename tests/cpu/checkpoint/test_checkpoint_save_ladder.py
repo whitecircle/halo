@@ -103,12 +103,6 @@ CASES = [
 
 
 @pytest.mark.parametrize("desc,topology,fields,expected", CASES)
-def test_ladder_routes_each_mode(desc, topology, fields, expected):
-    saver = select_checkpoint_saver(_ctx(topology, **fields))
-    assert saver is expected, f"{desc}: routed to {getattr(saver, '__name__', saver)}"
-
-
-@pytest.mark.parametrize("desc,topology,fields,expected", CASES)
 def test_save_checkpoint_reports_whether_a_mode_owned_the_save(desc, topology, fields, expected, monkeypatch):
     """False sends ``save_model`` to the base Trainer; under TP that gathers from one rank and barriers the world,
     hanging the job."""

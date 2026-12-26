@@ -11,6 +11,7 @@ import os
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import pyarrow as pa
@@ -21,7 +22,7 @@ from halo.callbacks.teacher_targets_checkpoint import find_saved_teacher_targets
 from halo.checkpoint.atomic import staged_file
 from halo.configs.distillation import MAX_TEACHER_TARGET_SAMPLES, TEACHER_TARGET_DISTILL_LOSSES
 from halo.data.collators.teacher_targets import TEACHER_TARGET_CACHE_COLUMNS
-from halo.data.pipeline.coordinated_map import run_load_rank_first
+from halo.data.pipeline.coordinated_map import coordinated_dataset_operation
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.runtime.consensus import DeferredRankFailure, reject_across_ranks
 from halo.trainers.distillation.divergences import resolve_vocab_width_of_rows
@@ -345,6 +346,18 @@ def resolve_teacher_targets_vocab_width(targets: TeacherTargets, config, tokeniz
     return width
 
 
+def _flattened_cache_file_name(dataset: Dataset, token_digests: Mapping[str, str]) -> str:
+    """Names the flattened copy by the rows' content, the token columns through ``token_digests``: a plain filter keeps
+    its source's cache stamp, two selections of one file share its path, and ``_fingerprint`` differs across ranks."""
+    digest = hashlib.sha256(json.dumps(token_digests, sort_keys=True).encode())
+    digest.update(dataset.features.arrow_schema.serialize())
+    for column in [name for name in dataset.column_names if name not in token_digests]:
+        for table in dataset.select_columns([column]).with_format("arrow").iter(batch_size=REFERENCE_SCAN_ROWS):
+            for batch in table.combine_chunks().to_batches():
+                digest.update(batch.serialize())
+    return f"flattened-{digest.hexdigest()}.arrow"
+
+
 def attach_teacher_targets(dataset: Dataset, split: str, targets: TeacherTargets, settings: Mapping) -> Dataset:
     """COLLECTIVE: ``dataset`` with ``split``'s target columns beside its own, once its identity (row count, token
     digests, ``settings``) matches the one the producer recorded; raises on every rank otherwise."""
@@ -386,7 +399,19 @@ def attach_teacher_targets(dataset: Dataset, split: str, targets: TeacherTargets
 
     rows = guard.run(read)
     guard.reject()
-    # Concatenating an indexed input flattens every input, which would copy the cache beside its shards on each rank.
+    # Concatenating an indexed input flattens every input on every rank, the targets too, so the rows are flattened
+    # alone first, into one file the load rank writes.
     if dataset._indices is not None:
-        dataset = run_load_rank_first(dataset.flatten_indices, f"Flattening the '{split}' rows for teacher_targets")
+        operation_name = f"Flattening the '{split}' rows for teacher_targets"
+        guard = DeferredRankFailure(operation_name)
+        cache_file_name = guard.run(lambda: _flattened_cache_file_name(dataset, identity["token_digests"]))
+        guard.reject()
+        # flatten_indices runs this map but takes no load_from_cache_file.
+        dataset = coordinated_dataset_operation(
+            partial(dataset.map, batched=True, desc=operation_name),
+            dataset,
+            operation_name,
+            num_proc=None,
+            cache_file_name=cache_file_name,
+        )
     return concatenate_datasets([dataset, rows], axis=1)

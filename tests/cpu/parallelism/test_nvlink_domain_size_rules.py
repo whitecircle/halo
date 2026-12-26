@@ -1,6 +1,5 @@
 #!/usr/bin/env python
-"""``nvlink_domain_size`` rules beyond the single-node clamp (``test_nvlink_domain_clamp_logging.py``); each
-silently mis-shapes node-local groups if it regresses."""
+"""``nvlink_domain_size`` rules; each silently mis-shapes node-local groups if it regresses."""
 
 from __future__ import annotations
 
@@ -55,7 +54,9 @@ def test_the_clamp_line_is_info_and_only_on_the_global_main_process():
     with patch.object(parallelism_config_module, "logger") as main_logger:
         create_config(nvlink_domain_size=72, world_size=8, gpus_per_node=8, rank=0)
     info_lines = [str(call.args[0]) for call in main_logger.info.call_args_list]
-    assert any("clamping" in line for line in info_lines), f"the clamp must be INFO: {info_lines}"
+    assert any("(72)" in line and "clamping to 8" in line for line in info_lines), (
+        f"the INFO line must give the requested and the clamped size: {info_lines}"
+    )
 
     with patch.object(parallelism_config_module, "logger") as worker_logger:
         cfg = create_config(nvlink_domain_size=72, world_size=8, gpus_per_node=8, rank=3)
@@ -66,11 +67,10 @@ def test_the_clamp_line_is_info_and_only_on_the_global_main_process():
     assert cfg.nvlink_domain_size == 8, "the clamp itself must NOT be rank-gated, only its log line"
 
 
-def test_the_clamped_value_is_what_the_rank_math_uses():
-    """An unclamped 72 reports 0 domains and takes every node-local group's size with it."""
-    cfg = create_config(nvlink_domain_size=72, world_size=8, gpus_per_node=8)
-    assert cfg.nvlink_domain_size == 8
-    assert cfg.num_nvlink_domains == 1, "the clamped domain must yield exactly one domain"
+def test_an_unclamped_domain_logs_nothing_about_clamping():
+    with patch.object(parallelism_config_module, "logger") as logger:
+        create_config(nvlink_domain_size=8, world_size=8, gpus_per_node=8)
+    assert not any("clamping" in str(call.args[0]) for call in logger.info.call_args_list)
 
 
 def test_an_ep_group_sized_to_the_unclamped_domain_would_have_been_rejected():

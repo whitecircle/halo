@@ -65,13 +65,13 @@ jobs:
             // main is what lets GITHUB_TOKEN maintain it — and main's reviewed-PR rule stays
             // exception-free. API commits arrive GitHub-signed, satisfying the org signed-commit
             // rule on every branch. Two failure modes are handled: a sha race with a concurrent
-            // approval (refetch and retry once), and a permission/missing-branch rejection — fail
+            // approval (refetch and retry after a random wait), and a permission/missing-branch rejection — fail
             // LOUD on the issue, because a silent workflow error looks like a successful approval.
             const path = '.github/APPROVED_CONTRIBUTORS';
             const branch = 'allowlist';
             const approveOne = async (user) => {
               let lastErr;
-              for (let attempt = 0; attempt < 2; attempt++) {
+              for (let attempt = 1; attempt <= 6; attempt++) {
                 let file;
                 try { ({ data: file } = await github.rest.repos.getContent({ owner, repo, path, ref: branch })); }
                 catch (e) { return e; }
@@ -87,7 +87,11 @@ jobs:
                     sha: file.sha,
                   });
                   return 'approved';
-                } catch (e) { lastErr = e; }
+                } catch (e) {
+                  if (e.status !== 409) return e;
+                  lastErr = e;
+                  await new Promise((resolve) => setTimeout(resolve, Math.random() * 2000 * attempt));
+                }
               }
               return lastErr;
             };

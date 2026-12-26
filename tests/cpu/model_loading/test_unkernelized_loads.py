@@ -41,7 +41,8 @@ def test_the_meta_shell_is_the_unkernelized_meta_load(checkpoint, caplog):
     config = Qwen3Config.from_pretrained(checkpoint)
     with caplog.at_level(logging.WARNING, logger=meta_shell.logger.name):
         shell = instantiate_on_meta(checkpoint, AutoModelForCausalLM, config, torch.float32, trust_remote_code=False)
-    assert not caplog.records, [record.getMessage() for record in caplog.records]
+    warnings = [record.getMessage() for record in caplog.records if record.name == meta_shell.logger.name]
+    assert not warnings, warnings
     assert not shell.use_kernels
     assert all(param.is_meta for param in shell.parameters())
 

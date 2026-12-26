@@ -13,11 +13,10 @@ ulimits, the scratch mounts and `.env`. Docker can be the local or rootless
 socket, Docker Desktop, the active Docker context or a remote `DOCKER_HOST`.
 Podman can be rootless or rootful, through its socket or the daemonless CLI.
 
-On Windows, `whitehalo` reaches Docker only from inside a WSL 2 distro, for
-example through Docker Desktop on the WSL 2 engine with WSL integration turned
-on for that distro, or through a Docker daemon running in the distro. From
-native Windows Python, every command except `version`, `schema` and
-`probe-server` stops with exit code 2, dry runs included.
+On Windows, `whitehalo` can only reach Docker from inside a WSL 2 distro. That could be Docker
+Desktop on the WSL 2 engine with WSL integration enabled for that distro, or a Docker daemon running
+in the distro. From native Windows Python, every command except `version`, `schema` and
+`probe-server` exits with code 2, including dry runs.
 
 Inside a Halo container, `whitehalo` runs `halo launch` or `halo run` directly,
 with no nested container.
@@ -51,13 +50,12 @@ whitehalo setup --with-vllm-inkling2
 whitehalo setup --engine podman
 ```
 
-By default `setup` pulls the tags of the release the package pins: `whitehalo`
-1.3.1 pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` or
-`hopper-1.3.1`. It tags each image locally twice, as `halo:blackwell-1.3.1` and
-`halo:blackwell` for example, unless you pass `--no-retag`. `--version` pulls
-another release and `--moving` the moving tags. `whitehalo images` shows which
-of these images you have, and `whitehalo jobs` lists the Halo containers that
-are running (`--all` adds stopped ones).
+By default, `setup` pulls the tags of the release the package pins, so `whitehalo` 1.3.1 pulls
+`public.ecr.aws/whitecircle/halo:blackwell-1.3.1` or `hopper-1.3.1`. It then tags each image locally
+twice, as `halo:blackwell-1.3.1` and `halo:blackwell` for example, unless you pass `--no-retag`. Use
+`--version` to pull another release and `--moving` for the moving tags. You can see which of these
+images you have with `whitehalo images`, and which Halo containers are running with `whitehalo jobs`
+(`--all` also shows stopped ones).
 
 ## Launch training, tools, and shells
 
@@ -81,60 +79,56 @@ whitehalo shell
 
 `-n`, `-a`, `-p`, `--numa-binding` and `--halo-rollout-backend` work as they do
 for [`halo launch`](cli.md#halo-launch). `launch` and `shell` give the
-container every GPU, while `run` gives it none: pass `--gpus all` or
+container every GPU, while `run` gives it none. Pass `--gpus all` or
 `--gpus 0,1` to a tool that needs a GPU. Your `~/.aws` is not mounted unless
 you pass `--aws auto`, or `--aws <dir>` for another directory; it mounts
 read-only at `/root/.aws`.
 
-Outside a Halo checkout, `whitehalo launch` runs the recipes in the image's own
-`/workspace`. It mounts `./checkpoints` at `/workspace/checkpoints`, or any
-explicit `--output_dir` path, so saved checkpoints survive `--rm`. Run from the
-root of a Halo checkout (a directory with `halo/`, `scripts/training/` and
-`pyproject.toml`), or given `--repo /path/to/halo`, it mounts that checkout at
-`/workspace`.
-The image keeps its release's dependencies, so a checkout of `main` between
-releases needs an image built from it ([Installation](installation.md#2-get-the-image)).
-Build one in the checkout with `make build-blackwell` or `make build-hopper`, and
-pass it to `whitehalo launch` as `--image halo:blackwell` or `--image halo:hopper`.
+Outside a Halo checkout, `whitehalo launch` runs the recipes in the image's own `/workspace`. It
+mounts `./checkpoints` at `/workspace/checkpoints`, or any explicit `--output_dir` path, so your
+checkpoints survive `--rm`. If you're in the root of a Halo checkout (a directory containing
+`halo/`, `scripts/training/` and `pyproject.toml`), or pass `--repo /path/to/halo`, it mounts that
+checkout at `/workspace` instead. The image has the dependencies of the release it was built from,
+so for a checkout of `main` between releases you'll need an image built from that checkout
+([Installation](installation.md#2-get-the-image)). You can build an image in the checkout with
+`make build-blackwell` or `make build-hopper` and then pass it to `whitehalo launch` as
+`--image halo:blackwell` or `--image halo:hopper`.
 
-A config file outside a Halo checkout is mounted alone, read-only, at its own
-path. A dataset or template the config names beside it is missing in the
-container, and the plan warns with its name. Mount it with
-`--mount HOST:HOST:ro` and give its absolute path in the config, because a
-relative path resolves against `/workspace` in the container.
+A config file outside a Halo checkout is mounted alone and read-only at its own path. For a local
+launch without a checkout, if an absolute `output_dir` in that file goes through a host symlink,
+`whitehalo` passes the resolved path to the trainer. An explicit `--output_dir` still wins. If the config
+names a dataset or template that lives next to it, that file won't exist in the container, and the
+plan warns you with its name. Mount it with `--mount HOST:HOST:ro` and use its absolute path in the
+config, since a relative path resolves against `/workspace` in the container.
 
 ## Environment values and the container host
 
-`--env NAME=VALUE` keeps the value out of the plan, the printed command and the
-process list. whitehalo passes single-line values to the CLI in a file that has
-no name on disk, as `--env-file /dev/fd/N`. A run killed by any signal leaves
-nothing in `TMPDIR`.
+`--env NAME=VALUE` keeps the value out of the plan, the printed command and the process list.
+whitehalo passes single-line values to the CLI in a file that has no name on disk, as
+`--env-file /dev/fd/N`. Even if the run is killed by a signal, nothing is left in `TMPDIR`.
 
-An env file ends a value at a newline, so a multi-line value reaches the
-container as `-e NAME`, read from the docker or podman process's own
-environment. Your user and root can read it in `/proc/<pid>/environ` while that
-process runs. whitehalo refuses a multi-line value under a name the CLI reads
-itself: one that starts with `DOCKER_`, `CONTAINER_`, `CONTAINERS_`, `XDG_`,
-`LD_` or `DYLD_`, or one the CLI's environment already holds with another value.
-Every value is stored in the container's configuration, where `docker inspect`
-shows it to anyone who can reach the daemon.
+An env file ends a value at a newline, so a multi-line value is passed to the container as
+`-e NAME`, which reads the value from the docker or podman process's own environment. Your user and
+root can read it in `/proc/<pid>/environ` while that process is running. whitehalo refuses a
+multi-line value under a name the CLI reads itself, either one that starts with `DOCKER_`,
+`CONTAINER_`, `CONTAINERS_`, `XDG_`, `LD_` or `DYLD_`, or one the CLI's environment already holds
+with a different value. Every value is stored in the container's configuration, where
+`docker inspect` shows it to anyone who can reach the daemon.
 
-`DOCKER_HOST` takes `unix://`, `tcp://`, `http://` and `https://`. Podman's
-`CONTAINER_HOST` takes the same schemes except `https://`. An `ssh://` or
-`npipe://` host, an `https://` host under Podman, or a `DOCKER_CERT_PATH` that
-is not a directory fails the first command that needs the engine with exit
-code 2. `probe-server`, `version`, `schema` and all commands inside a Halo
-container never read them.
+`DOCKER_HOST` accepts `unix://`, `tcp://`, `http://` and `https://`. Podman's `CONTAINER_HOST`
+accepts the same schemes except `https://`. An `ssh://` or `npipe://` host, an `https://` host under
+Podman, or a `DOCKER_CERT_PATH` that is not a directory makes the first command that needs the
+engine exit with code 2. `probe-server`, `version`, `schema` and all commands inside a Halo
+container never read these variables.
 
-With `--engine auto`, the default, whitehalo takes `DOCKER_HOST` or the active
-Docker context first, then a Docker socket that accepts a connection. Podman
-comes next: `CONTAINER_HOST`, a Podman socket that accepts a connection or
-refuses your user, or the daemonless `podman` CLI on a host with no `docker`
-CLI. A Docker socket file that nothing listens on, such as one a stopped daemon
-left behind, or one your user may not open, is used only when none of these is
-found, so the error names that daemon or the missing permission.
-`--engine docker` follows the same order without the Podman step, and
-`WHITEHALO_ENGINE=docker` or `podman` turns `auto` into that engine.
+With `--engine auto` (the default), whitehalo tries `DOCKER_HOST` or the active Docker context
+first, then a Docker socket that accepts a connection. It then tries Podman: `CONTAINER_HOST`, a
+Podman socket that accepts a connection or refuses your user, or the daemonless `podman` CLI on a
+host with no `docker` CLI. Only if it finds none of these does whitehalo fall back to a Docker
+socket file that nothing listens on, such as one a stopped daemon left behind, or that your user may
+not open. In that case, the error names that daemon or the missing permission. `--engine docker`
+follows the same order without the Podman step, and `WHITEHALO_ENGINE=docker` or `podman` turns
+`auto` into that engine.
 
 A dry run that cannot reach the engine still prints a plan, with a warning. A
 real run asks the engine whether it needs `--runtime nvidia`, whether it is
@@ -148,16 +142,15 @@ Docker or Podman daemon it can reach.
 
 ## Python SDK
 
-Every request, option, and report is a strictly typed frozen `msgspec.Struct`
+Every request, option and report is a strictly typed frozen `msgspec.Struct`
 or `StrEnum`.
 
-A relative host path in a request starts from the client's directory,
-`HaloClient(cwd=...)`, which is the process's working directory unless you pass
-one; the CLI always uses the current directory. That holds for the config file,
-`ExplicitEnvFile` (`--env-file`), `LocalRepo` (`--repo`), `ExplicitAwsMount`
-(`--aws`), `ExplicitScratch` (`--scratch`) and the host side of a `BindMount`
-(`--mount`). A relative `--mount` host path is a directory there, never a
-Docker named volume.
+A relative host path in a request is resolved against the client's directory, `HaloClient(cwd=...)`,
+which is the process's working directory unless you pass one. The CLI always uses the current
+directory. This applies to the config file, `ExplicitEnvFile` (`--env-file`), `LocalRepo`
+(`--repo`), `ExplicitAwsMount` (`--aws`), `ExplicitScratch` (`--scratch`) and the host side of a
+`BindMount` (`--mount`). A relative `--mount` host path is a directory there, never a Docker named
+volume.
 
 ```python
 from pathlib import Path
@@ -197,7 +190,7 @@ with wh.HaloClient() as client:
     job.wait()
 ```
 
-Custom training scripts in a fork work via `wh.custom_method(...)` and
+To run a custom training script from a fork, use `wh.custom_method(...)` and
 `wh.LocalRepo(path=...)`:
 
 ```python
@@ -215,16 +208,15 @@ with wh.HaloClient() as client:
     )
 ```
 
-## Agent-native CLI interface
+## CLI for agents and scripts
 
 - `--format json`, or a stdout that is not a terminal, prints JSON on stdout
   and sends progress and diagnostics to stderr. `WHITEHALO_FORMAT=json` or
   `text` sets the default.
 - `whitehalo schema all` (or `whitehalo schema launch`, one per command) prints
   the draft 2020-12 JSON Schema of the request, response and error structs.
-- Every command but `schema` and `version` takes
-  `--request-json <json-or-@file>`, validated strictly by `msgspec`. Only
-  `--format` may go beside it.
+- Every command but `schema` and `version` accepts `--request-json <json-or-@file>`, validated
+  strictly by `msgspec`. Only `--format` may be passed alongside it.
 - Exit codes: `0` OK, `1` runtime failure, `2` usage/config
   error, `10` CLI missing, `11` engine not running, `12` socket permission
   denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image

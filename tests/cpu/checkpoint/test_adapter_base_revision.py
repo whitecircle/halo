@@ -21,7 +21,6 @@ from halo.checkpoint.tools import adapter_merge, bf16_conversion
 from halo.checkpoint.tools.adapter_merge import merge_peft_adapter
 from halo.checkpoint.tools.offline_export import resolve_adapter_base_revision
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIGHTS_REVISION_ATTR, weights_read_at
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE
@@ -35,6 +34,7 @@ from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.grpo.rollout import adapter_sync
 from halo.weight_sync.clients.base import ServedBase
 from tests.common.checkpoint_io import safetensors_state_dict, save_context
+from tests.common.cp_model import one_rank_cp
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model, word_level_tokenizer
@@ -130,7 +130,7 @@ def test_a_peft_save_records_the_commit_the_base_was_read_at(snapshots, tmp_path
 def _under_cp(model: torch.nn.Module) -> UlyssesModel:
     """The CP wrapper the CP loaders return, built eager (flash-attn cannot instantiate on CPU)."""
     model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-    return UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    return one_rank_cp(model)
 
 
 @pytest.mark.parametrize("cp", [False, True], ids=["plain", "cp-wrapped"])

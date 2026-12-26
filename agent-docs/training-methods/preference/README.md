@@ -9,7 +9,9 @@ Three methods learn from comparisons and KTO from per-row binary labels. Pick by
 | `prompt` / `completion` / `label` | [KTO](kto.md) | Unpaired thumbs-up/down feedback |
 | `prompt` / `chosen` / `rejected` → scorer | [Reward modeling](../reward-modeling.md) | A Bradley-Terry score head for rejection sampling or RL |
 
-For several scored completions per prompt use [Offline GRPO](../grpo/offline.md), to generate during training [Online GRPO](../grpo/online.md) or [Async GRPO with Environments](../async-grpo/README.md), and for one good completion per prompt [SFT](../sft.md).
+For several scored completions per prompt use [Offline GRPO](../grpo/offline.md). To generate during training
+use [Online GRPO](../grpo/online.md) or [Async GRPO with Environments](../async-grpo/README.md). For one good
+completion per prompt use [SFT](../sft.md).
 
 ## Dataset format
 
@@ -19,11 +21,17 @@ The three pairwise methods share one format, all fields `list[dict]` messages:
 {"prompt": [{"role": "user", "content": "What is the capital of France?"}], "chosen": [{"role": "assistant", "content": "Paris is the capital of France."}], "rejected": [{"role": "assistant", "content": "France is in Europe."}]}
 ```
 
-`prompt` is the conversation up to divergence; `chosen` and `rejected` are the competing completions. Reward modeling also reads implicit-prompt datasets. KTO's unpaired shape is on its own page. Full contract: [Dataset Formats](../../data/dataset-formats.md#preference-dposmpo).
+`prompt` is the conversation up to the point of divergence, and `chosen` and `rejected` are the two
+competing completions. Reward modeling also uses implicit-prompt datasets. KTO uses an unpaired shape,
+covered on its own page. [Dataset Formats](../../data/dataset-formats.md#preference-dposmpo) has the full
+contract.
 
 ## Parallelism
 
-All four run EP, TP, ETP, EP+TP and PP (DPO and KTO precompute-only). SMPO alone declares CP support: it CP-aggregates its per-sequence log-prob sums, while DPO and KTO run TRL's CP-unaware loss path and the reward head needs the whole sequence to pool. Full matrix: [Trainer Compatibility](../../reference/trainer-architecture.md#trainer-compatibility).
+All four run EP, TP, ETP, EP+TP and PP, but DPO and KTO are precompute-only under PP. Only SMPO declares CP
+support: it CP-aggregates its per-sequence log-prob sums, while DPO and KTO run TRL's CP-unaware loss path and
+the reward head needs the whole sequence to pool.
+[Trainer Compatibility](../../reference/trainer-architecture.md#trainer-compatibility) has the full matrix.
 
 ## Launch
 

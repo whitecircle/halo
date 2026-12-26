@@ -4,6 +4,7 @@ behind ``Xid 145`` spam."""
 
 from __future__ import annotations
 
+import json
 import sys
 
 import pytest
@@ -74,8 +75,10 @@ def test_a_link_reporting_only_fec_bins_is_still_assessed():
     assert not result["marginal"]
 
 
-def _stub_nvidia_smi(monkeypatch, speeds: dict[int, dict[int, str | None]]) -> None:
-    """Each listed link reports clean counters; ``None``: no ``nvlink -s`` line at all."""
+def _stub_nvidia_smi(
+    monkeypatch, speeds: dict[int, dict[int, str | None]], *, missing_counters: tuple[int, ...] = ()
+) -> None:
+    """A None speed omits the link from -s. missing_counters omits link indices from -e on every GPU."""
 
     def _answer(*args: str) -> str:
         if args == ("--list-gpus",):
@@ -83,7 +86,11 @@ def _stub_nvidia_smi(monkeypatch, speeds: dict[int, dict[int, str | None]]) -> N
         _nvlink, flag, _index, gpu = args
         links = speeds[int(gpu)]
         if flag == "-e":
-            return "".join(f"\t Link {link}: FEC Errors - 0: 1000\n\t Link {link}: Rx Errors: 0\n" for link in links)
+            return "".join(
+                f"\t Link {link}: FEC Errors - 0: 1000\n\t Link {link}: Rx Errors: 0\n"
+                for link in links
+                if link not in missing_counters
+            )
         return "".join(f"\t Link {link}: {speed}\n" for link, speed in links.items() if speed is not None)
 
     monkeypatch.setattr(nvlink_health, "_nvidia_smi", _answer)
@@ -111,13 +118,34 @@ def test_an_inactive_link_fails_the_check(monkeypatch, capsys, speed):
     assert "GPU 0 link  1: DOWN" in out and "1 down" in out, out
 
 
-def test_a_link_down_on_every_gpu_fails_the_check(monkeypatch, capsys):
+@pytest.mark.parametrize("missing_counters", [(), (1,)])
+def test_a_link_down_on_every_gpu_fails_the_check(monkeypatch, capsys, missing_counters):
     """An NVSwitch plane out leaves peer counts equal, so each link is judged on its own entry."""
-    _stub_nvidia_smi(monkeypatch, {0: {0: _UP, 1: "<inactive>"}, 1: {0: _UP, 1: "<inactive>"}})
+    _stub_nvidia_smi(
+        monkeypatch, {0: {0: _UP, 1: "<inactive>"}, 1: {0: _UP, 1: "<inactive>"}}, missing_counters=missing_counters
+    )
 
     assert nvlink_health.main() == 1
     out = capsys.readouterr().out
     assert "2 down" in out and "0 GPU(s) short of links" in out, out
+
+
+def test_json_includes_inactive_link_without_counters(monkeypatch, capsys):
+    _stub_nvidia_smi(monkeypatch, {0: {3: "<inactive>"}}, missing_counters=(3,))
+    monkeypatch.setattr(sys, "argv", ["nvlink_health.py", "--json"])
+
+    assert nvlink_health.main() == 1
+    link = json.loads(capsys.readouterr().out)["0"]["3"]
+    assert link["speed"] == "<inactive>" and not link["active"]
+    assert link["corrected_codewords"] is None and link["correction_rate"] is None
+
+
+@pytest.mark.parametrize("links", [{2: _UP}, {0: _UP, 2: _UP}])
+def test_active_link_without_counters_names_gpu_and_link(monkeypatch, links):
+    _stub_nvidia_smi(monkeypatch, {0: {0: _UP}, 1: links}, missing_counters=(2,))
+
+    with pytest.raises(RuntimeError, match="GPU 1 link 2"):
+        nvlink_health.main()
 
 
 def test_a_gpu_short_of_links_fails_the_check(monkeypatch, capsys):

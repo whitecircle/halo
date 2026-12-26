@@ -80,7 +80,8 @@ def kernel_checks(device, metrics: dict) -> dict[str, bool]:
         want = {"hidden": hidden.grad.clone(), "weight": head.weight.grad.clone()}
         hidden.grad, head.weight.grad = None, None
 
-        loss, predicted = fused_head_ce_sum(head, transform, hidden, targets)
+        # Pin chunk_mem_const=1 so the 2,048 rows still split across chunks and test cross-chunk grad accumulation.
+        loss, predicted = fused_head_ce_sum(head, transform, hidden, targets, chunk_mem_const=1)
         loss.backward()
         got = {"hidden": hidden.grad, "weight": head.weight.grad}
         loss_gap = _relative_gap(loss, reference)

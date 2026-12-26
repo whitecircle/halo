@@ -9,11 +9,12 @@ import halo.hardware as hardware
 from halo.hardware import GPU_PEAK_FLOPS, GpuPeak, _classify_gpu_name, detect_gpu_model, get_gpu_peak_flops
 
 # Dense bf16/fp16 tensor-core FLOPs per SM per clock. GA102 (A6000, A10) ships a lower per-SM rate than GA100, and
-# the Ada dies keep GA102's.
+# the Ada dies keep GA102's. A GeForce card runs either at half rate.
 _ARCH_BF16_FLOPS_PER_SM_CLOCK = {
     "ampere_ga100": 2048,
     "ampere_ga102": 1024,
     "ada": 1024,
+    "geforce": 512,
     "hopper": 4096,
     "blackwell": 8192,
 }
@@ -32,6 +33,9 @@ _DIE_SPECS = {
     "A10": (72, 1.695, "ampere_ga102"),
     "L4": (58, 2.040, "ada"),
     "L40S": (142, 2.520, "ada"),
+    "RTX_3060": (28, 1.777, "geforce"),
+    "RTX_3090": (82, 1.695, "geforce"),
+    "RTX_4090": (128, 2.520, "geforce"),
 }
 
 # Published peaks embed a nominal clock. This allows clock rounding but not marketing inflation (tens of percent).

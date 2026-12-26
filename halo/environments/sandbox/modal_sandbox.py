@@ -7,6 +7,7 @@ import contextlib
 import itertools
 import logging
 import math
+import os
 import threading
 import uuid
 import weakref
@@ -88,7 +89,9 @@ def require_modal():
 @atexit.register
 def close_live_executors() -> None:
     for executor in list(live_executors):
-        executor.close()
+        # A forked child inherits the registry, but the sandbox in it is its parent's, which still uses it.
+        if executor.pid == os.getpid():
+            executor.close()
 
 
 class ModalSandbox(SandboxExecutor):
@@ -138,6 +141,7 @@ class ModalSandbox(SandboxExecutor):
         self._sandbox: Any = None
         self._closed_sessions: list[ClosedSession] = []
         self.session_uids = SessionUids(SESSION_UIDS)
+        self.pid = os.getpid()
         live_executors.add(self)
 
     def open_session(self) -> "ModalSession":

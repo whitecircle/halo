@@ -57,50 +57,37 @@ def test_system_prompt_rejected_at_startup(env_grpo_module, tmp_path):
         env_grpo_module.main()
 
 
-def test_unknown_environment_type_fails_before_any_load(env_grpo_module, tmp_path):
-    """The probe env that hits the registry's refusal is built ahead of the distributed init and the model load."""
+@pytest.mark.parametrize(
+    ("settings", "rewrites_history", "refusal"),
+    [
+        ("environment_type: no_such_env", False, r"Unknown environment type: 'no_such_env'.*code_contests"),
+        (
+            "environment_type: native_math\nrollout_thinking: false\nenvironment_kwargs:\n  carry_reasoning: true",
+            False,
+            "carry_reasoning: true with rollout_thinking: false",
+        ),
+        (
+            "environment_type: code_contests\ntrain_on_sampled_tokens: false",
+            True,
+            "rewrites earlier turns.*train_on_sampled_tokens: true",
+        ),
+    ],
+    ids=["unknown-environment", "thinking-off-reads-reasoning", "history-rewritten-without-sampled-tokens"],
+)
+def test_the_script_refuses_an_environment_before_any_load(
+    env_grpo_module, tmp_path, settings, rewrites_history, refusal
+):
+    """The probe env that hits each refusal is built ahead of the distributed init and the model load."""
     config = tmp_path / "config.yaml"
     config.write_text(
-        f"model_name_or_path: dummy/model\noutput_dir: {tmp_path / 'out'}\n"
-        "bf16: false\nuse_cpu: true\nenvironment_type: no_such_env\n"
+        f"model_name_or_path: dummy/model\noutput_dir: {tmp_path / 'out'}\nbf16: false\nuse_cpu: true\n{settings}\n"
     )
     with (
         mock.patch("halo.entrypoints.script.install_log_tee"),
         mock.patch.object(sys, "argv", ["prog", str(config)]),
+        mock.patch.object(CodeContestsEnvironment, "rewrites_history_in_view", rewrites_history),
         mock.patch.object(env_grpo_module, "init_training_script", side_effect=AssertionError("reached the load")),
-        pytest.raises(ValueError, match=r"Unknown environment type: 'no_such_env'.*code_contests"),
-    ):
-        env_grpo_module.main()
-
-
-def test_a_thinking_off_run_refuses_an_environment_that_reads_reasoning_before_any_load(env_grpo_module, tmp_path):
-    config = tmp_path / "config.yaml"
-    config.write_text(
-        f"model_name_or_path: dummy/model\noutput_dir: {tmp_path / 'out'}\n"
-        "bf16: false\nuse_cpu: true\nenvironment_type: native_math\nrollout_thinking: false\n"
-        "environment_kwargs:\n  carry_reasoning: true\n"
-    )
-    with (
-        mock.patch("halo.entrypoints.script.install_log_tee"),
-        mock.patch.object(sys, "argv", ["prog", str(config)]),
-        mock.patch.object(env_grpo_module, "init_training_script", side_effect=AssertionError("reached the load")),
-        pytest.raises(ValueError, match="carry_reasoning: true with rollout_thinking: false"),
-    ):
-        env_grpo_module.main()
-
-
-def test_a_history_rewriting_environment_without_sampled_tokens_is_refused_before_any_load(env_grpo_module, tmp_path):
-    config = tmp_path / "config.yaml"
-    config.write_text(
-        f"model_name_or_path: dummy/model\noutput_dir: {tmp_path / 'out'}\n"
-        "bf16: false\nuse_cpu: true\nenvironment_type: code_contests\ntrain_on_sampled_tokens: false\n"
-    )
-    with (
-        mock.patch("halo.entrypoints.script.install_log_tee"),
-        mock.patch.object(sys, "argv", ["prog", str(config)]),
-        mock.patch.object(CodeContestsEnvironment, "rewrites_history_in_view", True),
-        mock.patch.object(env_grpo_module, "init_training_script", side_effect=AssertionError("reached the load")),
-        pytest.raises(ValueError, match="rewrites earlier turns.*train_on_sampled_tokens: true"),
+        pytest.raises(ValueError, match=refusal),
     ):
         env_grpo_module.main()
 

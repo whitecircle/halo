@@ -172,7 +172,17 @@ def _build_text_dataset_and_collator(
 
 
 def _build_vlm_dataset_and_collator(
-    ds, args, processor, tokenizer, max_length, num_proc, model_config, generation_config, hint_template
+    ds,
+    args,
+    processor,
+    tokenizer,
+    max_length,
+    num_proc,
+    model_config,
+    generation_config,
+    hint_template,
+    *,
+    dataset_presharded: bool,
 ):
     """The over-length filter measures the hinted teacher branch, the longer: a row whose hint pushes it over would
     otherwise raise in one rank's collator and hang its peers."""
@@ -192,6 +202,7 @@ def _build_vlm_dataset_and_collator(
         keep=privileged,
         desc="Processing VLM self-distillation dataset",
         measured_history=measured_history,
+        dataset_presharded=dataset_presharded,
     )
     collator = SelfDistillVLMDataCollator(
         processor,
@@ -422,6 +433,7 @@ def main():
             model.config,
             model.generation_config,
             hint_template,
+            dataset_presharded=dataset_presharded,
         )
     else:
         train_dataset, eval_dataset, collator = _build_text_dataset_and_collator(

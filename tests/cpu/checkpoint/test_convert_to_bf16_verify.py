@@ -21,6 +21,7 @@ from halo.checkpoint.tools.bf16_conversion import (
     is_adapter_stored_in_bf16,
     is_model_stored_in_bf16,
 )
+from tests.common.tiny_models import TINY_MOE_FAMILIES, fill_release_scale_bias, tiny_family_model
 
 # Wide enough that the norm-to-weight ratio is a real model's.
 _TINY = {
@@ -184,6 +185,22 @@ def test_a_bf16_adapter_keeps_its_weights_bit_for_bit(tmp_path, monkeypatch):
     written = load_file(str(out / "adapter_model.safetensors"))
     assert written.keys() == bf16.keys()
     assert all(torch.equal(written[key], bf16[key]) and written[key].dtype == torch.bfloat16 for key in bf16)
+
+
+def test_a_trained_routers_selection_bias_keeps_its_fp32(tmp_path):
+    """The one float a conversion leaves alone, as Halo's own adapter saves do."""
+    model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"])
+    adapted = get_peft_model(model, LoraConfig(r=2, target_modules=["q_proj"], modules_to_save=["router"]))
+    trained = fill_release_scale_bias(adapted, "router.modules_to_save.default.bias")
+    adapted.save_pretrained(tmp_path / "adapter")
+    out = tmp_path / "out"
+
+    convert_to_bf16(str(tmp_path / "adapter"), str(out), "causal_lm", is_peft=True)
+
+    converted = load_file(out / "adapter_model.safetensors")
+    for name, bias in trained.items():
+        assert torch.equal(converted.pop(name.replace(".modules_to_save.default.", ".")), bias), name
+    assert {tensor.dtype for tensor in converted.values()} == {torch.bfloat16}
 
 
 def test_an_unmerged_peft_save_verifies_its_adapter_not_a_stale_model(tmp_path):

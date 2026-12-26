@@ -11,7 +11,7 @@ from engine_source_patch import Edit, main
 
 _GLM_GATE_FILES = ("srt/models/glm4_moe.py", "srt/models/glm4_moe_lite.py")
 _GEMMA4_ROUTER_FILE = "srt/models/gemma4_causal.py"
-_PREFILL_RESULT_FILE = "srt/managers/scheduler_components/batch_result_processor.py"
+_BATCH_RESULT_FILE = "srt/managers/scheduler_components/batch_result_processor.py"
 _FUNCTION_CALL_PARSER_FILE = "srt/function_call/function_call_parser.py"
 _SERVER_INFO_FILE = "srt/utils/common.py"
 _HYPERCONNECTION_FILE = "srt/layers/hyperconnection.py"
@@ -30,6 +30,7 @@ PATCH_NAMES = (
     "lora_unload_forgets_name",
     "llava_selected_processor",
     "qwen4_moe_release",
+    "decode_checkpoint_slot",
 )
 
 _GLM_WEIGHT_AFTER = """        self.weight = nn.Parameter(
@@ -74,6 +75,32 @@ _PREFILL_SKIP_AFTER = """                if (
                     # aborted middle chunk in the chunked branch long enough to
                     # drain its accounting without streaming it.
                     continue
+"""
+
+_CHECKPOINT_PUBLISH_BEFORE = """            if completed_mamba_boundary and not lazy:
+                req.kv.mamba_last_track_idx = batch.mamba_track_buffer_indices[i]
+                # The slot that stops being the latest still holds its
+                # checkpoint; name it so a short key can fall back to it.
+                req.kv.mamba_prev_track_seqlen = req.kv.mamba_last_track_seqlen
+                req.kv.mamba_last_track_seqlen = req.kv.kv_committed_len - lookahead
+            elif (
+"""
+_CHECKPOINT_PUBLISH_AFTER = """            if (
+"""
+_CHECKPOINT_ROTATE_BEFORE = """        should_update = completed_mamba_boundary if lazy else known_mamba_boundary
+        if should_update is None or should_update:
+            self._mamba_prefix_cache_update(
+                req,
+                batch,
+                result,
+                i,
+                known_boundary=not lazy and known_mamba_boundary is True,
+            )
+"""
+_CHECKPOINT_ROTATE_AFTER = """        # A boundary is published, and the slot rotated, by the result of the launch
+        # that wrote it.
+        if completed_mamba_boundary is None or completed_mamba_boundary:
+            self._mamba_prefix_cache_update(req, batch, result, i)
 """
 
 _GLM47_FULL_ASSISTANT_BEFORE = """        if isinstance(detector, Glm47MoeDetector):
@@ -258,7 +285,13 @@ EDITS = (
     # The prefill result loop reads each request's input log-probs from one flat array at a running
     # offset; upstream skips a retracted or mixed-batch-finished request without stepping over its
     # block, so every later request reads a shifted slice (a port of sgl-project/sglang#36939).
-    Edit(_PREFILL_RESULT_FILE, _PREFILL_SKIP_BEFORE, _PREFILL_SKIP_AFTER, "prefill result skip"),
+    Edit(_BATCH_RESULT_FILE, _PREFILL_SKIP_BEFORE, _PREFILL_SKIP_AFTER, "prefill result skip"),
+    # A decoding hybrid request alternates its recurrent state between two slots. Upstream rotates them on a guess at the
+    # next launch, so a launch can overwrite the state the radix cache is about to keep. Rotate on the result of the launch
+    # that wrote one, as speculative decoding does (the ordinary-decode part of sgl-project/sglang#60046). The one launch
+    # overlap has in flight by then writes no slot: a state chunk, the shortest interval, is 64 tokens.
+    Edit(_BATCH_RESULT_FILE, _CHECKPOINT_PUBLISH_BEFORE, _CHECKPOINT_PUBLISH_AFTER, "decode checkpoint publication"),
+    Edit(_BATCH_RESULT_FILE, _CHECKPOINT_ROTATE_BEFORE, _CHECKPOINT_ROTATE_AFTER, "decode checkpoint rotation"),
     # The glm47 parser, the one that reads GLM-4.7's calls, puts a grammar over every tool-bearing request at
     # tool_choice auto. The sampler masks under it and reports the masked log-probs while the trainer scores the
     # unmasked distribution, so RL is off-policy and a malformed call can never be sampled. Off the detector's

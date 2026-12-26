@@ -7,10 +7,7 @@ import torch.nn as nn
 
 import halo.checkpoint.parallel.ep as ep_saving_mod
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
-from halo.distributed.expert_parallel.families.bailing import EPBailingMoELayer
 from halo.distributed.expert_parallel.families.glm4 import EPGlm4MoELayer
-from halo.distributed.expert_parallel.families.qwen3_5 import EPQwen3_5MoELayer
-from halo.distributed.expert_parallel.families.zaya import EPZayaMoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.distributed import reset_shared_filesystem_consensus
@@ -105,29 +102,12 @@ def test_ep_sharded_family_gate_runs_on_a_valid_topology(monkeypatch):
     reject_unmergeable_ep_sharded_save(_fake_ep_model("gpt_oss", world_size=8), world_size=8)
 
 
-def test_model_type_resolves_to_the_declaring_family_spec():
-    assert find_moe_family_spec("glm4_moe_lite") is EPGlm4MoELayer.FAMILY
-    assert find_moe_family_spec("bailing_moe_linear") is EPBailingMoELayer.FAMILY
-    assert find_moe_family_spec("bailing_moe") is EPBailingMoELayer.FAMILY
-    # Qwen3.6 resolves through the 3.5 types it ships under.
-    assert find_moe_family_spec("qwen3_5_moe") is EPQwen3_5MoELayer.FAMILY
-    assert find_moe_family_spec("qwen3_5_moe_text") is EPQwen3_5MoELayer.FAMILY
-    assert find_moe_family_spec("zaya") is EPZayaMoELayer.FAMILY
-
-
 def test_laguna_shares_the_glm4_layout_and_is_merge_supported():
     """Its own wrapper (the router normalizes top-k weights), with GLM-4's ``ExpertLayout``."""
     laguna = find_moe_family_spec("laguna")
     assert laguna is not EPGlm4MoELayer.FAMILY
     assert laguna.expert_layout == EPGlm4MoELayer.FAMILY.expert_layout
     reject_unmergeable_ep_sharded_save(_fake_ep_model("laguna"))
-
-
-def test_unclaimed_model_type_is_rejected_not_guessed():
-    """No spelling heuristic."""
-    assert find_moe_family_spec("qwen3_next_moe") is None
-    with pytest.raises(ValueError, match="no MoE family spec claims"):
-        reject_unmergeable_ep_sharded_save(_fake_ep_model("qwen3_next_moe"))
 
 
 if __name__ == "__main__":

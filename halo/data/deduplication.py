@@ -73,9 +73,9 @@ def embed_texts(texts, batch_size, model, tokenizer, device, normalize=True):
     if truncated:
         cap = tokenizer.model_max_length
         logger.warning(
-            f"{truncated} of {len(texts)} rows reached --model_max_length={cap} tokens and were embedded from their "
-            f"first {cap} tokens only, so rows that differ only after that point compare as duplicates. Deduplicate "
-            f"on a --text_field that differs within the cap, or pass a longer-context --model_id with a matching "
+            f"{truncated} of {len(texts)} rows reached --model_max_length={cap} tokens and were cut to {cap} before "
+            f"embedding, so rows that differ only in the cut part compare as duplicates. Deduplicate on a "
+            f"--text_field that differs within the cap, or pass a longer-context --model_id with a matching "
             f"--model_max_length."
         )
 

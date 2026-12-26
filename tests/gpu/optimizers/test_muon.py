@@ -11,6 +11,7 @@ from gram_newton_schulz.muon.muon_utils.muon_opt_utils import adjust_lr_rms_norm
 
 from halo.optimizers.muon import _GNS_CHUNK_SIZE, _muon_kernels_available, build_muon_optimizer
 from tests.common.device_step_skip import device_skip_mismatches, muon_builder
+from tests.common.ffn_models import FFNModel, NoBiasModel
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import assert_orthogonalized, log_spectrum_matrix
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
@@ -26,32 +27,6 @@ LAYERS_PAST_CHUNK = _GNS_CHUNK_SIZE + 1
 BF16_WRITE_RTOL = torch.finfo(torch.bfloat16).eps
 # gram_newton_schulz runs its CUDA kernels from compute capability 9.0.
 KERNEL_MIN_MAJOR = 9
-
-
-class FFNModel(nn.Module):
-    def __init__(self, hidden=HIDDEN, layers=3):
-        super().__init__()
-        blocks = []
-        for _ in range(layers):
-            blocks.extend([nn.Linear(hidden, hidden), nn.LayerNorm(hidden), nn.GELU()])
-        blocks.append(nn.Linear(hidden, hidden))
-        self.net = nn.Sequential(*blocks)
-
-    def forward(self, x):
-        return self.net(x)
-
-
-class NoBiasModel(nn.Module):
-    def __init__(self, hidden=HIDDEN, layers=3):
-        super().__init__()
-        blocks = []
-        for _ in range(layers):
-            blocks.extend([nn.Linear(hidden, hidden, bias=False), nn.GELU()])
-        blocks.append(nn.Linear(hidden, hidden, bias=False))
-        self.net = nn.Sequential(*blocks)
-
-    def forward(self, x):
-        return self.net(x)
 
 
 class ZeroMatrices(nn.Module):

@@ -3,7 +3,9 @@
 import datetime
 import faulthandler
 import os
+import pickle
 import signal
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -272,3 +274,28 @@ def run_gloo_ranks(
     finally:
         for pipe in stack_readers + stack_writers:
             pipe.close()
+
+
+class _ReturnThroughFile:
+    """``worker`` writing what it returns into ``directory``, under its own name in a hang report."""
+
+    def __init__(self, worker: Callable[..., object], directory: str):
+        self.__qualname__ = worker.__qualname__
+        self.worker = worker
+        self.directory = directory
+
+    def __call__(self, rank: int, *args) -> None:
+        Path(self.directory, str(rank)).write_bytes(pickle.dumps(self.worker(rank, *args)))
+
+
+def gloo_rank_results(
+    worker: Callable[..., object],
+    nprocs: int,
+    *args,
+    pg_timeout: datetime.timedelta | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list:
+    """What ``worker(rank, *args)`` returned on each rank, in rank order, under :func:`run_gloo_ranks`."""
+    with tempfile.TemporaryDirectory() as directory:
+        run_gloo_ranks(_ReturnThroughFile(worker, directory), nprocs, *args, pg_timeout=pg_timeout, env=env)
+        return [pickle.loads(Path(directory, str(rank)).read_bytes()) for rank in range(nprocs)]

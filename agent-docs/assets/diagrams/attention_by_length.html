@@ -81,6 +81,8 @@
 
   svg .axis { font-size: 23px; fill: var(--body); }
 
+  svg .name { font-size: 21px; fill: var(--body); }
+
 </style>
 </head>
 <body>
@@ -281,10 +283,106 @@
     }
   }
 
+  /** The sides a line's name tries around a point, in order: [dx, dy, text-anchor]. */
+  const SIDES = [[12, 0, "start"], [10, -18, "start"], [0, -22, "middle"], [-10, -18, "end"], [-12, 0, "end"], [-10, 18, "end"], [0, 22, "middle"], [10, 18, "start"]];
+  /** Lines whose points lie closer than this, in px, the width of a point, share one name there. */
+  const SHARED_NAME = 10;
+
+  /** Whether the segment from a to b passes through the box [l, t, r, b] (Liang–Barsky clipping). */
+  function crosses([x0, y0], [x1, y1], [l, t, r, b]) {
+    let lo = 0;
+    let hi = 1;
+
+    for (const [p, q] of [[x0 - x1, x0 - l], [x1 - x0, r - x0], [y0 - y1, y0 - t], [y1 - y0, b - y0]]) {
+      if (p === 0 && q < 0) {
+        return false;
+      }
+
+      if (p < 0) {
+        lo = Math.max(lo, q / p);
+      } else if (p > 0) {
+        hi = Math.min(hi, q / p);
+      }
+    }
+
+    return lo <= hi;
+  }
+
+  /** Whether the box [l, t, r, b], 4px wider each way, is clear of every line, point and text in `chart` but `self`. */
+  function isClear(chart, self, [l, t, r, b]) {
+    const box = [l - 4, t - 4, r + 4, b + 4];
+    const origin = chart.getBoundingClientRect();
+
+    for (const node of chart.querySelectorAll("line, polyline")) {
+      const ends = node.tagName === "line"
+        ? [[node.x1.baseVal.value, node.y1.baseVal.value], [node.x2.baseVal.value, node.y2.baseVal.value]]
+        : [...node.points].map((pt) => [pt.x, pt.y]);
+
+      if (ends.some((end, i) => i > 0 && crosses(ends[i - 1], end, box))) {
+        return false;
+      }
+    }
+
+    return [...chart.querySelectorAll("circle, text")].every((node) => {
+      const r = node.getBoundingClientRect();
+
+      return node === self || r.left - origin.left >= box[2] || r.right - origin.left <= box[0] || r.top - origin.top >= box[3] || r.bottom - origin.top <= box[1];
+    });
+  }
+
+  /** Moves `label` beside the first of the [x, y] `points` with a side, in SIDES order, inside `bounds` and clear. */
+  function placeBeside(chart, label, points, bounds) {
+    for (const [x, y] of points) {
+      for (const [dx, dy, anchor] of SIDES) {
+        label.setAttribute("x", x + dx);
+        label.setAttribute("y", y + dy);
+        label.setAttribute("text-anchor", anchor);
+        const b = label.getBBox();
+        const box = [b.x, b.y, b.x + b.width, b.y + b.height];
+
+        if (box[0] >= bounds.l && box[2] <= bounds.r && box[1] >= bounds.t && box[3] <= bounds.b && isClear(chart, label, box)) {
+          return;
+        }
+      }
+    }
+
+    throw new Error(`No point of the ${label.textContent} line has a side clear for its name: widen the plot.`);
+  }
+
+  /**
+   * Names each line on the plot beside one of its points, trying the last first. Lines whose ends meet share one
+   * name, placed at a point where they coincide.
+   */
+  function nameLines({ chart, plot, sx, add }, { sy }, field) {
+    const bounds = { l: 0, r: chart.viewBox.baseVal.width, t: plot.t, b: plot.b };
+    // A line's height at a length, NaN where it has no point there.
+    const y = (s, seq) => sy(s.points.find((p) => p.seq === seq)?.[field] ?? NaN);
+    const groups = [];
+
+    for (const s of series) {
+      const last = s.points.at(-1).seq;
+      const group = groups.find((g) => Math.abs(y(g[0], last) - y(s, last)) < SHARED_NAME);
+
+      if (group === undefined) {
+        groups.push([s]);
+      } else {
+        group.push(s);
+      }
+    }
+
+    for (const group of groups) {
+      const label = add("text", { class: "name", "dominant-baseline": "central" }, group.map((s) => s.name).join(", "));
+      const shared = group.at(-1).points.filter((p) => group.every((s) => Math.abs(y(s, p.seq) - sy(p[field])) < SHARED_NAME));
+      placeBeside(chart, label, shared.reverse().map((p) => [sx(p.seq), sy(p[field])]), bounds);
+    }
+  }
+
   // The time panel.
   {
     const p = panel("time", 400, 8, 8);
-    draw(p, decades(series.flatMap((s) => s.points.map((q) => q.time)), p.plot), "time", "Time per call, ms");
+    const scale = decades(series.flatMap((s) => s.points.map((q) => q.time)), p.plot);
+    draw(p, scale, "time", "Time per call, ms");
+    nameLines(p, scale, "time");
   }
 
   // The memory panel, on the same length axis, which it labels. A way that ran out of memory is marked on the
@@ -305,6 +403,8 @@
     for (const seq of naive.failed) {
       chart.append(...cross(sx(seq), scale.sy(HBM_GIB), "var(--danger)"));
     }
+
+    nameLines(p, scale, "memory");
   }
 </script>
 </body>

@@ -169,6 +169,30 @@ def reject_conflicting_optimizer_choice(bf16_optimizer: bool, training_args) -> 
         )
 
 
+def optimizer_params_in_model(optimizer, model) -> list:
+    """The parameters of ``model`` that ``optimizer`` steps; empty without an optimizer."""
+    if optimizer is None:
+        return []
+    in_model = {id(param) for param in model.parameters()}
+    return [param for group in optimizer.param_groups for param in group["params"] if id(param) in in_model]
+
+
+def reject_optimizer_over_replaced_params(optimizer_params, model) -> None:
+    """``optimizer_params`` are the model's parameters a passed optimizer held before the mode setup. The FSDP2 wrap and
+    the dtype cast of DTensor LoRA factors put new parameter objects in the model, and the optimizer would step the old
+    ones with no error."""
+    live = {id(param) for param in model.parameters()}
+    replaced = sum(id(param) not in live for param in optimizer_params)
+    if replaced:
+        raise ValueError(
+            f"The optimizer passed in optimizers= was built before the trainer set the model up, and the setup replaced "
+            f"{replaced} of the {len(optimizer_params)} model parameters it holds, so its steps would not train them. "
+            f"Let the trainer build the optimizer: set args.optim. With an optim of transformers' own, and without "
+            f"expert parallelism, tensor-parallel LoRA or fp32_non_ep_params, a trainer that takes "
+            f"optimizer_cls_and_kwargs builds that class under bf16_optimizer=False."
+        )
+
+
 def reject_stock_adamw_on_mixed_params(optim: str, config, model_config) -> None:
     """``aten._fused_adamw_`` raises 'mixed torch.Tensor and DTensor' at the first step where plain expert tensors meet
     FSDP2 DTensors. Read off the config so every PP stage agrees; ep1 experts FSDP2 shards, and a MoE family with no EP

@@ -415,6 +415,8 @@ class FakeSGLangServer(FakeEngineServer):
         self.tp_size = 1
         self.dp_size = 1
         self.pp_size = 1
+        self.attn_dp_size = 1
+        self.moe_a2a_backend = "none"
         # The patch names the image reports beside its identity.
         self.image_patches: object = ["hyperconnection_mix_up"]
         # The message a weight update answers 400 with, as the engine does when its loader rejects a chunk.
@@ -485,7 +487,9 @@ class FakeSGLangServer(FakeEngineServer):
             info = {
                 "tp_size": self.tp_size,
                 "dp_size": self.dp_size,
+                "attn_dp_size": self.attn_dp_size,
                 "pp_size": self.pp_size,
+                "moe_a2a_backend": self.moe_a2a_backend,
                 "moe_runner_backend": self.moe_backend,
                 # SGLang reports a parser it has none of as null.
                 "reasoning_parser": self.reasoning_parser or None,

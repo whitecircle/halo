@@ -67,8 +67,10 @@ from halo.trainers.construction.ctor_slots import get_ctor_model_and_config
 from halo.trainers.construction.optimizer_selection import build_optimizer, resolve_bf16_optimizer
 from halo.trainers.construction.trainer_rules import (
     INERT_AUX_LOSS_DETAIL,
+    optimizer_params_in_model,
     reject_hybrid_cp_training,
     reject_inert_aux_loss_balancing,
+    reject_optimizer_over_replaced_params,
     reject_reference_sinks_mismatch,
     reject_stock_adamw_on_mixed_params,
     reject_sync_ref_model_on_sharded_policy,
@@ -431,6 +433,8 @@ class DistributedTrainerMixin(
         reject_unsaved_grown_vocabulary(self._top_level_model(), accelerate_manages_fsdp=self._accelerate_manages_fsdp)
         # Before any step: every adapter save of such a run raises, or names the wrong base under accelerate's FSDP.
         reject_adapters_over_drawn_weights(self._top_level_model())
+        # Ahead of the PEFT cast and the wrap, which both replace parameters.
+        passed_optimizer_params = optimizer_params_in_model(self.optimizer, self.model)
         # FSDP2 needs one dtype per group; before the fp32_non_ep upcast so that mode wins.
         self._cast_peft_params_to_compute_dtype()
         # FP32 master weights before FSDP2 wrapping so it sees fp32 params and produces fp32 grads.
@@ -442,6 +446,7 @@ class DistributedTrainerMixin(
         self._ep_config = ep_layers[0].ep_config if ep_layers else None
 
         self._wrap_for_parallel_mode()
+        reject_optimizer_over_replaced_params(passed_optimizer_params, self.model)
 
         if self._fsdp_wrapped:
             reject_peft_model_below_fsdp2_root(

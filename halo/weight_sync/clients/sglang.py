@@ -187,6 +187,7 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
             "attn_dp_size",
             "pp_size",
             "ep_size",
+            "moe_a2a_backend",
             "max_running_requests",
             "chunked_prefill_size",
             "max_prefill_tokens",

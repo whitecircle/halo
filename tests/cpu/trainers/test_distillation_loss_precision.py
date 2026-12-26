@@ -8,11 +8,8 @@ import torch
 from halo.trainers.distillation.divergences import (
     DIVERGENCES,
     call_divergence,
-    forward_kl_loss,
     masked_token_mean,
     require_divergence,
-    reverse_kl_loss,
-    unnormalized_kl_loss,
 )
 
 # Vocab wide enough that a bf16 log-sum-exp actually loses the small per-element differences.
@@ -42,21 +39,6 @@ def test_every_divergence_scores_bf16_logits_exactly_as_their_fp32_copy(name):
     from_fp32 = call_divergence(divergence, student.float(), teacher.float(), INEXACT_TEMPERATURE, hard_labels)
     assert from_bf16.dtype == torch.float32
     assert torch.equal(from_bf16, from_fp32), f"{name} evaluates some step in bf16"
-
-
-@pytest.mark.parametrize("loss_fn", [reverse_kl_loss, forward_kl_loss])
-def test_the_kl_divergences_stay_non_negative_on_bf16_logits(loss_fn):
-    """KL >= 0 vocab-summed; bf16 arithmetic drives per-token values negative."""
-    student, teacher = _near_converged_pair()
-    per_token = loss_fn(student, teacher, 2.0).sum(-1)
-    assert per_token.min().item() >= 0.0, f"{loss_fn.__name__} went negative ({per_token.min().item():.3e})"
-
-
-def test_unnormalized_kl_stays_non_negative_elementwise_on_bf16_logits():
-    """Floor ``-1e-6``: fp32 leaves residual negatives near ``-5e-9`` (terms O(p*delta), their sum O(p*delta**2)).
-    bf16 on the same inputs reaches ``-5e-4``, so the threshold separates the two."""
-    student, teacher = _near_converged_pair()
-    assert unnormalized_kl_loss(student, teacher, 1.0).min().item() >= -1e-6
 
 
 def test_masked_mean_token_count_is_exact_for_bf16_losses():

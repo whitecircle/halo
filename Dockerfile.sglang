@@ -45,7 +45,8 @@ RUN python3 /tmp/verify_image.py && rm /tmp/verify_image.py
 # The Gemma 4 router caches a derived form of its scale and keeps serving it after an online update
 # rewrites the parameter, the GLM-4 gates must keep reading theirs live, the prefill result loop
 # hands a skipped request's input log-probs to the requests after it, the glm47 parser samples under
-# a grammar the trainer never sees, and Qwen4-35B-A3B's release spelling parses nowhere
+# a grammar the trainer never sees, Qwen4-35B-A3B's release spelling parses nowhere, and a hybrid
+# linear-attention request can cache a later recurrent state under an earlier prefix
 # (docker/sglang/patches/patch_sglang.py names each). Its pre- and post-image assertions fail the build on an upstream
 # change, and it stays in the image for `--verify`.
 COPY docker/engine_source_patch.py docker/sglang/patches/patch_sglang.py /opt/halo/
@@ -65,6 +66,11 @@ RUN python3 /tmp/verify_glm47_unconstrained.py && rm /tmp/verify_glm47_unconstra
 # loads as Flash-Next's, with the release's sizes, and resolves to Flash-Next's model class.
 COPY docker/sglang/patches/verify_qwen4_release.py /tmp/verify_qwen4_release.py
 RUN python3 /tmp/verify_qwen4_release.py && rm /tmp/verify_qwen4_release.py
+
+# The checkpoint edits are asserted as text above; this drives the patched decode bookkeeping through the overlap loop's
+# launch orders and fails the build unless a finished request stores the recurrent state of the depth it names.
+COPY docker/sglang/patches/verify_decode_checkpoint_slot.py /tmp/verify_decode_checkpoint_slot.py
+RUN python3 /tmp/verify_decode_checkpoint_slot.py && rm /tmp/verify_decode_checkpoint_slot.py
 
 # SGLang sets NCCL_CUMEM_ENABLE=0 process-wide unless it is set, the trainer's NCCL keeps cuMem on, and the weight-sync
 # group needs both ends alike: a server started without docker-compose.sglang.yml, which passes the same default, would
