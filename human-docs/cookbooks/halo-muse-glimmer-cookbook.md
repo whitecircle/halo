@@ -181,7 +181,9 @@ though a weight push into SGLang passed. Serve it on ports 30000 and 30001 with 
 - In bf16 the gradient of a single row is unstable on every attention backend, so expect spikes in the
   gradient norm ([Known limits](../../agent-docs/models/muse-glimmer.md#known-limits) ↗).
 - `text_only_model: true` raises, as transformers has no text-only class for this model.
-- TP and pipeline parallelism refuse adapters. CP and pipeline parallelism refuse image rows.
+- Under TP, adapters train only in SFT, with all GPUs in one TP group (`-n 2` with
+  `tensor_parallel_size: 2`) and `lora_dropout: 0.0` in the config. No run has trained Glimmer that way.
+- Pipeline parallelism refuses adapters. CP and pipeline parallelism refuse image rows.
 - `rollout_thinking: false` is refused, because the reasoning strength is the model's only reasoning switch.
 - `rollout_adapter_sync` is refused on vLLM. SGLang admits it, and no run has served Glimmer's adapters there.
 
