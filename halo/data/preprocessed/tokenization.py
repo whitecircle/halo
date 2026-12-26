@@ -17,9 +17,10 @@ from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
     SpanBounds,
+    build_span_labels,
     build_training_labels,
-    mask_batch_to_completion_spans,
     resolve_span_bounds,
+    resolve_spans_or_warn,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
@@ -74,20 +75,24 @@ def _completion_only_labels(
 ) -> list[int]:
     """By the span rule every runtime collator labels through, so a baked row masks exactly like an untouched one;
     ``span_policy`` is that collator's, ``extra_ignore_token_ids`` (image tokens) are masked on top."""
-    ids = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
-    batch = {"input_ids": ids, "labels": ids.clone()}
-    batch = mask_batch_to_completion_spans(
-        batch,
+    if not input_ids:
+        return []
+    spans = resolve_spans_or_warn(
+        input_ids,
         response_token_ids,
         eos_token_ids,
         train_on_last_assistant_only=False,
+        span_policy=span_policy,
         response_prompt_template=assistant_template,
         tokenizer=tokenizer,
-        span_policy=span_policy,
-        extra_ignore_token_ids=extra_ignore_token_ids,
+        row_label="example 0",
         span_bounds=span_bounds,
     )
-    return batch["labels"][0].tolist()
+    labels = build_span_labels(input_ids, input_ids, spans)
+    if extra_ignore_token_ids:
+        ignore = frozenset(extra_ignore_token_ids)
+        labels = [LABEL_IGNORE_INDEX if token in ignore else token for token in labels]
+    return labels
 
 
 def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrainedTokenizer) -> frozenset[int]:
