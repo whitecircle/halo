@@ -237,6 +237,39 @@ def test_a_capacity_deals_equal_shares_with_the_uncapped_tie_break():
     assert balanced_partition(lengths, 3)[0] == [0]
 
 
+@pytest.mark.parametrize(("num_bins", "capacity"), [(3, 1), (6, 0)])
+def test_rows_past_the_bins_capacity_raise(num_bins, capacity):
+    with pytest.raises(ValueError, match="Cannot fit 6 rows"):
+        balanced_partition([9, 1, 1, 1, 1, 1], num_bins, capacity=capacity)
+
+
+def _scanned_partition(lengths: list[int], num_bins: int, capacity: int | None) -> list[list[int]]:
+    """The deal ``balanced_partition`` promises, by a scan of every bin per row."""
+    loads, bins = [0] * num_bins, [[] for _ in range(num_bins)]
+    for row in sorted(range(len(lengths)), key=lambda i: (-lengths[i], i)):
+        open_bins = [i for i in range(num_bins) if capacity is None or len(bins[i]) < capacity]
+        target = min(open_bins, key=lambda i: (loads[i], i))
+        loads[target] += lengths[row]
+        bins[target].append(row)
+    return bins
+
+
+def test_the_balanced_deal_is_the_scan_over_every_bin(subtests):
+    rounds = {
+        "uniform": _lengths(96, 0),
+        "tied": [700] * 96,
+        "few distinct": _lengths(96, 1, low=2, high=5),
+        "skewed": [8192, 8192, 4096] + _lengths(93, 2, high=64),
+    }
+    for name, lengths in rounds.items():
+        for num_bins in (1, 7, 32, 100):
+            share = -(-len(lengths) // num_bins)
+            for capacity in (None, share, share + 1):
+                with subtests.test(name, num_bins=num_bins, capacity=capacity):
+                    expected = _scanned_partition(lengths, num_bins, capacity)
+                    assert balanced_partition(lengths, num_bins, capacity) == expected
+
+
 @pytest.mark.parametrize(
     ("row_tokens", "budget"),
     [(PACKED_DENSE_ROW_TOKENS, PACKED_DENSE_BUDGET), (PACKED_MOE_ROW_TOKENS, PACKED_MOE_BUDGET)],

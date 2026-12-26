@@ -2,6 +2,7 @@
 row width the world agrees on, and the slot layout TRL's buffer splits."""
 
 import dataclasses
+import heapq
 import math
 from collections.abc import Sequence
 
@@ -55,14 +56,16 @@ def first_fit_decreasing(lengths: Sequence[int], budget: int) -> list[list[int]]
 
 def balanced_partition(lengths: Sequence[int], num_bins: int, capacity: int | None = None) -> list[list[int]]:
     """Exactly ``num_bins`` bins: longest first into the lightest (longest-processing-time), ties to the lowest bin.
-    ``capacity`` caps the rows a bin takes; the rows must fit ``num_bins`` bins of it."""
-    loads = [0] * num_bins
+    ``capacity`` caps the rows a bin takes; raises when the rows do not fit ``num_bins`` bins of it."""
+    if capacity is not None and len(lengths) > num_bins * capacity:
+        raise ValueError(f"Cannot fit {len(lengths)} rows in {num_bins} bins of at most {capacity} rows.")
     bins: list[list[int]] = [[] for _ in range(num_bins)]
+    open_bins = [(0, i) for i in range(num_bins)]
     for row in sorted(range(len(lengths)), key=lambda i: (-lengths[i], i)):
-        open_bins = [i for i in range(num_bins) if capacity is None or len(bins[i]) < capacity]
-        target = min(open_bins, key=lambda i: (loads[i], i))
-        loads[target] += lengths[row]
+        load, target = heapq.heappop(open_bins)
         bins[target].append(row)
+        if capacity is None or len(bins[target]) < capacity:
+            heapq.heappush(open_bins, (load + lengths[row], target))
     return bins
 
 
