@@ -55,9 +55,7 @@ Measured on Halo 1.1.0 or earlier, except for the fused launch.
 
 The fused launch matches one tensor per launch bit for bit. It gains 4.1% under FSDP2, 2.1% at ep1 and 1.5% at ep8, and changes ep2 by −0.1% (Halo 1.2.0, 8× B300, 4,096-token sequences). The fixed launch table compiles no variant mid-run, so the worst ep8 step is 1.01× the median, against 1.44–1.48× on a table that grows.
 
-On H200 and H100 (Hopper image, `test_adamw_bf16_fused.py`), 256 per launch cuts `qwen3_8b_fsdp8` GPU time against the scalar-argument per-parameter oracle from 4.69 ms to 4.00 ms on H200 and from 6.14 ms to 5.45 ms on H100. On `qwen3_8b_fsdp64` it cuts GPU time from 1.53 ms to 0.60 ms on H200 and from 1.79 ms to 0.79 ms on H100.
-
-With `defer_grad_scale` and `skip_next_step_if` both active, `AdamWBF16` at 256 per launch runs back to back on GPU in 4.07 ms on H200 and 5.54 ms on H100 for `qwen3_8b_fsdp8`. At `TABLE_SIZE = 1`, staging the two pinned tables once per tensor leaves those steps host-bound at 33.57 ms on H200 and 39.87 ms on H100. On a 2,688-tensor 4.13B-parameter unstacked per-expert shape, 256 per launch takes 16.35 ms on H200 and 22.19 ms on H100, against 231.39 ms and 261.86 ms host-bound at `TABLE_SIZE = 1`.
+On Hopper (`hopper-1.3.1` image), a step over the 399 tensors of a Qwen3-8B FSDP2 rank at 8 GPUs, with the clip scale and the skip flag set, takes 4.07 ms of GPU time on H200 and 5.54 ms on H100. At one tensor per launch the host cannot keep the GPU busy, and the same step takes 33.57 ms and 39.87 ms. A whole training step gains less, because the host does most of that work while backward runs: 679.3 ms to 676.0 ms on 2 H200s (Qwen3-8B, FSDP2, 4,096-token rows).
 
 On GPT-OSS-20B, an AdamWBF16 step takes 31.8 ms against 62.0 ms for `adamw_torch_fused` (−49%), with the same 134.2 GB peak memory and the same bf16 (4B) state dtype. The model has 24 layers, 32 experts and 20.91B parameters, of which about 14B are trainable with the first 8 layers frozen. The run is on one B300 (SM103) in the Blackwell image.
 

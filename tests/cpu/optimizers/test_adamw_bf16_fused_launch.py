@@ -99,13 +99,13 @@ _SPECIALIZATIONS = (
     ("bf16", False, (True, False, True, False, False), False),
     ("bf16", True, (False, False, False, False, False), True),
 )
-# sm_103 compiles the multi-tensor launch of sm_100 under another target string, and sm_120 covers the lone-tensor
-# table (TABLE_SIZE = 1) outside the allowlist, so one cell builds each.
+# sm_103 compiles the multi-tensor launch of sm_100 under another target string, so one cell builds it there; sm_120
+# compiles all nine specializations at TABLE_SIZE = 1 outside the allowlist.
 _COMPILED_CELLS = [
     (*specialization, target)
     for specialization in _SPECIALIZATIONS
     for target in _TARGETS
-    if target.arch not in (103, 120) or specialization == _SPECIALIZATIONS[0]
+    if target.arch != 103 or specialization == _SPECIALIZATIONS[0]
 ]
 
 
