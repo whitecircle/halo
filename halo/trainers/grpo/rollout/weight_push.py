@@ -616,6 +616,7 @@ def _send_ep_expert_weights(
     guard: DeferredRankFailure,
     *,
     forwarding_rank: int = FORWARDING_RANK,
+    merge_lora: bool = True,
 ) -> None:
     """COLLECTIVE. Each layer is delivered to ``forwarding_rank`` alone, and layer k+1's gather is issued before layer k
     is forwarded (``HALO_WEIGHT_SYNC_GATHER_AHEAD`` layers ahead, 0 for strictly in turn), in one order on every rank.
@@ -630,11 +631,11 @@ def _send_ep_expert_weights(
     def issue(index: int) -> None:
         # Only the forwarding rank needs the assembled layer, and only while it can still send it.
         retain = forwarder is not None and guard.reason is None
-        # The native expert LoRA is folded here; the PEFT adapters, never on experts, fold in the dense push.
+        # The native expert LoRA folds here when merge_lora is true; PEFT adapters fold in the dense push.
         gather = partial(
             layers[index][1].start_gather_expert_state_dict,
             device="cuda",
-            merge_lora=True,
+            merge_lora=merge_lora,
             retain=retain,
             dst=forwarding_rank,
             stream=stream,
@@ -729,7 +730,7 @@ def gather_and_send_weights(
     )
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
-    _send_ep_expert_weights(ep_layers, forwarder, guard)
+    _send_ep_expert_weights(ep_layers, forwarder, guard, merge_lora=fold_adapters)
     _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
     _send_dense_weights(model, ep_layers, forwarder, folds)
     guard.reject()
