@@ -32,6 +32,20 @@ scanning setup), GitGuardian and CodeRabbit report on every PR from outside `.gi
   `agent-docs/assets/figures.sha256` the SHA-256 of every figure PNG and of what it is rendered from (its
   page, the data folders the page names, `skills/visuals/kit/`, `render.sh` and `canvas-size.sh`). The
   check fails when any of them changed since, or when a page was never rendered.
+- **`docs-retrieval-benchmark.yml`.** Reusable workflow (`workflow_call`) and Halo CI workflow
+  (`pull_request` on `README.md`, `agent-docs/` and `human-docs/`, plus `workflow_dispatch`) backed by
+  the general composite action `.github/actions/docs-retrieval-benchmark/action.yml` and
+  `skills/docs-benchmark/scripts/benchmark_retrieval.py`. Test cases live in a committed JSON file
+  (`skills/docs-benchmark/halo_queries.json` here), written and owned in the developer's coding-agent
+  harness through `skills/docs-benchmark/SKILL.md` (`--validate-only`) and checked live on every run.
+  The action requires the `OPENROUTER_API_KEY` repository secret, confines `pi`
+  (`@mariozechner/pi-coding-agent`, `--tools read,grep,find,ls`) inside a `bubblewrap` (`bwrap`)
+  read-only jail mounting only the isolated Markdown snapshot, and evaluates multiple OpenRouter models
+  (default `google/gemini-helium`, `openai/gpt-6.3-astra`, `openai/gpt-6-luna` and
+  `anthropic/claude-haiku-5.5`) across
+  `base` and `head` on PRs. It enforces `--min-accuracy` and `--max-accuracy-drop`, writes paired
+  bootstrap tables of reasoning length (thinking characters and output tokens), tool calls, latency and
+  answer accuracy to the step summary, and uploads the reports as an artifact.
 - **`sensitive-label.yml`.** A PR whose own commits touch a path listed in `.github/sensitive-paths` (a
   moved file counts under its old path) fails until it carries the `sensitive` label, which a maintainer
   adds once the change is approved as `CLAUDE.md` requires. A label change re-runs the check. It runs on

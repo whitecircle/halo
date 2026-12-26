@@ -1,0 +1,218 @@
+name: "Agentic Docs Retrieval Benchmark"
+description: >-
+  General multi-model OpenRouter benchmark and live CI check for any Markdown documentation tree.
+  Executes a committed JSON test suite (authored and owned in the user's coding-agent harness via
+  skills/docs-benchmark) inside a bubblewrap-sandboxed pi coding-agent harness, comparing reasoning
+  length, tool calls, latency, and answer accuracy with paired bootstrap.
+
+inputs:
+  openrouter-api-key:
+    description: "OpenRouter API key (pass secrets.OPENROUTER_API_KEY from caller workflow)"
+    required: true
+  queries-file:
+    description: "Path to the committed JSON test-case file authored with the docs-benchmark skill"
+    required: true
+  repo-root:
+    description: "Target git repository or directory root to benchmark"
+    required: false
+    default: "."
+  doc-paths:
+    description: "Space- or comma-separated doc paths relative to repo-root, or 'auto'"
+    required: false
+    default: "auto"
+  models:
+    description: "Comma-separated OpenRouter model IDs to compare inside pi"
+    required: false
+    default: "google/gemini-helium,openai/gpt-6.3-astra,openai/gpt-6-luna,anthropic/claude-haiku-5.5"
+  base-ref:
+    description: "Optional base git ref/SHA to compare against head-ref"
+    required: false
+    default: ""
+  head-ref:
+    description: "Head git ref/SHA or 'worktree' for the checked-out files"
+    required: false
+    default: "worktree"
+  repetitions:
+    description: "Repeated trials per (model, revision, query)"
+    required: false
+    default: "2"
+  max-queries:
+    description: "Maximum total queries to evaluate (0 evaluates all)"
+    required: false
+    default: "0"
+  thinking:
+    description: "pi thinking level: off, minimal, low, medium, high, or xhigh"
+    required: false
+    default: "medium"
+  min-accuracy:
+    description: "Minimum required answer accuracy percentage per model on head-ref (0 disables)"
+    required: false
+    default: "70.0"
+  max-accuracy-drop:
+    description: "Maximum allowed accuracy drop in percentage points from base-ref to head-ref (empty disables)"
+    required: false
+    default: "10.0"
+  concurrency:
+    description: "Concurrent sandboxed pi episodes"
+    required: false
+    default: "6"
+  episode-timeout:
+    description: "Per-episode timeout in seconds for each sandboxed pi run"
+    required: false
+    default: "180"
+  bootstrap-samples:
+    description: "Paired bootstrap resamples for 95% confidence intervals"
+    required: false
+    default: "10000"
+  python-version:
+    description: "Python interpreter version to set up (3.10+)"
+    required: false
+    default: "3.12"
+  node-version:
+    description: "Node.js major version used to run @mariozechner/pi-coding-agent"
+    required: false
+    default: "22"
+  pi-version:
+    description: "Pinned @mariozechner/pi-coding-agent npm package version"
+    required: false
+    default: "0.73.1"
+  output-dir:
+    description: "Directory where JSON and Markdown reports are written"
+    required: false
+    default: "docs-retrieval-benchmark-out"
+  artifact-name:
+    description: "Uploaded GitHub Actions artifact name (empty string skips artifact upload)"
+    required: false
+    default: "docs-retrieval-benchmark"
+
+outputs:
+  json-report:
+    description: "Path to the JSON benchmark report"
+    value: ${{ steps.run-bench.outputs.json_report }}
+  markdown-report:
+    description: "Path to the Markdown summary report"
+    value: ${{ steps.run-bench.outputs.markdown_report }}
+  gate-passed:
+    description: "Whether the live retrieval accuracy gate passed ('true' or 'false')"
+    value: ${{ steps.run-bench.outputs.gate_passed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Require OpenRouter API key
+      shell: bash
+      env:
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+      run: |
+        if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+          echo "::error::openrouter-api-key is empty. Configure OPENROUTER_API_KEY in repository secrets and pass secrets.OPENROUTER_API_KEY."
+          exit 1
+        fi
+
+    - name: Install bubblewrap sandbox and pi agent harness
+      shell: bash
+      env:
+        IN_PI_VERSION: ${{ inputs.pi-version }}
+      run: |
+        set -euo pipefail
+        if ! command -v bwrap >/dev/null 2>&1 || ! command -v rg >/dev/null 2>&1; then
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap ripgrep
+        fi
+        if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        if ! command -v pi >/dev/null 2>&1; then
+          npm install -g "@mariozechner/pi-coding-agent@${IN_PI_VERSION}"
+        fi
+        bwrap --version
+        pi --version
+
+    - name: Run sandboxed pi multi-model retrieval benchmark
+      id: run-bench
+      shell: bash
+      env:
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        ACTION_DIR: ${{ github.action_path }}
+        IN_REPO_ROOT: ${{ inputs.repo-root }}
+        IN_DOC_PATHS: ${{ inputs.doc-paths }}
+        IN_QUERIES_FILE: ${{ inputs.queries-file }}
+        IN_MODELS: ${{ inputs.models }}
+        IN_BASE_REF: ${{ inputs.base-ref }}
+        IN_HEAD_REF: ${{ inputs.head-ref }}
+        IN_REPETITIONS: ${{ inputs.repetitions }}
+        IN_MAX_QUERIES: ${{ inputs.max-queries }}
+        IN_THINKING: ${{ inputs.thinking }}
+        IN_MIN_ACCURACY: ${{ inputs.min-accuracy }}
+        IN_MAX_ACCURACY_DROP: ${{ inputs.max-accuracy-drop }}
+        IN_CONCURRENCY: ${{ inputs.concurrency }}
+        IN_EPISODE_TIMEOUT: ${{ inputs.episode-timeout }}
+        IN_BOOTSTRAP_SAMPLES: ${{ inputs.bootstrap-samples }}
+        IN_OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        script_path="${ACTION_DIR}/../../../skills/docs-benchmark/scripts/benchmark_retrieval.py"
+
+        mkdir -p "$IN_OUTPUT_DIR"
+        json_out="${IN_OUTPUT_DIR}/docs-retrieval-benchmark.json"
+        md_out="${IN_OUTPUT_DIR}/docs-retrieval-benchmark.md"
+
+        revisions=()
+        if [ -n "${IN_BASE_REF:-}" ]; then
+          revisions+=( "base=${IN_BASE_REF}" )
+        fi
+        revisions+=( "head=${IN_HEAD_REF:-worktree}" )
+
+        cmd_args=(
+          --repo-root "${IN_REPO_ROOT:-.}"
+          --doc-paths "${IN_DOC_PATHS:-auto}"
+          --queries-file "$IN_QUERIES_FILE"
+          --models "$IN_MODELS"
+          --revisions "${revisions[@]}"
+          --repetitions "${IN_REPETITIONS:-2}"
+          --max-queries "${IN_MAX_QUERIES:-0}"
+          --thinking "${IN_THINKING:-medium}"
+          --sandbox bwrap
+          --min-accuracy "${IN_MIN_ACCURACY:-0}"
+          --concurrency "${IN_CONCURRENCY:-6}"
+          --episode-timeout "${IN_EPISODE_TIMEOUT:-180}"
+          --bootstrap-samples "${IN_BOOTSTRAP_SAMPLES:-10000}"
+          --output-json "$json_out"
+          --output-markdown "$md_out"
+        )
+        if [ -n "${IN_MAX_ACCURACY_DROP:-}" ]; then
+          cmd_args+=( --max-accuracy-drop "$IN_MAX_ACCURACY_DROP" )
+        fi
+
+        rc=0
+        python3 "$script_path" "${cmd_args[@]}" || rc=$?
+
+        if [ -f "$md_out" ]; then
+          cat "$md_out" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        echo "json_report=${json_out}" >> "$GITHUB_OUTPUT"
+        echo "markdown_report=${md_out}" >> "$GITHUB_OUTPUT"
+        if [ "$rc" -eq 0 ]; then
+          echo "gate_passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "gate_passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$rc"
+
+    - name: Upload benchmark report artifact
+      if: always() && inputs.artifact-name != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.output-dir }}/
+        if-no-files-found: ignore

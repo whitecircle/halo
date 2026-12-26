@@ -1,0 +1,79 @@
+[
+  {
+    "query_id": "halo_01_dataset_num_proc",
+    "gold_pages": ["agent-docs/reference/configuration-reference.md"],
+    "question": "On a pre-sharded per-rank dataset, how are dataset map worker processes allocated across ranks on a node: do all ranks of the node map concurrently each with 1/LOCAL_WORLD_SIZE of the worker count, or does the input filesystem's load rank map alone first with the full count while only the waiting ranks share 1/LOCAL_WORLD_SIZE afterward?",
+    "choices": ["all_ranks_at_once", "load_rank_first_waiting_share"],
+    "gold_choice": "load_rank_first_waiting_share"
+  },
+  {
+    "query_id": "halo_02_unproductive_turns",
+    "gold_pages": ["agent-docs/training-methods/async-grpo/episodes.md"],
+    "question": "In asynchronous environmental GRPO, unproductive turns are cut, empty or rejected. Which turns end the episode truncated when exceeding max_length_cutoff_recoveries: all unproductive turns (including rejected tool-call turns), or only cut and empty turns?",
+    "choices": ["all_unproductive_turns", "cut_or_empty_only"],
+    "gold_choice": "cut_or_empty_only"
+  },
+  {
+    "query_id": "halo_03_gc_plan_packing",
+    "gold_pages": ["agent-docs/training-methods/callbacks.md"],
+    "question": "For GradientCheckpointingPlanCallback in SFT, how does the plan determine whether rows are packed on a raw dataset versus a pre-processed corpus: does it read packing on a raw dataset with saved metadata overriding on a pre-processed corpus, or does it ignore the flag and inspect collator rows?",
+    "choices": ["reads_flag_or_metadata", "ignores_flag_reads_collator_rows"],
+    "gold_choice": "reads_flag_or_metadata"
+  },
+  {
+    "query_id": "halo_04_vlm_dropout_reencode",
+    "gold_pages": ["agent-docs/training-methods/grpo/offline.md"],
+    "question": "In offline GRPO on multimodal image data with live adapter-off reference scoring, when dropout is active outside the language model, when does the reference re-encode images: on any training pass where dropout is active, or permanently after a training pass with dropout active?",
+    "choices": ["on_training_pass", "after_training_pass"],
+    "gold_choice": "on_training_pass"
+  },
+  {
+    "query_id": "halo_05_fused_glu_families",
+    "gold_pages": ["agent-docs/models/glm4.md"],
+    "question": "According to the Fused SwiGLU section of the GLM-4 MoE Lite doc, does every gated MoE family except GPT-OSS run a fused Triton GluCombine kernel through _fused_glu_mul, or does Inkling 2 bind its eager softcapped-SwiGLU forward to that latch while moe_backend: mok bypasses it?",
+    "choices": ["all_except_gptoss_triton", "excludes_gptoss_mok_and_inkling2_eager"],
+    "gold_choice": "excludes_gptoss_mok_and_inkling2_eager"
+  },
+  {
+    "query_id": "halo_06_flash_adamw_sharding",
+    "gold_pages": ["agent-docs/optimization/flash-adamw.md"],
+    "question": "When does flashoptim's state_dict refuse an FSDP2 DTensor parameter at checkpoint save: when the sharded dimension does not divide the mesh, or when the sharded dimension is not divisible by the mesh size?",
+    "choices": ["dim_does_not_divide_mesh", "dim_not_divisible_by_mesh"],
+    "gold_choice": "dim_not_divisible_by_mesh"
+  },
+  {
+    "query_id": "halo_07_non_thinking_eval",
+    "gold_pages": [
+      "agent-docs/training-methods/async-grpo/environments/tasks/code-contests/evaluation.md",
+      "agent-docs/training-methods/async-grpo/reasoning.md"
+    ],
+    "question": "When evaluating a non-thinking model on code contests with --reasoning_effort none, must the rollout server also run without a think-tag parser, or does --reasoning_effort none alone prevent think-tag parsing?",
+    "choices": ["server_must_have_no_think_parser", "flag_alone_avoids_it"],
+    "gold_choice": "server_must_have_no_think_parser"
+  },
+  {
+    "query_id": "halo_08_bwrap_subuid",
+    "gold_pages": ["agent-docs/training-methods/async-grpo/environments/sandbox.md"],
+    "question": "To run batch jails under the unprivileged bubblewrap sandbox in async GRPO environments, at least how many subordinate IDs must root's range in /etc/subuid and /etc/subgid contain?",
+    "choices": ["1", "2", "65536"],
+    "gold_choice": "2"
+  },
+  {
+    "query_id": "halo_09_rope_tf32_collapse",
+    "gold_pages": [
+      "agent-docs/reference/configuration-reference.md",
+      "agent-docs/reference/troubleshooting.md",
+      "human-docs/environment-variables.md"
+    ],
+    "question": "Past what sequence position does the NGC base image's TF32 matmul default collapse adjacent rotary position embeddings when RoPE is implemented as a matmul?",
+    "choices": ["2048", "4096", "8192"],
+    "gold_choice": "2048"
+  },
+  {
+    "query_id": "halo_10_whitehalo_custom_fork",
+    "gold_pages": ["human-docs/whitehalo.md"],
+    "question": "In the host-side whitehalo Python SDK documentation, which two wh.* helpers/classes are paired to run a custom training script from a local repository fork?",
+    "choices": ["custom_method_and_LocalRepo", "run_and_BindMount"],
+    "gold_choice": "custom_method_and_LocalRepo"
+  }
+]
