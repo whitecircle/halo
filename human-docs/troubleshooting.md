@@ -55,7 +55,7 @@ reference.
 | `Each pipeline stage owns N ranks … not a multiple of the NVLink domain`, or a stage left with a single rank | A stage needs whole domains and at least two ranks, so PP needs at least two nodes ([Parallelism](parallelism.md#pipeline-parallelism)). |
 | `does not support Pipeline Parallelism (PP)`, or a PP refusal naming a model, a LoRA or an option | That trainer, family or option has no PP path ([what PP refuses](parallelism.md#pipeline-parallelism)). Drop it, or train without PP. |
 | Slow cross-node traffic on AWS | EFA needs its own environment ([Clusters](clusters.md#network-fabric)). The same variables slow down an InfiniBand cluster if left set. |
-| `Xid 145` NVLink messages flood dmesg | This is usually just normal FEC churn. `halo run nvlink-health` only exits non-zero on real faults (hard errors, a down link, or a GPU with fewer active links than its peers), so you can trust it over dmesg volume. |
+| `Xid 145` NVLink messages flood dmesg | This is usually normal FEC churn. `halo run nvlink-health` exits non-zero on hard errors, a down link or a GPU with fewer active links than its peers. It also fails if it finds no links. All links may be inactive, or the host may have no NVLink. |
 
 ## RL runs (vLLM / SGLang)
 

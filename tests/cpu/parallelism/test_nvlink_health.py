@@ -148,6 +148,23 @@ def test_active_link_without_counters_names_gpu_and_link(monkeypatch, links):
         nvlink_health.main()
 
 
+@pytest.mark.parametrize("speeds", [{}, {0: {}}, {0: {}, 1: {}}])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_no_links_fail_the_preflight(monkeypatch, capsys, speeds, as_json):
+    _stub_nvidia_smi(monkeypatch, speeds)
+    if as_json:
+        monkeypatch.setattr(sys, "argv", ["nvlink_health.py", "--json"])
+
+    assert nvlink_health.main() == 1
+    captured = capsys.readouterr()
+    assert "all links are inactive" in captured.err
+    assert "host has no NVLink" in captured.err
+    if as_json:
+        assert json.loads(captured.out) == {str(gpu): {} for gpu in speeds}
+    else:
+        assert not captured.out
+
+
 def test_a_gpu_short_of_links_fails_the_check(monkeypatch, capsys):
     """A link absent from both listings is invisible per link."""
     _stub_nvidia_smi(monkeypatch, {0: {0: _UP}, 1: {0: _UP, 1: _UP}})

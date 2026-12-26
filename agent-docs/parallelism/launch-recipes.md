@@ -119,11 +119,11 @@ Weights take about 2 bytes per parameter in bf16 (7B MoE ≈ 14 GB, 20B ≈ 40 G
 
 EP all-to-all goes over NVLink inside a node, so a marginal lane silently caps throughput or hangs a run.
 `scripts/profiling/nvlink_health.py` reads `nvidia-smi` counters and allocates no GPU, so it is safe to run
-next to a live job. It distinguishes hard faults from FEC-absorbed churn and exits non-zero if a link is
-unhealthy or down. Run it before a long launch:
+next to a live job. It exits non-zero if it finds no links, a link is unhealthy or down, or a GPU has
+fewer active links than its peers. Run it before a long launch:
 
 ```bash
-python scripts/profiling/nvlink_health.py            # summary, exit 1 if unhealthy or down
+python scripts/profiling/nvlink_health.py            # summary, exit 1 if the check fails
 ```
 
 For pre-tokenized, per-rank sharded datasets (`num_shards >= data_parallel_size`), see

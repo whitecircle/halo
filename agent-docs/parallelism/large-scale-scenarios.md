@@ -507,8 +507,8 @@ All `ep16` rows use cross-node EP, so they inherit its
     in host RAM at once, unthrottled: about 48 GB per rank and 386 GB per 8-GPU node at `ep16`, with the
     numbers halving as `ep_size` doubles. Rank 0 holds about 20 GB more for the replicated half.
 
-- Run the hardware gates on every node: `scripts/profiling/nvlink_health.py` (a non-zero exit means a
-  degraded lane that silently caps or hangs the EP all-to-all), `nvidia-smi` (8 GPUs, near-zero used
+- Run the hardware gates on every node: `scripts/profiling/nvlink_health.py` (check for missing link
+  data or a fabric fault on a non-zero exit), `nvidia-smi` (8 GPUs, near-zero used
   memory, no ECC/Xid), and the fabric check for your interconnect
   ([RDMA fabrics](multi-node.md#rdma-fabrics)).
 
