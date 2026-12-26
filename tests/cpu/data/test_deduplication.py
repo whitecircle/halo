@@ -58,6 +58,16 @@ def _run_args(tmp_path, embeddings: np.ndarray, **overrides) -> argparse.Namespa
     return argparse.Namespace(**{**args, **overrides})
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_loaded_embeddings_are_compared_by_cosine(tmp_path, dtype):
+    embeddings = np.array([[2, 0], [1, 1], [0, 300], [0, 400], [0, 0]], dtype=dtype)
+    args = _run_args(tmp_path, embeddings, similarity_threshold=0.95)
+    with np.errstate(invalid="raise"):
+        assert deduplication.run_deduplication(args) == 0
+    with open(args.output_path) as f:
+        assert [json.loads(line)["text"] for line in f] == ["row 0", "row 1", "row 2", "row 4"]
+
+
 def test_single_pass_keeps_the_first_row_of_each_duplicate_group():
     survivors = deduplicate_blocks(DUPLICATED_BASIS, np.arange(8), batch_size=8, similarity_threshold=0.9)
     assert survivors.tolist() == [0, 1, 2, 3]

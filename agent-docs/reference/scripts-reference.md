@@ -315,7 +315,8 @@ python scripts/before_training/patch_vocab.py \
 
 `deduplicate_dataset.py` embeds `--text_field` with `--model_id` (default
 `sentence-transformers/all-MiniLM-L6-v2`), capped at `--model_max_length` tokens, `--batch_size` rows per
-forward on `--device`. With `--load_embeddings <file.npy>` it reads the embeddings instead.
+forward on `--device`. With `--load_embeddings <file.npy>` it loads the embeddings and scales each
+nonzero row to unit length.
 `--save_embeddings [PATH]` keeps what it computed (default `<output_path>.embeddings.npy`) and is refused
 beside `--load_embeddings`.
 
