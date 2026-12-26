@@ -6,10 +6,10 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.models.moe.family_specs import NEMOTRON_H
+from halo.models.router_precision import fp32_router_logits
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -58,8 +58,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+        # ``_router_input`` unshards a router in its own FSDP2 group, which a checkpoint recompute can reach resharded.
+        return fp32_router_logits(self.gate, self._router_input(flat))
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

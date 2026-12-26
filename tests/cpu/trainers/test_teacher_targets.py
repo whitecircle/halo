@@ -6,6 +6,7 @@ places each row's targets at its supervised positions, and the cache attaches on
 import dataclasses
 import json
 import types
+from collections.abc import Callable
 from unittest import mock
 
 import numpy as np
@@ -59,6 +60,7 @@ from halo.trainers.distillation.teacher_targets import (
 )
 from halo.trainers.reference_logps import token_digest
 from tests.common.gloo import gloo_rank_results
+from tests.common.preference_precompute import collate_token_sums, precompute_trainer
 from tests.common.tiny_models import word_level_tokenizer
 
 VOCAB = 7
@@ -514,20 +516,54 @@ def _token_rows(source: str, num_proc: int) -> Dataset:
     return rows
 
 
-def _attach_on_a_shared_cache(_rank: int, directory: str, source: str) -> list[dict]:
-    """Attach twice, as two launches at other worker counts would; returns what this rank saw and wrote."""
+def _attach_targets(rows: Dataset, directory: str, _resumes: bool) -> Dataset:
+    return attach_teacher_targets(rows, "train", load_teacher_targets(directory), SETTINGS)
+
+
+def _target_columns(rows: Dataset) -> dict:
+    return {
+        "teacher_target_ids": [[[row % VOCAB]] for row in range(len(rows))],
+        "teacher_target_counts": [[[7]]] * len(rows),
+        "teacher_target_positions": [[0]] * len(rows),
+    }
+
+
+def _attach_dpo_references(rows: Dataset, directory: str, resumes: bool) -> Dataset:
+    """Swept on the first launch and saved, restored from that save on a resume."""
+    context = {"resume_checkpoint": directory, "policy_from_checkpoint": True} if resumes else {}
+    trainer = precompute_trainer("dpo", **context)
+    trainer._signature_columns = ["input_ids"]
+    attached = trainer._precompute_ref_logps(rows, "train", 2)
+    trainer._persist_trainer_sidecars(directory)
+    return attached
+
+
+def _reference_columns(rows: Dataset) -> dict:
+    token_sums = collate_token_sums(list(rows))
+    return {"ref_chosen_logps": (-token_sums).tolist(), "ref_rejected_logps": (-(100 + token_sums)).tolist()}
+
+
+def _attach_on_a_shared_cache(
+    _rank: int, attach: Callable[[Dataset, str, bool], Dataset], directory: str, source: str
+) -> list[dict]:
+    """Attach twice, as a launch and its resume at another worker count would; returns what this rank saw and wrote."""
     launches = []
-    for num_proc in (4, 2):
+    for num_proc, resumes in ((4, False), (2, True)):
         rows = _token_rows(source, num_proc)
         with mock.patch.object(arrow_dataset, "ArrowWriter", wraps=arrow_dataset.ArrowWriter) as writer:
-            attached = attach_teacher_targets(rows, "train", load_teacher_targets(directory), SETTINGS)
+            attached = attach(rows, directory, resumes)
         launches.append(
             {"fingerprint": rows._fingerprint, "files_written": writer.call_count, "rows": attached.to_dict()}
         )
     return launches
 
 
-def test_the_load_rank_alone_writes_the_flattened_rows(tmp_path):
+@pytest.mark.parametrize(
+    ("attach", "attached_columns"),
+    [(_attach_targets, _target_columns), (_attach_dpo_references, _reference_columns)],
+    ids=["teacher_targets", "dpo_references"],
+)
+def test_the_load_rank_alone_writes_the_flattened_rows(tmp_path, attach, attached_columns):
     """The fingerprint ``datasets`` names a flattened file by differs between the rank that ran the map and those that
     loaded it, so under that name every other rank writes the whole split again."""
     source = str(tmp_path / "source")
@@ -536,17 +572,13 @@ def test_the_load_rank_alone_writes_the_flattened_rows(tmp_path):
     _cache(tmp_path, expected, SETTINGS, tokens=TOKENS)
     datasets_cache = tmp_path / "datasets"
     env = {"HF_DATASETS_CACHE": str(datasets_cache)}
-    first, second = zip(*gloo_rank_results(_attach_on_a_shared_cache, 3, str(tmp_path), source, env=env), strict=True)
+    results = gloo_rank_results(_attach_on_a_shared_cache, 3, attach, str(tmp_path), source, env=env)
+    first, second = zip(*results, strict=True)
     assert len({launch["fingerprint"] for launch in first}) > 1, "control: the ranks must hold other fingerprints"
     assert [launch["files_written"] for launch in first] == [1, 0, 0]
     assert [launch["files_written"] for launch in second] == [0, 0, 0]
     assert len(list(datasets_cache.glob("flattened-*"))) == 1
-    targets = {
-        "teacher_target_ids": [[[row % VOCAB]] for row in range(len(expected))],
-        "teacher_target_counts": [[[7]]] * len(expected),
-        "teacher_target_positions": [[0]] * len(expected),
-    }
-    assert all(launch["rows"] == expected.to_dict() | targets for launch in first + second)
+    assert all(launch["rows"] == expected.to_dict() | attached_columns(expected) for launch in first + second)
 
 
 @pytest.mark.parametrize(

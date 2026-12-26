@@ -195,8 +195,8 @@ with fs_aware_main_first("teacher_model"):
 > [!WARNING]
 > **The coordinated dataset ops are already ordered, so never nest them**
 >
-> Every coordinated dataset op (`coordinated_map`, `coordinated_filter`, the whole-source load, the pack)
-> runs through `run_load_rank_first`, which already orders the ranks.
+> Every coordinated dataset op (`coordinated_map`, `coordinated_filter`, the whole-source load, the pack,
+> the flatten) runs through `run_load_rank_first`, which already orders the ranks.
 
 The store joins wait under `DIST_STORE_TIMEOUT_HOURS` instead of the NCCL watchdog, so either side
 can wait out the other's unbounded work (the writer's fresh-cache map, or a peer's full recompute
@@ -249,8 +249,9 @@ export TMPDIR=/local/tmp
 dataset, library-version) tuple leaves a permanent `cache-*.arrow` set, plus `packed_*.arrow` for each
 packing shape, a `split-*.arrow` pair for each `test_size` split (written to the cache, never the source
 dataset, so a read-only dataset still loads), a `transform-*` directory for each TRL preparation and a
-`flattened-*.arrow` for each split trained from
-[cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets).
+`flattened-*.arrow` for each filtered split that takes
+[cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets) or
+DPO's [precomputed reference log-probs](../training-methods/preference/dpo.md#reference-model).
 `hf cache prune` only reclaims the hub cache, so delete the directory to reclaim the rest. Every cache name
 is deterministic, so the next run rebuilds exactly what it needs.
 

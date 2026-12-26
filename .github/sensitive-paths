@@ -23,6 +23,7 @@ halo/kernels/logprobs.py
 halo/kernels/head_logprobs.py
 halo/kernels/fp32_matmul.py
 halo/models/gradient_checkpointing.py
+halo/models/router_precision.py
 halo/models/moe/**
 halo/models/mtp/**
 halo/model_loading/parallel/**

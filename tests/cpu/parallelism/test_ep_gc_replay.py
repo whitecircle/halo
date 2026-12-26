@@ -16,16 +16,12 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
 from halo.models.introspection.loops import module_calls
-from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.ep_stubs import LoopbackBackend
 from tests.common.parallelism import single_process_ep_config
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import CHECKPOINTED_MOE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 
 BATCH, SEQ = 2, 8
 CHECKPOINT_MODES = {"reentrant": True, "non_reentrant": False}
-CHECKPOINTED_FAMILIES = tuple(
-    name for name in TINY_MOE_FAMILIES if find_moe_family_spec(name).supports_gradient_checkpointing
-)
 
 
 @pytest.fixture(autouse=True)
@@ -126,7 +122,7 @@ def _assert_same_gradients(model: torch.nn.Module, reference: torch.nn.Module, *
 
 
 @pytest.mark.parametrize("mode", CHECKPOINT_MODES)
-@pytest.mark.parametrize("name", CHECKPOINTED_FAMILIES)
+@pytest.mark.parametrize("name", CHECKPOINTED_MOE_FAMILIES)
 def test_the_recompute_replays_the_forwards_dispatch_and_combine(name, mode):
     log = []
     model = _live_model(name, log, use_reentrant=CHECKPOINT_MODES[mode])
@@ -149,7 +145,7 @@ def test_the_recompute_replays_the_forwards_dispatch_and_combine(name, mode):
 
 
 @pytest.mark.parametrize("mode", CHECKPOINT_MODES)
-@pytest.mark.parametrize("name", CHECKPOINTED_FAMILIES)
+@pytest.mark.parametrize("name", CHECKPOINTED_MOE_FAMILIES)
 def test_the_recompute_replays_the_forwards_receive_counts(name, mode, monkeypatch):
     """The grouped sort sizes its compaction off these host-side counts."""
     model = _live_model(name, [], use_reentrant=CHECKPOINT_MODES[mode])
@@ -173,7 +169,7 @@ def test_the_recompute_replays_the_forwards_receive_counts(name, mode, monkeypat
 
 
 @pytest.mark.parametrize("mode", CHECKPOINT_MODES)
-@pytest.mark.parametrize("name", CHECKPOINTED_FAMILIES)
+@pytest.mark.parametrize("name", CHECKPOINTED_MOE_FAMILIES)
 def test_microbatches_in_flight_replay_their_own_frames(name, mode):
     log = []
     model = _live_model(name, log, use_reentrant=CHECKPOINT_MODES[mode])
@@ -192,7 +188,7 @@ def test_microbatches_in_flight_replay_their_own_frames(name, mode):
 
 
 @pytest.mark.parametrize("mode", CHECKPOINT_MODES)
-@pytest.mark.parametrize("name", CHECKPOINTED_FAMILIES)
+@pytest.mark.parametrize("name", CHECKPOINTED_MOE_FAMILIES)
 def test_checkpointing_without_the_ep_scopes_raises_naming_the_family(name, mode):
     model = _live_model(name, [], use_reentrant=None)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": CHECKPOINT_MODES[mode]})

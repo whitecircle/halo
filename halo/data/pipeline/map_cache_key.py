@@ -10,7 +10,7 @@ import inspect
 import json
 import logging
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from datasets import Dataset, DatasetDict, Features
@@ -40,6 +40,10 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 # Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=``
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
+
+# Rows per Arrow batch hashed into a flattened file's name: batch boundaries enter the hash, so another value renames
+# every file.
+_FLATTENED_HASH_ROWS = 256
 
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
@@ -385,3 +389,15 @@ def packed_cache_file_name(dataset: Dataset, strategy: str, seq_length: int, spl
         f"packed_{strategy}_{seq_length}_{rank_stable_dataset_id(dataset)}_{columns}_{split}"
         f"_{_RENDER_LIBRARY_VERSIONS}.arrow"
     )
+
+
+def flattened_cache_file_name(dataset: Dataset, token_digests: Mapping[str, str]) -> str:
+    """Names the flattened copy by the rows' content, the token columns through ``token_digests``: a plain filter keeps
+    its source's cache stamp, two selections of one file share its path, and ``_fingerprint`` differs across ranks."""
+    digest = hashlib.sha256(json.dumps(token_digests, sort_keys=True).encode())
+    digest.update(dataset.features.arrow_schema.serialize())
+    for column in [name for name in dataset.column_names if name not in token_digests]:
+        for table in dataset.select_columns([column]).with_format("arrow").iter(batch_size=_FLATTENED_HASH_ROWS):
+            for batch in table.combine_chunks().to_batches():
+                digest.update(batch.serialize())
+    return f"flattened-{digest.hexdigest()}.arrow"
