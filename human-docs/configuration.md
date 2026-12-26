@@ -54,9 +54,9 @@ Notes on the ones that cause trouble:
   leave it unset, SFT and self-distillation pick the backend for your GPU and model (FA4 on
   Blackwell, FA3 on Hopper). The padded-batch scripts (preference, reward, classification, teacher
   distillation, GRPO) take the same pick on Blackwell and default to SDPA on other GPUs. Embedding
-  takes the GPU pick under EP or TP, and at `expert_parallel_size: 1` for a MoE that Halo has EP
-  layers for, unless you set `use_grouped_gemm: false`. Otherwise it takes the transformers
-  default. Per-family exceptions are in the
+  takes the GPU pick under EP or TP. At `expert_parallel_size: 1` it does so only for a MoE that
+  Halo has EP layers for, and only while `use_grouped_gemm` is on. Otherwise it takes the
+  transformers default. Per-family exceptions are in the
   [Supported matrix](supported-matrix.md#attention-backends).
 - **`model_revision`** pins a Hub commit.
 - **`lora_target_modules`**: a list names modules, one or many (`[o_proj]` adapts every `o_proj`). A

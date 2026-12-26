@@ -520,10 +520,10 @@ reaches it.
 
 Outside CP and PP, where the model takes a target count (`model_accepts_loss_kwargs`), SFT divides each rank's
 target sum by the target count of the whole round and multiplies by the number of data-parallel ranks. A full
-round then averages to the mean over its targets, and `eval_loss` is the mean of the rounds. The last round's count
-includes the padding rows, but the gather drops the ranks that hold nothing else. On several ranks `eval_loss` is
-therefore skewed when the split is not a multiple of `per_device_eval_batch_size` × the data-parallel size, and
-less so on a larger split.
+round then averages to the mean over its targets, and `eval_loss` is the mean of the rounds, each weighted by
+its rows. The last round's count includes the padding rows, but the gather drops the ranks that hold nothing
+else. On several ranks `eval_loss` is therefore skewed when the split is not a multiple of
+`per_device_eval_batch_size` × the data-parallel size, and less so on a larger split.
 
 If the eval dataloader yields a different number of batches per rank, or has no length, `evaluate()` replaces
 the per-step metric gather with the identity, since otherwise the ranks would deadlock. It warns that the eval
