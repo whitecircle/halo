@@ -13,7 +13,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor, Shard
-from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from halo.checkpoint.format import OPTIMIZER_META_FILE, optimizer_shard_filename
@@ -147,7 +146,7 @@ def gather_placements(local: Mapping[str, Any] | None) -> dict[str, Any] | None:
 
 def remap_refusal(placements: Mapping[str, Any] | None, changed: Collection[str], model: nn.Module) -> str | None:
     """Why a checkpoint whose fingerprint differs in ``changed`` cannot be read back in full onto ``model``; None when
-    it can. Rank-local, from the table alone."""
+    it can. Rank-local, from the table alone; raises as :func:`trainable_slices` does."""
     if fixed := sorted(set(changed) - REMAPPABLE_FIELDS):
         return f"{', '.join(fixed)} changed, and only {', '.join(sorted(REMAPPABLE_FIELDS))} can"
     if placements is None:
@@ -155,10 +154,7 @@ def remap_refusal(placements: Mapping[str, Any] | None, changed: Collection[str]
             f"{OPTIMIZER_META_FILE} places no shards: an earlier release wrote it, or an EP, ETP or PP run, or an "
             "optimizer whose state is not shaped like its parameters"
         )
-    try:
-        live = {plain_adapter_key(name): shape for name, (shape, _) in trainable_slices(model).items()}
-    except ValueError as error:
-        return str(error)
+    live = {plain_adapter_key(name): shape for name, (shape, _) in trainable_slices(model).items()}
     # CP spells the names below its wrapper one level deeper, so both sides are compared without it.
     shapes = {plain_adapter_key(name): shape for name, shape in placements["shapes"].items()}
     if unmatched := sorted(name for name in live.keys() | shapes.keys() if shapes.get(name) != live.get(name)):
@@ -193,20 +189,29 @@ def _copy_shared(target: torch.Tensor, mine: Slice, source: torch.Tensor, theirs
     return copied
 
 
-def _shards_to_read(checkpoint: str, ranks: list[dict[str, Slice]], live: dict[str, Slice]) -> dict[int, list[str]]:
-    """``{saving rank: parameters to read from its shard}`` covering ``live``. Of the replicas holding one slice it takes
-    the first on this node's disk; raises where none is."""
-    on_disk = [os.path.exists(os.path.join(checkpoint, optimizer_shard_filename(rank))) for rank in range(len(ranks))]
-    reads: dict[int, list[str]] = defaultdict(list)
+def _shards_to_read(
+    checkpoint: str, held: dict[str, tuple[Slice | None, ...]], live: dict[str, Slice]
+) -> dict[int, list[str]]:
+    """``{saving rank: parameters to read from its shard}`` covering ``live``, from what every saving rank ``held`` of
+    each. Of the replicas holding one slice it takes the first on this node's disk; raises where none is."""
+    # One listing for every shard: a wide world has thousands, on shared storage.
+    files = set(os.listdir(checkpoint))
+    on_disk = [optimizer_shard_filename(rank) in files for rank in range(len(next(iter(held.values()), ())))]
+    by_presence = sorted(range(len(on_disk)), key=lambda rank: not on_disk[rank])
+    # A rank's shard records one object per distinct slice, so parameters of one shape are searched for once.
+    alike: dict[tuple, list[str]] = defaultdict(list)
     for name, mine in live.items():
+        alike[mine, tuple(map(id, held[name]))].append(name)
+    reads: dict[int, list[str]] = defaultdict(list)
+    for (mine, _), names in alike.items():
         holders: dict[Slice, int] = {}
-        for rank in sorted(range(len(ranks)), key=lambda rank: not on_disk[rank]):
-            if name in ranks[rank]:
-                holders.setdefault(ranks[rank][name], rank)
+        for rank in by_presence:
+            if (theirs := held[names[0]][rank]) is not None:
+                holders.setdefault(theirs, rank)
         overlapping = [rank for theirs, rank in holders.items() if all(map(_shared_spans, mine, theirs))]
         # A rank whose own slice is empty still takes the step count, from any holder.
         for rank in overlapping or list(holders.values())[:1]:
-            reads[rank].append(name)
+            reads[rank] += names
     if absent := sorted(rank for rank in reads if not on_disk[rank]):
         raise FileNotFoundError(
             f"this rank's slices also sit in {[optimizer_shard_filename(rank) for rank in absent[:KEY_PREVIEW_COUNT]]} "
@@ -221,27 +226,24 @@ def read_remapped_state(
     checkpoint: str, placements: Mapping[str, Any], model: nn.Module, optimizer: torch.optim.Optimizer
 ) -> dict[str, Any]:
     """The host state this rank's own shard would hold had ``model``'s layout written ``checkpoint``, under the live
-    ``optimizer``'s param groups. Rank-local, over memory-mapped shards, so host memory holds this rank's state alone;
-    raises on a missing or torn shard."""
+    ``optimizer``'s param groups. Rank-local, over memory-mapped shards, so host memory holds this rank's state and the
+    table, which grows with the saving world; raises on a missing or torn shard."""
     params, slices = dict(model.named_parameters()), trainable_slices(model)
     # Keyed without the CP levels, which the run and the checkpoint spell differently when one of them has CP on.
     live_names = {plain_adapter_key(name): name for name in slices}
     saved_names = {plain_adapter_key(name): name for name in placements["shapes"]}
-    ranks = [
-        {name: theirs for name, theirs in zip(saved_names, held, strict=True) if theirs is not None}
-        for held in placements["ranks"]
-    ]
+    held = dict(zip(saved_names, zip(*placements["ranks"], strict=True), strict=True))
     live = {name: slices[live_name][1] for name, live_name in live_names.items()}
     state: dict[str, dict[str, Any]] = {}
     covered: Counter[tuple[str, str]] = Counter()
-    for rank, names in _shards_to_read(checkpoint, ranks, live).items():
+    for rank, names in _shards_to_read(checkpoint, held, live).items():
         path = os.path.join(checkpoint, optimizer_shard_filename(rank))
         try:
             shard = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         except Exception as error:
             raise RuntimeError(f"Unreadable optimizer shard {path}: {type(error).__name__}: {error}") from error
         for name in names:
-            mine, theirs = live[name], ranks[rank][name]
+            mine, theirs = live[name], held[name][rank]
             restored = state.setdefault(live_names[name], {})
             for key, value in shard["state"][saved_names[name]].items():
                 if not torch.is_tensor(value) or not value.dim():
@@ -253,23 +255,19 @@ def read_remapped_state(
                         f"{path} holds {tuple(source.shape)} for {key!r} of {name!r}, not what it recorded"
                     )
                 if key not in restored:
-                    restored[key] = torch.empty(tuple(map(_length, mine)), dtype=source.dtype)
-                covered[live_names[name], key] += _copy_shared(restored[key], mine, source, theirs)
+                    # A DTensor for a DTensor parameter, its placements included, over host memory.
+                    restored[key] = torch.empty_like(params[live_names[name]].data, dtype=source.dtype, device="cpu")
+                covered[live_names[name], key] += _copy_shared(to_local(restored[key]), mine, source, theirs)
 
     for name, restored in state.items():
-        data = params[name].data
         for key, value in restored.items():
             if not torch.is_tensor(value) or not value.dim():
                 continue
-            if covered[name, key] != value.numel():
+            if covered[name, key] != to_local(value).numel():
                 raise ValueError(
-                    f"the saved shards cover {covered[name, key]} of the {value.numel()} elements this rank holds of "
-                    f"{key!r} of {name!r}"
+                    f"the saved shards cover {covered[name, key]} of the {to_local(value).numel()} elements this rank "
+                    f"holds of {key!r} of {name!r}"
                 )
-            if isinstance(data, DTensor):
-                meta = data._spec.tensor_meta._replace(dtype=value.dtype)
-                spec = DTensorSpec(data.device_mesh, data.placements, tensor_meta=meta)
-                restored[key] = DTensor(value, spec, requires_grad=False)
     # The saved groups need not fit: CP on or off can sort the parameters into other weight-decay groups,
     # and a stateless optimizer (SGD without momentum) leads no parameter to a shard.
     name_of = {param: name for name, param in params.items()}

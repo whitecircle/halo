@@ -1578,7 +1578,12 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/test_optimizer_remap_resume.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "tp", "cp", "qwen3"),
-        args_matrix=("--through tp --optim adamw", "--through tp --optim muon", "--through cp --optim adamw"),
+        args_matrix=(
+            "--through tp --optim adamw",
+            "--through tp --optim muon",
+            "--through cp --optim adamw",
+            "--through cp --optim muon",
+        ),
         timeout=600,
     ),
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(

@@ -805,8 +805,9 @@ still refuses them. The save records in `optimizer_meta.pt` which index ranges o
 (`halo/checkpoint/parallel/optimizer_remap.py`). When the fingerprint differs, each rank opens the shards that overlap
 the slices it now holds, memory-mapped and under the node's `max_concurrent_loading` throttle, and copies its part
 out. Every moment and step count is restored bit for bit, and rank 0 logs `Remapping the optimizer state onto this
-run's layout` with the keys that changed. The param groups are the resuming run's own. The shard files themselves are
-the same as before.
+run's layout` with the keys that changed. The param groups are the resuming run's own. TP or CP on or off can change how
+many there are. Every group then takes the saved LR schedule, as long as the groups share one. If their learning rates
+differ, a changed count raises and names both counts.
 
 A rank rebuilds its whole state or the run warm-restarts, never a mix. These keep the warm restart, and rank 0's
 warning says which one applied:

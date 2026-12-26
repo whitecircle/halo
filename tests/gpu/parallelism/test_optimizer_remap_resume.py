@@ -2,8 +2,9 @@
 """A resume under another layout keeps the optimizer state, through the real trainer (2 GPUs).
 
 FSDP2 trains and saves, ``--through`` (native TP2, or CP2 under its wrapper) resumes that checkpoint and saves its own,
-and FSDP2 resumes that one. At every ``on_train_begin`` the full moments torch gathers from the live optimizer must equal the ones gathered at the save, bit
-for bit, step counts included. ``--optim`` picks AdamWBF16 or Muon, whose nested scalar optimizer shares its shard.
+and FSDP2 resumes that one. At every ``on_train_begin`` the full moments torch gathers from the live optimizer must equal
+the ones gathered at the save, bit for bit, step counts included. ``--optim`` picks AdamWBF16 or Muon, whose nested
+scalar optimizer shares its shard and whose param groups change in number with CP on or off.
 
 Usage:
     torchrun --nproc_per_node=2 tests/gpu/parallelism/test_optimizer_remap_resume.py --through cp --optim muon

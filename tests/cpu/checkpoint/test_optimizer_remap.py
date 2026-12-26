@@ -23,6 +23,7 @@ from peft import LoraConfig, get_peft_model
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.distributed.tensor.placement_types import _StridedShard
+from transformers import get_linear_schedule_with_warmup
 
 import halo.checkpoint.parallel.optimizer as optimizer_store
 from halo.checkpoint.format import OPTIMIZER_META_FILE, optimizer_shard_filename
@@ -33,6 +34,7 @@ from halo.checkpoint.parallel.optimizer_remap import (
     shard_placement,
     trainable_slices,
 )
+from halo.checkpoint.parallel.sidecars import save_lr_scheduler
 from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel
@@ -88,9 +90,11 @@ CHANGES = [
     (DP3_TP2, DP2_TP2),
     (DP2_TP2, DP3),
 ]
-# "ep1": the experts FSDP2 leaves whole on every rank, which one replica alone writes.
-MODELS = ("dense", "ep1")
+# What sets "ep1_whole" apart from "ep1": FSDP2 leaves its experts whole on every rank, and one replica alone writes
+# them. The config refuses it under TP and CP.
+CONFIGS = {"ep1_whole": {"fsdp_shard_ep1_experts": False}}
 OPTIMIZERS = ("AdamW", "AdamWBF16")
+LR, WARMUP, SAVED_STEPS, TOTAL_STEPS = 1e-3, 2, 5, 20
 
 
 def _config(layout: Layout, **overrides):
@@ -122,9 +126,10 @@ def _trainable(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
 
 
 def _never_stepped(name: str, optimizer: torch.optim.Optimizer) -> bool:
-    """The parameter these tests leave without a gradient, and any under an optimizer that keeps no state."""
+    """The parameters these tests leave without a gradient, one of them shaped like others that have state, and any
+    under an optimizer that keeps no state."""
     return isinstance(optimizer, torch.optim.SGD) or (
-        name.endswith("sinks") and isinstance(optimizer, torch.optim.AdamW)
+        name.endswith(("sinks", "input_layernorm.weight")) and isinstance(optimizer, torch.optim.AdamW)
     )
 
 
@@ -133,17 +138,18 @@ def _build(kind: str, layout: Layout, dtype: torch.dtype, **overrides) -> nn.Mod
     torch.manual_seed(0)
     ignored: list[nn.Parameter] = []
     overrides = {"num_hidden_layers": 1, "num_key_value_heads": HEADS, **overrides}  # As many as the largest CP size.
-    if kind == "ep1":
+    if kind.startswith("ep1"):
         model = tiny_family_model(TINY_MOE_FAMILIES["qwen3_moe"], overrides=overrides)
         config = EPConfig(
             ep_size=1,
             stage_world_size=layout.world,
             nvlink_domain_size=layout.world,
             use_grouped_gemm=False,
-            experts_fsdp_managed=False,
+            experts_fsdp_managed=kind == "ep1",
         )
         apply_ep_layers(model, config)
-        ignored = [param for _, layer in named_ep_layers(model) for param in layer.parameters()]
+        if kind == "ep1_whole":
+            ignored = [param for _, layer in named_ep_layers(model) for param in layer.parameters()]
     else:
         overrides = {"vocab_size": 97, "tie_word_embeddings": False, **overrides}
         model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"], overrides=overrides)
@@ -184,10 +190,29 @@ def _optimizer(name: str, model: nn.Module, *, groups: int = 1) -> torch.optim.O
     named = _trainable(model)
     split = [named[index::groups] for index in range(groups)]
     if name == "AdamWBF16":
-        return AdamWBF16([{"params": part} for part in split], lr=1e-3, use_triton=False)
+        return AdamWBF16([{"params": part} for part in split], lr=LR, use_triton=False)
     if name == "SGD":
-        return torch.optim.SGD([param for _, param in named], lr=1e-3)
-    return torch.optim.AdamW([{"params": [param for _, param in part]} for part in split], lr=1e-3, foreach=False)
+        return torch.optim.SGD([param for _, param in named], lr=LR)
+    return torch.optim.AdamW([{"params": [param for _, param in part]} for part in split], lr=LR, foreach=False)
+
+
+def _schedule(optimizer: torch.optim.Optimizer) -> torch.optim.lr_scheduler.LambdaLR:
+    return get_linear_schedule_with_warmup(optimizer, WARMUP, TOTAL_STEPS)
+
+
+def _wrong_schedule(model: nn.Module, optimizer: torch.optim.Optimizer, scheduler) -> list[str]:
+    """COLLECTIVE. The restored learning rates, and the ones a real step moves them to."""
+    wrong = []
+    for done in (SAVED_STEPS, SAVED_STEPS + 1):
+        expected = LR * (TOTAL_STEPS - done) / (TOTAL_STEPS - WARMUP)
+        rates = [group["lr"] for group in optimizer.param_groups]
+        if rates != pytest.approx([expected] * len(rates)):
+            wrong.append(f"learning rates {rates} after {done} steps, not {expected}")
+        for name, param in _trainable(model):
+            param.grad = None if _never_stepped(name, optimizer) else torch.ones_like(param)
+        optimizer.step()
+        scheduler.step()
+    return wrong
 
 
 def _moments(weight: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -227,10 +252,13 @@ def _dtype(optimizer: str) -> torch.dtype:
 
 
 def _cases(*layouts: Layout) -> list[tuple[str, str]]:
+    with_cp = any(layout.cp > 1 for layout in layouts)
+    kinds = ("dense",)
     # The attention-only toy has no TP plan for the MoE family's experts.
-    kinds = MODELS if all(layout.tp == 1 for layout in layouts) else MODELS[:1]
+    if all(layout.tp == 1 for layout in layouts):
+        kinds += ("ep1",) if with_cp else ("ep1", "ep1_whole")
     # PEFT wraps outside CP, which adds a level of its own to every name.
-    kinds += ("lora",) if any(layout.cp > 1 for layout in layouts) else ()
+    kinds += ("lora",) if with_cp else ()
     return [(kind, optimizer) for kind in kinds for optimizer in OPTIMIZERS]
 
 
@@ -241,7 +269,12 @@ def _save_worker(rank: int, root: str, saved: Layout, cases: list[tuple[str, str
         _fill(model, optimizer)
         directory = os.path.join(root, f"{kind}-{name}")
         os.makedirs(directory, exist_ok=True)
-        OptimizerShardStore(shard_store_context(model, optimizer, _config(saved))).save(directory)
+        config = _config(saved, **CONFIGS.get(kind, {}))
+        OptimizerShardStore(shard_store_context(model, optimizer, config)).save(directory)
+        scheduler = _schedule(optimizer)
+        for _ in range(SAVED_STEPS):
+            scheduler.step()
+        save_lr_scheduler(scheduler, directory)
 
 
 def _write_record(root: str, rank: int, record: dict | list) -> None:
@@ -256,10 +289,12 @@ def _load_worker(rank: int, root: str, live: Layout, cases: list[tuple[str, str]
     record = {}
     for kind, name in cases:
         model = _build(kind, live, _dtype(name))
-        # Two groups for the save's one: they belong to this run, and the moments go by name.
+        # Two groups for the save's one: they belong to this run, the moments go by name, and both take the schedule.
         optimizer = _optimizer(name, model, groups=2)
+        scheduler = _schedule(optimizer)
         directory = os.path.join(root, f"{kind}-{name}")
-        OptimizerShardStore(shard_store_context(model, optimizer, _config(live))).load(directory)
+        config = _config(live, **CONFIGS.get(kind, {}))
+        OptimizerShardStore(shard_store_context(model, optimizer, config, lr_scheduler=scheduler)).load(directory)
         wrong = _wrong_state(model, optimizer) if optimizer.state else ["warm-restarted"]
         placements = torch.load(os.path.join(directory, OPTIMIZER_META_FILE), weights_only=False)["placements"]
         inner = unwrap_toolkit_wrappers(model)
@@ -267,6 +302,7 @@ def _load_worker(rank: int, root: str, live: Layout, cases: list[tuple[str, str]
         expected = {param for param, _ in _trainable(inner) if not _never_stepped(param, optimizer)}
         if restored != expected:
             wrong.append(f"read state for other parameters: {sorted(restored ^ expected)}")
+        wrong += _wrong_schedule(model, optimizer, scheduler)
         record[f"{kind}-{name}"] = wrong
     _write_record(root, rank, record)
 
@@ -347,13 +383,19 @@ PEER_SAVES = {
 GATES |= dict.fromkeys(PEER_SAVES, (lambda d: None, "different saves"))
 
 
-def _spoiled_worker(rank: int, root: str) -> None:
-    record = {}
-    model = _build("dense", DP2, torch.float32)
+def _halo_messages() -> list[str]:
+    """What Halo logs from here on, in a worker process of its own."""
     messages: list[str] = []
     handler = logging.Handler()
     handler.emit = lambda entry: messages.append(entry.getMessage())
     logging.getLogger("halo").addHandler(handler)
+    return messages
+
+
+def _spoiled_worker(rank: int, root: str) -> None:
+    record = {}
+    model = _build("dense", DP2, torch.float32)
+    messages = _halo_messages()
     for name in (*FAILURES, *GATES):
         for opted_in in (False, True):
             messages.clear()
@@ -459,7 +501,7 @@ def test_a_node_reads_as_many_remaps_at_once_as_it_loads(tmp_path):
     assert _read_records(str(tmp_path), DP2.world) == [[]] * DP2.world
 
 
-UNPLACED = {"ep": {"ep_size": 2}, "etp": {"expert_tp_size": 2}, "pp": {"pp_size": 2}}
+UNPLACED = {"ep": {"ep_size": 2}, "etp": {"expert_tp_size": 2}, "pp": {"pp_size": 2}, "packed": {}}
 
 
 def _table_worker(rank: int, root: str) -> None:
@@ -467,18 +509,32 @@ def _table_worker(rank: int, root: str) -> None:
     model.layer_range = (0, 1)  # What a PP save reads off its stage.
     optimizer = _optimizer("AdamW", model)
     _fill(model, optimizer)
+    messages = _halo_messages()
+    warned = {}
     for name, sizes in {"placed": {}, **UNPLACED}.items():
+        messages.clear()
+        if name == "packed":
+            # As FlashAdamW packs its moments: no slice of the parameter describes them.
+            state = optimizer.state[model.weight]
+            state["exp_avg"] = state["exp_avg"].flatten()
         directory = os.path.join(root, name)
         os.makedirs(directory)
         config = make_parallelism_config(world_size=4, gpus_per_node=2, **sizes)
         OptimizerShardStore(shard_store_context(model, optimizer, config)).save(directory)
+        warned[name] = [message for message in messages if "resumes only under the saving layout" in message]
+    _write_record(root, rank, warned)
 
 
-def test_expert_and_pipeline_shards_are_not_placed(tmp_path):
-    """Their experts and stage-local names mean nothing under the global names a table records."""
+def test_shards_no_table_can_place_are_saved_without_one(tmp_path):
+    """EP, ETP and PP experts and stage-local names mean nothing under the global names a table records. Packed state
+    warns, since a run without those modes would expect the remap."""
     run_gloo_ranks(_table_worker, 1, str(tmp_path), pg_timeout=PG_TIMEOUT)
     metas = {name: torch.load(tmp_path / name / OPTIMIZER_META_FILE) for name in ("placed", *UNPLACED)}
     assert [name for name, meta in metas.items() if "placements" in meta] == ["placed"]
+    assert (tmp_path / "packed" / optimizer_shard_filename(0)).exists()
+    (warned,) = _read_records(str(tmp_path), 1)
+    assert [name for name, messages in warned.items() if messages] == ["packed"]
+    assert "'exp_avg' of 'weight' is not shaped like its parameter" in warned["packed"][0]
 
 
 @pytest.mark.parametrize(

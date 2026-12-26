@@ -6,6 +6,7 @@ import os
 import pytest
 import torch
 import torch.nn as nn
+from transformers import get_linear_schedule_with_warmup
 
 import halo.checkpoint.parallel.optimizer as optimizer_mod
 import halo.checkpoint.parallel.reading as coordination_mod
@@ -596,6 +597,61 @@ def test_restored_schedule_lr_is_applied_per_param_group(tmp_path):
 
     assert [g["lr"] for g in optimizer.param_groups] == pytest.approx(trained)
     assert trained[0] != pytest.approx(trained[1]), "premise: the groups must carry distinct LRs"
+
+
+def _scheduled(kind: str, rates: list[float]):
+    """An optimizer with a param group per rate, under a warmup or a plateau schedule."""
+    groups = [{"params": [torch.nn.Parameter(torch.ones(2))], "lr": rate} for rate in rates]
+    optimizer = torch.optim.SGD(groups, lr=0.1)
+    if kind == "plateau":
+        return optimizer, torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=0)
+    return optimizer, get_linear_schedule_with_warmup(optimizer, 2, 20)
+
+
+def _train(optimizer, scheduler, steps: int) -> None:
+    for _ in range(steps):
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                param.grad = torch.ones_like(param)
+        optimizer.step()
+        scheduler.step(*([1.0] if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau) else []))
+
+
+@pytest.mark.parametrize("kind", ["warmup", "plateau"])
+@pytest.mark.parametrize("saved_groups, live_groups", [(3, 2), (2, 3), (1, 2)])
+def test_one_shared_schedule_follows_a_changed_group_count(kind, saved_groups, live_groups, tmp_path):
+    """TP or CP on or off sorts the parameters into another number of weight-decay groups."""
+    saved_optimizer, saved_scheduler = _scheduled(kind, [0.1] * saved_groups)
+    _train(saved_optimizer, saved_scheduler, steps=5)
+    torch.save(saved_scheduler.state_dict(), tmp_path / "scheduler.pt")
+    optimizer, scheduler = _scheduled(kind, [0.1] * live_groups)
+
+    assert restore_lr_scheduler(scheduler, optimizer, str(tmp_path))
+
+    for _ in range(2):  # The restored rate, then the one the next step moves it to.
+        rate = saved_optimizer.param_groups[0]["lr"]
+        assert rate not in (0, 0.1), "premise: the schedule must have moved off its step-0 LR"
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx([rate] * live_groups)
+        _train(saved_optimizer, saved_scheduler, steps=1)
+        _train(optimizer, scheduler, steps=1)
+
+
+@pytest.mark.parametrize(
+    "saved_rates, live_rates, owner",
+    [([0.1, 0.1, 0.01], [0.1, 0.1], "the save's"), ([0.1, 0.1, 0.1], [0.1, 0.01], "this run's")],
+    ids=["save", "run"],
+)
+def test_group_schedules_that_differ_do_not_follow_a_changed_group_count(saved_rates, live_rates, owner, tmp_path):
+    """Any pairing would be a guess, so it raises, and not as the torn file the reader reports."""
+    torch.save(_scheduled("warmup", saved_rates)[1].state_dict(), tmp_path / "scheduler.pt")
+    optimizer, scheduler = _scheduled("warmup", live_rates)
+    before = scheduler.state_dict()
+    with pytest.raises(
+        RuntimeError, match=f"covers 3 param group.*has 2, and base_lrs differs between {owner}"
+    ) as raised:
+        restore_lr_scheduler(scheduler, optimizer, str(tmp_path))
+    assert "torn" not in str(raised.value) and "delete scheduler.pt" in str(raised.value)
+    assert scheduler.state_dict() == before
 
 
 if __name__ == "__main__":
