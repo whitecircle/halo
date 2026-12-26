@@ -247,6 +247,9 @@ def _rewrite_zero_clone_output_overrides(
                 resolved_yaml_out.mkdir(parents=True, exist_ok=True)
             if scratch is None or not resolved_yaml_out.is_relative_to(scratch.mount_point):
                 mounts.append(BindMount(host_path=resolved_yaml_out, container_path=resolved_yaml_out))
+            # The container sees the mount at its resolved path, without the host's symlinks.
+            if resolved_yaml_out != yaml_out:
+                rewritten.append(ConfigOverride(key="output_dir", value=resolved_yaml_out.as_posix()))
         elif yaml_out is not None and (not yaml_out.parts or yaml_out.parts[0] != "checkpoints"):
             resolved_yaml_out = (cwd / yaml_out).resolve()
             validate_output_dir_mount(resolved_yaml_out)

@@ -94,7 +94,9 @@ so for a checkout of `main` between releases you'll need an image built from tha
 `make build-blackwell` or `make build-hopper` and then pass it to `whitehalo launch` as
 `--image halo:blackwell` or `--image halo:hopper`.
 
-A config file outside a Halo checkout is mounted alone and read-only at its own path. If the config
+A config file outside a Halo checkout is mounted alone and read-only at its own path. For a local
+launch without a checkout, if an absolute `output_dir` in that file goes through a host symlink,
+`whitehalo` passes the resolved path to the trainer. An explicit `--output_dir` still wins. If the config
 names a dataset or template that lives next to it, that file won't exist in the container, and the
 plan warns you with its name. Mount it with `--mount HOST:HOST:ro` and use its absolute path in the
 config, since a relative path resolves against `/workspace` in the container.
