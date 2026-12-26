@@ -814,10 +814,11 @@ warning says which one applied:
 - a run or a checkpoint with EP, ETP or PP. Any change under PP raises.
 - a changed `optimizer_class`, `use_grouped_gemm`, `ep_scope` or `fsdp_shard_ep1_experts`.
 - a parameter that only one of the two runs trains or that has another global shape.
-- a checkpoint with no table: one from an earlier release, or one whose optimizer state is not shaped like its
-  parameters (FlashAdamW), which the save warns about.
+- a checkpoint with a fingerprint but no table: one from an earlier release, or one whose optimizer state is not
+  shaped like its parameters (FlashAdamW), which the save warns about.
 - nodes that read different `optimizer_meta.pt` files, as when one kept another run's checkpoint under the same step on
-  a non-shared filesystem.
+  a non-shared filesystem. The gates above still apply: a node whose file is missing or unreadable, or carries no
+  fingerprint at an unchanged world size, makes the resume raise.
 
 A remap that fails partway is a failed restore: a missing or unreadable shard, or shards that do not cover what a rank
 holds, raises on every rank unless `allow_optimizer_warm_restart: true`. On a **non-shared output filesystem** a rank
