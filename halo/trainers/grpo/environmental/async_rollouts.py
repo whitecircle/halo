@@ -130,6 +130,8 @@ class AsyncRolloutMixin:
         self._last_sync_attempt_step = -1
         # The step whose weights the engines hold.
         self._last_pushed_step = -1
+        # Weight pushes, counted on every rank, TP/ETP followers included; the manager tags its episodes with it.
+        self._weight_version = 0
         self._rollout_start_callback = None
         self._rollout_generation_started = False
 
@@ -341,7 +343,11 @@ class AsyncRolloutMixin:
         started = time.monotonic()
         synced = bool(guard.run(partial(self._sync_weights_to_engine, force=force)))
         paused_seconds = broadcast_from_rank0(time.monotonic() - started if synced else 0.0)
+        # Rank 0's push duration, zero when it pushed nothing, so every rank counts the same pushes.
+        if paused_seconds > 0:
+            self._weight_version += 1
         if manager is not None:
+            manager.weight_version = self._weight_version
             manager.end_engine_pause(paused_seconds)
         guard.reject()
         return synced

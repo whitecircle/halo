@@ -17,6 +17,7 @@ class _Host(RolloutMetricsMixin):
     def __init__(self, **config):
         self.async_config = AsyncRolloutConfig(**config)
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
+        self._weight_version = 0
         attach_world_metrics(self)
 
 

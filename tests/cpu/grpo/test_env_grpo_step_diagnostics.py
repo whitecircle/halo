@@ -172,6 +172,7 @@ class _RoundHost(rm.RolloutMetricsMixin):
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
         self.async_config = types.SimpleNamespace(truncation_alarm_rate=alarm_rate, episode_error_rate_limit=None)
         self.args = types.SimpleNamespace(mask_truncated_completions=mask_truncated)
+        self._weight_version = 0
 
 
 def _round(truncated: int, total: int = 4):
@@ -180,6 +181,8 @@ def _round(truncated: int, total: int = 4):
             latency=1.0,
             generation_tokens=1,
             requests_expired_in_sync=0,
+            dispatch_weight_version=0,
+            return_weight_version=0,
             episode_length=1,
             terminated_naturally=i >= truncated,
             trajectory=Trajectory(done=True, truncated=i < truncated),
