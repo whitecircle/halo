@@ -596,7 +596,7 @@ def coordinated_flatten(dataset: Dataset, token_digests: Mapping[str, str], what
     operation_name = f"Flattening the {what}"
     guard = DeferredRankFailure(operation_name)
     cache_file_name = guard.run(lambda: flattened_cache_file_name(dataset, token_digests))
-    guard.reject()
+    guard.store_reject("dataset/flattened_name")
     # flatten_indices runs this map but takes no load_from_cache_file.
     return coordinated_dataset_operation(
         functools.partial(dataset.map, batched=True, desc=operation_name),
