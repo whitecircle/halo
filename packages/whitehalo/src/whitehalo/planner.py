@@ -225,7 +225,7 @@ def _rewrite_zero_clone_output_overrides(
     saw_output_dir = False
 
     for item in overrides:
-        if item.key == "output_dir" and isinstance(item.value, str):
+        if item.key in ("output_dir", "output-dir") and isinstance(item.value, str):
             saw_output_dir = True
             raw_path = Path(item.value).expanduser()
             resolved = raw_path.resolve() if raw_path.is_absolute() else (cwd / raw_path).resolve()

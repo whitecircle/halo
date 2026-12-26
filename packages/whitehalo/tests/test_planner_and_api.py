@@ -341,9 +341,11 @@ def test_zero_clone_example_mounts_checkpoints_and_rewrites_output_dir_override(
     assert not any(m.host_path == tmp_path.resolve() for m in plan_override.mounts)
 
 
-@pytest.mark.parametrize(("use_scratch", "explicit"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    ("use_scratch", "explicit"), [(False, None), (True, None), (False, "output_dir"), (False, "output-dir")]
+)
 def test_zero_clone_yaml_output_through_a_host_symlink_uses_the_mounted_path(
-    tmp_path: Path, use_scratch: bool, explicit: bool
+    tmp_path: Path, use_scratch: bool, explicit: str | None
 ) -> None:
     disk = tmp_path.resolve() / "disk"
     disk.mkdir()
@@ -355,7 +357,7 @@ def test_zero_clone_yaml_output_through_a_host_symlink_uses_the_mounted_path(
         method=TrainingMethod.SFT,
         config=ConfigFile(path=cfg),
         container=ContainerOptions(repo=ImageWorkspace()),
-        overrides=(override("output_dir", "other"),) if explicit else (),
+        overrides=(override(explicit, "other"),) if explicit else (),
     )
     scratch = (
         ScratchVolume(mount_point=disk, available_bytes=100_000_000_000, filesystem_type="xfs")
@@ -377,6 +379,7 @@ def test_zero_clone_yaml_output_through_a_host_symlink_uses_the_mounted_path(
     if use_scratch or explicit:
         assert all(m.container_path != disk / "run" for m in plan.mounts)
     assert [arg for arg in plan.argv if arg.startswith("--output_dir=")] == [f"--output_dir={target.as_posix()}"]
+    assert not any(arg.startswith("--output-dir=") for arg in plan.argv)
     assert not target.exists()
 
 
