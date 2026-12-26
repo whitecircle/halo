@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """The vLLM weight sync runs under expert TP for a plain full fine-tune and reassembles the shards.
 
-``_send_ep_expert_weights`` always gathers with ``merge_lora=True``, so a refusal keyed on that flag kills every
-vLLM-syncing GRPO run at ``expert_tp_size > 1``. Shipping this rank's slice under the full name keeps half the FFN
+``_send_ep_expert_weights`` defaults to ``merge_lora=True`` (the full-sync path), so a refusal keyed on that flag kills
+every vLLM-syncing GRPO run at ``expert_tp_size > 1``. Shipping this rank's slice under the full name keeps half the FFN
 stale with right shapes.
 """
 

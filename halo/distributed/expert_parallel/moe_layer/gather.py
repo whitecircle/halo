@@ -135,7 +135,7 @@ class EPGatherMixin:
         when ``stream`` is given, so the caller can forward the previous layer meanwhile; the collective order on
         every rank is the order of the calls. ``merge_lora`` folds each grouped-LoRA delta into its weight, so the RL
         weight sync ships the trained experts rather than the frozen base."""
-        # Gated on built adapters, not the flag: the weight sync asks for the fold unconditionally.
+        # Gated on built adapters, not the flag: the default weight sync passes merge_lora=True even on full fine-tunes.
         if merge_lora and self.has_expert_lora and self.expert_tp_size > 1:
             raise NotImplementedError(
                 f"{type(self).__name__}: merge_lora is not implemented for the expert-TP gather "
