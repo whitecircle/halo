@@ -150,8 +150,10 @@ Every assistant segment starts with `<|start|>assistant to=<recipient><|message|
 - **`text_only_model`.** transformers maps no text-only class for `muse_spark`.
 - **The NVFP4 release without `frozen_quantized_experts`, and expert LoRA over it.** `reject_unsupported_model` refuses both off `config.json`, before the process groups ([NVFP4 release](#nvfp4-release)).
 - **Online and environmental GRPO.** See [Serving](#serving). Offline GRPO needs no server.
-- **Audio rows.** Halo's collators do not pass audio to a processor, so a row with an `audio` content part raises,
-  naming the part.
+- **Audio rows.** An `audios` column is refused before the load. Muse Spark's `audio_config` is an audio encoder, and
+  Halo trains audio only on a checkpoint whose `audio_config` projects raw frames straight into the language model
+  ([Dataset Formats → SFT-VLM](../data/dataset-formats.md#sft-vlm)). A row with an `audio` content part and no
+  `audios` column raises, naming the part.
 - **Image rows.** No row has carried `MuseSparkProcessor`'s pixel inputs through Halo's VLM collator to the vision tower and projector. `resolve_vlm_run` refuses an image run (`images_field`, an image column or image content parts) before the load, for every method with a vision path, because of the spec's `image_rows_refusal`. A text run trains the composite with its towers frozen.
 
 On the release, `expert_tensor_parallel_size: 2`, online GRPO on vLLM, `expert_parallel_size: 4` on one node (the generic single-domain EP rejection) and `context_parallel_size: 2` were each refused 2 to 4 s after the process group formed, before any weight was read.

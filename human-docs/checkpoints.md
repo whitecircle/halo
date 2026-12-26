@@ -198,6 +198,8 @@ Upload the checkpoint directory (or a converted copy), not the whole `output_dir
 training state, because it would be public with the weights:
 
 - `trainer_state.json` and `scheduler.pt`;
+- `training_args.bin` (a full fine-tune on one GPU, or a run under `accelerate launch`): the pickled
+  training arguments, with your paths and any `hub_token` you set;
 - `optimizer*` and `rng_state*`, unless the run set `save_only_model: true`;
 - `router_balancing_biases.pt` (bias balancing);
 - `moe_expert_token_counts.json` (MoE runs that log expert load or balance

@@ -372,7 +372,7 @@ args and decay parameters and returns an optimizer, without touching trainer sta
 |---|---|
 | `bf16_optimizer` | `AdamWBF16` (stochastic rounding) |
 | `args.optim` present in the `NAMED_OPTIMIZER_BUILDERS` registry (`halo/optimizers/registry.py`; Muon, FlashAdamW) | That builder |
-| `fp32_non_ep_params` (or `optim: sgd` on a model with EP layers) | Param groups split by `(weight_decay, dtype, is_dtensor)`, each fused under `optim: adamw_torch_fused` and single-tensor otherwise, `foreach` off (one foreach/fused update cannot mix DTensor and plain-tensor params, and torch refuses foreach beside fused) |
+| `fp32_non_ep_params` (or `optim: sgd` on a model with EP layers, or native LoRA under TP) | Param groups split by `(weight_decay, dtype, is_dtensor)`, each fused under `optim: adamw_torch_fused` and single-tensor otherwise, `foreach` off (one foreach/fused update cannot mix DTensor and plain-tensor params, and torch refuses foreach beside fused) |
 | else | The base Trainer optimizer |
 
 `build_optimizer` (`halo/trainers/construction/optimizer_selection.py`) returns `None` for that last row, and
@@ -514,9 +514,16 @@ same way. accelerate's own `remainder` counts the dataset instead, which miscoun
 real rows from a one-process loader (pre-sharded data, offline GRPO).
 
 A half-padded rank's scalar loss still averages over its padding, except where the eval loss reads
-`eval_split_rows` (SMPO, classification, teacher and self distillation). SFT's eval loss is TRL's
-model-forward mean over rows, which packing and padding-free collation flatten across examples, so
-no row cut reaches it.
+`eval_split_rows` (SMPO, classification, teacher and self distillation). SFT's eval loss comes
+out of the model's forward, which packing and padding-free collation flatten across examples, so no row cut
+reaches it.
+
+Outside CP and PP, where the model takes a target count (`model_accepts_loss_kwargs`), SFT divides each rank's
+target sum by the target count of the whole round and multiplies by the number of data-parallel ranks. A full
+round then averages to the mean over its targets, and `eval_loss` is the mean of the rounds, each weighted by
+its rows. The last round's count includes the padding rows, but the gather drops the ranks that hold nothing
+else. On several ranks `eval_loss` is therefore skewed when the split is not a multiple of
+`per_device_eval_batch_size` × the data-parallel size, and less so on a larger split.
 
 If the eval dataloader yields a different number of batches per rank, or has no length, `evaluate()` replaces
 the per-step metric gather with the identity, since otherwise the ranks would deadlock. It warns that the eval
@@ -586,9 +593,11 @@ packages, and, at the top level, `early_stop.py` and the shared modules below.
   its adapters disabled).
 
 The support code is in `objective/`, which holds the pure loss-side functions, and `rollout/`, which holds
-`trl_vllm_client.py` and three more modules:
+`trl_vllm_client.py` and five more modules:
 
 - `weight_push.py`: the push and its construction gate
+- `adapter_sync.py`: the adapter-only sync of a LoRA run, and its refusals
+- `push_parity.py`: the parity probe after the first weight push
 - `engine_preflight.py`: the COLLECTIVE rollout-server preflights
 - `completions_logging.py`: `DecoupledCompletionsLogMixin`, which both on-policy trainers compose to write the
   completions record under `save_completions` and the console table under TRL's `log_completions`
