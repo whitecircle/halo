@@ -13,8 +13,8 @@ The scorer renders the conversation with the `tokenizer`'s chat template and add
 | `vllm` | `vllm serve <model> --runner pooling` (`--convert classify` for a decoder checkpoint vLLM does not map to a classification head) | `POST /classify` with the rendered text, `add_special_tokens: false`, `use_activation: false`; reads `probs[label_index]` |
 | `sglang` | `python -m sglang.launch_server --model-path <model> --is-embedding` | `POST /classify` with the token ids; reads `embedding[label_index]` |
 
-The YAML cannot reach TRL's in-process path, but the online trainer's API can, where a model id in
-`reward_funcs` loads a classification head in trainer memory on every rank.
+You cannot use TRL's in-process path from the YAML, but you can from the online trainer's API.
+There, a model id in `reward_funcs` loads a classification head into trainer memory on every rank.
 
 ## Options
 
@@ -26,7 +26,7 @@ The YAML cannot reach TRL's in-process path, but the online trainer's API can, w
 | `tokenizer` | `model` | Whose chat template renders the conversation |
 | `label_index` | `0` | The head output read as the logit |
 | `logit_shift`, `logit_scale` | `0.0`, `1.0` | The sigmoid mapping above |
-| `view` | `final` | `final`: the prompt plus one assistant message holding the final answer (empty when the episode delivered none, never its last turn); `full`: every turn; `digest` is refused |
+| `view` | `final` | `final` is the prompt plus one assistant message with the final answer (empty if the episode did not deliver one, never its last turn). `full` is every turn. `digest` is refused. |
 | `batch_size` | `8` | Rows per request |
 | `max_concurrency` | `4` | Requests in flight per scorer |
 | `request_timeout` | `60` s | Per request |

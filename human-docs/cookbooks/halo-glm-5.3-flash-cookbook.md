@@ -33,14 +33,17 @@ halo run convert-glm5-bf16 --model_id zai-org/GLM-5.3-Flash \
   --output_dir /data/models/GLM-5.3-Flash-BF16
 ```
 
-The tool writes shard by shard, so it never holds the whole model in host memory. The output directory must not
-exist yet. The full fine-tune reads the converted copy on both machines. Put it on shared storage, or copy it to
-the same path on each and set `DIST_SHARED_FILESYSTEM=0` in both containers.
+The tool converts the checkpoint shard by shard, so it never holds the full model in host memory. The output
+directory must not exist yet.
+
+Both machines read the converted checkpoint from disk in the full fine-tune. Either put it on shared storage,
+or copy it to the same path on each one and set `DIST_SHARED_FILESYSTEM=0` in both containers.
 
 ### Full fine-tune
 
-This run puts one pipeline stage on each machine, with EP8 inside it. Start a container on both machines and
-run the same command in each. Only `NODE_RANK` differs ([Clusters](../clusters.md#the-launch-pattern)):
+This run uses one pipeline stage per machine and EP8 within each stage. Start a container on each of the two
+machines and run the same command in both. They differ only in `NODE_RANK`
+([Clusters](../clusters.md#the-launch-pattern)):
 
 ```bash
 torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
@@ -54,18 +57,22 @@ torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
   --output_dir=/data/checkpoints/glm-5.3-flash-sft
 ```
 
-The overrides turn the LoRA recipe into a full fine-tune. The recipe's eight accumulation steps become the
-pipeline's eight microbatches, so the batch size is eight rows, one per microbatch. A pipeline pads every row to
-`max_length`, so set it near your longest row. The two `fp32` flags go off because a stage holds its full
-gradient through the step, and fp32 doubles that copy.
+The overrides in this command turn the LoRA recipe into a full fine-tune. The recipe's eight accumulation
+steps are now the eight microbatches in the pipeline. You need one row per microbatch, so the batch size is
+eight rows. You also have to set `max_length` to something close to the longest row in your data, because the
+pipeline pads every row to it.
 
-This layout ran at 2,423 tokens/s per GPU on two 8× B300 machines at `max_length: 8192`, and peaked at
-219 GiB. On per-node storage each machine keeps only its own stage, so
-[merge the directories](../checkpoints.md#per-node-pp-saves) before loading the result.
+The two `fp32` flags are off, because a pipeline stage has to hold its full gradient for the whole step, and
+fp32 would double the size of that copy.
+
+On two 8× B300 machines, this layout ran at 2,423 tokens/s per GPU at `max_length: 8192`, and it peaked at 219
+GiB. On per-node storage each machine only stores its own stage of the model, so you need to
+[merge the directories](../checkpoints.md#per-node-pp-saves) before you can load the result.
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+Add one of these to the full fine-tune command. If the command already sets a flag, the new value
+replaces it.
 
 - One EP16 group across both machines, when you can't use pipeline parallelism. It ran at 1,504 tokens/s per
   GPU, and it needs an [RDMA fabric](../clusters.md#network-fabric):
@@ -90,21 +97,24 @@ halo run merge-peft-adapters --adapter_dir /data/checkpoints/glm-5.3-flash-lora/
 
 ### GRPO
 
-No GRPO run exists for this family. The code admits it on both engines, and the weight-push test has rows for a
-tiny GLM-5 Next checkpoint on both, but none has run against a live server. If you try it, start from the
-environment template ([Before a GRPO run](README.md#before-a-grpo-run)):
+There is no GRPO run for this family. The code admits it on both engines, and there are weight-push tests for
+a tiny GLM-5 Next checkpoint on both, but none of these have been run against a live server. If you do try it,
+start from the environment template ([Before a GRPO run](README.md#before-a-grpo-run)):
 
-- On the trainer, pin `jinja-templates/glm/glm5.3-reasoning-effort.jinja` with `force_chat_template: true`, and
-  serve the same file. Add `rollout_chat_template_kwargs: {preserve_thinking: false}`, so past turns don't show
-  the model empty `<think>` blocks.
-- On the server, set `VLLM_TOOL_PARSER=glm47` and `VLLM_REASONING_PARSER=glm45`, or `SGLANG_TOOL_PARSER=glm47`
-  and `SGLANG_REASONING_PARSER=glm45`.
+- On the trainer, set `force_chat_template: true` and pin `jinja-templates/glm/glm5.3-reasoning-effort.jinja`,
+  and serve that same file. Also add `rollout_chat_template_kwargs: {preserve_thinking: false}`, so the model
+  doesn't see empty `<think>` blocks in past turns.
+- For the parsers on the server, set `VLLM_TOOL_PARSER=glm47` and `VLLM_REASONING_PARSER=glm45`, or
+  `SGLANG_TOOL_PARSER=glm47` and `SGLANG_REASONING_PARSER=glm45`.
 
 ### Tree packing
 
-Ordinary packing would let both attention types read across the documents in a row, so Halo refuses it here.
-Tree packing keeps documents apart, and it stores a prefix that several rows share once. Use it when many rows
-start with the same long text, such as one document followed by different questions.
+Tree packing is what you want when many rows start with the same long text, for example a document followed by
+different questions.
+
+If you used ordinary packing here, both attention types would be able to read across the documents in a row,
+so Halo refuses it. Tree packing keeps documents apart, and it stores only one copy of a prefix that several
+rows share.
 
 Copy the recipe:
 
@@ -112,8 +122,8 @@ Copy the recipe:
 cp examples/sft/glm5_next/glm-5.3-flash-ultrachat-ep-lora.yaml glm-5.3-tree.yaml
 ```
 
-Set its `dataset`, then launch. In `--tree_share_markers`, name the text that ends the shared part, here
-`Questions:`. It must appear once in a row for that row to share its prefix:
+Set its `dataset`, then launch. In `--tree_share_markers`, specify the text that marks the end of the
+shared part, here `Questions:`. It must appear once in a row for that row to share its prefix:
 
 ```bash
 halo launch sft glm-5.3-tree.yaml -n 8 \
@@ -123,24 +133,27 @@ halo launch sft glm-5.3-tree.yaml -n 8 \
   --output_dir=/data/checkpoints/glm-5.3-flash-tree
 ```
 
-The target list is the recipe's without `kv_b_proj`, which can't be adapted under tree packing. Rows without the
-marker still pack, each kept apart from the others ([Tree Packing](../../agent-docs/optimization/tree-packing.md) ↗).
+The target list is the recipe's, minus `kv_b_proj`, which can't be adapted under tree packing. Rows that don't
+have the marker are still packed, but each is kept separate from the others
+([Tree Packing](../../agent-docs/optimization/tree-packing.md) ↗).
 
 ## Settings that matter
 
-- **Router balancing.** Keep `moe_balancing: bias_update`. It trains the router's own correction bias, which
-  ships in every checkpoint. `auto` picks the auxiliary loss here, which can't run under pipeline parallelism.
-- **Chat template.** The recipe pins `jinja-templates/glm/glm5-chat.jinja`, GLM-5's own non-thinking turn. A
-  model trained and served with it answers without reasoning, and the template raises on tool calls. For tool
-  data, copy the recipe, delete its `chat_template` and `force_chat_template` lines and keep
-  `assistant_message_template: "<|assistant|>"`, so rows render with the release's own template.
-- **Row length.** Across machines, EP takes at most 8,192 tokens per GPU, counted as batch size times
-  `max_length`. On one machine LoRA rows can reach 32,760 tokens, with the settings and the allocator option
-  listed under [Throughput](../../agent-docs/models/glm5-next.md#throughput) ↗.
-- **Kernels.** Keep `attn_implementation: sdpa`. Halo then runs the DSA layers and the model's
-  hyper-connections on its own kernels, with nothing to set. LoRA at EP8 on 8,192-token rows takes 21.9 s a
-  step with them and 48.5 s without. If one fails on your GPU, `HALO_DSA_MATMUL=0` or `HALO_HC_KERNELS=0`
-  puts the stock code back.
+- **Router balancing.** Keep `moe_balancing: bias_update`. The router has its own correction bias, which this
+  setting trains and which is included in every checkpoint. With `auto` you get the auxiliary loss here, and
+  that can't run under pipeline parallelism.
+- **Chat template.** The recipe pins `jinja-templates/glm/glm5-chat.jinja`, which is GLM-5's own non-thinking
+  turn. If you train and serve a model with it, the model answers without reasoning. The template also raises
+  on tool calls. To train on tool data, copy the recipe, remove the `chat_template` and `force_chat_template`
+  lines and keep `assistant_message_template: "<|assistant|>"`. The rows are then rendered with the release's
+  own template.
+- **Row length.** Across machines, EP takes at most 8,192 tokens per GPU (batch size times `max_length`). On a
+  single machine, LoRA rows can reach 32,760 tokens with the settings and the allocator option listed under
+  [Throughput](../../agent-docs/models/glm5-next.md#throughput) ↗.
+- **Kernels.** Keep `attn_implementation: sdpa`. Halo then uses its own kernels for the DSA layers and the
+  model's hyper-connections, and you don't have to set anything. LoRA at EP8 on 8,192-token rows takes 21.9 s
+  per step with these kernels and 48.5 s without them. If one fails on your GPU, `HALO_DSA_MATMUL=0` puts the
+  stock code back for the DSA layers and `HALO_HC_KERNELS=0` does so for the hyper-connections.
 
 ## Limits
 
@@ -156,12 +169,13 @@ marker still pack, each kept apart from the others ([Tree Packing](../../agent-d
 
 ## Export and serve
 
-EP and merged saves write the release's own tensor names, one tensor per expert, which is the layout both
-engines read. You can smoke-test them with `AutoModelForImageTextToText`
-([snippet](README.md#smoke-test-a-checkpoint)). The weights need at least three B300s.
+EP and merged saves both use the release's own tensor names, with one tensor per expert, which is the layout
+that both engines read. To smoke-test the saves, use `AutoModelForImageTextToText`
+([snippet](README.md#smoke-test-a-checkpoint)). You need at least three B300s for the weights.
 
-vLLM and SGLang both register the model, but no engine has served a Halo export of it. Four GPUs is a computed
-fit: about 165 GB of weights on each. From the [host](README.md#serve-from-the-host), start vLLM on port 8000:
+vLLM and SGLang both have the model registered, but no engine has served a Halo export of it. Four GPUs is a
+computed fit. Each one holds about 165 GB of weights. From the [host](README.md#serve-from-the-host), start
+vLLM on port 8000:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/glm-5.3-flash-lora/checkpoint-<step> VLLM_CUDA_DEVICES=0,1,2,3 VLLM_TP=4 \
@@ -177,9 +191,10 @@ SGLANG_CUDA_DEVICES=0,1,2,3 SGLANG_TP=4 \
   docker compose -f docker-compose.sglang.yml up -d sglang-server
 ```
 
-- `VLLM_EXTRA_ARGS` here serves text only and skips vLLM's vision profiling. Drop it to send images.
-- For a checkpoint trained with the release's template, set the parsers listed under [GRPO](#grpo). vLLM's
-  default, `hermes`, leaves GLM's tool calls as text.
+- The `VLLM_EXTRA_ARGS` above serves text only and skips vLLM's vision profiling. Remove it to send
+  images.
+- If you serve a checkpoint that was trained with the release's template, set the parsers listed under
+  [GRPO](#grpo). vLLM's default parser is `hermes`, and it leaves GLM's tool calls as text.
 
 ## Reference
 

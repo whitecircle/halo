@@ -85,10 +85,10 @@ halo launch sft qwen3-moe-sft.yaml -n 4 \
   --output_dir=/data/checkpoints/qwen3-30b-a3b-lora
 ```
 
-The router is frozen here, so there is no routing to balance. To train the experts too, add
-`gate_proj,up_proj,down_proj`. Under EP they train as grouped expert adapters. Set
-`--merge_expert_lora_on_save=true` to save a merged checkpoint, or run `halo run merge-peft-adapters` on the saved
-adapter afterwards.
+The router is frozen here, so there is no routing to balance. To train the experts as well, add
+`gate_proj,up_proj,down_proj` to the list of target modules. Under EP the experts are trained as grouped
+expert adapters. Use `--merge_expert_lora_on_save=true` to save a merged checkpoint, or run
+`halo run merge-peft-adapters` on the saved adapter later.
 
 ### Other methods
 
@@ -109,15 +109,17 @@ See [Preference](../training-methods/preference.md) and
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. For single-turn tasks with a checkable answer,
-[online GRPO](../training-methods/online-grpo.md) needs one vLLM server. On the host:
+Before you start, read [Before a GRPO run](README.md#before-a-grpo-run). For single-turn tasks with a
+checkable answer, you need one vLLM server for [online GRPO](../training-methods/online-grpo.md). On the
+host:
 
 ```bash
 VLLM_MODEL=Qwen/Qwen3-30B-A3B-Instruct-2507 VLLM_CUDA_DEVICES=0 \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-The template trains competition math with an exact-answer reward. In the training container:
+This template trains on competition math with an exact-answer reward. Run it in the training
+container:
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2 halo launch grpo/online examples/grpo/online/rlvr-online-grpo-template.yaml -n 2 \
@@ -125,8 +127,8 @@ CUDA_VISIBLE_DEVICES=1,2 halo launch grpo/online examples/grpo/online/rlvr-onlin
   --output_dir=/data/checkpoints/qwen3-30b-a3b-online-grpo
 ```
 
-Add `--use_sdpg=true` for [online SDPG](../training-methods/distillation.md#online-sdpg), when the model solves too
-few prompts for GRPO's group signal.
+If the model solves too few prompts for GRPO to get signal from the group, add `--use_sdpg=true` to use
+[online SDPG](../training-methods/distillation.md#online-sdpg).
 
 For multi-turn tasks, use environment GRPO. Stop the server above, then serve the SFT checkpoint on GPUs 0–1:
 
@@ -150,30 +152,34 @@ CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental qwen3-moe-grpo.yaml -n 2
   --output_dir=/data/checkpoints/qwen3-30b-a3b-grpo
 ```
 
-`routing_replay: rollout` replays the server's expert choices in the trainer and is experimental. To train without
-it, drop the flag and `VLLM_ENABLE_R3`. For SGLang, add
-`--rollout_backend=sglang --rollout_server_url=http://localhost:30000` and launch the server with
-`SGLANG_CUDA_DEVICES=0 SGLANG_ENABLE_R3=1 SGLANG_TOOL_PARSER=qwen25`.
+`routing_replay: rollout` is experimental. It makes the trainer replay the server's expert choices. To train
+without it, drop the flag and `VLLM_ENABLE_R3`.
+
+For SGLang, add `--rollout_backend=sglang --rollout_server_url=http://localhost:30000` and launch the server
+with `SGLANG_CUDA_DEVICES=0 SGLANG_ENABLE_R3=1 SGLANG_TOOL_PARSER=qwen25`.
 
 ## Settings that matter
 
-- **Attention.** Leave `attn_implementation` unset for SFT. Halo picks FA4 on Blackwell and FA3 (or FA2) on
-  Hopper.
-- **Router balancing.** `aux_loss` uses the checkpoint's `router_aux_loss_coef`, which is 0.001 here.
-  `bias_update` raises because the router has no bias slot. `bias_update_transient` only balances during
-  training, and exported checkpoints are served without the bias.
-- **Mixture-of-Kittens.** `moe_backend: mok` runs the expert exchange and the experts in one kernel. It needs
-  B300s and an image you build with `make build-blackwell` ([Installation](../installation.md)). It pads every
-  step to the full token budget, so keep `packing: true`. One MoE layer at EP4 ran at 0.90× DeepEP's speed at 8,192
-  tokens per GPU and 0.98× at 16,384, and no whole step is measured, so measure yours before you switch
-  ([Mixture-of-Kittens backend](../../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend) ↗).
-- **Shared prefixes.** When many rows open with the same long document, `tree_packing: true` with
-  `tree_share_markers` stores it once per packed row
+- **Attention.** Leave `attn_implementation` unset for SFT. Halo picks FA4 if you are running on Blackwell and
+  FA3 (or FA2) if you are running on Hopper.
+- **Router balancing.** `aux_loss` uses the coefficient in the checkpoint, `router_aux_loss_coef`, which is
+  0.001 here. `bias_update` raises, because the router has no bias slot. `bias_update_transient` only balances
+  the router during training, and exported checkpoints are served without the bias.
+- **Mixture-of-Kittens.** `moe_backend: mok` runs the expert exchange and the experts in a single kernel. It
+  requires B300s and an image that you build using `make build-blackwell`
+  ([Installation](../installation.md)). It also pads every step to the full token budget, so you should keep
+  `packing: true`. A single MoE layer at EP4 was measured to run at 0.90× the speed of DeepEP at 8,192 tokens
+  per GPU and 0.98× at 16,384. No whole step has been measured, so measure your own before you switch
+  ([Mixture-of-Kittens backend](../../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend)
+  ↗).
+- **Shared prefixes.** If many rows in your dataset start with the same long document, you can use
+  `tree_packing: true` with `tree_share_markers` to store the document only once per packed row
   ([Tree Packing](../../agent-docs/optimization/tree-packing.md) ↗).
-- **Tool and reasoning parsers.** Qwen3 tool calls parse with vLLM's default `hermes` parser. Leave
-  `VLLM_REASONING_PARSER` unset, because under `qwen3` the 2507 checkpoint's plain answers come back as reasoning.
-  On SGLang, set `SGLANG_TOOL_PARSER=qwen25`. The default `auto` cannot read the 2507 chat template, so it turns the
-  parser off with one log line, and the trainer then refuses to start on a tool-using environment
+- **Tool and reasoning parsers.** Qwen3 tool calls parse with vLLM's default `hermes` parser. Do not set
+  `VLLM_REASONING_PARSER`, because the `qwen3` parser returns the 2507 checkpoint's plain answers as
+  reasoning. On SGLang, set `SGLANG_TOOL_PARSER=qwen25`. The default `auto` cannot read the 2507 chat template
+  and turns off the parser with a single line of logging. The trainer then refuses to start on an environment
+  that uses tools
   ([Tool parsers on SGLang](../../agent-docs/infrastructure/rollout-servers.md#tool-parsers-on-sglang) ↗).
 
 ## Limits

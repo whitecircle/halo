@@ -24,15 +24,18 @@ Run these in the [training container](README.md#start-the-training-container).
 
 ### Download the checkpoint
 
-Fetch the release before the first launch, once on shared storage or on both nodes if each has its own disk:
+Before the first launch, download the release once on shared storage, or on both nodes if each has its own
+disk:
 
 ```bash
 hf download thinkingmachines/Inkling-Small
 ```
 
-It lands in `HF_HOME`, where the recipe looks for it. Each rank then reads only its own experts from the files.
-With a disk per node, also run `export DIST_SHARED_FILESYSTEM=0` in both containers, or a two-node run stops at
-startup.
+The checkpoint is downloaded into `HF_HOME`, where the recipe expects to find it. Each rank then reads only
+its own experts from the files.
+
+If each node has its own disk, also run `export DIST_SHARED_FILESYSTEM=0` in both containers. Otherwise a
+two-node run stops at startup.
 
 ### Full fine-tune
 
@@ -55,7 +58,8 @@ The recipe saves weights only. Add `--save_only_model=false` if you need to resu
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+Add one of these to the full fine-tune command. If the command already sets a flag, the new value
+replaces it.
 
 - One pipeline stage per node, when the network between the nodes is too slow for cross-node EP. The experts stay
   inside a node and only the stage boundary crosses. Try a short run first, since this has run on tiny models only:
@@ -63,7 +67,8 @@ Add one of these to the full fine-tune command; a flag it already sets takes the
 
 ### LoRA
 
-A LoRA run keeps no optimizer state for the frozen weights, so the layout below puts the model on one node:
+Because a LoRA run has no optimizer state to hold for the frozen weights, you can put the model on a single
+node, as follows:
 
 ```bash
 halo launch sft examples/sft/inkling/inkling-small-multinode-ep16.yaml -n 8 \
@@ -72,54 +77,63 @@ halo launch sft examples/sft/inkling/inkling-small-multinode-ep16.yaml -n 8 \
   --output_dir=/data/checkpoints/inkling-small-lora
 ```
 
-The weights come to about 66 GB per GPU by calculation: 64.4 GB of experts and 1.5 GB of everything else.
-Activations come on top and are not measured, so watch the first steps on a card smaller than a B300. No LoRA recipe
-ships for this model, so tune the learning rate on your data.
+The weights use about 66 GB per GPU by calculation, which is 64.4 GB for the experts and 1.5 GB for everything
+else. Activations come on top and have not been measured, so watch the first steps on a card smaller than a
+B300.
 
-To adapt the experts too, add `gate_up_proj` and `down_proj` to the list and set
-`--merge_expert_lora_on_save=true`. Each save is then the merged model, because no tool merges this family's expert
-adapters afterwards.
+No LoRA recipe is provided for this model, so tune the learning rate on your own data.
+
+If you want to adapt the experts as well, add `gate_up_proj` and `down_proj` to the list and set
+`--merge_expert_lora_on_save=true`. Each save is then the merged model, as there is no tool that can merge
+this model family's expert adapters afterwards.
 
 ### Images
 
-Copy the full fine-tune recipe and point `dataset` at rows with images ([SFT](../training-methods/sft.md#data)).
-Image rows train under EP and ETP. Only tiny models have trained on them, so start with a short run.
+For images, copy the full fine-tune recipe and change `dataset` to point at rows with images
+([SFT](../training-methods/sft.md#data)). Image rows train under EP and ETP. That has only been done with tiny
+models, so start with a short run.
 
 ### GRPO
 
-The online and async GRPO scripts refuse Inkling ([Limits](#limits)). You can train it with
-[Offline GRPO](../training-methods/offline-grpo.md), which takes pre-generated, scored completions and doesn't need
-a server.
+Inkling is refused by the online and async GRPO scripts ([Limits](#limits)), but you can train it with
+[Offline GRPO](../training-methods/offline-grpo.md). It works from pre-generated, scored completions and
+doesn't need a server.
 
 ## Settings that matter
 
-- **Pad token.** Keep `pad_token: "<|unused|>"`. The tokenizer ships no pad token, and this one never appears in
-  text.
-- **Tokens per GPU.** Under EP16, keep `per_device_train_batch_size` × `max_length` at 8,192 or less, and the eval
-  batch too. The recipe sits exactly on this cross-node dispatch limit. For longer rows, drop the batch to 1.
-- **Packing.** Keep `packing: false`. The model's short convolutions read across packed documents, so Halo refuses
-  `packing` and `padding_free` unless you set `allow_cross_document_linear_attention: true`.
-- **Balancing.** `moe_balancing: bias_update` keeps the experts evenly loaded in a full fine-tune. It moves the
-  routing bias that ships with the model, and saves carry the result. The loss never reads the router logits, so
-  there is no auxiliary loss to tune. With frozen experts, set `none`.
-- **Attention.** Keep `attn_implementation: sdpa`. No flash-attention kernel takes the bias this model adds to its
-  attention logits.
-- **Cross-node timeouts.** If the first step times out now and then in a DeepEP combine, set
+- **Pad token.** Keep `pad_token: "<|unused|>"`. The tokenizer does not have a pad token, and this one never
+  appears in text.
+- **Tokens per GPU.** Under EP16, `per_device_train_batch_size` × `max_length` must not exceed 8,192 tokens
+  per GPU, and the same goes for the eval batch. The recipe is already right at this limit for dispatching
+  across nodes. If you use longer rows, decrease the batch size to 1.
+- **Packing.** Keep `packing: false`. This model uses short convolutions, which read across packed documents,
+  so Halo refuses `packing` and `padding_free`, unless you also set
+  `allow_cross_document_linear_attention: true`.
+- **Balancing.** The recipe sets `moe_balancing: bias_update`, which keeps the experts evenly loaded in a full
+  fine-tune. It updates the routing bias that is shipped with the model, and the updated bias is saved with
+  the model. The loss never reads the router logits, so there is no auxiliary loss to tune. When the experts
+  are frozen, set `none`.
+- **Attention.** Keep `attn_implementation: sdpa`. No flash-attention kernel handles the bias that this model
+  adds to its attention logits.
+- **Cross-node timeouts.** If the first step times out in a DeepEP combine from time to time, set
   `HALO_DEEPEP_NUM_SMS=16` on every node.
 
 ## Limits
 
-- There is no CP, because the short convolutions run along the sequence and a CP shard would cut them at every
-  chunk edge.
-- There is no TP, because the attention heads differ by layer type and carry convolutions, which the sharding
-  planner can't split.
-- Pipeline stages must hold whole groups of six layers, so 42 layers allow at most seven stages. Halo picks a valid
-  split, which is uneven at two stages. Each stage fills whole nodes, so two stages need two nodes.
-- Pipeline parallelism takes no packing, no LoRA and no image rows.
-- Expert adapters are refused under ETP.
-- Sharded EP saves (`save_sharded_ep: true`) are refused, because the merge tool can't write this model's names.
-- There is no MTP head training. `mtp_loss_weight` is refused, and the release's eight MTP layers are dropped at load.
-- There is no online or async GRPO, since weight sync into the engines' Inkling loaders has not been validated.
+- There is no CP, because the short convolutions run along the sequence, and a CP shard would cut through them
+  at every chunk edge.
+- There is no TP, because the attention heads are different for each layer type and carry convolutions, which
+  the sharding planner can't split.
+- A pipeline stage must contain whole groups of six layers, so the 42 layers can be split into at most seven
+  stages. Halo picks a valid split for you, and at two stages that split is uneven. Each stage fills whole
+  nodes, so you need two nodes for two stages.
+- You can't use packing, LoRA or image rows with pipeline parallelism.
+- ETP refuses expert adapters.
+- The merge tool can't write this model's names, so sharded EP saves (`save_sharded_ep: true`) are refused.
+- MTP head training is not supported. `mtp_loss_weight` is refused, and the eight MTP layers in the release
+  are dropped at load.
+- Online and async GRPO are not supported, because weight sync into the engines' Inkling loaders has not been
+  validated.
 
 ## Export and serve
 

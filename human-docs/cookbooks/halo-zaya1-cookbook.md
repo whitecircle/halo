@@ -1,8 +1,8 @@
 # ZAYA1 Cookbook
 
-[ZAYA1-8B](https://huggingface.co/Zyphra/ZAYA1-8B) routes each token to one of its 16 experts, and
-its attention uses a convolution over the sequence (CCA). It is native in transformers, so hub
-`main` loads without a revision pin or remote code.
+[ZAYA1-8B](https://huggingface.co/Zyphra/ZAYA1-8B) has 16 experts, and each token is routed to one
+of them. It also uses a convolution over the sequence in its attention (CCA). The model is native in
+transformers, so you can load it from hub `main` without pinning a revision or using remote code.
 
 ## Support
 
@@ -35,13 +35,15 @@ halo launch sft examples/sft/zaya/zaya-1-8b-ultrachat-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/zaya1-8b-sft-ep8
 ```
 
-For one GPU you need a B200 or B300, since a run on 16,384-token rows needs about 102–124 GB. ZAYA1's state alone
-takes about 72 GB, so an 80 GB GPU has no room for a useful row. The EP8 recipe fits eight 80 GB GPUs as shipped.
-For longer rows, add `--max_length=32768 --gradient_accumulation_steps=2` to it.
+If you train on one GPU, it has to be a B200 or B300, since a run on 16,384-token rows needs about 102–124 GB.
+ZAYA1's state alone is about 72 GB, so an 80 GB GPU has no room for a useful row. You can run the EP8 recipe
+on eight 80 GB GPUs as shipped, and add `--max_length=32768 --gradient_accumulation_steps=2` to it if you want
+longer rows.
 
 ### Other layouts
 
-Add one of these to the one-GPU full fine-tune command; a flag it already sets takes the new value.
+You can add one of these to the one-GPU full fine-tune command. A flag that it already sets takes
+the new value.
 
 - Plain FSDP2 on eight B200s or B300s, for more throughput: `-n 8`
 - Plain FSDP2 on eight 80 GB GPUs: `-n 8 --max_length=8192 --gradient_accumulation_steps=8`
@@ -57,31 +59,30 @@ halo launch sft examples/sft/zaya/zaya-1-8b-ultrachat.yaml \
   --output_dir=/data/checkpoints/zaya1-8b-lora
 ```
 
-Leave `conv_qk_depthwise` and `conv_qk_grouped` out of the targets. Halo replaces the CCA convolution's forward,
-which would bypass an adapter there, so the run raises.
+Don't include `conv_qk_depthwise` or `conv_qk_grouped` in the targets. Halo replaces the forward of the CCA
+convolution, and an adapter there would be bypassed, so the run raises.
 
 ### GRPO
 
-ZAYA1 can't train with online or async GRPO ([Limits](#limits)), so use
-[Offline GRPO](../training-methods/offline-grpo.md) instead, which trains on pre-generated, scored
-completions and doesn't need a server.
+You can't train ZAYA1 with online or async GRPO ([Limits](#limits)), so you'll have to use
+[Offline GRPO](../training-methods/offline-grpo.md), which trains on pre-generated and pre-scored
+completions and doesn't require a server.
 
 ## Settings that matter
 
-- **Gradient checkpointing stays off.** Halo refuses it in every mode, so keep
-  `gradient_checkpointing: false`. Recomputing CCA's convolutions causes a cuDNN fault in Halo's
-  CUDA 13.2 images.
-- **Launcher.** Use `halo launch` or `torchrun`. `accelerate launch` is refused unless you set
+- **Gradient checkpointing stays off.** Halo refuses it in all modes, so keep
+  `gradient_checkpointing: false`. Recomputing CCA's convolutions with gradient checkpointing causes a
+  cuDNN fault with Halo's CUDA 13.2 images.
+- **Launcher.** Use `halo launch` or `torchrun`. Halo refuses `accelerate launch` unless you set
   `use_grouped_gemm: false`.
-- **Router balancing.** `auto` selects `bias_update`, which updates the router's own
-  `balancing_biases` after each step, so the final bias is saved in every checkpoint.
-  `router_balancing_rate` is the step size. ZAYA1 has no auxiliary loss, which is why the recipes set
-  `output_router_logits: false`.
-- **Packing.** The recipes pack documents, and each packed document is isolated from the others:
-  attention, the CCA convolution and the delayed value projection all restart at every document
+- **Router balancing.** `auto` chooses `bias_update`, which updates the router's own `balancing_biases`
+  after each step, so every checkpoint holds the final bias. The step size is `router_balancing_rate`.
+  ZAYA1 has no auxiliary loss, so the recipes set `output_router_logits: false`.
+- **Packing.** The recipes train on packed documents. Each packed document is kept isolated from the
+  others: attention, the CCA convolution and the delayed value projection all restart at every document
   boundary.
-- **Trained turns.** The recipes set `train_on_last_assistant_only: true`, so only the last reply of each
-  conversation trains.
+- **Trained turns.** Only the last reply of each conversation is trained on, because the recipes set
+  `train_on_last_assistant_only: true`.
 
 ## Limits
 

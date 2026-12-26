@@ -59,24 +59,24 @@ On the environment arm, two consecutive steps with no valid episode on any rank 
 
 Three configuration faults raise instead of counting as an outage:
 
-- a `whitecircle` term with `WHITECIRCLE_API_KEY` unset, when its scorer is built. The online arm builds it at launch on every rank. The environment arm builds it in rank 0's launch probe and as each Ray actor starts, which fails the run's start on every rank;
-- a reward model whose tokenizer does not load, at its first scoring, which is the launch probe and then each rank or Ray actor. A Ray actor whose node cannot load it raises in every settlement, and each of those episodes is lost as an error row (`episode/error_rate`);
-- on the online arm, a term whose dataset column TRL did not forward ([Rewards](../online.md#rewards)).
+- A `whitecircle` term with `WHITECIRCLE_API_KEY` unset raises when its scorer is built. On the online arm, the scorer is built at launch on every rank. On the environment arm, it is built in rank 0's launch probe and as each Ray actor starts, which fails the run's start on every rank.
+- A reward model whose tokenizer does not load raises at its first scoring, which is the launch probe and then each rank or Ray actor. A Ray actor whose node cannot load it raises in every settlement, and each of those episodes is lost as an error row (`episode/error_rate`).
+- On the online arm, a term whose dataset column TRL did not forward raises ([Rewards](../online.md#rewards)).
 
 ## Probe and retries
 
-At launch, rank 0 probes every external term with a one-line sample in the run's exact request shape, so a bad URL, key, model or parameter fails the launch before any episode runs. The environment arm probes through the environment's `verify_backend`.
+At launch, rank 0 makes a probe request to each external term, using a one-line sample in the exact request shape of the run, so a bad URL, key, model or parameter fails the launch before any episode runs. The environment arm probes through the environment's `verify_backend`.
 
-The probe runs only in global rank 0's process, while each scorer sends its own requests: each trainer rank on the online arm, and each Ray actor on the environment arm. So on multiple nodes or a shared Ray cluster, every node needs the term's key variable and a route to its endpoint. On a shared cluster (`ray_address`), an actor takes its node's `ray start` environment ([Ray Cluster](../../../infrastructure/ray.md#multi-node)). A loopback URL reaches a different server, or none, on each node.
+The probe only runs in the process of global rank 0, but each scorer sends its own requests. On the online arm that is each trainer rank, and on the environment arm each Ray actor. So on multiple nodes or a shared Ray cluster, every node needs the key variable for the term and a route to its endpoint. On a shared cluster (`ray_address`), an actor takes the environment of its node's `ray start` ([Ray Cluster](../../../infrastructure/ray.md#multi-node)). A loopback URL reaches a different server, or no server at all, on each node.
 
-On a node that cannot reach a term's endpoint, or does not have a judge's key, the completions scored there are treated as outages, and each is resolved according to the term's `on_error` ([Outages](#outages)). A `<source>/<name>/scored` below 1 shows this.
+If a node cannot reach a term's endpoint, or does not have the key for a judge, the completions it scores are treated as outages, and each is resolved according to the term's `on_error` ([Outages](#outages)). You can see this in a `<source>/<name>/scored` below 1.
 
-Judge requests retry at two levels (`halo/inference/openai_client.py`):
+Judge requests are retried at two levels (`halo/inference/openai_client.py`):
 
-- the SDK retries a timeout, a connection error or a 408, 409, 429 or 5xx status up to four times, waiting about 0.5, 1, 2 and 4 s (or the server's `Retry-After`, up to 60 s). `request_timeout` bounds each wait within an attempt (connecting, sending, each gap in the reply), not the attempt itself;
-- if the reply has no choices and carries a 408, 429, 500, 502, 503 or 504 error code (how OpenRouter reports a rate-limited model), the whole request is sent again up to four times, after 2, 4, 8 and 16 s.
+- The SDK retries a timeout, a connection error or a 408, 409, 429 or 5xx status up to four times. It waits about 0.5, 1, 2 and 4 s, or as long as the server tells it to with `Retry-After`, up to 60 s. `request_timeout` bounds each wait within one attempt (connecting, sending, each gap in the reply). It does not bound the attempt itself.
+- If the reply has no choices and its error code is 408, 429, 500, 502, 503 or 504, which is how OpenRouter reports a rate-limited model, the whole request is sent again up to four times, after 2, 4, 8 and 16 s.
 
-The levels nest, so one judge call can make at most 25 attempts, and nothing bounds the call as a whole. Each attempt can wait `request_timeout` for its reply to start, so at the default 120 s, 25 attempts can wait 50 minutes plus the backoff, and a reply that arrives in pieces makes its attempt even longer. Lower the timeout first. White Circle requests retry on their own schedule ([Failures](whitecircle.md#failures)), and reward-model requests never retry ([Requests](reward-model.md#requests)).
+These retry levels nest, so one judge call can make at most 25 attempts, but there is no limit on the call as a whole. In each attempt the client can wait `request_timeout` for the reply to start. With the 120 s default, the wait over 25 attempts can come to 50 minutes, plus the backoff, and an attempt whose reply arrives in pieces takes even longer. The first thing to lower is the timeout. White Circle requests have their own retry schedule ([Failures](whitecircle.md#failures)), and reward-model requests are never retried ([Requests](reward-model.md#requests)).
 
 ## Environment arm
 
@@ -97,40 +97,44 @@ The trainer adds its own length charges outside these components, `reward/reason
 
 ### What a scorer reads
 
-One sample serves every external term, each through its own view. It carries:
+A single sample is passed to every external term, but each term sees it through its own view. The
+sample contains:
 
-- the prompt turns (everything before the first assistant turn) and the tool schemas;
-- the policy's turns, with reasoning and the capped, cut, empty or rejected flags;
-- the calls a cut turn never ran (`Message.cut_tool_calls`);
-- the environment's notes on single calls (`Message.call_notes`);
-- the final answer and the reference.
+- the prompt turns, meaning everything before the first assistant turn, and the tool schemas
+- the policy's turns, including the reasoning and the flags for a capped, cut, empty or rejected
+  turn
+- the calls that a cut turn never ran (`Message.cut_tool_calls`)
+- the environment's notes on individual calls (`Message.call_notes`)
+- the final answer and the reference
 
-A reward model and White Circle read only the chat turns (role, content, tool calls and their results). Reasoning, the turn flags, call notes and cut calls reach only the judge's `full` and `digest` views.
+A reward model and White Circle read only the chat turns themselves, that is the role, content, tool calls and tool results. Only the judge's `full` and `digest` views get the reasoning, the turn flags, the call notes and the cut calls.
 
-Three `EnvironmentBase` hooks fill the episode-specific parts:
+Three hooks on `EnvironmentBase` fill in the episode-specific parts:
 
-- `_final_answer(trajectory)`: what the episode delivered (the native protocol's `final_response`, ReAct's `Final Answer`, code contests' submitted program as a fenced code block), or `None` (the base) when it delivered none.
-- `_scoring_reference(trajectory)`: the reference, `context["answer"]` by default. `exam_qa` returns the choice letter, and code contests returns `None`, so a judge does not see the hidden tests.
-- `_episode_facts(trajectory)`: the facts the environment decides itself, declared in `EPISODE_FACTS`. The base environment declares none. A judge check that names one in `unless` does not fire when that fact holds. Code contests declares `failed_with_no_runs_left` and `solved_on_first_submission`.
+- `_final_answer(trajectory)` returns what the episode delivered. That is the native protocol's `final_response`, ReAct's `Final Answer`, or the submitted program of code contests as a fenced code block. If the episode delivered nothing, it returns `None`, which is also the base's default.
+- `_scoring_reference(trajectory)` returns the reference, which is `context["answer"]` by default. `exam_qa` returns the choice letter, and code contests returns `None`, so a judge does not see the hidden tests.
+- `_episode_facts(trajectory)` returns the facts that the environment decides itself, which are declared in `EPISODE_FACTS`. The base environment declares none. A judge check that names one of these in its `unless` does not fire if that fact holds. Code contests declares `failed_with_no_runs_left` and `solved_on_first_submission`.
 
 ### Settlement
 
-External terms are scored after the episode ends. At the terminal step the environment computes its own components and marks the reward pending. The episode dispatcher, whether in a Ray actor or the eval runner, then awaits `settle_async`; a synchronous caller uses `env.settle(ids)`. Settlement computes each term's component, applies a fired veto and handles a missing verdict according to the term's `on_error`.
+External terms are scored after the episode is over. At the terminal step the environment computes its own components and marks the reward as pending. The dispatcher of the episode, whether it is in a Ray actor or the eval runner, then awaits `settle_async`. A synchronous caller uses `env.settle(ids)`.
 
-- Settlement happens on the actor that played the episode, inside its `episode_timeout`. A judge call can try up to 25 times before it's considered an outage ([Probe and retries](#probe-and-retries)), so if scoring an episode takes longer than the deadline, the episode is cancelled and recorded as an error row (`episode/error_rate`), which `on_error` never sees. Keep each term's timeout and retries well under what generation leaves.
+Settlement computes the component of each term, applies a fired veto and handles a missing verdict according to the term's `on_error`.
+
+- Settlement happens on the actor that played the episode, inside the episode's `episode_timeout`. If scoring an episode takes longer than this deadline, the episode is canceled and recorded as an error row (`episode/error_rate`), which `on_error` never sees. A judge call can try up to 25 times before it is considered an outage ([Probe and retries](#probe-and-retries)), so keep each term's timeout and retries well under what generation leaves.
 - Reading `rollout_metrics` on an unsettled episode raises.
-- `episode/reward_scored` is 1 only when every external term reached a verdict; a miss settled `neutral` still logs 0.
+- `episode/reward_scored` is 1 only if every external term reached a verdict. A miss that was settled `neutral` still logs 0 here.
 - Judge concurrency is `max_concurrency` per Ray actor (one scorer per environment instance).
 
-Some episodes never reach a scorer:
+Some episodes never get to a scorer:
 
-- **A generation that failed past its retries.** The training actor returns an error row at reward 0. The eval driver grades the episode on what it earned, but reports a [generation error](../../async-grpo/evaluation.md#failed-generations) instead unless the episode's own request caused the failure.
-- **A [sandbox fault](../../async-grpo/environments/sandbox.md#sandbox-faults).** The episode logs no `episode/reward_scored`.
-- **An episode that outgrew the served window.** Every external term counts as 0 for it without marking it invalid, and it does not log `episode/reward_scored`. The environment's grade is still used, including an invalid one. See [Context window](../../async-grpo/episodes.md#context-window) for when its row trains.
+- **A generation that failed past its retries.** The training actor returns an error row with reward 0. The eval driver grades the episode on what it earned, but it reports the episode as a [generation error](../../async-grpo/evaluation.md#failed-generations) instead, unless the failure came from the episode's own request.
+- **A [sandbox fault](../../async-grpo/environments/sandbox.md#sandbox-faults).** The episode does not log `episode/reward_scored`.
+- **An episode that outgrew the served window.** Every external term is treated as 0 for that episode, without the episode being marked invalid, and it does not log `episode/reward_scored`. The grade of the environment is still used, even an invalid one. See [Context window](../../async-grpo/episodes.md#context-window) for when its row trains.
 
 ## Failure and cost
 
-- On the online arm, under TP or ETP, every rank of a group scores its copy and the leader's result is broadcast, so judge calls scale with `tp_size` or `expert_tp_size`. On the environment arm, only the leader's actors roll out, so it scores once per group.
+- On the online arm, when you use TP or ETP, every rank of a group scores its own copy, and the leader's result is broadcast to the others, so judge calls scale with `tp_size` or `expert_tp_size`. On the environment arm, only the leader's actors roll out, so each group is scored once.
 - The judge runs once per graded completion and once per eval sample, so watch its [completion-token and cost metrics](judge.md#metrics).
 
 ## Pages

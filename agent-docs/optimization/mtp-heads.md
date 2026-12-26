@@ -1,6 +1,8 @@
 # MTP heads
 
-`mtp_loss_weight` trains the multi-token-prediction head that a family's release ships. The head keeps that release's architecture, the family's own decoder layers plus its projection and norms, at the release's key path. Only the SFT script has the knobs ([fields](../reference/configuration-reference.md#sftscriptarguments)). At weight 0, nothing is built and no hook is installed.
+`mtp_loss_weight` trains the multi-token-prediction head that ships with a family's release. The head keeps the architecture it has in that release, which is the family's own decoder layers plus its projection and norms, and it is placed at the release's key path.
+
+Only the SFT script has the knobs ([fields](../reference/configuration-reference.md#sftscriptarguments)). If you set the weight to 0, nothing is built and no hook is installed.
 
 ## Families
 
@@ -10,15 +12,27 @@
 | GLM-4 MoE Lite | decoder list entry at `num_hidden_layers` | `eh_proj`, `enorm`, `hnorm`, `shared_head.norm` beside the layer's own children; the release's `embed_tokens` and `shared_head.head` copies are the trunk's in training |
 | Nemotron-H: Lightning, and Super VL on its text and composite routes | `mtp.*` beside the output embedding it shares, so `language_model.mtp.*` on the composite | `layers.0`, an attention block with `eh_proj`, `enorm` and `hnorm`; `layers.1`, a MoE block with `final_layernorm` |
 
-Every other tail is refused by name (`MTP_REFUSALS`, `halo/models/mtp/spec.py`). Flash-Next's draft layer reads hyper-connection streams, and GLM-5.3's tail lacks layers its class builds and is stored in fp8. Step-3.7 has its own head per draft layer, and Inkling needs renames. Inkling 2 has a five-layer draft head of its own configuration that transformers' class does not build, and Inkling-2-Mini has a three-layer one the same way, in an `mtp.safetensors` outside its weight index. DeepSeek-V4 stores vendor names and quantized experts. A family outside the supported roster whose release ships a tail, DeepSeek-V3 among them, is refused because no release of it had its tail checked against its decoder layer. A family with no tail gets a plain refusal. `tests/cpu/models/test_mtp_head_spec.py` holds every class declaring a tail to a spec or a refusal.
+Every other tail is refused by name (`MTP_REFUSALS`, `halo/models/mtp/spec.py`).
+
+Flash-Next is refused because its draft layer reads hyper-connection streams. GLM-5.3's tail lacks layers its class builds and is stored in fp8.
+
+Step-3.7 has a separate head per draft layer, and Inkling needs renames. Inkling 2 has a five-layer draft head of its own configuration that transformers' class does not build. Inkling-2-Mini has a three-layer one the same way, in an `mtp.safetensors` outside its weight index. DeepSeek-V4 stores vendor names and quantized experts.
+
+A family outside the supported roster whose release ships a tail (DeepSeek-V3, for example) is also refused, because no release of that family has had its tail checked against its decoder layer. A family with no tail gets a plain refusal.
+
+`tests/cpu/models/test_mtp_head_spec.py` checks that every class that declares a tail has either a spec or a refusal.
 
 Ling-3.0-flash's remote forward runs its own head ([Bailing](../models/bailing.md#mtp-tail)).
 
-A Nemotron-H head is the chain both engines draft with: the norms and the projection, the attention block, the MoE block, the final norm, then the trunk's output embedding. Each block's residual is folded before the next block's norm, and the embedding at position 0 is not zeroed. Each block takes its class from the trunk's last layer of that kind, and the attention block takes that layer's call, so packed rows keep their documents apart. A config that declares another `mtp_layers_block_type`, or a depth cut whose trunk has no layer of a block's kind, is refused before the load. Super VL's text route reads `language_model.mtp.*` and writes `mtp.*`.
+A Nemotron-H head is the chain that both engines use for drafting. It starts with the norms and the projection, then an attention block, a MoE block and the final norm, and finally the trunk's output embedding. The residual of each block is folded before the norm of the next one. The embedding at position 0 is not zeroed.
+
+The class of each block is taken from the last layer of that kind in the trunk. The attention block also takes the call of that layer, which keeps the documents of a packed row apart. If the config declares a different `mtp_layers_block_type` or a depth cut leaves the trunk without a layer of a block's kind, the run is refused before the load. On its text route, Super VL reads `language_model.mtp.*` and writes `mtp.*`.
 
 ## Objective
 
-Index `t` uses the embedding of token `t+1` and the trunk's hidden `t` to predict token `t+2`. The term is the cross-entropy at those targets, divided by the same count as the next-token loss. It is added inside the model's forward, so HF's later scale multiplies both alike. No draft is scored across a document start under packing or padding-free rows.
+Index `t` uses the embedding of token `t+1` and the trunk's hidden state at position `t`, and predicts token `t+2`. The term is the cross-entropy at these targets, divided by the same count as the next-token loss. It is added inside the model's forward, so when HF applies its scale later, it multiplies both losses in the same way.
+
+A draft that would cross the start of a document is not scored under packing or padding-free rows.
 
 - `mtp_loss_type: hard` fits the gold token.
 - `mtp_loss_type: soft` is [Soft-MTP](https://arxiv.org/abs/2610.38331). It keeps the loss value and the gradient of the output embedding, and routes the head's gradient to the trunk's next-token distribution, as a KL at the same step. The scale of the routed term is exactly `mtp_loss_weight` at any batch.
@@ -26,9 +40,9 @@ Index `t` uses the embedding of token `t+1` and the trunk's hidden `t` to predic
 - With `mtp_train_scope: detached`, the head is trained alone, while the trunk receives the next-token gradient. The global clip norm still applies to both.
 - `mtp_train_scope: head_only` is `detached` over a frozen trunk, which runs with no graph, and `moe_balancing: auto` resolves to `none` there.
 
-With a bias balancing mode on `joint` or `detached`, the head's gate is also balanced, so `moe/*` counts one layer more, and its slot keeps the release's key. The router aux loss is still the trunk's, since the head's gate runs outside the backbone forward that records it.
+When you use a bias balancing mode with `joint` or `detached`, the head's gate is balanced as well, so `moe/*` counts one layer more. The slot of that gate keeps the release's key. The router aux loss is still the trunk's, since the head's gate runs outside the backbone forward that records it.
 
-A run logs `ntp_ce` and `mtp_ce`, each the cross-entropy per target over the world, alongside `loss`, which is both terms weighted over one normalizer. Under `detached` with `max_grad_norm: 0`, the trunk's weights match a run with no head byte for byte, and `ntp_ce` is the same under either head loss. It is not the same as the `loss` of a run with no head, which is the mean of each rank's own average. On rows of unequal length the two differ, by up to 10% in the measured `detached` run, at equal weights.
+A run logs `ntp_ce` and `mtp_ce`, each the cross-entropy per target over the world, next to `loss`, which is both terms weighted over one normalizer. Under `detached` with `max_grad_norm: 0`, the trunk's weights match a run with no head byte for byte, and `ntp_ce` is the same under either head loss. It is not the same as the `loss` of a run with no head, which is the mean of each rank's own average. On rows of unequal length these two differ, by up to 10% in the measured `detached` run, at equal weights.
 
 ## Hard and soft
 
@@ -49,27 +63,29 @@ The table shows `eval_mtp_acceptance_tv` from `test_sft_mtp_head_real.py` on Qwe
 
 ![Held-out acceptance of Qwen3.6-35B heads at EP8 over 150 steps, one panel per start and one line per loss and learning rate. From the stale start, soft at 1e-5 climbs from 0.776 to 0.825, and hard climbs, then falls at 1e-5 to 0.764, where the gate stops it. From the release's head, soft climbs slightly at all three rates and hard falls at all three, each stopped by the gate](../assets/benchmarks/mtp_acceptance.png)
 
-From a stale start `hard` rises then falls at 1e-5 and holds at 1e-6, and from the release's own head it falls at all three rates. Only `soft` fits have been served, so this page does not pick a winner.
+From a stale start, `hard` rises and then falls at 1e-5, and it holds at 1e-6. From the release's own head, it falls at all three rates. Only `soft` fits have been served, so this page does not pick a winner.
 
-On first-turn rows through `--release`, Nemotron-H's own head scores 0.8124 on Lightning and 0.8876 on Super VL before any fit. A `soft` fit at 1e-5 lowers the score and the gate stops the run (0.8076 and 0.8854). At 1e-6 Lightning holds at 0.8126 and the gate passes. Super VL was not run at that rate.
+On first-turn rows through `--release`, Nemotron-H's own head scores 0.8124 on Lightning and 0.8876 on Super VL before any fit. A `soft` fit at 1e-5 lowers the score, and the gate stops the run (0.8076 and 0.8854). At 1e-6, Lightning holds at 0.8126 and the gate passes. Super VL was not run at that rate.
 
-The same stale `soft` row ends at 0.8253 with Liger's fused linear cross-entropy and 0.8256 with FA4, and at EP2 at 0.8185 with FA2 and 0.8189 with FA4. On the trunk's own samples at temperature 1, an own start reads 0.8704, 0.8877, 0.8919, 0.8916, 0.8902 and 0.8901. Under `detached` at 5e-6, acceptance moves with the trunk over 200 steps, from 0.8187 to 0.8158 on `soft` and from 0.8187 to 0.8136 on `hard`.
+With Liger's fused linear cross-entropy, the same stale `soft` row ends at 0.8253, and with FA4 it ends at 0.8256. At EP2, it ends at 0.8185 with FA2 and 0.8189 with FA4. On the trunk's own samples at temperature 1, an own start reads 0.8704, 0.8877, 0.8919, 0.8916, 0.8902 and 0.8901. Under `detached` at 5e-6, acceptance moves with the trunk over 200 steps, from 0.8187 to 0.8158 on `soft` and from 0.8187 to 0.8136 on `hard`.
 
 ## Parallel axes
 
 | Axis | Head |
 |---|---|
-| FSDP2 | The head is its own shard group on either placement, cut the way a decoder layer is, with a router of another dtype split off and unsharded with it. `head_only` leaves the frozen trunk out of the wrap, so no trunk parameter gathers and a step reduces the head's group alone. Every GPU then holds that trunk whole, and at `ep_group_size: 1` that includes the expert banks a sharded wrap would split, about 244 GB at bf16 on Qwen3.5-122B by its parameter count. |
-| EP, ETP, EP+ETP | The head's MoE block uses the family's EP layer, and each rank streams its slice of the tail. It dispatches the token count the first MoE layer sized for, so it adds no capacity all-reduce, and a row with no target still runs its ops on every rank. |
-| Long rows | The term uses Liger's fused linear cross-entropy when the family's fused loss is enabled, otherwise it computes fp32 logits in checkpointed chunks, so no `[T, V]` plane is retained through backward. |
+| FSDP2 | The head is its own shard group on either placement, cut the same way as a decoder layer, with a router of another dtype split off and unsharded along with it. `head_only` leaves the frozen trunk out of the wrap, so no trunk parameter is gathered and a step reduces the head's group alone. Every GPU then holds the whole trunk. At `ep_group_size: 1`, this includes the expert banks that a sharded wrap would split, about 244 GB at bf16 on Qwen3.5-122B by its parameter count. |
+| EP, ETP, EP+ETP | The head's MoE block uses the family's EP layer, and each rank streams in its own slice of the tail. There is no extra capacity all-reduce, because the head dispatches the token count that the first MoE layer sized for. The ops run on every rank, even for a row that has no target. |
+| Long rows | The term uses Liger's fused linear cross-entropy when the family's fused loss is enabled. Otherwise it computes fp32 logits in checkpointed chunks. Either way, no `[T, V]` plane is kept for backward. |
 | Gradient checkpointing | It follows the run. `detached` passes the head grad-requiring leaves, so a reentrant checkpoint around a list head keeps its gradient. |
-| Several nodes | EP groups replicate each other, with the head's experts in the deferred sweep as the trunk's are, and plain FSDP2 spans the nodes. A save writes the head on every node's disk under per-node output storage. Node-local EP and plain FSDP2 ran on two machines at 2 and at 4 GPUs each, each on its own disk. |
+| Several nodes | The EP groups replicate each other, with the head's experts in the deferred sweep like the trunk's. Plain FSDP2 spans the nodes. Under per-node output storage, a save writes the head on every node's disk. Node-local EP and plain FSDP2 ran on two machines, both at 2 and at 4 GPUs each, with each machine on its own disk. |
 
 ## Step cost
 
-`joint` and `detached` add the head's forward and backward and a second cross-entropy to each step. `head_only` drops the trunk's graph and its gradient checkpointing, but still runs the next-token cross-entropy to get the metric. `soft` takes a gradient through that cross-entropy, so it costs more than `hard` there, but not where the trunk already trains on that loss. MFU's attention term walks the decoder list, so it counts a GLM-4 head's layer but not a `mtp.*` head's.
+`joint` and `detached` both add the head's forward and backward, and a second cross-entropy, to each step. `head_only` drops the trunk's graph and its gradient checkpointing, but still runs the next-token cross-entropy to get the metric. `soft` takes a gradient through that cross-entropy, so it is more expensive than `hard` there, but not where the trunk already trains on that loss.
 
-`test_sft_mtp_head_cost.py` trains Qwen3.6-35B at EP8 on FA2 over packed random tokens, 32,992 per rank per step, at weight 0.3 and with gradient checkpointing except on `head_only`. Step times are the median of 49 steps.
+MFU's attention term walks the decoder list, so it counts a GLM-4 head's layer, but not a `mtp.*` head's.
+
+`test_sft_mtp_head_cost.py` trains Qwen3.6-35B at EP8 on FA2 over packed random tokens, 32,992 per rank per step. The head runs at weight 0.3, and gradient checkpointing is on except for `head_only`. Step times are the median of 49 steps.
 
 | Arm | Seconds per step (quartiles) | Against no head | Tokens/s per rank | Peak allocated | Peak reserved |
 |---|---|---|---|---|---|
@@ -84,29 +100,43 @@ The test's bars hold on these arms: `joint` may cost at most 1.30x, `soft` must 
 
 ## Loading
 
-`halo/model_loading/parallel/mtp_head.py` runs once after the per-mode load, building the head on meta in a head-only shell and streaming the tail through the lazy planner. This way a per-expert and a fused tail both load, each rank reads its expert slice, and fp32 masters are applied the same way as on the trunk. The tail is taken from a resumed checkpoint first, then from `mtp_head_source`, then from the model itself. A missing, partial or extra tail is refused, and so is a quantized source. `init_from_scratch` draws the head with the family's own init, keyed under the trunk's seed and the head's path in the model, so every rank and layout draws the same head.
+`halo/model_loading/parallel/mtp_head.py` runs once after the per-mode load. It builds the head on meta in a head-only shell and streams the tail through the lazy planner. This way, a per-expert and a fused tail both load, each rank reads its expert slice, and the fp32 masters are applied the same way as on the trunk.
+
+The tail is taken from a resumed checkpoint first, then from `mtp_head_source`, then from the model itself. A missing, partial or extra tail is refused, and so is a quantized source.
+
+`init_from_scratch` draws the head with the family's own init, keyed under the trunk's seed and the head's path in the model. Every rank and every layout therefore draws the same head.
 
 ## Checkpoints
 
-The head is saved the way the trunk is, so a checkpoint holds it at the release's key path on every saver, and on every node's disk under per-node output storage. Its expert bank is saved in the family's gathered layout, which both engines read. For a GLM-4 head, `embed_tokens` and `shared_head.head` are written from the trained embeddings. This is also true on a single process, where the save uses the gathered writer because `save_pretrained` writes the state dict alone. A stock load ignores the head. A Nemotron-H head's expert bank is per expert, so an untrained tail comes back byte for byte, with its router bias in fp32.
+The head is saved the same way as the trunk, so a checkpoint has the head at the release's key path on every saver, and also on the disk of each node if you use per-node output storage.
 
-A resume writes the bytes of a run that never stopped. It reads the checkpoint's head and ignores `mtp_head_source`. A resume built from the base (`use_grouped_gemm: false`) reads the usual source, and the FSDP2 restore overwrites it. You cannot add a head to a run partway through: a checkpoint that has none refuses at the load, or over a base load at the optimizer gate (`have no saved optimizer state`). Changing from `head_only` to `joint` also raises at that gate. Changing from `joint` to `head_only` is allowed, and the head's moments are restored while the trunk's are not read. A resume at `mtp_loss_weight: 0` does not build a head, so the checkpoint it saves has none. Keep the last checkpoint that has one.
+The expert bank of the head is saved in the family's gathered layout, which both engines read. For a GLM-4 head, the trained embeddings are used to write `embed_tokens` and `shared_head.head`. This also happens on a single process, where the save uses the gathered writer, because `save_pretrained` only writes the state dict.
+
+A stock load, however, ignores the head.
+
+For a Nemotron-H head, the expert bank is saved per expert, so if you have not trained the tail, you get back a byte-identical copy, with its router bias in fp32.
+
+A resumed run writes the same bytes as a run that never stopped. It uses the head that's in the checkpoint and ignores `mtp_head_source`. If the resume is built from the base (`use_grouped_gemm: false`), it does read the usual source, but the FSDP2 restore then overwrites the head it loaded.
+
+You can't add a head to a run partway through. If there's no head in the checkpoint, the resume refuses at the load or, over a base load, at the optimizer gate (`have no saved optimizer state`). Switching from `head_only` to `joint` raises at the same gate. You can switch from `joint` to `head_only`, in which case the head's moments are restored and the trunk's are not read.
+
+If you resume at `mtp_loss_weight: 0`, no head is built, and the checkpoint that run saves doesn't have a head either. In that case, keep the last checkpoint that has a head.
 
 | Tool | A stored head |
 |---|---|
 | `convert_to_bf16`, `patch_vocab` | Written back at the output's dtype on a family with a head, in the expert layout of the class's save. GLM-4's copies come off the live embeddings a patch grew, and a router bias keeps its stored width (Nemotron-H's fp32 pin, or a slot `bias_update` trained). Any other family's tail is dropped, with a warning naming the config field its output keeps. |
 | `merge_ep_shards` | Merged with the trunk's experts into the gathered save's bytes. A family whose export writes trunk copies refuses `save_sharded_ep`, and Nemotron-H refuses it for its trunk's names. |
-| `merge_models` | Merged when every input carries it, refused when only some do, except for a base's under `task_arithmetic` or `ties` that no fine-tune stores, which the merge leaves out. |
-| `reattach_vision_tower` | The export's head replaces the base's whole, at the composite's level. If it has none, the base's is carried with a warning, which offers a `head_only` fit only when the family has a head spec. |
-| `unfuse_moe_experts`, `quantize_to_lowp` | The head is streamed with the trunk, and `quantize_to_lowp` quantizes its projections like the trunk's, as post-training quantization, since no QAT forward runs the head. It also refuses the head under a keep window and with `--calibration`, since no calibration pass observes it ([Exporting the scales](low-precision-moe-kernels.md#exporting-the-scales)). |
+| `merge_models` | Merged when every input carries it, refused when only some do. The exception is a base's head under `task_arithmetic` or `ties` that no fine-tune stores, which the merge leaves out. |
+| `reattach_vision_tower` | The export's head replaces the base's whole, at the composite's level. If the export has none, the base's is carried with a warning, which offers a `head_only` fit only when the family has a head spec. |
+| `unfuse_moe_experts`, `quantize_to_lowp` | The head is streamed with the trunk. `quantize_to_lowp` quantizes its projections like the trunk's, as post-training quantization, since no QAT forward runs the head. It also refuses the head under a keep window and with `--calibration`, since no calibration pass observes it ([Exporting the scales](low-precision-moe-kernels.md#exporting-the-scales)). |
 
 ## Serving
 
-vLLM reads the head under `--speculative-config` (`VLLM_SPECULATIVE_CONFIG` in the compose file), with prefix caching off, and SGLang from `--speculative-draft-model-path`. The rollout weight sync does not carry it, since the knobs live on the SFT script alone, every trainer that syncs refuses a head at construction, and a load through the stock class does not hold one. The server therefore drafts with the head of the checkpoint it was launched from ([Rollout servers](../infrastructure/rollout-servers.md)).
+On vLLM, the head is read under `--speculative-config` (`VLLM_SPECULATIVE_CONFIG` in the compose file), with prefix caching off. On SGLang, it is read from `--speculative-draft-model-path`. The server drafts with the head of the checkpoint it was launched from ([Rollout servers](../infrastructure/rollout-servers.md)), because the rollout weight sync does not carry one: the knobs are only on the SFT script, every trainer that syncs refuses a head at construction, and a load through the stock class does not hold one.
 
-A head can be trained on top of a policy from another trainer, by running a `head_only` fit with `mtp_head_source` over that trainer's export. This was checked on tiny rows from SMPO and offline GRPO exports on Qwen3.5 MoE, GLM-4 Lite and Nemotron-H, which keep the trunk's bytes and move the head. A stock reload loads the result, though it reports GLM-4 Lite's head keys as unexpected, because its class builds no layer past `num_hidden_layers`.
+You can also train a head on top of a policy that came from another trainer. To do this, run a `head_only` fit with `mtp_head_source` over the export of that trainer. This was checked on tiny rows, from SMPO and offline GRPO exports on Qwen3.5 MoE, GLM-4 Lite and Nemotron-H. The fits keep the trunk's bytes and move the head. A stock reload loads the result, although it reports GLM-4 Lite's head keys as unexpected, since its class builds no layer past `num_hidden_layers`.
 
-`test_sft_mtp_head_serving.py` reads acceptance off the engine's own counters, on 64 first-turn prompts at temperature 1 with one draft token, and compares each fit against the release head on the same prompts:
+`test_sft_mtp_head_serving.py` reads acceptance off the engine's own counters. It runs 64 first-turn prompts at temperature 1 with one draft token and compares each fit against the release head on the same prompts:
 
 | Engine, head | Acceptance | Release head |
 |---|---|---|
@@ -124,9 +154,9 @@ A head can be trained on top of a policy from another trainer, by running a `hea
 
 The Qwen3.6 release head alone varies from 0.83 to 0.84 across launches (0.8284, 0.8311, 0.8394, 0.8438 and 0.8371 on vLLM). The Nemotron-H rows are a single launch each. No fit here shows a served gain.
 
-- **SGLang one draft token:** `--speculative-algorithm EAGLE --speculative-draft-model-path <checkpoint> --speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2`. Its multi-step defaults read 0.62 on the same fit and are not comparable.
-- **A checkpoint with no head:** vLLM exits non-zero at load with `Following weights were not initialized from checkpoint`. SGLang starts, but every draft misses (0.0000), so check its counters before trusting a server.
-- **Greedy output:** a draft changes the batch shape of a forward and so its bf16 rounding, so greedy output differs from a plain server's on about half of the prompts, and the release head's does too. Each first split is a near-tie. The widest measured is 0.5 logprob, and the test holds it to 1.0. vLLM does not serve either model at fp32, so there is no bf16-free reading.
+- **SGLang one draft token:** `--speculative-algorithm EAGLE --speculative-draft-model-path <checkpoint> --speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2`. The multi-step defaults read 0.62 on the same fit and are not comparable.
+- **A checkpoint with no head:** vLLM exits non-zero at load with `Following weights were not initialized from checkpoint`. SGLang starts, but every draft misses (0.0000), so check its counters before you trust a server.
+- **Greedy output:** a draft changes the batch shape of a forward, and so its rounding in bf16. Greedy output therefore differs from a plain server's on about half of the prompts, and that is also true of the release head. Each first split is a near-tie. The widest measured is 0.5 logprob, and the test holds it to 1.0. vLLM does not serve either model at fp32, so there is no bf16-free reading.
 
 ## Acceptance
 
@@ -139,9 +169,9 @@ Every evaluation of a run with a head scores each held-out draft against the tru
 | `eval_mtp_top1` | Drafts naming the gold token |
 | `eval_mtp_scored_positions` | The positions scored, over the world |
 
-`head_only` gates on these unless `mtp_min_acceptance_gain` is `null`. The run scores before its first step and at its last, and exits non-zero on every rank, after its teardown, if either acceptance ends below its first logged reading plus the gain. A resume keeps that first reading. The last step's save already holds the head that was judged, and the error names that checkpoint, which is not one to serve.
+With `head_only`, the run gates on these, unless you set `mtp_min_acceptance_gain` to `null`. The run scores before its first step and then again at its last. If either acceptance ends below its first logged reading plus the gain, the run exits non-zero, on all ranks, after its teardown. A resumed run keeps that first reading. The save at the last step already contains the head that was judged, and the error message names that checkpoint. Do not serve it.
 
-The loss cannot stand in for the gate: a released head at `learning_rate: 1e-4` with no warmup lost acceptance while its loss went down. The fit warns above `learning_rate: 1e-5` or under 20 warmup steps. If you fit on rows other than the ones you serve, the fit can pass its gate and leave served acceptance where it was, as the Qwen3.6 recipe does below.
+You can't use the loss as a substitute for the gate. With a released head and `learning_rate: 1e-4`, without any warmup, the head lost acceptance, but its loss still went down. The fit warns you if you go above `learning_rate: 1e-5` or use fewer than 20 warmup steps. If you fit on rows other than the ones you serve, the fit can pass its gate and leave served acceptance where it was, which is what the Qwen3.6 recipe does below.
 
 ## Recipes
 
@@ -152,16 +182,20 @@ The loss cannot stand in for the gate: a released head at `learning_rate: 1e-4` 
 | `examples/sft/nemotron_h/nemotron-3.5-lightning-mtp-head-only.yaml` | The same fit, at the lower learning rate whose fit passed the gate on first-turn rows |
 | `examples/sft/qwen3_5/qwen3.6-35b-a3b-mtp-joint.yaml` | The head inside the SFT recipe's objective, at the weight DeepSeek-V3 published for pretraining |
 
-Both Qwen3.6 recipes render `qwen3.6-reasoning-effort.jinja`, which puts an empty think block before every reply. Without the block, the same reply tokens score a next-token cross-entropy of 3.03 and top-1 of 0.27, against 0.85 and 0.77 with it, on Halo, stock transformers and vLLM alike. So `qwen3-multiturn.jinja` gives a run an `eval_loss` near 3.3 that a frozen trunk keeps. A no-head SFT run reaches 0.83 after its first two real optimizer steps at 1e-5, with `grad_norm` falling from 244 to 4.5.
+The two Qwen3.6 recipes both render `qwen3.6-reasoning-effort.jinja`. This template puts an empty think block in front of every reply. Without the block, the same reply tokens score a next-token cross-entropy of 3.03 and a top-1 of 0.27. With it, they get 0.85 and 0.77. Halo, stock transformers and vLLM agree on this.
+
+A run on `qwen3-multiturn.jinja` therefore has an `eval_loss` near 3.3, and a frozen trunk keeps it there.
+
+A no-head SFT run gets down to 0.83 after its first two real optimizer steps at 1e-5, and `grad_norm` goes from 244 to 4.5.
 
 | `head_only` recipe, 150 steps, `soft` | Acceptance on its rows | `eval_loss` | `eval_mtp_top1` | vLLM on its checkpoint | Release head, same launch |
 |---|---|---|---|---|---|
 | `qwen3.6-reasoning-effort.jinja` | 0.8376 to 0.8494 | 0.899 | 0.704 to 0.712 | 0.8339 | 0.8311 |
 | `qwen3-multiturn.jinja` | 0.3076 to 0.8656 | 3.286 | 0.662 to 0.193 | 0.8372 | 0.8394 |
 
-The Qwen3.5-35B-A3B, Qwen3.5-122B-A10B, Qwen3-Next and two Qwen3.8-Flash-Next recipes also render `qwen3-multiturn.jinja`. The loss it starts at differs by model: Qwen3.5-35B-A3B's recipe starts at 1.12, on rows packed to 33,000 tokens. Train and serve under the same render.
+The Qwen3.5-35B-A3B, Qwen3.5-122B-A10B, Qwen3-Next and two Qwen3.8-Flash-Next recipes also render `qwen3-multiturn.jinja`. The loss the recipes start at is different for each model (1.12 for Qwen3.5-35B-A3B's, on rows packed to 33,000 tokens). Train and serve with the same render.
 
-Neither render shows a served gain. Each recipe's rows are ultrachat replies, not a server's own samples after an open think block, so the gate's reading here does not predict the served one, and the template only keeps that reading meaningful. The `joint` recipe's cost is under [Step cost](#step-cost), and what it does to a trunk or a served head over a fine-tune is not measured. On first-turn rows at its learning rate the GLM-4.7 Flash recipe's acceptance goes from 0.7685 to 0.7649, which the gate stops. Its served reading is under [Serving](#serving).
+Neither render shows a gain when served. The rows in each recipe are ultrachat replies, not a server's own samples after an open think block, so the gate's reading here does not predict the served one. The template only keeps the gate's reading meaningful. What the `joint` recipe does to a trunk or a served head over a fine-tune is not measured. The cost of the `joint` recipe is under [Step cost](#step-cost). On first-turn rows, at its own learning rate, the acceptance of the GLM-4.7 Flash recipe goes from 0.7685 down to 0.7649, which the gate stops. Its served reading is under [Serving](#serving).
 
 ## GPU rows
 
@@ -177,6 +211,12 @@ Neither render shows a served gain. Each recipe's rows are ultrachat replies, no
 
 ## Refusals
 
-`reject_unsupported_mtp_options` (`halo/trainers/sft_rules.py`) refuses these before the load: context, tensor and pipeline parallelism, HSDP, an accelerate launch, adapters and quantized loads, `lowp_precision`, `torch_compile`, `tree_packing`, image rows, label smoothing, `loss_type` other than `nll` or `chunked_nll`, `save_sharded_ep` where the export writes trunk copies, and `mtp_head_source` under `init_from_scratch`. `head_only` also refuses gradient checkpointing and `gradient_checkpointing_plan`, freeze patterns, `init_from_scratch`, a balancing mode that updates off the trunk, `fp32_non_ep_params`, `fp32_experts`, and a gate with no eval split. The trainer raises at construction if its forward takes no labels, or if the head is frozen entirely by the freeze patterns. `added_special_tokens` past the checkpoint's rows raises at tokenizer setup, because the resize replaces the output embedding the head's term holds. Grow the vocabulary first with `patch_vocab.py`, which carries the head.
+`reject_unsupported_mtp_options` in `halo/trainers/sft_rules.py` refuses a run before the load if you use context, tensor or pipeline parallelism, HSDP, an accelerate launch, adapters or quantized loads, `lowp_precision`, `torch_compile`, `tree_packing`, image rows, label smoothing, a `loss_type` other than `nll` or `chunked_nll`, `save_sharded_ep` where the export writes trunk copies, or `mtp_head_source` with `init_from_scratch`.
+
+`head_only` also refuses gradient checkpointing and `gradient_checkpointing_plan`, freeze patterns, `init_from_scratch`, a balancing mode that updates off the trunk, `fp32_non_ep_params`, `fp32_experts`, and a gate with no eval split.
+
+The trainer itself raises when it is constructed if its forward takes no labels, or if the freeze patterns freeze the head completely.
+
+`added_special_tokens` beyond the checkpoint's rows raises when the tokenizer is set up, because the resize replaces the output embedding that the head's term holds. Use `patch_vocab.py` to grow the vocabulary first. That script carries the head.
 
 If the run was trained under context or tensor parallelism, you can get a head for it with a `head_only` fit on its export, using rows short enough to run without either.

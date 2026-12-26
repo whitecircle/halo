@@ -10,35 +10,37 @@ The [compatibility matrix](README.md#compatibility-matrix) lists per-axis suppor
 
 ## EP layer
 
-`EPInklingMoELayer` (`halo/distributed/expert_parallel/families/inkling.py`) claims `InklingMoE` / `model_type: inkling_mm_model`, `inkling_text`. Its routed experts are fused `gate_up_proj`/`down_proj` tensors, so the base fused-GLU storage and gather apply unchanged. A sharded EP save of the released composite is refused, because the load renames tensors and `merge_ep_shards.py` cannot rename them back.
+`EPInklingMoELayer` (`halo/distributed/expert_parallel/families/inkling.py`) claims `InklingMoE` / `model_type: inkling_mm_model`, `inkling_text`. A sharded EP save of the released composite is refused, because the load renames tensors and `merge_ep_shards.py` cannot rename them back. The routed experts use fused `gate_up_proj`/`down_proj` tensors, so the base class's fused-GLU storage and gather work unchanged.
 
-The same is true for ETP, whose split-shard path and token-space partial-sum reduce are validated by `tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family inkling_text --expert-tp-size 2`. The manifest registers it as EP+ETP on 4 GPUs, but if you launch it by hand with `--nproc_per_node=2`, it runs pure ETP. The 2 shared experts are replicated on every ETP rank. Two family quirks keep the EP layer from subclassing GLM-4's:
+They also work unchanged for ETP. Its split-shard path and token-space partial-sum reduce are validated by `tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family inkling_text --expert-tp-size 2`. If you run this test by hand with `--nproc_per_node=2`, it runs as pure ETP, while the manifest registers it as EP+ETP on 4 GPUs. The 2 shared experts are replicated on every ETP rank.
 
-- **Joint routed+shared normalization.** `InklingTopkRouter` emits `n_routed_experts + n_shared_experts` logits from one projection and normalizes the routed top-k and the shared experts jointly (`logsumexp` over `top_k + n_shared` logits), so the shared experts compete for probability mass.
+There are two family quirks that keep the EP layer from subclassing GLM-4's:
 
-    The shared FFN is scaled by its resulting share (`gammas`), an extra argument `EPSharedExpertsMoELayerBase`'s shared-expert call cannot pass, so the EP layer runs the shared leg itself.
+- **Joint routed+shared normalization.** `InklingTopkRouter` produces `n_routed_experts + n_shared_experts` logits from a single projection. It normalizes the routed top-k and the shared experts together (`logsumexp` over `top_k + n_shared` logits), so the shared experts compete for probability mass.
 
-    The 2 shared experts are a single batched FFN over raw 3-D weights, with no `nn.Linear` projections, so [low precision](../optimization/low-precision-moe-kernels.md) never reaches them. They train in bf16 under `lowp_precision`, and the load logs a warning naming them, while the routed experts and the two dense layers take the format.
+    The shared FFN is scaled by its resulting share (`gammas`). The shared-expert call in `EPSharedExpertsMoELayerBase` doesn't have a way to pass this extra argument, so the EP layer runs the shared leg itself.
 
-- **Selection vs gating split.** Selection runs on `sigmoid(routed_logits) + e_score_correction_bias`, whose second term is a learned routing bias the family ships. The logits are multiplied in fp32, as in the release. `moe_balancing: bias_update` adds its balancing bias on top for selection only, and the returned weights still come from the unbiased logits.
+    [Low precision](../optimization/low-precision-moe-kernels.md) never reaches the 2 shared experts, because they are a single batched FFN that operates on raw 3-D weights, with no `nn.Linear` projections. Under `lowp_precision` they are trained in bf16, while the routed experts and the two dense layers take the format. The load logs a warning that names the shared experts.
+
+- **Selection vs gating split.** Experts are selected on `sigmoid(routed_logits) + e_score_correction_bias`. The second term is a learned routing bias that comes with the family. The logits are multiplied in fp32, same as in the release. If you use `moe_balancing: bias_update`, this adds its own balancing bias on top, but only for selection. The weights that are returned still come from the unbiased logits.
 
     The causal-LM loss never reads `router_logits`, so there is no aux-loss path and `moe_balancing: auto` resolves to `bias_update`.
 
-The spec's `weight_sync_refusal` refuses online and async GRPO, because no sync into either pinned engine's Inkling loader has been validated. An EP-gathered save of the composite writes the hub's own namespace, `model.llm.*` with the interleaved fused `w13_weight` ([Checkpoints](../reference/checkpoints.md#serving-on-vllm--sglang)).
+Online and async GRPO are refused by the spec's `weight_sync_refusal`, because a sync into either pinned engine's Inkling loader has not been validated. When you save the composite with an EP gather, it writes the hub's own namespace, `model.llm.*`, with the interleaved fused `w13_weight` ([Checkpoints](../reference/checkpoints.md#serving-on-vllm--sglang)).
 
 ## Loading
 
-The release's MTP tail (`model.mtp.*`, eight layers) is dropped at load, and the exports carry none, so `method=mtp` refuses them. `mtp_loss_weight` also [refuses the family](../optimization/mtp-heads.md).
+The MTP tail (`model.mtp.*`, eight layers) from the release is dropped at load, and the exports do not include it, so `method=mtp` refuses them. `mtp_loss_weight` also [refuses the family](../optimization/mtp-heads.md).
 
-The hub config spells the expert width `intermediate_size: 2048` beside `dense_intermediate_size: 16384`. transformers 5.26 reads those as `moe_intermediate_size` 2048 and `intermediate_size` 16384, so a run needs no override: the built expert tensors match the hub's shard shapes.
+The hub config uses `intermediate_size: 2048` for the expert width, next to `dense_intermediate_size: 16384`. transformers 5.26 reads these as `moe_intermediate_size` 2048 and `intermediate_size` 16384, so no override is needed for a run. The built expert tensors match the shard shapes in the hub.
 
-The checkpoint ships Thinking Machines' original namespace (`model.llm.*`, `attn.wq_du`, interleaved `experts.w13_weight`), which transformers converts inside `from_pretrained` (`transformers/conversion_mapping.py`, keyed `inkling_mm_model`).
+The checkpoint uses the original namespace from Thinking Machines (`model.llm.*`, `attn.wq_du`, interleaved `experts.w13_weight`). transformers converts it inside `from_pretrained` (`transformers/conversion_mapping.py`, keyed `inkling_mm_model`). The lazy loaders plan their keys based on the same declarative entries, then translate the converters into a closed op vocabulary (de-interleave, chunk) that they apply when materializing the weights, after the ranged per-expert read.
 
-The lazy loaders plan their keys on the same declarative entries as `from_pretrained`, then translate the converters into a closed op vocabulary (de-interleave, chunk) and apply it at materialization, after the ranged per-expert read. A text-only artifact (an `InklingTextConfig` over the composite's weights) gets no conversions from transformers, so it takes the composite entries the family spec declares in `hub_conversion_keys`. The default lazy path therefore loads the hub checkpoint directly, and each rank reads only its expert slice. `tests/gpu/parallelism/ep/test_lazy_load_inkling.py` pins the result bitwise against `from_pretrained`.
+With the default lazy path, you can therefore load the hub checkpoint directly, and each rank only reads its expert slice. `tests/gpu/parallelism/ep/test_lazy_load_inkling.py` pins the result bitwise against `from_pretrained`. If the artifact is text-only (an `InklingTextConfig` over the composite's weights), transformers does not apply any conversions, and the artifact takes the composite entries that the family spec declares in `hub_conversion_keys`.
 
-The `from_pretrained` fallback materializes the full checkpoint, 532 GB for Inkling-Small, on each concurrently loading rank, so `max_concurrent_loading: 4` peaks at about 2.1 TB of host RAM.
+With the `from_pretrained` fallback, every rank that is loading at the same time materializes the full checkpoint. For Inkling-Small that is 532 GB, so `max_concurrent_loading: 4` peaks at about 2.1 TB of host RAM.
 
-The family's fp32 pins (`_keep_in_fp32_modules_strict`) are the short convolutions (`k_sconv`, `v_sconv`, `attn_sconv`, `mlp_sconv`), the router's `gate.global_scale`, and its `e_score_correction_bias` buffer. Every training loader casts the pinned parameters to the run dtype but keeps the buffer fp32 ([Load precision](README.md#load-precision)), so the short convolutions train in bf16 unless the run keeps fp32 masters. The multi-node runs below trained them in bf16.
+The family pins its short convolutions to fp32 (`k_sconv`, `v_sconv`, `attn_sconv`, `mlp_sconv`), as well as the router's `gate.global_scale` and `e_score_correction_bias` buffer (`_keep_in_fp32_modules_strict`). The buffer stays fp32 in every training loader, but the pinned parameters are cast to the run dtype ([Load precision](README.md#load-precision)). Unless the run keeps fp32 masters, the short convolutions therefore train in bf16, as they did in the multi-node runs below.
 
 ## Why CP and TP are out
 
@@ -49,37 +51,37 @@ The family's fp32 pins (`_keep_in_fp32_modules_strict`) are the short convolutio
 
 ## Multimodal training
 
-The composite class trains under EP. Patching finds `InklingMoE` under `model.language_model`, and the
-vision and audio towers stay replicated, FSDP-managed modules. A batch carrying an image, with its pixel
-features scattered at the `image_token_id` placeholders, backpropagates into the vision tower alongside
-the expert shards (`tests/gpu/parallelism/ep/test_ep_vlm_inkling.py`, EP=2 against the undistributed
-composite).
+The composite class trains under EP. The patching finds `InklingMoE` inside `model.language_model`, and the
+vision and audio towers are FSDP-managed modules that stay replicated. If a batch contains an image, its pixel
+features are scattered at the `image_token_id` placeholders, and it backpropagates into the vision tower as
+well as the expert shards. See `tests/gpu/parallelism/ep/test_ep_vlm_inkling.py` for an EP=2 test against the
+undistributed composite.
 
-Image-text SFT uses the VLM data path (`VLMDataCollator` with `processing_inkling`). The multi-node runs below
-trained text-only data through the same class. CP rejects this class, so multimodal training runs under EP and
-ETP only.
+For image-text SFT, use the VLM data path (`VLMDataCollator` with `processing_inkling`). CP rejects this
+class, so EP and ETP are the only modes you can use for multimodal training. The multi-node runs below went
+through the same class, with text-only data.
 
 ## Multi-node EP
 
-532 GB of bf16 weights do not fit node-local EP=8 alongside full-FT optimizer states, so Inkling-Small trains at `expert_parallel_size: 16` with `ep_scope: global` on 2×8 B300. These points were measured on that topology on Halo 1.0.0 or earlier:
+Inkling-Small has 532 GB of bf16 weights, which do not fit in node-local EP=8 with full-FT optimizer states, so it is trained at `expert_parallel_size: 16`, `ep_scope: global`, on 2×8 B300. The following were measured on that topology with Halo 1.0.0 or earlier:
 
-- Keep `per_device_train_batch_size × max_length` within the cross-node Gin dispatch cap of 8192 tokens per rank (`HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK`, [DeepEP](../infrastructure/deepep.md)), however the rows are formed. The shipped config runs batch 2 at 4096 tokens, exactly at the cap.
-- Grouped GEMM and the auto SM count (the 24-SM zero-division fallback) run clean at Inkling's shapes. If the first cross-node combine times out intermittently, pin `HALO_DEEPEP_NUM_SMS=16`, because fewer channels shrink the barrier race window.
-- One step takes 3.7-4.1 s at batch 2 × 4096 with per-batch padding. This is about 9,400 attended tok/s globally (about 590 per GPU), and the peak is about 246 GB of the 288 GB card. The DeepEP arena grew during the runs without instability.
+- The cross-node Gin dispatch has a cap of 8192 tokens per rank (`HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK`, [DeepEP](../infrastructure/deepep.md)). Keep `per_device_train_batch_size × max_length` within this cap no matter how you form the rows. The shipped config uses batch 2 at 4096 tokens, exactly at the cap.
+- Grouped GEMM and the auto SM count (the 24-SM zero-division fallback) run clean on Inkling's shapes. If you hit intermittent timeouts on the first cross-node combine, pin `HALO_DEEPEP_NUM_SMS=16`, since fewer channels shrink the barrier race window.
+- One step takes 3.7-4.1 s at batch 2 × 4096 with per-batch padding, which is about 9,400 attended tok/s globally (about 590 per GPU). Peak memory usage is about 246 GB of the 288 GB card. The DeepEP arena grew during the runs, without instability.
 
 ## Configs
 
-`examples/sft/inkling/inkling-small-multinode-ep16.yaml` runs EP=16 across 2 nodes, with 16 of the 256 experts per rank. Two settings matter here:
+`examples/sft/inkling/inkling-small-multinode-ep16.yaml` is an EP=16 run across 2 nodes, with 16 of the 256 experts per rank. It has two important settings:
 
-- `attn_implementation: sdpa`, because Inkling has no FA dispatch and the Blackwell auto-select would fall back per rank. Every attention call also passes the dense relative bias, which the class declares by not being backend-compatible, so the sliding layers stay on SDPA rather than `sdpa_flex_sliding`.
-- `pad_token: "<|unused|>"`, because the tokenizer ships no pad token and id 199998 is a dedicated special token that never appears in text.
+- `attn_implementation: sdpa`, because Inkling has no FA dispatch and the Blackwell auto-select would fall back per rank. Every attention call also passes the dense relative bias, which the class declares by not being backend-compatible, and because of that the sliding layers stay on SDPA and not on `sdpa_flex_sliding`.
+- `pad_token: "<|unused|>"`. The tokenizer does not have a pad token, and id 199998 is a dedicated special token that never appears in text.
 
-Liger covers Inkling's RMSNorm and cross-entropy, and the config runs it. The MLP and head stay eager, because `InklingMLP` scales its output by a trained `global_scale` and the head divides by `logits_mup_width_multiplier` and truncates to `unpadded_vocab_size` before the loss. There is no rotary to fuse.
+Liger is enabled in this config, and it covers the RMSNorm and cross-entropy of Inkling. The MLP and the head stay eager, because `InklingMLP` multiplies its output by a trained `global_scale`, and the head divides by `logits_mup_width_multiplier` and truncates to `unpadded_vocab_size` before the loss. There is no rotary to fuse.
 
-The division and the cut are the family's declared head transform (`halo/models/head_transform.py`), so offline GRPO's `use_chunked_grpo_logprobs` sweep applies them too.
+The division and truncation are the declared head transform for the family, which lives in `halo/models/head_transform.py`, so offline GRPO applies the same transform in its `use_chunked_grpo_logprobs` sweep.
 
-Inkling loads as a `ConditionalGeneration` class, but the data path follows the run: a text-only SFT run takes the text pipeline, so `packing` is available here under `allow_cross_document_linear_attention: true` ([SFT](../training-methods/sft.md#vision-language-models)).
+Inkling is loaded as a `ConditionalGeneration` class, but the data path is determined by the run. For an SFT run on text only, the text pipeline is used, which means `packing` is available here, under `allow_cross_document_linear_attention: true` ([SFT](../training-methods/sft.md#vision-language-models)).
 
-The shipped config sets `packing: false`. Packed rows would attend the full 8192 tokens per rank per step, while the measurement above ran at about 2.3k real tokens and peaked at 246 of 288 GB. Packing would also let the depthwise convolutions cross document boundaries.
+Packing is off in the shipped config (`packing: false`). If you packed, the rows would attend the full 8192 tokens per rank per step, whereas the measurement above ran at about 2.3k real tokens and had a memory peak of 246 of 288 GB. The depthwise convolutions would also cross document boundaries.
 
-On the CPU, `tests/cpu/models/test_inkling_support.py` covers registration and router parity, joint normalization included. The GPU gates are `tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family inkling_text` (with and without `--expert-tp-size 2`), `tests/gpu/parallelism/ep/test_ep_vlm_inkling.py` and `tests/gpu/trainers/lora/test_lora_merged_save_resume.py` (`--family inkling_text`).
+The GPU tests are `tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family inkling_text` (with and without `--expert-tp-size 2`), `tests/gpu/parallelism/ep/test_ep_vlm_inkling.py` and `tests/gpu/trainers/lora/test_lora_merged_save_resume.py` (`--family inkling_text`). On the CPU, `tests/cpu/models/test_inkling_support.py` covers registration and router parity, including the joint normalization.

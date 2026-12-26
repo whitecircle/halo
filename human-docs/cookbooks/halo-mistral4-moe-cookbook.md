@@ -1,24 +1,28 @@
 # Mistral 4 MoE Cookbook
 
-[Mistral Small 4 119B](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603) has 128 routed experts,
-of which it activates four per token, plus a shared expert. It uses MLA attention and comes with a Pixtral
-vision encoder. The recipe trains on text but keeps the multimodal wrapper. The public checkpoint stores its
-language-model weights in FP8, which expert-parallel runs decode to BF16 while loading.
+[Mistral Small 4 119B](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603) has 128 routed experts
+plus a shared expert, and four of the routed experts are activated per token. It uses MLA attention and
+includes a Pixtral vision encoder. The recipe trains on text, but keeps the model in its multimodal wrapper.
+The public checkpoint has its language-model weights in FP8, and they are decoded to BF16 when loaded in
+expert-parallel runs.
 
 ## Support
 
-See the Mistral4 MoE row of the [Supported Matrix](../supported-matrix.md#model-families) for the modes.
-The model does not support online RL ([Rollout engines](../supported-matrix.md#rollout-engines)).
+The supported modes are in the Mistral4 MoE row of the
+[Supported Matrix](../supported-matrix.md#model-families). Online RL is not supported
+([Rollout engines](../supported-matrix.md#rollout-engines)).
 
-- **Checkpoint:** `mistralai/Mistral-Small-4-119B-2603` as published, Hugging Face shards only (113 GiB in
-  FP8). The repository also holds a Mistral-format copy (`consolidated-*`), which no loader here reads.
-- **GPUs:** eight at EP8, 16 experts per GPU, at 32,000 tokens.
-- **Disk:** the FP8 download. If you want to run without expert parallelism, you'll also need a BF16
-  copy, which adds 222 GiB.
-- **What ran:** the FP8 release loads at EP8 on eight H200s with the same fixed-batch loss as a BF16 copy. A
-  25-step benchmark on four B300s, at EP2 + ETP2 and 2,048 tokens on synthetic data, ran 7,587 tok/s in total and
-  peaked at 207.1 GiB per GPU, on Halo 1.1.0 or earlier. The recipe's own shape has not run on the full-size
-  model, and its fit is computed, so try a short run first.
+- **Checkpoint:** `mistralai/Mistral-Small-4-119B-2603`, as published. You only need the Hugging Face shards,
+  which are 113 GiB in FP8. The repository also contains a Mistral-format copy (`consolidated-*`), which none
+  of the loaders here read.
+- **GPUs:** eight GPUs at EP8, with 16 experts per GPU, at 32,000 tokens.
+- **Disk:** the FP8 download. If you want to run without expert parallelism, you will also need a BF16 copy,
+  which adds 222 GiB.
+- **What ran:** the FP8 release has been loaded at EP8 on eight H200s and produced the same fixed-batch loss
+  as a BF16 copy. A 25-step benchmark has been run on four B300s at EP2 + ETP2 and 2,048 tokens on synthetic
+  data, which achieved 7,587 tok/s in total and used a peak of 207.1 GiB per GPU, on Halo 1.1.0 or earlier.
+  The full-size model has not been run at the recipe's own shape, and the fit is computed, so try a short run
+  first.
 
 ## Recipes
 
@@ -31,20 +35,22 @@ hf download mistralai/Mistral-Small-4-119B-2603 --exclude 'consolidated*' --excl
   --local-dir /data/models/mistral-small-4-119b
 ```
 
-Point `--model_name_or_path` at that directory, because the hub id would make the loader fetch the
-Mistral-format copy too.
+Point `--model_name_or_path` at that directory. If you use the hub id, the loader also fetches the
+Mistral-format copy.
 
 ### Convert the checkpoint
 
-Skip this for the commands below, which all use expert parallelism. A run on CP or TP alone, on plain FSDP2, or
-with `--ep_lazy_loading=false` is refused on the FP8 release, so give it a BF16 copy:
+For the commands below, which all use expert parallelism, you can skip this. If you have a run on CP or TP
+alone, on plain FSDP2, or with `--ep_lazy_loading=false`, it is refused on the FP8 release. In that case, you
+need a BF16 copy:
 
 ```bash
 halo run convert-mistral4-bf16 --model_id /data/models/mistral-small-4-119b \
   --output_dir /data/models/mistral-small-4-119b-bf16
 ```
 
-The converter streams one shard at a time and writes a standard BF16 Hugging Face checkpoint.
+The converter streams the checkpoint one shard at a time, and the output is a standard Hugging Face
+checkpoint in BF16.
 
 ### Full fine-tune
 
@@ -54,23 +60,25 @@ HALO_EP_SHARED_OVERLAP=1 halo launch sft examples/sft/mistral4/mistral-small-4-1
   --output_dir=/data/checkpoints/mistral-small-4-sft
 ```
 
-If it runs out of memory, add `--fp32_experts=false` first. The recipe keeps FP32 master weights for the
-experts, which cost 16 bytes per parameter with the gradient and optimizer state, against 8 in BF16.
+If you run out of memory, try `--fp32_experts=false` first. The recipe keeps FP32 master weights for the
+experts, and that costs 16 bytes per parameter (with gradient and optimizer state), versus 8 bytes in
+BF16.
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+To use one of these, append it to your full fine-tune command. A flag that the command already sets
+takes the new value.
 
-- EP2 + ETP2 on four B300s, the benchmark's layout:
+- EP2 + ETP2 on four B300s is how the benchmark was run:
   `-n 4 --expert_parallel_size=2 --expert_tensor_parallel_size=2 --max_length=2048 --fp32_experts=false`
-- EP8 + CP2, for long sequences: `--context_parallel_size=2 --packing=false`
-- EP8 + TP2, when attention memory is the limit: `--tensor_parallel_size=2`
-- Pure ETP8, to shard every expert instead of placing whole experts:
+- EP8 + CP2 is useful for long sequences: `--context_parallel_size=2 --packing=false`
+- EP8 + TP2 helps when attention memory is the limit: `--tensor_parallel_size=2`
+- Pure ETP8, to shard every expert rather than placing them whole:
   `--expert_parallel_size=1 --expert_tensor_parallel_size=8`
-- EP2 + ETP4, for a group that mixes both: `--expert_parallel_size=2 --expert_tensor_parallel_size=4`
+- EP2 + ETP4, to combine both in one group: `--expert_parallel_size=2 --expert_tensor_parallel_size=4`
 
-The last four pass GPU tests on a tiny model only. On that model, the FP8 release loads the same weights as the
-converted copy, bit for bit, under EP + CP, EP + TP, pure ETP and EP + ETP.
+The last four have only passed GPU tests on a tiny model. For that model, the FP8 release loads bit for bit
+the same weights as the converted copy. This holds under EP + CP, EP + TP, pure ETP and EP + ETP.
 
 ### LoRA
 
@@ -93,13 +101,14 @@ halo run merge-peft-adapters --adapter_dir /data/checkpoints/mistral-small-4-lor
   --output_dir /data/checkpoints/mistral-small-4-lora-merged --streaming
 ```
 
-To adapt the experts too, add `gate_proj,up_proj,down_proj` to the targets and set
-`--merge_expert_lora_on_save=true`. The merge tool refuses expert adapters of this checkpoint, so a run without
-that flag can't be exported.
+If you also want to adapt the experts, add `gate_proj,up_proj,down_proj` to the targets and set
+`--merge_expert_lora_on_save=true`. The merge tool refuses expert adapters of this checkpoint, so you can't
+export a run that was trained without that flag.
 
 ### Images
 
-SFT takes image rows on this checkpoint, but no run has trained them on this family. Copy the recipe:
+This checkpoint can take image rows for SFT, but no run has trained on images with this model family.
+Copy the recipe:
 
 ```bash
 cp examples/sft/mistral4/mistral-small-4-119b-ultrachat-ep.yaml mistral-images.yaml
@@ -117,23 +126,23 @@ HALO_EP_SHARED_OVERLAP=1 halo launch sft mistral-images.yaml -n 8 --packing=fals
 
 ### GRPO
 
-Of the GRPO methods, only [Offline GRPO](../training-methods/offline-grpo.md) supports Mistral 4. It trains on
-completions you generated and scored beforehand, so it does not need a server. [Limits](#limits) explains why the
-online and async scripts refuse the model.
+If you train Mistral 4 with GRPO, you can only use [Offline GRPO](../training-methods/offline-grpo.md). It
+trains on completions that you generated and scored in advance, so you don't need a server. The online and
+async scripts refuse the model, and [Limits](#limits) explains why.
 
 ## Settings that matter
 
-- **Router balancing.** The recipe sets `moe_balancing: bias_update_transient`. Plain `bias_update`
-  raises because the router has no bias slot, and there is no auxiliary loss either. The transient bias
-  only balances training, so exported checkpoints serve without it, and near-tied expert picks can
-  differ between training and serving.
-- **Chat template.** The recipe forces `jinja-templates/mistral4/mistral4-multiturn.jinja`, since
-  `mistral4-instruct.jinja` only handles single-turn rows and UltraChat is multi-turn. It also sets
+- **Router balancing.** The recipe sets `moe_balancing: bias_update_transient`. Plain `bias_update` raises,
+  because the router doesn't have a bias slot, and there is no auxiliary loss either. The transient bias is
+  only used for balancing during training, so exported checkpoints are served without it. When two experts are
+  very close in score, the one picked in training may not be the one picked in serving.
+- **Chat template.** The recipe forces `jinja-templates/mistral4/mistral4-multiturn.jinja`, because UltraChat
+  is multi-turn and `mistral4-instruct.jinja` only supports single-turn rows. It also sets
   `assistant_message_template: "[/INST]"` to mark the completions.
-- **Shared expert.** The commands above set `HALO_EP_SHARED_OVERLAP=1`. This runs the shared expert on a side
-  stream while the tokens travel to their experts. Whether that shortens the step depends on the shape, so time
-  a few steps both ways ([DeepEP](../../agent-docs/infrastructure/deepep.md#dispatch-cost) ↗).
-- **Attention.** Leave `attn_implementation` unset, so Halo uses FA4 on Blackwell and FA3 on Hopper.
+- **Shared expert.** The commands above set `HALO_EP_SHARED_OVERLAP=1`, which runs the shared expert on a side
+  stream while the tokens are sent to their experts. Whether this shortens the step depends on the shape. Time
+  a few steps with and without it ([DeepEP](../../agent-docs/infrastructure/deepep.md#dispatch-cost) ↗).
+- **Attention.** Leave `attn_implementation` unset. Halo then uses FA4 on Blackwell and FA3 on Hopper.
 
 ## Limits
 

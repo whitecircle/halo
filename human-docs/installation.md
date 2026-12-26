@@ -61,24 +61,25 @@ docker pull public.ecr.aws/whitecircle/halo:hopper
 docker tag public.ecr.aws/whitecircle/halo:hopper halo:hopper
 ```
 
-Don't skip the retag, because this guide, the `make` targets and the compose files use the local
-name. They default to `halo:blackwell`. On Hopper, pass `IMAGE=halo:hopper` to `make` and set
-`TRAIN_IMAGE=halo:hopper` for compose.
+Don't skip the retag, because the local name is what this guide, the `make` targets and the compose
+files use, with `halo:blackwell` as the default. On Hopper, pass `IMAGE=halo:hopper` to `make` and
+set `TRAIN_IMAGE=halo:hopper` for compose.
 
-- `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.1` and
-  `:hopper-1.3.1` pin it.
-- There is no `latest` tag, so a Hopper host can't pull a Blackwell image by
-  mistake.
-- `:blackwell-1.3.1` is a 14.3 GB download and `:hopper-1.3.1` a 14.6 GB one. Unpacked,
-  the Blackwell image takes 30.5 GB of the disk that holds Docker's data directory.
-- The RL rollout servers are in the same repository, as `:vllm-0.32.0` and
-  `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`.
-  Inkling 2's server is `:vllm-0.34.0rc1.dev1133`, pinned as `:vllm-0.34.0rc1.dev1133-1.3.1`.
+- `:blackwell` and `:hopper` track the latest release. To pin it, use `:blackwell-1.3.1` or
+  `:hopper-1.3.1`.
+- There is no `latest` tag, so you can't accidentally pull a Blackwell image on a Hopper host.
+- `:blackwell-1.3.1` is a 14.3 GB download, and `:hopper-1.3.1` is a 14.6 GB download. Once
+  unpacked, the Blackwell image takes up 30.5 GB of the disk where Docker's data directory lives.
+- The RL rollout servers are in the same repository. They are tagged `:vllm-0.32.0` and
+  `:sglang-0.5.22`, and pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`. Inkling 2's
+  server is tagged `:vllm-0.34.0rc1.dev1133`, and pinned as `:vllm-0.34.0rc1.dev1133-1.3.1`.
 
-A published image contains its release's dependencies, so use it with the checkout of that release's tag.
-`main` moves ahead of the published images between releases, and a checkout of `main` needs an image built
-from it. Mixing the two across the move to transformers 5.26.0 makes `import halo` fail in both directions:
-a checkout on that pin fails on a 1.3.0 image, and an older checkout fails on an image built on the pin.
+Each published image contains the dependencies for its release, so use it with the checkout of that
+release's tag. A checkout of `main` needs an image built from it, because `main` moves ahead of the
+published images between releases.
+
+If you mix the two across the move to transformers 5.26.0, `import halo` fails in both directions: a
+checkout on that pin fails on a 1.3.0 image, and an older checkout fails on an image built on the pin.
 
 To build from source (no token or registry login):
 
@@ -86,10 +87,11 @@ To build from source (no token or registry login):
 make build-blackwell     # or: make build-hopper
 ```
 
-The first build is slow because it compiles DeepEP from source in both images, plus DeepGEMM and
-Mixture-of-Kittens in the Blackwell one and Flash Attention in the Hopper one. Mixture-of-Kittens,
-the kernels behind `moe_backend: mok`, is not in the published images of 1.3.1 and earlier, and it
-is built for B300 alone, so that setting needs B300 GPUs and an image you built yourself.
+The first build takes a while because it compiles DeepEP from source in both images. It also
+compiles DeepGEMM and Mixture-of-Kittens in the Blackwell image and Flash Attention in the Hopper
+image. The published images of 1.3.1 and earlier do not include Mixture-of-Kittens, the kernels that
+back `moe_backend: mok`, and it is built for B300 alone, so that setting needs B300 GPUs and an
+image you built yourself.
 
 ## 3. Create a `.env` file
 
@@ -106,17 +108,18 @@ AWS_SECRET_ACCESS_KEY=...
 AWS_DEFAULT_REGION=...
 ```
 
-You can omit any key you don't need, and a run on a public model without tracking works with an
-empty file. Keep each comment on its own line, as `docker run --env-file` reads everything after `=`
-as the value.
+You don't need to set the keys you don't use, and you can leave the file empty if you're running on
+a public model without tracking. Keep each comment on its own line, since `docker run --env-file`
+takes everything after the `=` as the value.
 
-Halo never loads `.env` itself. A `docker run` you type needs `--env-file .env`, but `make train`
-and the `training` service in `docker-compose.vllm.yml` pass it for you.
+Halo itself never loads `.env`. If you're running `docker run` yourself, you need to pass
+`--env-file .env`. `make train` and the `training` service in `docker-compose.vllm.yml` do this for
+you.
 
 ## 4. Point caches at a large disk
 
-Model weights, dataset caches and checkpoints can add up to hundreds of gigabytes, and the root
-filesystem is usually too small to hold them. Find your large volume and check its size. Note that a
+Model weights, dataset caches and checkpoints can add up to hundreds of gigabytes, which is usually
+too much for the root filesystem. Find the large volume you want to use and check its size, since a
 path called `/mnt` may still be on the root disk.
 
 ```bash
@@ -125,9 +128,11 @@ findmnt -T /mnt -no TARGET,AVAIL  # the filesystem that actually holds /mnt
 ```
 
 The container points `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT`
-([what each holds](environment-variables.md#paths)) at that volume, but checkpoints go to the
-recipe's `output_dir`, which is relative to the repo root (`checkpoints/<run>`). Either clone the
-repo onto that volume or pass `--output_dir=/path/to/large-volume/checkpoints/<run>` at launch.
+([what each one is for](environment-variables.md#paths)) at that volume, but checkpoints still go to
+the recipe's `output_dir`, which is relative to the repo root (`checkpoints/<run>`).
+
+Either clone the repo onto that volume, or pass
+`--output_dir=/path/to/large-volume/checkpoints/<run>` at launch time.
 
 ## 5. Start a container
 
@@ -145,15 +150,15 @@ docker run --rm -it --gpus all \
 ```
 
 - `--ipc=host`, `--shm-size=128g` and the two ulimits are for NCCL across GPUs, a rollout server in a
-  second container and the environment sandbox. You don't need any of them for one process on one GPU,
-  except to raise `--shm-size` when the batches your DataLoader workers hold at once (workers × prefetch
-  factor) outgrow docker's 64 MB `/dev/shm`, and to keep the stack ulimit when an environment grades
-  compiled programs in the local sandbox
+  second container and the environment sandbox. For a single process on a single GPU you don't need any
+  of them, with two exceptions. Raise `--shm-size` when the batches your DataLoader workers hold at once
+  (workers × prefetch factor) are larger than docker's 64 MB `/dev/shm`, and keep the stack ulimit when
+  an environment grades compiled programs in the local sandbox
   ([what each flag does](../agent-docs/infrastructure/docker.md#standard-training-launch) ↗).
-- `--cap-add=SYS_PTRACE` lets you attach py-spy to a hung run. Without it, you can only do that on
-  hosts where `kernel.yama.ptrace_scope` is 0.
-- For an RL run, add `--network host` so the trainer can reach a rollout server
-  that compose started on the same host.
+- `--cap-add=SYS_PTRACE` lets you attach py-spy to a hung run. Without it, you can only do that on hosts
+  where `kernel.yama.ptrace_scope` is 0.
+- For an RL run, add `--network host` so the trainer can reach a rollout server that compose started on
+  the same host.
 - Drop `-v ~/.aws:/root/.aws` unless you read S3 through your AWS profile.
 
 `make train` runs the same command, but with `--network host` and without `--cap-add=SYS_PTRACE`. It

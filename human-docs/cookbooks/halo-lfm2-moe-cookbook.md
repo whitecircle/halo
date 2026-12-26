@@ -81,12 +81,12 @@ halo launch teacher-distill examples/distillation/lfm2/distill-lfm2.5-1.2b-from-
   --output_dir=/data/checkpoints/lfm2.5-1.2b-tools-uld
 ```
 
-The two models have different tokenizers, so the recipes use the `uld` and `uld_hybrid` losses, which compare
-them on aligned text. Both train LoRA adapters and keep the teacher on every GPU. A row over 4,096 tokens on
-either tokenizer is dropped. Image rows are refused.
+The teacher and student have different tokenizers, so the recipes use the `uld` and `uld_hybrid` losses, which
+compare the models on aligned text. Both recipes train LoRA adapters and keep the teacher on every GPU. Any
+row that is over 4,096 tokens on either tokenizer is dropped. Image rows are refused.
 
-The self-distillation recipe teaches LFM2.5-VL-1.6B from itself, with the answer shown only to the teacher pass.
-Copy it:
+The self-distillation recipe teaches LFM2.5-VL-1.6B from itself, with the answer shown only to the teacher
+pass. Copy it:
 
 ```bash
 cp examples/distillation/lfm2/self-distill-lfm2.5-vl-1.6b.yaml lfm2-vl-self-distill.yaml
@@ -106,8 +106,8 @@ Method page: [Distillation](../training-methods/distillation.md).
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. This setup serves the SFT checkpoint from
-vLLM on GPUs 0–1 and trains on GPUs 2–3. On the host:
+Before running GRPO, read [Before a GRPO run](README.md#before-a-grpo-run). This setup serves the SFT
+checkpoint from vLLM on GPUs 0–1 and trains on GPUs 2–3. On the host:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/lfm2.5-8b-a1b-sft/checkpoint-<step> VLLM_CUDA_DEVICES=0,1 VLLM_TP=2 \
@@ -130,43 +130,45 @@ CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental lfm2-grpo.yaml -n 2 \
   --output_dir=/data/checkpoints/lfm2.5-8b-a1b-grpo
 ```
 
-- **Effort levels.** The checkpoint's own template states no effort level. To draw levels on LFM2-24B-A2B, add
-  `--chat_template=jinja-templates/lfm2/lfm2-reasoning-effort.jinja --force_chat_template=true` and start the server
-  with `VLLM_CHAT_TEMPLATE=/jinja-templates/lfm2/lfm2-reasoning-effort.jinja`.
-- **SGLang.** SGLang 0.5.22 can also serve and weight-sync LFM-2, and it finds the tool parser by itself. Add
+- **Effort levels.** The template shipped in the checkpoint does not state an effort level. To draw levels on
+  LFM2-24B-A2B, start the server with `VLLM_CHAT_TEMPLATE=/jinja-templates/lfm2/lfm2-reasoning-effort.jinja`
+  and start the trainer with
+  `--chat_template=jinja-templates/lfm2/lfm2-reasoning-effort.jinja --force_chat_template=true`.
+- **SGLang.** SGLang 0.5.22 can also serve and weight-sync LFM-2, and it finds the tool parser on its own. Add
   `--rollout_backend=sglang --rollout_server_url=http://localhost:30000` to the trainer.
-- **Routing replay.** It is experimental. `--routing_replay=rollout` trains through the engine's own expert
-  choices and needs `VLLM_ENABLE_R3=1` or `SGLANG_ENABLE_R3=1` on the server.
+- **Routing replay.** `--routing_replay=rollout` trains through the expert choices made by the engine and
+  requires `VLLM_ENABLE_R3=1` or `SGLANG_ENABLE_R3=1` on the server. It is experimental.
 
 ## Settings that matter
 
-- **Router balancing.** Sigmoid routing can collapse onto a few experts during SFT, so the recipe sets
-  `moe_balancing: bias_update`, which `auto` also selects under EP. The updates go into the router's
-  own `expert_bias`, which is saved in every checkpoint and used for routing in the served model. LFM-2
-  has no router auxiliary loss. Without EP or grouped GEMM, nothing carries the bias, so freeze the
-  router instead with `freeze_layers_patterns: ["*.feed_forward.gate.weight"]`. Online and environment
-  GRPO turn balancing off, because a weight push carries no bias that moves.
-- **Gradient checkpointing.** The SFT recipe runs 16,384-token packed rows without gradient checkpointing. A row
-  holds about 43 GB of activations on the 8B and 70 GB on the 24B, by computation. That fits a B200 or B300. Use
-  `--gradient_checkpointing=true` on 80 GB GPUs.
-- **Tool parser.** You need `VLLM_TOOL_PARSER=lfm2` for vLLM. The default `hermes` leaves LFM-2's tool
-  calls as text, and the run stops by its second round.
+- **Router balancing.** Sigmoid routing can collapse onto a few experts during SFT. The recipe sets
+  `moe_balancing: bias_update` to prevent this, which is also the strategy that `auto` picks under EP. The
+  bias updates are applied to the router's own `expert_bias`, which is saved in every checkpoint and used for
+  routing in the served model. There is no router auxiliary loss for LFM-2. If you are not using EP or grouped
+  GEMM, then nothing will carry the bias, so you should instead freeze the router with
+  `freeze_layers_patterns: ["*.feed_forward.gate.weight"]`. In online and environment GRPO, balancing is
+  turned off, because a weight push doesn't carry a bias that moves.
+- **Gradient checkpointing.** The SFT recipe runs 16,384-token packed rows without gradient checkpointing. One
+  row is about 43 GB of activations on the 8B and 70 GB on the 24B, by computation. That fits on a B200 or
+  B300. On 80 GB GPUs, you should set `--gradient_checkpointing=true`.
+- **Tool parser.** You must set `VLLM_TOOL_PARSER=lfm2` for vLLM. The default tool parser, `hermes`, leaves
+  LFM-2's tool calls as text, and the run stops by its second round.
 
 ## Limits
 
-- There is no CP, because the short-convolution layers can't split the sequence across ranks.
-- There is no pipeline parallelism either, since the checkpoints tie their output head to the embeddings, which
-  Halo refuses to split across stages.
-- There is no reward or classification training, because transformers has no sequence-classification head for this
-  family.
-- There is no online or environment GRPO on LFM2.5-VL, because neither engine takes its weight sync.
+- You can't use CP, because the short-convolution layers can't split the sequence across ranks.
+- Pipeline parallelism is also not supported, because the checkpoints tie the output head to the embeddings,
+  and Halo refuses to split those across pipeline stages.
+- Reward and classification training are not supported, because transformers does not have a
+  sequence-classification head for this model family.
+- Online and environment GRPO is not supported on LFM2.5-VL, because neither engine takes its weight sync.
 
 ## Export and serve
 
-The gathered saves use the hub's per-expert layout (`experts.{i}.w1/w3/w2`), which both engines can load. You can
-smoke-test with `AutoModelForCausalLM`, or `AutoModelForImageTextToText` for LFM2.5-VL
-([snippet](README.md#smoke-test-a-checkpoint)). To serve, run SGLang on the [host](README.md#serve-from-the-host),
-port 30000:
+Both engines can load the gathered saves, which use the hub's per-expert layout (`experts.{i}.w1/w3/w2`). You
+can smoke-test them with `AutoModelForCausalLM`, or with `AutoModelForImageTextToText` for LFM2.5-VL
+([snippet](README.md#smoke-test-a-checkpoint)). To serve one, start SGLang on the
+[host](README.md#serve-from-the-host) on port 30000:
 
 ```bash
 SGLANG_MODEL="$HALO_SCRATCH/checkpoints/lfm2.5-8b-a1b-sft/checkpoint-<step>" \

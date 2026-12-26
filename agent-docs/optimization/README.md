@@ -1,6 +1,6 @@
 # Optimization
 
-These pages cover how to reduce memory use and improve throughput and hardware utilization during training. [GPU training theory](../reference/gpu-training-theory.md) explains why each lever works, and the pages below show how to set it.
+These pages show how to set the levers that reduce memory use and improve throughput and hardware utilization during training. To understand why each of them works, see [GPU training theory](../reference/gpu-training-theory.md).
 
 ## Foundations
 
@@ -40,10 +40,10 @@ These pages cover how to reduce memory use and improve throughput and hardware u
 
 None of these has shown a whole-step gain above 1% on B300. See the linked pages for the shapes.
 
-- Halo supports simulated fp8/fp4 for quantization-aware training and export, but bf16 is the default. Simulated fp8/fp4 runs whole steps at ep8 at 0.10–0.45× bf16 speed on B300 with the eager activation round trip, and simulated mxfp4 with the fused activation round trip runs at 0.93–0.99× bf16 on H200 ([Why bf16 is the default](low-precision-moe-kernels.md#why-bf16-is-the-default)).
-- The DeepGEMM adapter runs one MoE layer at 0.70–1.24× DeepEP bf16 at EP 4. It is ahead with fp8 only on wide experts, from the token counts its page gives ([DeepGEMM](low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path)). Its whole step is unmeasured.
-- Mixture-of-Kittens (`moe_backend: mok`) runs one MoE layer at 0.61–0.98× DeepEP bf16 in bf16 and 0.84–1.19× in MXFP8 at EP 4 on B300, at about twice DeepEP bf16's peak memory on DeepSeek-V3's shape. Its whole step is unmeasured ([Mixture-of-Kittens backend](../parallelism/expert-parallelism.md#mixture-of-kittens-backend)).
-- `torch.compile` on EP MoE gains at most 1%, and `reduce-overhead` is slower ([Benchmark results](torch-compile.md#benchmark-results)).
-- bf16 is the smallest master-weight format Halo keeps, and it uses stochastic rounding ([BF16 optimizer](bf16-optimizer.md)).
-- Where FA4 runs the model, FA2 on Blackwell is slower than both FA4 and SDPA at head_dim 128 ([FA4 vs FA2 vs SDPA](flash-attention.md#fa4-vs-fa2-vs-sdpa-on-blackwell)). The defaults keep FA2 on purpose for GLM-4.7-Flash, Gemma 2 and Gemma 3 1B at head_dim 256 and for softcapped rows that reach FA4's varlen kernels, so leave those on FA2. Packed head_dim-256 GatedDeltaNet rows (Qwen3.5/3.6, Qwen3-Next) also default to FA2, where FA4 gains under 5% ([Model-specific handling](flash-attention.md#model-specific-handling)).
-- MoE throughput measured at batch 1 is noisy from run to run, so measure at batch 4 or more ([Liger benchmarks](liger-kernels.md#benchmarks)).
+- Halo can simulate fp8/fp4 for quantization-aware training and export, but its default is bf16. A whole step in simulated fp8/fp4 at ep8 on B300 runs at 0.10–0.45× the speed of bf16 when the activation round trip is eager. With the fused activation round trip, simulated mxfp4 gets to 0.93–0.99× bf16 on H200 ([Why bf16 is the default](low-precision-moe-kernels.md#why-bf16-is-the-default)).
+- At EP 4, one MoE layer on the DeepGEMM adapter runs at 0.70–1.24× DeepEP bf16. In fp8 it only gets ahead on wide experts, from the token counts listed on its page ([DeepGEMM](low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path)). It has not been measured for a full step.
+- Mixture-of-Kittens (`moe_backend: mok`) has no full-step measurement either. One MoE layer at EP 4 on B300 runs at 0.61–0.98× DeepEP bf16 in bf16, and at 0.84–1.19× in MXFP8. On the DeepSeek-V3 shape it uses about twice the peak memory of DeepEP bf16 ([Mixture-of-Kittens backend](../parallelism/expert-parallelism.md#mixture-of-kittens-backend)).
+- EP MoE gains at most 1% from `torch.compile`, and `reduce-overhead` makes it slower ([Benchmark results](torch-compile.md#benchmark-results)).
+- Halo does not keep master weights in anything smaller than bf16, which it uses with stochastic rounding ([BF16 optimizer](bf16-optimizer.md)).
+- On Blackwell, FA2 is slower than both FA4 and SDPA at head_dim 128 where FA4 runs the model ([FA4 vs FA2 vs SDPA](flash-attention.md#fa4-vs-fa2-vs-sdpa-on-blackwell)). FA2 is kept on purpose for GLM-4.7-Flash, Gemma 2 and Gemma 3 1B at head_dim 256, and for softcapped rows that reach FA4's varlen kernels, so leave the defaults alone for those. FA2 is also the default for packed head_dim-256 GatedDeltaNet rows (Qwen3.5/3.6, Qwen3-Next), where FA4 gives less than 5% improvement ([Model-specific handling](flash-attention.md#model-specific-handling)).
+- Measure MoE throughput at batch 4 or higher, because at batch 1 it is noisy from run to run ([Liger benchmarks](liger-kernels.md#benchmarks)).

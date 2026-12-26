@@ -10,15 +10,15 @@ experts and both towers frozen.
 See the Muse Spark Open row of the [Supported Matrix](../supported-matrix.md#model-families) for the modes.
 Online RL is not supported ([Rollout engines](../supported-matrix.md#rollout-engines)).
 
-- **Checkpoints:** `unsloth/Muse-Spark-Open-816B-A42B`, the public bf16 mirror of the gated
-  `meta-models/Muse-Spark-Open-816B-A42B`, and `unsloth/Muse-Spark-Open-816B-A42B-NVFP4`, whose experts in
-  layers 1 to 60 are packed to 4 bits. The model ships under the Muse Model License.
-- **GPUs:** eight B300s at EP8 for bf16, 32 experts per GPU, or four B300s at EP4 for NVFP4, 64 experts per
-  GPU. Both train rows of up to 4,096 tokens.
-- **Disk:** 1.6 TB for the bf16 release or 533 GB for NVFP4, and the same again for a merged checkpoint.
-- **What ran:** on the releases, the bf16 SFT and offline GRPO recipes ran twice each, for 5 to 10 steps, on one
-  8× B300 node. The NVFP4 recipe ran once for 10 steps on four B300s, with a save and a resume. No run has
-  trained to a quality metric.
+- **Checkpoints:** `unsloth/Muse-Spark-Open-816B-A42B` is the public bf16 mirror of the gated
+  `meta-models/Muse-Spark-Open-816B-A42B`. `unsloth/Muse-Spark-Open-816B-A42B-NVFP4` is the same model with
+  the experts in layers 1 to 60 packed to 4 bits. The model ships under the Muse Model License.
+- **GPUs:** eight B300s at EP8 for bf16, which puts 32 experts on each GPU, or four B300s at EP4 for NVFP4,
+  which puts 64 experts on each GPU. Both train rows of up to 4,096 tokens.
+- **Disk:** 1.6 TB for bf16, 533 GB for NVFP4. You need the same again for a merged checkpoint.
+- **What ran:** on the releases, the bf16 SFT and offline GRPO recipes each ran twice, for 5 to 10 steps, on a
+  single 8× B300 node. The NVFP4 recipe ran once, for 10 steps on four B300s, with a save and a resume. No run
+  has trained to a quality metric.
 
 ## Recipes
 
@@ -96,53 +96,59 @@ halo run merge-peft-adapters --streaming \
   --output_dir /data/models/muse-spark-nvfp4-merged
 ```
 
-The merge reads the base the adapter was trained on, so this adapter folds into the NVFP4 release. It rewrites
-the attention weights, which the release stores in bf16, and copies the packed experts, their scales and the
-quantization config unchanged. To merge an adapter from the bf16 recipes, pass its directory instead.
+The merge reads the base model that the adapter was trained on, so this adapter is merged into the NVFP4
+release. It rewrites the attention weights, stored in bf16 in the release, and copies the packed experts,
+their scales and the quantization config without changing them. To merge an adapter trained with the bf16
+recipes, pass the adapter's directory instead.
 
-A full merge has run on a tiny checkpoint in the NVFP4 layout. On the release, the merge plan and three of its 310
-folded tensors were checked, without writing the merged checkpoint. No merge into the bf16 release has run.
+A full merge has been run on a tiny checkpoint in the NVFP4 layout. On the release, the merge plan and three
+of the 310 tensors it folds were checked, but the merged checkpoint was not written. No merge into the bf16
+release has been run.
 
 ## Settings that matter
 
-- **LoRA targets.** Keep the recipe's `lora_target_modules` pattern. A plain name list also adapts the vision
-  tower's `q_proj`, `k_proj` and `v_proj`, and `gate_proj` alone names the expert gate.
-- **Router precision.** Keep `fp32_router: true`. The release stores its router in fp32, and without the flag
-  the load rounds it to bf16 and tokens can go to other experts.
-- **Balancing.** Keep `moe_balancing: none`. The router's bias ships with the release, and an attention adapter
+- **LoRA targets.** Don't change the `lora_target_modules` pattern in the recipe. With a plain list of names,
+  the vision tower's `q_proj`, `k_proj` and `v_proj` would also be adapted, and `gate_proj` alone names the
+  expert gate.
+- **Router precision.** Keep `fp32_router: true`. The router is stored in fp32 in the release. If this flag is
+  not set, the load rounds it to bf16, and tokens can go to different experts.
+- **Balancing.** Keep `moe_balancing: none`. The release ships with a router bias, and an attention adapter
   can't carry a trained one.
-- **Row length.** With `packing: true` on the bf16 recipe, rows of 4,096 tokens fit with 950 to 2,330 MiB to
-  spare and rows of 8,192 run out of memory. UltraChat rows average about 1,360 tokens, so an unpacked run that
-  fits there can still fail on longer data.
-- **Chat template.** The recipes pin `muse-spark-fixed-date.jinja`. The hub template writes the current date
-  into the system block, so the same row would render differently on another day.
-- **Resume.** The recipes save adapters only. Set `--save_only_model=false` to keep the optimizer, scheduler and
-  random state that an exact resume reads.
+- **Row length.** On the bf16 recipe with `packing: true`, rows of 4,096 tokens fit with 950 to 2,330 MiB to
+  spare, while rows of 8,192 run out of memory. The UltraChat rows average about 1,360 tokens, so an unpacked
+  run that fits on this data can still fail on longer rows.
+- **Chat template.** The recipes pin `muse-spark-fixed-date.jinja`. The template on the hub writes the current
+  date into the system block, so the same row would not be rendered the same way on another day.
+- **Resume.** The recipes save adapters only. To save the optimizer, scheduler and random state that an exact
+  resume reads, set `--save_only_model=false`.
 
 ## Limits
 
-- No full fine-tune on one node. Halo does not refuse it: at EP8 the bf16 run loads, builds the optimizer and
-  runs out of memory in the first backward.
-- No EP4 on the bf16 release, whose experts would take 372 GiB per GPU, and no EP2 on NVFP4, whose share of
-  269.9 GiB is refused before the load.
-- No LoRA on the NVFP4 experts, because no merge can fold a change into packed weights. The release also loads
-  only with `frozen_quantized_experts: true`.
-- No ETP, because each expert's output is normalized before its routing weight and a shard's partial output
-  can't be. No CP, TP or pipeline parallelism, since Halo has no implementation of them for this model.
-- Text rows only. Image and audio rows are refused, and so is `text_only_model: true`.
+- There is no full fine-tune on one node. Halo doesn't refuse it: at EP8, the bf16 run loads the model, builds
+  the optimizer and then runs out of memory in the first backward pass.
+- There is no EP4 on the bf16 release, because its experts would take 372 GiB per GPU, and no EP2 on NVFP4,
+  because Halo refuses its share of 269.9 GiB per GPU before the load.
+- You can't use LoRA on the NVFP4 experts, because no merge can fold a change into packed weights. The release
+  also loads only with `frozen_quantized_experts: true`.
+- There is no ETP, because each expert's output is normalized before its routing weight, and the partial
+  output of a shard can't be. There is no CP, TP or pipeline parallelism either, because Halo doesn't have an
+  implementation of them for this model.
+- You can only train on text rows. Halo refuses image and audio rows, and it also refuses
+  `text_only_model: true`.
 - Online RL is not supported. Neither pinned engine registers the model, so Halo refuses online and async GRPO
   before loading the model.
 
 ## Export and serve
 
-Every recipe here saves an adapter, not a full checkpoint. The two merged forms differ in what can read them:
+Every recipe above saves an adapter, not a full checkpoint. There are two forms of merged model, and they
+differ in what can read them:
 
-- A bf16 merge is a standard checkpoint. You can smoke-test it with `AutoModelForImageTextToText` and
+- A bf16 merge gives you a standard checkpoint that you can smoke-test with `AutoModelForImageTextToText` and
   `device_map="auto"` on eight B300s ([snippet](README.md#smoke-test-a-checkpoint)).
-- An NVFP4 merge loads back into Halo under `frozen_quantized_experts: true`. Stock transformers can't unpack
-  its experts, so the smoke test does not apply.
+- An NVFP4 merge can be loaded back into Halo with `frozen_quantized_experts: true`. You can't smoke-test it
+  that way, because stock transformers can't unpack the experts.
 
-Neither of Halo's pinned engines serves Muse Spark, so this page has no server command
+Neither of Halo's pinned engines serves Muse Spark, so there is no server command on this page
 ([Serving](../../agent-docs/models/muse-spark.md#serving) ↗).
 
 ## Reference

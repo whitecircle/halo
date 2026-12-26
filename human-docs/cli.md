@@ -44,18 +44,18 @@ halo launch sft examples/sft/gptoss/gptoss-20b-multinode-ep.yaml -n 8 \
     --expert_parallel_size=8 --use_grouped_gemm=true --learning_rate=1e-5
 ```
 
-A method name is the script's path under `scripts/training/`, with hyphens for underscores,
-following the same grouping as `examples/`: `sft`, `classification`, `preference/smpo`,
-`grpo/offline`, `grpo/online`, `grpo/environmental` (async GRPO with environments),
-`reward/reward-model`, `distillation/self-distill`. If the file stem is unique across the methods,
-you can use that alone (`smpo`, `dpo`, `reward-model`).
+A method name is the path of the script relative to `scripts/training/`, with underscores replaced
+by hyphens, and it follows the same grouping as `examples/`: `sft`, `classification`,
+`preference/smpo`, `grpo/offline`, `grpo/online`, `grpo/environmental` (async GRPO with
+environments), `reward/reward-model`, `distillation/self-distill`. If the file stem is unique across
+the methods, you can use that on its own (`smpo`, `dpo`, `reward-model`).
 
-The config path can be absolute, or relative to the repo root or your current
-directory. The run executes from the repo root, so relative paths inside the
-config, such as `output_dir`, resolve there.
+The config path can be absolute, relative to the repo root, or relative to your current directory.
+The run is executed from the repo root, so any relative paths in the config, like `output_dir`, are
+relative to the repo root.
 
-The CLI is single-node and rejects torchrun's multi-node flags. For a multi-node
-job, run one `torchrun` per node ([Clusters and multi-node](clusters.md)).
+The CLI is only for single-node runs, and it rejects the torchrun flags for multi-node. For a
+multi-node job, run one `torchrun` per node ([Clusters and multi-node](clusters.md)).
 
 ## `halo run`
 

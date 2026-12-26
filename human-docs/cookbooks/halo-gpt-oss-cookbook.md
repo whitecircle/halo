@@ -102,8 +102,9 @@ halo launch self-distill examples/distillation/gptoss/self-distill-gptoss-20b.ya
   --output_dir=/data/checkpoints/gpt-oss-20b-self-distill
 ```
 
-DPO trains LoRA on attention, so the base model with the adapter off is its reference. A full fine-tune under EP
-needs `--use_peft=false --precompute_ref_log_probs=true`, or every GPU holds a second whole model.
+DPO trains LoRA on attention, so its reference is the base model with the adapter turned off. If you do a full
+fine-tune under EP, pass `--use_peft=false --precompute_ref_log_probs=true`. Otherwise every GPU has to hold a
+second whole model.
 
 Offline GRPO trains the same mirror at EP8. Copy the recipe:
 
@@ -125,8 +126,8 @@ Method pages: [Preference](../training-methods/preference.md),
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. For single-turn tasks with a checkable answer,
-[online GRPO](../training-methods/online-grpo.md) needs one vLLM server. On the host:
+Read [Before a GRPO run](README.md#before-a-grpo-run) first. For a single-turn task with a checkable
+answer, start one vLLM server for [online GRPO](../training-methods/online-grpo.md). On the host:
 
 ```bash
 VLLM_MODEL=unsloth/gpt-oss-20b-BF16 VLLM_CUDA_DEVICES=0 VLLM_TOOL_CALLING_FLAGS= \
@@ -141,10 +142,11 @@ CUDA_VISIBLE_DEVICES=1,2 halo launch grpo/online \
   --output_dir=/data/checkpoints/gpt-oss-20b-online-grpo
 ```
 
-It takes three steps on GSM8K and saves nothing. For a real run, add `--max_steps` and `--save_strategy=steps`.
+This run takes three steps on GSM8K and doesn't save anything. For a real run you have to add `--max_steps`
+and `--save_strategy=steps`.
 
-The environment GRPO recipes train on code contests. This one is a full fine-tune at EP4 with two vLLM servers on
-GPUs 0–3. Stop the server above, then start these on the SFT checkpoint:
+The environment GRPO recipes train on code contests. The one below is a full fine-tune at EP4 with two vLLM
+servers on GPUs 0–3. Stop the server you started above. Then start these servers to serve the SFT checkpoint:
 
 ```bash
 export VLLM_MODEL=/data/checkpoints/gpt-oss-20b-sft/checkpoint-<step>
@@ -172,11 +174,12 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 DIST_NCCL_TIMEOUT_MINUTES=60 \
   --output_dir=/data/checkpoints/gpt-oss-20b-grpo
 ```
 
-The other configs in `examples/grpo/environmental/gptoss/vllm/` use LoRA or ep1. The ep1 configs use routing
-replay, so start their servers with `VLLM_ENABLE_R3=1` too. The configs in
-`examples/grpo/environmental/gptoss/sglang/` run the same task on SGLang. Serve them on ports 30000 and 30001 with
-`SGLANG_TP=2`, `SGLANG_CHAT_TEMPLATE` set to the same harmony file, `SGLANG_REASONING_PARSER=gpt-oss` and
-`SGLANG_ENABLE_R3=1`.
+The other configs in `examples/grpo/environmental/gptoss/vllm/` use either LoRA or ep1. If you're using one of
+the ep1 configs, start your servers with `VLLM_ENABLE_R3=1` too, because these configs use routing replay.
+
+If you'd rather run the same task on SGLang, use the configs in `examples/grpo/environmental/gptoss/sglang/`.
+Start their servers on ports 30000 and 30001 with `SGLANG_TP=2`, `SGLANG_CHAT_TEMPLATE` set to the same
+harmony file, `SGLANG_REASONING_PARSER=gpt-oss` and `SGLANG_ENABLE_R3=1`.
 
 ### Low-precision training
 
@@ -186,41 +189,46 @@ halo launch sft examples/sft/gptoss/gptoss-20b-multinode-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/gpt-oss-20b-mxfp4-qat
 ```
 
-This rounds the experts to MXFP4 in every forward, so the weights adapt to it. It is experimental and saves no
-time: on eight H200s it ran at 0.99× the speed of bf16
+The command runs every forward with the experts rounded to MXFP4. That way, the weights adapt to it.
+
+It is experimental, and it does not save any time. On eight H200s, it ran at 0.99× the speed of bf16
 ([Low-precision compute](../../agent-docs/optimization/low-precision-moe-kernels.md#the-simulated-path) ↗).
 
 ## Settings that matter
 
 - **Chat template.** SFT uses `jinja-templates/gpt-oss/gpt-oss-multiturn.jinja` with
-  `force_chat_template: true`. Under `gpt-oss-harmony.jinja`, the SFT completion marker matches no
-  turn, so the run trains on nothing and the loss stays near zero. RL uses harmony, and the server must
-  serve the same file.
-- **Attention sinks.** SFT neutralizes them (`reset_sinks: true`, the default) and saves them that way.
-  RL sets `reset_sinks: false` to keep them live and frozen, so the trainer scores with the same sinks
-  the server serves. If you want to carry the pretrained sinks into GRPO, run SFT with
-  `--reset_sinks=false` too.
-- **Router balancing.** The released configs set `router_aux_loss_coef: 0.9`, which swamps the loss. The
-  `multinode-ep` and DPO recipes set it to `0.001` in `model_init_kwargs`, and you should do the same for any
-  other run that balances with `aux_loss`, which is what `auto` selects for GPT-OSS.
-  `--moe_balancing=bias_update` trains the release's own router bias instead, and both engines serve it from the
-  checkpoint. Online and environment GRPO turn balancing off, because a weight push carries no bias that moves.
-- **RL rollouts.** The environment GRPO recipes set `rollout_stop_tokens: ["<|call|>"]`. Without that stop, a
-  turn can run past its tool call and the model writes the result itself.
+  `force_chat_template: true`. The SFT completion marker doesn't match any turn in `gpt-oss-harmony.jinja`, so
+  with that template you would train on nothing and the loss would stay near zero. RL uses harmony, and the
+  server must serve the same file.
+- **Attention sinks.** SFT neutralizes the sinks (`reset_sinks: true`, which is the default) and then saves
+  them in this state. RL sets `reset_sinks: false` to keep them live but frozen, so the trainer scores using
+  the same sinks that the server uses. If you want to use the pretrained sinks in GRPO, then you should also
+  run SFT with `--reset_sinks=false`.
+- **Router balancing.** The released configs set `router_aux_loss_coef: 0.9`, and that drowns out the loss.
+  The `multinode-ep` and DPO recipes set it to `0.001` in `model_init_kwargs`. Do the same for any other run
+  that uses `aux_loss` for balancing, which is what `auto` selects for GPT-OSS. If you set
+  `--moe_balancing=bias_update` instead, it trains the router bias that comes with the release, and both
+  engines serve it from the checkpoint. Online and environment GRPO turn balancing off, because a weight push
+  carries no bias that moves.
+- **RL rollouts.** The environment GRPO recipes set `rollout_stop_tokens: ["<|call|>"]`. Without this stop, a
+  turn can go on past its tool call and the model writes the result itself.
 
 ## Limits
 
-- An RL server must serve a BF16 checkpoint. vLLM's MXFP4 loader takes no bf16 expert update, so Halo refuses a
-  quantized server at startup ([GPT-OSS model notes](../../agent-docs/models/gpt-oss.md#configs) ↗).
-- Live sinks (`reset_sinks: false`) need a kernel that accepts them, so FA2, SDPA and CP are refused. On Blackwell,
-  that kernel is FA4. On H100 or H200, use `--attn_implementation=eager` or `flex_attention`. Both hold the full
-  score matrix and refuse `packing`, so memory bounds the row length
-  ([Known issues](../../agent-docs/optimization/flash-attention.md#known-issues) ↗).
-- The DPO, SMPO, reward, classification and offline GRPO recipes pin FA4, which only the Blackwell image carries.
-  On Hopper, pass `--attn_implementation=flash_attention_3`.
-- Self-distillation holds about 65 GB of activations, so on an 80 GB GPU it needs `--gradient_checkpointing=true`.
-- QLoRA runs under plain data parallelism with stock experts only, so not with EP.
-- Pipeline parallelism needs `moe_balancing: bias_update` or `none`, because the stage split drops the aux loss.
+- An RL server must serve a BF16 checkpoint. Halo refuses a quantized server at startup, because vLLM's MXFP4
+  loader doesn't accept a bf16 expert update
+  ([GPT-OSS model notes](../../agent-docs/models/gpt-oss.md#configs) ↗).
+- Live sinks (`reset_sinks: false`) require a kernel that supports them, so FA2, SDPA and CP are refused. On
+  Blackwell, that kernel is FA4. On H100 or H200, you can use `--attn_implementation=eager` or
+  `flex_attention`. Both of these hold the full score matrix, and they refuse `packing`, so memory limits the
+  row length ([Known issues](../../agent-docs/optimization/flash-attention.md#known-issues) ↗).
+- On Hopper, pass `--attn_implementation=flash_attention_3` to the DPO, SMPO, reward, classification and
+  offline GRPO recipes. They pin FA4, which is only in the Blackwell image.
+- Self-distillation holds about 65 GB of activations, so on an 80 GB GPU you need
+  `--gradient_checkpointing=true`.
+- QLoRA doesn't work with EP. It only runs under plain data parallelism, and with stock experts.
+- Pipeline parallelism requires `moe_balancing: bias_update` or `none`, because the stage split drops the aux
+  loss.
 
 ## Export and serve
 
@@ -233,8 +241,8 @@ SGLANG_MODEL="$HALO_SCRATCH/checkpoints/gpt-oss-20b-sft/checkpoint-<step>" SGLAN
   docker compose -f docker-compose.sglang.yml up -d
 ```
 
-`halo run quantize-to-lowp` writes an MXFP4 copy in Halo's own block-scaled layout, which no serving engine reads.
-The layout vLLM reads is refused for GPT-OSS, because its experts are stored fused.
+`halo run quantize-to-lowp` produces an MXFP4 model in Halo's own block-scaled layout. No serving engine reads
+that layout. The one that vLLM does read is refused for GPT-OSS, because its experts are stored fused.
 
 ```bash
 halo run quantize-to-lowp --input_dir /data/checkpoints/gpt-oss-20b-mxfp4-qat/checkpoint-<step> \

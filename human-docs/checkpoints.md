@@ -20,25 +20,27 @@ draft with `method=mtp`, vLLM needs a head in the checkpoint and refuses a check
 | PP | one part set per stage plus the full index | yes; on per-node storage, merge the nodes' directories first |
 | LoRA / QLoRA | adapter only (`adapter_model.safetensors`) | serve as an adapter, or merge into the base |
 
-`halo run merge-peft-adapters` also merges EP expert LoRA, streaming it into the base model's shards. For GPT-OSS,
-the merge requires a BF16 base model. If the run neutralized the attention sinks (the SFT default), the merged
-checkpoint keeps them neutralized. You can also set `merge_expert_lora_on_save: true` to save the merged model at
-each save instead.
+`halo run merge-peft-adapters` also merges EP expert LoRA, streaming it into the base model's shards. If
+you're working with GPT-OSS, the merge requires a BF16 base model. If you trained with the attention sinks
+neutralized (the default for SFT), the merged checkpoint keeps them neutralized. To have Halo save the merged
+model at each save instead, set `merge_expert_lora_on_save: true`.
 
 ## Sharded EP saves
 
-`save_sharded_ep: true` skips the gather, which speeds up checkpointing very large models. You can't
-use the checkpoint until you run `halo run merge-ep-shards`. The merged directory holds every rank's
-optimizer shard, so it also resumes exactly on the topology that wrote it. A sharded save requires
-one EP group spanning all ranks, no CP, ETP or expert LoRA, a filesystem shared across nodes and a
-supported family. All of these are checked at startup
+Setting `save_sharded_ep: true` skips the gather, which speeds up checkpointing very large models,
+but you can't use the checkpoint until you run `halo run merge-ep-shards`. The merged directory
+contains the optimizer shard of every rank, so it can also be used to resume exactly on the topology
+that wrote it.
+
+A sharded save requires one EP group that spans all ranks, a filesystem shared across nodes and a
+supported model family, with no CP, ETP or expert LoRA. All of this is checked at startup
 ([full list](../agent-docs/reference/checkpoints.md#expert-parallelism-ep-eptp-epcp) ↗).
 
 ## Resume
 
-Set `resume_from_checkpoint` to a checkpoint directory, or to `true` for the newest complete one in
-`output_dir`, then relaunch the same training script. The script restores the weights, so resume
-through it, not through a hand-built model.
+Set `resume_from_checkpoint` to the path of a checkpoint directory, or to `true` to resume from the
+newest complete one in `output_dir`, and then relaunch the same training script. The training script
+restores the weights, so resume through it, not through a model you built yourself.
 
 | Situation | What happens |
 | --- | --- |
@@ -48,18 +50,22 @@ through it, not through a hand-built model.
 | `resume_from_checkpoint: true` and a step directory lacks `trainer_state.json` (written last) | that save never completed: it moves to `output_dir/_incomplete_checkpoints/` and the newest complete one resumes |
 | An explicit path to an incomplete directory, or an `output_dir` whose step directories are all incomplete | raises |
 
-Under PP, a checkpoint with optimizer shards can only be resumed on the same topology and layer
-split that wrote it. If the fingerprint does not match or the restore fails, it raises, even with
-`allow_optimizer_warm_restart: true`. To start with fresh moments, delete every
-`optimizer_shard_*.pt` and `optimizer_meta.pt`.
+With PP, if you have a checkpoint with optimizer shards, you can only resume it on the same topology
+and layer split that wrote it. The resume raises if the fingerprint doesn't match or the restore
+fails, even if you set `allow_optimizer_warm_restart: true`. To start with fresh moments, delete all
+of the `optimizer_shard_*.pt` files and `optimizer_meta.pt`.
 
-You can interrupt a save safely, since `save_total_limit` never deletes a checkpoint before its
-successor is complete. LoRA runs restore the adapters onto the base, and MoE router-balancing state
-is restored automatically. Checkpoints from Halo 1.1.0 and later can be resumed on this release, but
-you need to merge a sharded EP save first. A PP checkpoint saved by Halo 1.3.0 or earlier at a
-`pipeline_parallel_size` of 3 or more can have a layer split that differs from the current default.
-Resume it with the `pipeline_split` the error message prints. `load_best_model_at_end` is refused
-for a full fine-tune under CP, for an MoE with EP layers, and for TP with several replicas
+You can interrupt a save safely because `save_total_limit` never removes a checkpoint until its
+successor is complete. When you resume a LoRA run, the adapters are loaded onto the base model. MoE
+router-balancing state is restored automatically.
+
+You can resume from a checkpoint created by Halo 1.1.0 or later on this release. If you have a
+sharded EP save, you need to merge it first. If you have a PP checkpoint from Halo 1.3.0 or earlier
+and `pipeline_parallel_size` was 3 or more, the split of layers in the checkpoint can be different
+from the current default. Resume it using the `pipeline_split` that the error message prints.
+
+`load_best_model_at_end` is refused for a full fine-tune with CP, for an MoE with EP layers, and for
+TP with more than one replica
 ([full mechanics](../agent-docs/reference/checkpoints.md#resuming-training) ↗).
 
 ## Per-node PP saves
@@ -143,9 +149,9 @@ For serving during training with the RL methods, see [Rollout Servers](rollout-s
 
 ### A LoRA adapter on vLLM
 
-vLLM can serve a LoRA adapter alongside the base model it was trained on, so you can serve both from
-the same server. Start it from the [vLLM image](rollout-servers.md#start-a-vllm-server) for your
-Halo release, here for a Qwen3-VL adapter trained with `lora_r: 64`:
+You can run a LoRA adapter and the base model it was trained on from the same vLLM server. Start it
+from the [vLLM image](rollout-servers.md#start-a-vllm-server) for your Halo release. This command is
+for a Qwen3-VL adapter trained with `lora_r: 64`:
 
 ```bash
 vllm serve Qwen/Qwen3-VL-4B-Instruct \
@@ -153,35 +159,36 @@ vllm serve Qwen/Qwen3-VL-4B-Instruct \
     --enable-auto-tool-choice --tool-call-parser hermes
 ```
 
-- Send `"model": "my-adapter"` to run the adapter, and the base's name to run
-  the base.
-- vLLM loads the base model from the Hub at its default revision, ignoring the `revision` recorded
-  in your adapter's `adapter_config.json`. Pass that commit to vLLM with `--revision` to serve the
-  base you trained on.
+- To run the adapter, send `"model": "my-adapter"`. To run the base model, send the base model's
+  name instead.
+- vLLM loads the base model from the Hub at its default revision, ignoring the `revision` in your
+  adapter's `adapter_config.json`. To serve the base model you trained on, pass that commit to vLLM
+  with `--revision`.
 - If you set `chat_template` on the run, pass
-  `--chat-template /path/to/checkpoint-500/chat_template.jinja`, because otherwise vLLM renders with
-  the base's template and never reads the one next to your adapter. The file renders requests for
-  the base's name as well, so if you want to serve the base with its own template, do that on a
-  separate server.
-- `--max-lora-rank` defaults to 16 and only accepts some values, so set it to your `lora_r` or the
-  next one up. For example, `lora_r: 24` needs 32
+  `--chat-template /path/to/checkpoint-500/chat_template.jinja`, otherwise vLLM uses the base
+  model's chat template and never reads the one next to your adapter. The same file is used to
+  render requests to the base model's name, so if you want to serve the base model with its own chat
+  template, serve it on a separate server.
+- `--max-lora-rank` defaults to 16, and only accepts certain values. Set it to your `lora_r` or the
+  next higher value it accepts. For example, if you used `lora_r: 24`, you need to set it to 32
   ([values](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗).
-- The tool parser depends on the family
-  ([Tool parsers](rollout-servers.md#tool-parsers)). Qwen3-VL writes its calls
-  in the `<tool_call>` form that `hermes` reads.
+- The tool parser depends on the family ([Tool parsers](rollout-servers.md#tool-parsers)). Qwen3-VL
+  emits its tool calls in the `<tool_call>` format, which `hermes` parses.
 
-If vLLM cannot load your adapter, the server stops at startup. On a vision model,
-`lora_target_modules: all-linear` also adapts the vision tower, and vLLM only applies the tower's
-adapters under its experimental `--enable-tower-connector-lora` flag. Without it, the tower runs its
-base weights and nothing fails. Likewise, a GPT-OSS adapter trained with `reset_sinks: true` runs
-over the base's live attention sinks. In each case, merge the adapter with `merge-peft-adapters` and
-serve the merged directory
+If vLLM can't load your adapter, the server stops at startup. On a vision model,
+`lora_target_modules: all-linear` also adapts the vision tower, but vLLM only applies adapters to
+the tower when it's started with the experimental `--enable-tower-connector-lora` flag. Without it,
+the tower runs its base weights and nothing fails.
+
+Likewise, a GPT-OSS adapter trained with `reset_sinks: true` runs over the live attention sinks of
+the base model. In each case, merge the adapter with `merge-peft-adapters` and then serve the merged
+directory
 ([what vLLM refuses or skips](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗). The
-Ministral 3 LoRA recipe sets `lora_target_modules` on the language model alone, so its adapter stays
+Ministral 3 LoRA recipe only sets `lora_target_modules` on the language model, so its adapter stays
 off the tower.
 
-To score a vision model on training rows, convert their image parts first, because the server
-answers HTTP 400 to the image part a training row holds
+Convert the image parts of your training rows before you score a vision model with them, because the
+server returns HTTP 400 for the image part of a training row
 ([conversion](../agent-docs/data/dataset-formats.md#training-rows-on-a-chat-server) ↗).
 
 ## Uploading to the HuggingFace Hub

@@ -55,19 +55,21 @@ which no FlashAttention build runs on), except:
 | Ling 3.0 | set `attn_implementation: sdpa`; the flash label fails the build |
 | LFM2-VL | SDPA, chosen automatically |
 
-Padded-batch scripts use a different default on GPUs other than Blackwell
-([Writing a config](configuration.md#the-keys-that-matter)). CP picks its own kernel and ignores the
-configured label: FA3 on Hopper, FA4 on Blackwell (FA2 for the families that fall back from FA4),
-FA2 otherwise. It also rejects an explicit SDPA label, except for Bailing/Ling.
+The default for padded-batch scripts is different on GPUs other than Blackwell
+([Writing a config](configuration.md#the-keys-that-matter)). CP selects its own kernel and ignores the
+label you configure. It uses FA3 on Hopper, FA4 on Blackwell (FA2 for the families that fall back from
+FA4), and FA2 otherwise. It also rejects an explicit SDPA label, except for Bailing/Ling.
 
-`packing` is refused for models that would mix documents within a packed row: GPT-OSS, Ling 2.0 and Ring
-without a flash backend, and Ling 3.0, DeepSeek-V4 and flat rows of GLM-5 Next on every backend (tree
-packing keeps GLM-5 Next's documents apart). Ring and Inkling mix documents on every kernel, so packing
-them takes `allow_cross_document_linear_attention: true`. Inkling 2 keeps its documents apart and packs
-with no flag. `padding_free` needs a flash kernel. On Blackwell, Qwen3.5/3.6 take FA2 for it unless you
-pin FA4 ([Document isolation](../agent-docs/data/collators.md#document-isolation-under-packing) ↗).
-[Flash Attention](../agent-docs/optimization/flash-attention.md#model-specific-handling) ↗ has the
-per-family details.
+`packing` is refused for models that would mix documents within a packed row. Those are GPT-OSS, Ling
+2.0 and Ring without a flash backend, and Ling 3.0, DeepSeek-V4 and flat rows of GLM-5 Next on every
+backend (tree packing keeps the documents of GLM-5 Next apart). Ring and Inkling mix documents on every
+kernel, so to pack them you must set `allow_cross_document_linear_attention: true`. Inkling 2 keeps its
+documents apart, so it packs without a flag.
+
+`padding_free` needs a flash kernel. On Blackwell, Qwen3.5/3.6 use FA2 for it unless you pin FA4
+([Document isolation](../agent-docs/data/collators.md#document-isolation-under-packing) ↗). See
+[Flash Attention](../agent-docs/optimization/flash-attention.md#model-specific-handling) ↗ for the
+details per family.
 
 ## Training methods
 
@@ -92,16 +94,16 @@ shards. Under PP, every trainer's checkpoint save, resume and export are verifie
 
 ### Rollout engines
 
-Online GRPO and online SDPG only generate on vLLM. Async GRPO with environments also uses vLLM by
-default, but you can switch engines with `rollout_backend: sglang`. The engines differ in which
-families they can take an online weight update for. The scripts refuse an unsupported pair at
-startup, naming the family and the reason.
+Online GRPO and online SDPG only generate on vLLM. Async GRPO with environments also uses vLLM by default, but
+you can change the engine by setting `rollout_backend: sglang`. The engines differ in which model families
+they can take an online weight update for. The scripts refuse an unsupported pair at startup, and they tell
+you the family and the reason.
 
-The last column lists what passed on Halo 1.2.0, or on the later version or image a
-row names. Unless the row says otherwise, that is async GRPO with full fine-tuning on a
-real checkpoint, on one 8× B300 node with a TP=1 server. `ep1` is `expert_parallel_size: 1` on the EP layers, `tp2` is
-`tensor_parallel_size: 2`, ETP2 is `expert_tensor_parallel_size: 2`, DP2 is two
-data-parallel replicas, and replay is `routing_replay: rollout`.
+The last column tells you what passed on Halo 1.2.0, or on the later version or image that a row names. Unless
+the row says otherwise, that is async GRPO with a full fine-tune on a real checkpoint, on a single 8× B300
+node with a TP=1 server. `ep1` means `expert_parallel_size: 1` on the EP layers, `tp2` is
+`tensor_parallel_size: 2`, ETP2 is `expert_tensor_parallel_size: 2`, DP2 is two data-parallel replicas, and
+replay is `routing_replay: rollout`.
 
 | Family | vLLM 0.32.0 | SGLang 0.5.22 | Replay | What ran |
 | --- | :---: | :---: | :---: | --- |
@@ -124,42 +126,46 @@ data-parallel replicas, and replay is `routing_replay: rollout`.
 | Inkling, Qwen3-Next, Cohere2 MoE, Nemotron-H | No | No (no online RL at all) | No | |
 | Muse Spark | No: neither pinned engine registers it | No | No | |
 
-A MoE with no family in this table, such as full GLM-4.5 or GLM-4.7 (`glm4_moe`), is also refused,
-since it has no validated expert layout on either engine. Offline GRPO does not need a server, so
-these refusals do not apply to it. `rollout_max_thinking_tokens` and `carry_reasoning` are
-vLLM-only. SGLang must be served from this repo's image. [Rollout Servers](rollout-servers.md)
-covers setup, ports, weight sync and adapter sync, and
+Any MoE with no family in this table is also refused, because it has no validated expert layout on
+either engine. That includes full GLM-4.5 and GLM-4.7 (`glm4_moe`). None of these refusals apply to
+offline GRPO, which does not need a server.
+
+`rollout_max_thinking_tokens` and `carry_reasoning` are vLLM-only. SGLang must be served from this
+repo's image. For setup, ports, weight sync and adapter sync, see
+[Rollout Servers](rollout-servers.md).
 [Routing replay](../agent-docs/training-methods/async-grpo/objective.md#routing-replay) ↗ explains
 `routing_replay`.
 
-On every family that syncs weights except GLM-5 Next, pushing unchanged weights leaves the served
-log-probs bit-identical, on each engine that takes the family (MoE at `ep1` and `ep2`,
-Qwen3.8-Flash-Next at `ep2`). On SGLang, Qwen4-35B-A3B's release is the exception past its 2,048-key
-sparse-attention budget: there the server does not repeat its own log-probs, so an unchanged push
-moves them about as much as a plain repeat does. This repo's vLLM image sorts that selection, so on
-vLLM the push is exact.
+If you push unchanged weights, the served log-probs stay bit-identical. This holds on every family
+that syncs weights except GLM-5 Next, and on each engine that takes the family (MoE at `ep1` and
+`ep2`, Qwen3.8-Flash-Next at `ep2`). On SGLang, Qwen4-35B-A3B's release is the exception past its
+2,048-key sparse-attention budget. There the server does not repeat its own log-probs, so an
+unchanged push moves them about as much as a plain repeat does. This repo's vLLM image sorts that
+selection, so on vLLM the push is exact.
 
-Even with identical weights, the trainer and engine still disagree. bf16 routing flips account for
-part of that gap, and how much varies by family. `routing_replay: rollout` reduces the mean gap by
-about 1.9× on gpt-oss-20b, 2.5× on Qwen3.6-35B-A3B and 1.2× on GLM-4.7-Flash, while `recompute`
-stays level with no replay. These are one run per arm on vLLM at `ep1`, before any update. Other
-families are not measured. Replay is experimental and does not make training exactly on-policy
+Even with the same weights, the trainer and the engine still disagree. Some of that gap comes down
+to bf16 routing flips, and how much varies from family to family. With `routing_replay: rollout`,
+the mean gap is reduced by about 1.9× on gpt-oss-20b, 2.5× on Qwen3.6-35B-A3B and 1.2× on
+GLM-4.7-Flash, while `recompute` stays level with no replay. These are one run per arm on vLLM at
+`ep1`, before any update. Other families are not measured. Replay is experimental and does not make
+training exactly on-policy
 ([numbers](../agent-docs/training-methods/async-grpo/objective.md#trainer-and-engine-noise) ↗).
 
-A dense checkpoint whose model type a MoE family claims is refused on both engines: LFM2-VL over a
-dense LFM-2 tower, Mistral 3 over a dense `mistral` tower, Gemma 4 with `enable_moe_block: false`,
-and Command A Vision over dense Cohere2. Ministral 3, a `mistral3` composite over a dense
-`ministral3` tower, is the exception. Both engines take its full-weight sync, SGLang from the 1.3.0
-image or later. Train it with `rollout_adapter_sync: false`
+The following dense checkpoints are refused on both engines, because a MoE family claims their model
+type: LFM2-VL over a dense LFM-2 tower, Mistral 3 over a dense `mistral` tower, Gemma 4 with
+`enable_moe_block: false`, and Command A Vision over dense Cohere2. Ministral 3 is the exception. It
+is a `mistral3` composite over a dense `ministral3` tower, and both engines take its full-weight
+sync, SGLang from the 1.3.0 image or later. Train it with `rollout_adapter_sync: false`
 ([Dense mistral3 towers](../agent-docs/infrastructure/rollout-servers.md#dense-mistral3-towers) ↗).
-Muse Glimmer is also a dense family. Its full-weight push passed on both engines on 8× B300, one run
-each. Its environmental GRPO recipes are not validated: every reward was 0 on exam QA
-([Muse Glimmer](../agent-docs/models/muse-glimmer.md#rollout-engines) ↗).
 
-**Ran** means the code admits it and a row passed against a live server on Halo
-1.2.0, on at least one family; **Yes** means the code admits it. The Offline
-GRPO column states what the code admits. A family's own limits from
-[Model families](#model-families) still apply.
+Muse Glimmer is also a dense family. On 8× B300, its full-weight push passed on both engines, one
+run each. On exam QA, every reward of its environmental GRPO recipes was 0, so they are not
+validated ([Muse Glimmer](../agent-docs/models/muse-glimmer.md#rollout-engines) ↗).
+
+**Ran** means that the code admits the mode, and that a row was run and passed against a live server
+on Halo 1.2.0, on at least one family. **Yes** means that the code admits it. The Offline GRPO
+column shows what the code admits. The limits of a family, as listed in
+[Model families](#model-families), still apply.
 
 | Mode | Online GRPO, SDPG (vLLM) | Async GRPO, vLLM | Async GRPO, SGLang | Offline GRPO |
 | --- | :---: | :---: | :---: | :---: |
@@ -231,8 +237,8 @@ advanced parallelism. [Supported models](models.md) says what each family is for
 | Qwen3.5 / Qwen3.6 / Qwen3.8-27B (dense) | — | — | Yes (CP2 SFT) | Yes | Yes | [Hybrid CP restrictions](../agent-docs/parallelism/context-parallelism.md#dense-hybrid-sft) ↗; the 9B image recipes train on plain FSDP with `flash_attention_2`; PP takes the text tower |
 | Qwen3.5 / Qwen3.6 MoE | Yes | Yes | No | Yes | Yes | TP up to 2; the MoE-VL checkpoints train with EP; PP takes the text tower, with `moe_balancing: none`; pure EP can run on Mixture-of-Kittens' kernels on B300 ([`moe_backend: mok`](../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend) ↗) |
 | Qwen3-Next | Yes | Yes | No | No | No | tiny models only |
-| Qwen3.8-Flash-Next | Yes | Yes | No | No | Yes | experimental, text rows: EP8 ran the LoRA and full fine-tuning recipes on the whole text tower (14 steps each), PP ran the whole text tower for 13 steps with checkpointing on, the rest runs on tiny models; full fine-tuning or LoRA; PP takes the text tower, full fine-tuning with `moe_balancing: none`; the 95 GiB n-gram table stays in host memory; `expert_parallel_size: 1` loads about 235 GiB on every GPU ([details](../agent-docs/models/qwen4_exp.md) ↗) |
-| Qwen4-35B-A3B | Yes | Yes | No | No | Yes | experimental; text rows set `text_only_model: true` and `tokenizer_subfolder: tokenizer-compat`, and image rows train the whole model, with no PP ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗); EP8 ran the LoRA and full fine-tuning recipes on one node (30 steps each, with a resume) and the one-GPU LoRA recipe ran 10 steps, the rest runs on tiny models; ETP has run on tiny models only; PP takes the text tower, full fine-tuning with `moe_balancing: none`, on tiny models only; the 38 GiB n-gram table stays in host memory; a DPO or KTO reference, a distillation teacher and a KL reference load the whole model beside the policy, run on tiny models and, for DPO, at EP8 on the release; environment and online GRPO run against this repo's vLLM image, and environment GRPO against its SGLang image ([details](../agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) ↗) |
+| Qwen3.8-Flash-Next | Yes | Yes | No | No | Yes | Experimental. Text rows: EP8 ran the LoRA and full fine-tuning recipes on the whole text tower (14 steps each), and PP ran the whole text tower for 13 steps with checkpointing on. The rest runs on tiny models. Full fine-tuning or LoRA. PP takes the text tower, full fine-tuning with `moe_balancing: none`. The 95 GiB n-gram table stays in host memory. `expert_parallel_size: 1` loads about 235 GiB on every GPU ([details](../agent-docs/models/qwen4_exp.md) ↗) |
+| Qwen4-35B-A3B | Yes | Yes | No | No | Yes | Experimental. Text rows set `text_only_model: true` and `tokenizer_subfolder: tokenizer-compat`. Image rows train the whole model, with no PP ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗). EP8 ran the LoRA and full fine-tuning recipes on one node (30 steps each, with a resume), and the one-GPU LoRA recipe ran 10 steps. The rest runs on tiny models. ETP has run on tiny models only. PP takes the text tower, full fine-tuning with `moe_balancing: none`, and has also run on tiny models only. The 38 GiB n-gram table stays in host memory. A DPO or KTO reference, a distillation teacher and a KL reference each load the whole model beside the policy. They ran on tiny models and, for DPO, at EP8 on the release. Environment and online GRPO run against this repo's vLLM image, and environment GRPO against its SGLang image ([details](../agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) ↗) |
 | GPT-OSS | Yes | Yes | Yes | Yes | Yes | trainable attention sinks |
 | GLM-4 MoE Lite | Yes | Yes | Yes | Yes | Yes | PP on tiny models only |
 | Laguna S / XS 2.1 | Yes | Yes | No | No | Yes | ETP and PP on tiny models only; on SDPA, so use `packing`, not `padding_free` |
@@ -246,17 +252,17 @@ advanced parallelism. [Supported models](models.md) says what each family is for
 | Ministral 3 (dense) | — | — | No | Yes | No | composite VLM loaded whole under FSDP2; the SFT and preference recipes ran 20 steps each on 8× H200, the SFT ones also on 8× B300; TP not run on a release ([details](../agent-docs/models/ministral3.md) ↗) |
 | Muse Glimmer (dense) | — | — | Yes | Yes | Yes | composite VLM loaded whole under FSDP2; TP and CP stop at 2, the release's KV heads; each SFT recipe, tp2 and cp2 included, ran once for 20 steps on B300; PP takes the text tower and ran once for 10 steps as a two-node simulation on one host; in bf16 a single row's gradient is unstable on every attention backend ([details](../agent-docs/models/muse-glimmer.md) ↗) |
 | DeepSeek-V4 | Yes | Yes | No | No | Yes | eager only; `packing` and `padding_free` refused; ETP on tiny models only; LoRA skips the grouped `o_a_proj` |
-| Nemotron-H (Nemotron 3.5 Super VL, Lightning) | Yes | Yes | No | No | Yes | EP8 on B300; Super VL's recipes, image SFT included, ran 5–20 steps on that release, PP ran Super VL's text tower for 13 steps with checkpointing on, the other modes and image SMPO on tiny models only; Lightning ran 20 steps at EP8 and served an untrained export on both engines; no video; no online RL; PP takes the text tower |
+| Nemotron-H (Nemotron 3.5 Super VL, Lightning) | Yes | Yes | No | No | Yes | EP8 on B300. Super VL's recipes, image SFT included, ran 5–20 steps on that release. PP ran Super VL's text tower for 13 steps with checkpointing on. The other modes and image SMPO ran on tiny models only. Lightning ran 20 steps at EP8 and served an untrained export on both engines. No video, no online RL. PP takes the text tower |
 | Zaya (ZAYA1) | Yes | Yes | No | No | No | always without gradient checkpointing |
 | Command A+ (Cohere2 MoE) | Yes | Yes | Yes | Yes | No | only EP8 ran on the 200B+ checkpoint, on Halo 1.0.0 or earlier; the other modes and LoRA on tiny models |
 | GLM-5 Next (GLM-5.3-Flash) | Yes | Yes | No | No | Yes | composite VLM, SDPA only; PP takes the text tower; the fp8 release needs `halo run convert-glm5-bf16` first |
 | Step-3.7 Flash | Yes | Yes | No | No | Yes | composite VLM, SDPA only; PP takes the text tower; sharded EP saves refused |
-| Muse Spark Open | Yes | No | No | No | No | the recipes train LoRA on the text tower's attention at EP8 (SFT and offline GRPO), and both ran twice on one 8× B300 node; text rows only; the NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only, and its EP4 recipe ran once for 10 steps on four B300s; ETP is refused because each expert's output is normalized before its routing weight; no online RL ([details](../agent-docs/models/muse-spark.md) ↗) |
+| Muse Spark Open | Yes | No | No | No | No | The recipes train LoRA on the text tower's attention at EP8, for SFT and offline GRPO. Both recipes ran twice on one 8× B300 node. Text rows only. The NVFP4 release loads only under `frozen_quantized_experts`, and only with attention adapters. Its EP4 recipe ran once, for 10 steps, on four B300s. ETP is refused because each expert's output is normalized before its routing weight. No online RL ([details](../agent-docs/models/muse-spark.md) ↗) |
 | Any other HF causal LM | — | — | No | if the model has a `tp_plan` | No | a dense model without a TP plan raises under TP |
 
-EP+CP runs wherever EP and CP both run, and EP+TP wherever EP and TP both run.
-[Rollout engines](#rollout-engines) lists online RL per family, and the
-[model pages](../agent-docs/models/README.md) ↗ explain why a family drops a mode.
+See [Rollout engines](#rollout-engines) for online RL per family, and the
+[model pages](../agent-docs/models/README.md) ↗ for why a family drops a mode. EP+CP works wherever
+both EP and CP work, and EP+TP works wherever both EP and TP work.
 
 ## PEFT, quantization and data
 
@@ -265,7 +271,7 @@ EP+CP runs wherever EP and CP both run, and EP+TP wherever EP and TP both run.
 | LoRA | supported under FSDP/DP, EP, CP and pure ETP; pure TP with DP=1 supports native PEFT LoRA for dense SFT only. EP+TP, PP and hybrid CP reject adapters; expert-projection adapters are also refused when `expert_tensor_parallel_size > 1`. LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8), Qwen4-35B-A3B, Inkling-2-Mini (on one GPU) and Inkling-2-Small (over its frozen quantized experts) and, for a few steps or one, Qwen3.8-Flash-Next and Step-3.7 Flash's experts. The other families' LoRA ran on tiny models. |
 | QLoRA | DDP, FSDP and non-hybrid CP only, with the 4-bit base replicated; ran on dense Qwen3 and on gpt-oss-20b with stock experts; rejected by both online RL methods and by offline GRPO under CP |
 | Adapter merge | `halo run merge-peft-adapters` writes a standalone checkpoint, native EP expert LoRA included (on GPT-OSS: a BF16 base); `merge_expert_lora_on_save: true` merges at save time instead. An adapter on Inkling 2's packed experts has no merged export; `halo run export-engine-adapter` writes a saved adapter as the directory a rollout server loads ([Checkpoints](checkpoints.md#serving-the-result)) |
-| FP8 / FP4 MoE QAT and export | experimental: simulated backend for QAT, `quantize-to-lowp` for export; `--export_format compressed-tensors` writes the layout vLLM 0.32.0's compressed-tensors loader reads, for dense models and MoE checkpoints that store one tensor per gated expert (fused-expert families and Nemotron-H's gateless experts are refused); `lowp_backend: native` runs the MoE experts on DeepGEMM for `fp8` and `mxfp4`, SFT only, no expert TP, on a Blackwell image with DeepGEMM 2.8.2 ([Serving the export with vLLM](../agent-docs/optimization/low-precision-moe-kernels.md#serving-the-export-with-vllm) ↗); under `moe_backend: mok` it runs Mixture-of-Kittens' MXFP8 kernels instead, `fp8` forward and backward only ([Mixture-of-Kittens backend](../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend) ↗) |
+| FP8 / FP4 MoE QAT and export | Experimental. The simulated backend is for QAT, and `quantize-to-lowp` is for export. `--export_format compressed-tensors` writes the layout that vLLM 0.32.0's compressed-tensors loader reads. It works for dense models and MoE checkpoints that store one tensor per gated expert (fused-expert families and Nemotron-H's gateless experts are refused). `lowp_backend: native` runs the MoE experts on DeepGEMM for `fp8` and `mxfp4`, for SFT only and without expert TP, on a Blackwell image with DeepGEMM 2.8.2 ([Serving the export with vLLM](../agent-docs/optimization/low-precision-moe-kernels.md#serving-the-export-with-vllm) ↗). Under `moe_backend: mok` it runs Mixture-of-Kittens' MXFP8 kernels instead, for the `fp8` forward and backward only ([Mixture-of-Kittens backend](../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend) ↗) |
 | FP8 rollouts (`rollout_weight_precision: fp8_block`) | online GRPO on vLLM and async GRPO on either engine, on Qwen3.5/3.6 MoE only; ran on Qwen3.5-35B-A3B; refused beside adapter sync and QLoRA ([FP8 rollouts](../agent-docs/infrastructure/rollout-servers.md#fp8-rollouts) ↗) |
 | Muon, FlashAdamW | supported optimizer options, except under PP |
 | HuggingFace, local and `s3://` datasets | supported; offline tokenize, pack and shard with `halo run prepare-dataset` |
@@ -279,17 +285,15 @@ exact.
 
 ## Validation
 
-The GPU tests run on 8× B300 machines. See
-[Release validation](../agent-docs/infrastructure/ci.md#release-validation) ↗ for the runs the
-current release was validated with, and
-[Verified topologies](../agent-docs/parallelism/multi-node.md#verified-topologies) ↗ for those on
-more than one machine.
+The GPU tests run on 8× B300 machines. The runs that the current release was validated with are in
+[Release validation](../agent-docs/infrastructure/ci.md#release-validation) ↗, and those on more
+than one machine are in
+[Verified topologies](../agent-docs/parallelism/multi-node.md#verified-topologies) ↗.
 
 ## Limits
 
-- No hosted training UI and no hyperparameter search.
-- No tested end-to-end Hub upload. Upload the final checkpoint yourself
+- There is no hosted UI for training and no hyperparameter search.
+- There is no tested end-to-end upload to the Hub. Upload the final checkpoint yourself
   ([Checkpoints](checkpoints.md#uploading-to-the-huggingface-hub)).
-- Advanced parallelism support is per family, not automatic.
-- vLLM and SGLang run in their own containers, outside the training
-  environment.
+- Support for advanced parallelism is per family, not automatic.
+- vLLM and SGLang run in their own containers, not in the training environment.

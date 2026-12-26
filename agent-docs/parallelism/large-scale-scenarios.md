@@ -1,17 +1,18 @@
 # Large-Scale Scenarios for Qwen3.5-397B-A17B
 
-This page has the per-rank memory arithmetic, reachable parallelism layouts and launch recipes for
-`Qwen/Qwen3.5-397B-A17B` on 2, 3, 4 and 8 nodes of 8 × B300 (288 GB). Every constraint here
-is enforced in code and named by its symbol. The memory columns are arithmetic from the shape below,
-so treat them as a plan. The mechanisms are on
-[Multi-Node](multi-node.md), [Expert Parallelism](expert-parallelism.md),
+This page gives the memory arithmetic per rank, the parallelism layouts that are reachable and the launch
+recipes for `Qwen/Qwen3.5-397B-A17B` on 2, 3, 4 and 8 nodes of 8 × B300 (288 GB). Every constraint here is
+enforced in code and is referred to by its symbol. The memory columns are arithmetic based on the shape below,
+so treat them as a plan.
+
+The mechanisms are explained on [Multi-Node](multi-node.md), [Expert Parallelism](expert-parallelism.md),
 [Launch Recipes](launch-recipes.md), [Qwen3.5](../models/qwen3_5.md) and
 [GPU Training Theory → Why N GPUs are not N times faster](../reference/gpu-training-theory.md#why-n-gpus-are-not-n-times-faster).
 
-Two things decide every cell, and they pull in opposite directions. `nvlink_domain_size` decides whether
-EP's per-layer all-to-all stays on NVLink or crosses the slow fabric. The routed experts are 386.5 B of the
-396.8 B total, and only `X = ep_size × expert_tp_size` shards them, so they need `X ≥ 16` to fit at 8 bytes
-per parameter.
+Two things determine every cell, and they pull in opposite directions. `nvlink_domain_size` determines whether
+the per-layer all-to-all of EP stays on NVLink, or goes over the slow fabric. The routed experts make up 386.5
+B of the 396.8 B total, and only `X = ep_size × expert_tp_size` shards them, so you need `X ≥ 16` for them to
+fit at 8 bytes per parameter.
 
 On an 8-GPU domain, `X ≥ 16` forces the EP group across the domain boundary. The other way across it
 is [Pipeline parallelism](pipeline-parallelism.md), where whole-node stages keep EP on NVLink, but
@@ -19,52 +20,59 @@ that has costs that matter for this model ([Pipeline-parallel cells](#pipeline-p
 
 ## NVLink domain width
 
-`nvlink_domain_size` (auto = `gpus_per_node`; set `NVLINK_DOMAIN_SIZE` on NVL72) is the unit of
-locality every validator divides by, and it decides which axis can go over RDMA. The dispatcher decides
-this from topology alone. When `EPConfig.spans_domains = num_domains > 1 and not node_local`
-(`halo/distributed/expert_parallel/config.py`) holds, the elastic backend sets `EP_DISABLE_GIN=0`,
-turning Gin on.
+`nvlink_domain_size` is the unit of locality that all the validators divide by. It also decides which
+axis can go over RDMA.
 
-`num_domains` counts NVLink domains, not OS nodes, so a group inside one NVL72 rack stays on NVLink
-even though it spans up to 18 hosts.
+By default it is `gpus_per_node` (auto). On NVL72 you need to set `NVLINK_DOMAIN_SIZE`.
 
-At `ep_scope=global` across domains, this model's 60 MoE layers put 240 all-to-alls over the EP group
-on that fabric per microbatch. The count is arithmetic from the layer count and the autograd graph:
-each MoE layer issues a forward dispatch and combine, plus their two backward mirrors.
+The dispatcher decides from the topology alone whether EP goes over RDMA. When
+`EPConfig.spans_domains = num_domains > 1 and not node_local`
+(`halo/distributed/expert_parallel/config.py`) is true, the elastic backend sets `EP_DISABLE_GIN=0`,
+which turns Gin on. Here `num_domains` is the number of NVLink domains, not the number of OS nodes. So
+a group that is inside a single NVL72 rack stays on NVLink, although it spans up to 18 hosts.
 
-The mirrors come from `DeepEPDispatchFunction.backward`, a combine, and `DeepEPCombineFunction.backward`, a
-dispatch (`halo/distributed/expert_parallel/deepep/dispatcher.py`). Under gradient checkpointing, recompute
-replays cached results without issuing new collectives, so the count stays at 240. The cache is itself a memory
-term ([GC replay cache](#per-rank-memory-model)).
+If you use `ep_scope=global` across domains, this model does 240 all-to-alls per microbatch over the EP
+group on the RDMA fabric. The number is arithmetic from the 60 MoE layers and the structure of the
+autograd graph. Each MoE layer does a dispatch and a combine in the forward, and then does their two
+mirrors in the backward.
 
-Over EFA, the cost is worse than the count suggests, because cross-domain dispatch is latency-bound
-there. Its layout exchange round-trips through a CPU proxy, so its cost grows with the number of
-cross-node operations, not with the bytes
-([DeepEP → AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)).
+The mirrors of the forward collectives are in `DeepEPDispatchFunction.backward`, which does a combine, and
+`DeepEPCombineFunction.backward`, which does a dispatch, both in
+`halo/distributed/expert_parallel/deepep/dispatcher.py`.
 
-- **Domain = 8** (a standard 8 × B300 node). For models that fit at `ep_group_size <= 8`, node-local
-  EP groups are replicated across domains as DP replicas, and their cross-replica average is
-  deferred to a post-backward sweep ([Multi-Node](multi-node.md#deferred-cross-replica-sync)), so
-  there is no per-layer traffic on RDMA.
+If you use gradient checkpointing, the recompute phase does not issue any new collectives. It replays from the
+cache, so the number of all-to-alls does not change. It is still 240. The cache is also a memory term, see
+[GC replay cache](#per-rank-memory-model).
 
-    At 397B the experts alone are 386 GB per rank, which does not fit, so the EP group must cross
-    the domain boundary at global scope or PP must split the layers across domains. If your fabric
-    is latency-bound, narrow the dispatch group with EP+ETP ([Recommended cell](#recommended-cell)).
+Over EFA, the cost of these collectives is worse than the count suggests, because cross-domain dispatch is
+latency-bound over EFA. The layout exchange requires a round trip through a CPU proxy, so its cost scales with
+the number of cross-node operations, not with the bytes. See
+[DeepEP → AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa).
+
+- **Domain = 8** (a standard 8 × B300 node). If the model fits at `ep_group_size <= 8` then the EP
+  groups are local to the node and replicated over the domains as DP replicas. The average over the
+  replicas is deferred to a post-backward sweep
+  ([Multi-Node](multi-node.md#deferred-cross-replica-sync)), so there is no RDMA traffic per layer.
+
+    At 397B, the experts alone take up 386 GB per rank, which does not fit. You must then either let
+    the EP group cross the domain boundary at global scope, or put the layers on different domains
+    with PP. If your fabric is latency-bound, narrow the dispatch group with EP+ETP (see
+    [Recommended cell](#recommended-cell)).
 
 - **Domain = 72** (GB200/GB300 NVL72). With a node-scope EP group, any width that divides the
   declared domain works over NVLink and `requires_rdma` stays false, which makes wide EP the
   attractive shape.
 
-    For this model, that means declaring a 64-wide domain ([Recommended cell](#recommended-cell));
-    see [Scale & Limits](../reference/scale-and-limitations.md) for the fabric check and bring-up
-    advice.
+    For this model, that means declaring a 64-wide domain ([Recommended cell](#recommended-cell)).
+    The fabric check and bring-up advice are in
+    [Scale & Limits](../reference/scale-and-limitations.md).
 
 ## Model shape
 
-The fields come from `hf_hub_download("Qwen/Qwen3.5-397B-A17B", "config.json")` at revision
+The fields below all come from `text_config` (`qwen3_5_moe_text`) of the config at
+`hf_hub_download("Qwen/Qwen3.5-397B-A17B", "config.json")`, revision
 `8472618112abcbd45acbcdc58436aff4233c23f7`. The checkpoint is a VLM
-(`architectures: ["Qwen3_5MoeForConditionalGeneration"]`, `model_type: qwen3_5_moe`), and every field
-below is from `text_config` (`qwen3_5_moe_text`).
+(`architectures: ["Qwen3_5MoeForConditionalGeneration"]`, `model_type: qwen3_5_moe`).
 
 | Field | Value | Field | Value |
 |---|---|---|---|
@@ -76,9 +84,9 @@ below is from `text_config` (`qwen3_5_moe_text`).
 | `shared_expert_intermediate_size` | 1024 (one shared expert per layer) | `tie_word_embeddings` | **false** (top level) |
 | `intermediate_size` | absent — no dense FFN | `max_position_embeddings` | 262144 |
 
-`layer_types` is `["linear_attention"]*3 + ["full_attention"]` repeated 15×, which gives
+`layer_types` is `["linear_attention"]*3 + ["full_attention"]` repeated 15 times, so the model has
 45 gated-DeltaNet layers and 15 full-attention layers (`full_attention_interval: 4`). The linear
-layers carry `linear_num_value_heads: 64`, `linear_num_key_heads: 16`, head dims 128,
+layers have `linear_num_value_heads: 64`, `linear_num_key_heads: 16`, head dims of 128 and
 `linear_conv_kernel_dim: 4`.
 
 These parameter counts are derived from those fields (the fused expert layout is
@@ -123,76 +131,94 @@ post-backward sweep ([Multi-Node](multi-node.md#deferred-cross-replica-sync)).
 | GC replay cache (EP) | `L_moe·b·S·(r·(2·H_pad + 12·k) + 2·H_pad)` | **35 / 40 / 42 GB** at `b1 s8192`, `ep` = 16 / 32 / 64; 4× at `s32768` |
 | Load-time peak (separate) | `2·(P_ne + P_e/ep_size)` | see the `Load` column |
 
-The 8 bytes per parameter are 2 for the weight, 2 for the gradient and 4 for optimizer state.
-`AdamWBF16` (`halo/optimizers/adamw_bf16.py`) allocates `exp_avg` and `exp_avg_sq` with
-`zeros_like(p)`, so both are bf16 and there is no master copy and no error-feedback buffer.
-`fp32_grad_reduce` upcasts only inside the reduce, with no storage.
-The stock AdamW is refused under EP unless `fp32_non_ep_params` is set ([why](../optimization/bf16-optimizer.md#usage)),
-and fp32 expert masters (`fp32_experts`) would take the expert term to 16 bytes per parameter, where no cell below fits.
+The 8 bytes per parameter come from 2 bytes for the weight, 2 bytes for the gradient, and 4 bytes for the
+optimizer state.
 
-The activation term is one bf16 layer input per layer (`2·L·H·b·S`) plus the recomputed layer's
-expert intermediates (`6·k·I_moe·b·S`: gate_up, SiLU product, down input at top-`k` = 10). The
-45 linear layers also hold an fp32 recurrent state of
-`64 × 128 × 128 × 4 B ≈ 4 MB` per sequence per layer (≈190 MB at `b=1`).
+For `AdamWBF16` (`halo/optimizers/adamw_bf16.py`), `exp_avg` and `exp_avg_sq` are both bf16, because they are
+allocated with `zeros_like(p)`. There is no master copy and no error-feedback buffer. `fp32_grad_reduce` only
+upcasts within the reduce and uses no extra storage.
 
-The GC replay cache lets the recompute skip the all-to-all
+Halo refuses the stock AdamW with EP, unless you set `fp32_non_ep_params`
+([why](../optimization/bf16-optimizer.md#usage)). Fp32 expert masters (`fp32_experts`) would make the term 16
+bytes per parameter for the experts and none of the cells below would fit.
+
+The activation term has one bf16 layer input per layer (`2·L·H·b·S`). It also includes the expert
+intermediates of the one layer that is being recomputed, which are `6·k·I_moe·b·S` (gate_up, SiLU product and
+down input at top-`k` = 10).
+
+The 45 linear layers also have an fp32 recurrent state of `64 × 128 × 128 × 4 B ≈ 4 MB` per sequence per
+layer, which adds up to about 190 MB at `b=1`.
+
+The GC replay cache is what lets the recompute skip the all-to-all
 ([DeepEP → How Halo drives DeepEP](../infrastructure/deepep.md#how-halo-drives-deepep)). Each MoE
-layer keeps the received tokens from its first pass (`[R, H_pad]` bf16), their top-`k` expert ids
-(int64) and weights (fp32), and its combined output (`[b·S, H_pad]` bf16). Every layer's cache is
-alive when the backward starts.
+layer keeps the tokens it received in its first pass, which are `[R, H_pad]` in bf16, plus their
+top-`k` expert ids (int64) and weights (fp32), and its combined output (`[b·S, H_pad]` in bf16). All
+of the layers' caches are live when the backward starts.
 
 DeepEP sends a token once per destination rank, so `R = r·b·S`, where `r` is the number of distinct
 ranks a token's top-`k` experts land on. Under uniform routing this is
-`ep·(1 − C(E − E/ep, k) / C(E, k))`, which is 7.7 / 8.8 / 9.4 at `ep` = 16 / 32 / 64. `H_pad` is the
-hidden size rounded up to a multiple of 256 on the elastic backend and the hidden size itself on
-legacy (both 4096 here). Under EP+ETP `r` counts the `ep_size`-wide dispatch group, and under PP
-each in-flight microbatch holds its own. At this model the cache is 8–9× the activation term, and it
-decides the 2-node cells.
+`ep·(1 − C(E − E/ep, k) / C(E, k))`, which is 7.7 / 8.8 / 9.4 for `ep` = 16 / 32 / 64.
 
-ZeRO-3 would remove the 19 GB resident term but is rejected under EP and under TP+DP
-(`_reject_fsdp_settings`). Every layout on this page is EP, so
-`fsdp_reshard_after_forward: false` is mandatory.
+`H_pad` is the hidden size rounded up to a multiple of 256 on the elastic backend and the hidden
+size itself on legacy (both 4096 for this model).
 
-A B300's driver reports 287.4 GB (267.7 GiB, NVIDIA says 288 GB), and reserved memory, which is higher
-than allocated, counts against this. [Nemotron-H's 32,000-token recipe](../models/nemotron-h.md#memory)
-allocates 227–235 GB and reserves 268–283 GB, 98.5% of the 287.4 GB on its top rank (computed). The
-plans count allocated memory, so the matrix marks a cell between 230 and 260 GB with a warning sign and
-one above 260 GB with a cross.
+Under EP+ETP, `r` counts the `ep_size`-wide dispatch group. Under PP, each in-flight microbatch has
+its own cache.
 
-The DeepEP arena is a separate term, allocated once per model and shared by every layer. It is receive-side and
-grows linearly with dispatch-group width: at this model's `hidden=4096`, `top_k=10`, an `ep64` group at 8192
-tokens per rank costs 4.06 GiB on top of the columns below
-([DeepEP → Buffer sizing](../infrastructure/deepep.md#buffer-sizing) has the formula and growth law). A build or
-grow takes 1.5x the capacity needed, so the arena can sit up to 1.5x above that figure.
+At this model, the cache is 8–9× the activation term, and it decides the 2-node cells.
 
-This does not change the `ep_size` choice at any of these cells, since a wide dispatch group still
-saves more expert memory than its larger arena takes. The one exception is
-`HALO_EP_CAPACITY_DEDUP=0`, which gives every layer its own arena, so that figure is multiplied by
-the 60 MoE layers, giving 243.8 GiB, which exceeds the card.
+ZeRO-3 would remove the 19 GB resident term, but it is rejected with EP, and also with TP+DP
+(`_reject_fsdp_settings`). Every layout on this page uses EP, so `fsdp_reshard_after_forward: false` is
+required.
 
-If the arena does not fit, the error is a CUDA OOM inside `ElasticBuffer` at the first MoE forward,
-after the whole model has loaded, and it does not mention EP capacity.
+The B300 has 287.4 GB of memory as reported by the driver, which is 267.7 GiB. NVIDIA says it has 288
+GB. Reserved memory counts against the memory reported by the driver, and is higher than allocated
+memory. The 32,000-token recipe for [Nemotron-H](../models/nemotron-h.md#memory) allocates 227–235 GB
+and reserves 268–283 GB, which is 98.5% of the 287.4 GB on its top rank (computed).
+
+The plans are based on allocated memory, so in the matrix a cell that is between 230 and 260 GB has a
+warning sign and a cell above 260 GB has a cross.
+
+The DeepEP arena is another term that is separate from the columns below. It is allocated once per model and
+shared across all the layers. It is receive-side and grows linearly with the dispatch group width. At this
+model, with `hidden=4096` and `top_k=10`, an `ep64` group at 8192 tokens per rank uses 4.06 GiB on top of the
+columns below. [DeepEP → Buffer sizing](../infrastructure/deepep.md#buffer-sizing) has the formula and the
+growth law.
+
+A build or grow of the arena takes 1.5x the capacity it needs, so the arena can be as much as 1.5x the figure
+above.
+
+The arena does not change the choice of `ep_size` in any of these cells, since a wide dispatch group still
+saves more expert memory than the larger arena costs. The one exception is `HALO_EP_CAPACITY_DEDUP=0`, which
+gives each layer its own arena. In that case, that figure is multiplied by the 60 MoE layers, giving 243.8
+GiB, which exceeds the card.
+
+If the arena does not fit, you get a CUDA OOM error in `ElasticBuffer` the first time the model does
+a MoE forward, after it has already finished loading. The error does not mention EP capacity.
 
 ## What loads at all
 
-Only three loaders shard at load time: `WeightAction.EXPERT_SHARD`
-(`halo/model_loading/lazy_safetensors/`, planned by `WeightPlanner` in
-`halo/model_loading/parallel/lazy_plan.py`), the PP stage loader (its stage's layers, plus the EP
-slice under PP+EP) and HF `tp_plan="auto"` for dense models.
+Only three loaders shard at load time. The first is `WeightAction.EXPERT_SHARD`, from
+`halo/model_loading/lazy_safetensors/`. It is planned by `WeightPlanner`, in
+`halo/model_loading/parallel/lazy_plan.py`. The second loader is the PP stage loader. It only loads
+the layers that belong to the stage, and also the EP slice under PP+EP. For a dense model, there is
+HF's `tp_plan="auto"`.
 
-Every other branch of `_dispatch_model_loading` materializes all 396.8 B on a single GPU, which is
-794 GB and never starts. That rules out plain FSDP2, pure TP (MoE TP has no shard-aware load), pure
-ETP (`ep_size == 1` sets `experts_per_rank = num_experts`, so every rank reads every expert) and pure
-CP before any memory argument. A dense model hits the same ceiling: plain FSDP2/DDP loads it whole
-onto every GPU, and TP is the way past one GPU
-([Data Parallelism](data-parallelism.md#fsdp2-strategy-by-mode)).
+Every other branch of `_dispatch_model_loading` loads the full 396.8 B model, 794 GB, onto a single
+GPU, so it never starts. Before any memory argument, this already rules out plain FSDP2 and pure CP.
+It also rules out pure TP, because MoE TP has no shard-aware load. It rules out pure ETP as well,
+since `ep_size == 1` sets `experts_per_rank = num_experts`, so every rank loads all the experts.
 
-The EP lazy loader slices by `ep_size`, not `X`, because ETP partners share `dispatch_ep_rank` and load
-the same experts at full intermediate width. The intermediate dim is split later, at EP patching time, in
-`_init_fused_glu_params` and `_store_separate_glu_params`
-(`halo/distributed/expert_parallel/moe_layer/compute.py`), which also hold one layer's full-width original
-alongside the new shard. So `ep2 + etp8` holds `ep16`'s expert and non-expert shares and a 407 GB load
-peak.
+A dense model has the same problem. Plain FSDP2/DDP loads the whole model onto every GPU, and TP is
+the way past one GPU ([Data Parallelism](data-parallelism.md#fsdp2-strategy-by-mode)).
+
+The EP lazy loader does not slice by `X`. It slices by `ep_size`, because ETP partners share the same
+`dispatch_ep_rank`, and so they load the same experts, at full intermediate width. The intermediate
+dimension is split later, at EP patching time, in `_init_fused_glu_params` and
+`_store_separate_glu_params` (`halo/distributed/expert_parallel/moe_layer/compute.py`). Those also hold
+one layer's full-width original, alongside the new shard.
+
+So `ep2 + etp8` holds the same expert and non-expert shares as `ep16`, but its load peaks at 407 GB.
 
 ## Scenario matrix
 
@@ -223,7 +249,7 @@ NVLink.
 | **4** (32) | **`ep32` global** | 32 | 32 | 97 | 28 | **169** | 303 | 45 | ✓ |
 | 4 | `ep4` + `etp8` global | 32 | 4 | 97 | 28 | 149 | 221 | 214 | ✓ experimental axis |
 | 4 | `ep32` global + `tp8` | 32 | 4 | 97 | 39 | 180 | 314 | 45 | ✓ but strictly worse than `ep32` |
-| 4 | `ep16` global × 2 replicas | 16 | 32 | 193 | 31 | 263 | 383 | 69 | ✗ as `ep16` at 2 nodes; both groups still span all 4 domains (4 contiguous ranks per domain, column-block layout), so dispatch stays on RDMA. The win here is the narrower 16-rank dispatch group, not domain locality |
+| 4 | `ep16` global × 2 replicas | 16 | 32 | 193 | 31 | 263 | 383 | 69 | ✗ as `ep16` at 2 nodes. Both groups still cover all 4 domains with 4 contiguous ranks in each (column-block layout), so dispatch stays on RDMA. The benefit here comes from the narrower 16-rank dispatch group, not from domain locality |
 | 4 | `pp4` × `ep8` node | 8 per stage | 8 | 103 | 16 | 154 | 258 | 36 | ✓ EP on NVLink and no 8192 tokens/rank cap, at the [PP costs](#pipeline-parallel-cells); ⚠ at 32k |
 | **8** (64) | **`ep64` global** | 64 | 64 | 48 | 27 | **122** | 263 | 33 | ✓ memory to spare; tokens/rank still capped at 8192 |
 | 8 | `ep8` + `etp8` global | 64 | 8 | 48 | 27 | 108 | 206 | 117 | ✓ EFA-latency pick, experimental axis |
@@ -232,37 +258,41 @@ NVLink.
 | any | plain FSDP2 · pure TP · pure ETP · pure CP | — | — | — | — | — | — | **794** | ✗ no shard-aware load |
 | any | any EP + CP | — | — | — | — | — | — | — | ✗ `reject_unsupported_ulysses_model` |
 
-No single-node shape can train this model. Routed experts are only ever divided by `X`, which is at
-most 8 on 8 GPUs, so every legal single-node shape puts the same 386 GB of expert state on each GPU,
-which is more than a B300's 288 GB.
+There is no single-node shape that can train this model. The only way to split the routed experts is
+by `X`, and `X` is at most 8 on 8 GPUs. So in every legal single-node shape, each GPU has to hold
+the same 386 GB of expert state, which is more than the 288 GB of a B300.
 
-The floor is two nodes with `ep16 --ep_scope=global`, and a run only fits there with frozen layers
-or at `s4096`. Four nodes is the first comfortable size. On a single node, the way out is to freeze
-the experts, with either LoRA on EP experts or `unfreeze_layers_patterns`, which by arithmetic takes
-them from 8 to 2 bytes per parameter. No run has validated the cell.
+The minimum is two nodes with `ep16 --ep_scope=global`. Even that only fits with frozen layers or at
+`s4096`. Four nodes is the first comfortable size. To run on one node, freeze the experts, either
+with LoRA on EP experts or with `unfreeze_layers_patterns`. By arithmetic, this takes the experts
+from 8 bytes per parameter to 2. No run has validated this cell.
 
-`Steady 32k` is not reachable on the `global` rows. Cross-node EP dispatches `per_device_train_batch_size × max_length`
-tokens per rank in one MoE forward (or, under PP, one microbatch's rows × `max_length`). `reject_unsupported_model`
-refuses a declared budget above `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK` (8192) before any weight is read, and the
-dispatcher re-checks at buffer sizing. Above it, a proxy-GIN dispatch wedges in transit rather than erroring.
+`Steady 32k` is not reachable for the `global` rows. Cross-node EP dispatches
+`per_device_train_batch_size × max_length` tokens per rank in a single MoE forward (or, under PP, one
+microbatch's rows × `max_length`).
 
-So every `ep_scope=global` row is capped at 8192 tokens per rank, whatever its memory column says. The `node`-scope rows
-have no such cap, but intra-node ep8 at about 64k tokens per rank or more needs `ep_buffer_backend: legacy`
-([DeepEP → Transport backend](../infrastructure/deepep.md#transport-backend)).
+`reject_unsupported_model` refuses a declared budget above `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK` (8192) before
+any weight is read, and the dispatcher checks the budget again when it sizes the buffers. Above that ceiling,
+a proxy-GIN dispatch wedges in transit, rather than erroring.
 
-TP is a net loss for this model. `apply_tp_to_attention_only` shards only q/k/v/o of the 15
-full-attention layers, 1.57 B of the 10.25 B non-expert parameters. Embeddings and `lm_head` are
-replicated by design, and the 45 gated-DeltaNet layers are not touched. `_find_attention` looks for
-`self_attn`, `attention`, and `attn`, but the linear block is `linear_attn`, so the loop skips those
-layers and warns which ones it left replicated.
+So every `ep_scope=global` row is capped at 8192 tokens per rank, regardless of what its memory column says.
+The `node`-scope rows have no such cap, but intra-node ep8 at about 64k tokens per rank or more needs
+`ep_buffer_backend: legacy` ([DeepEP → Transport backend](../infrastructure/deepep.md#transport-backend)).
 
-TP also divides `data_parallel_size`, and therefore `F`, which raises the non-expert term.
+TP is a net loss for this model. It shards only 1.57 B of the 10.25 B non-expert parameters, because
+`apply_tp_to_attention_only` covers the q/k/v/o of the 15 full-attention layers and nothing else. The
+embeddings and `lm_head` are replicated by design. The 45 gated-DeltaNet layers are not touched either:
+`_find_attention` looks for `self_attn`, `attention` and `attn`, but the linear block is called
+`linear_attn`, so the loop skips these layers with a warning that says which ones it left replicated.
 
-CP is not supported. `reject_unsupported_ulysses_model`
+In addition to sharding so few parameters, TP divides `data_parallel_size`, which reduces `F` and increases
+the non-expert term.
+
+CP is not supported, because of the linear layers. `causal_conv1d_fn` needs a cross-rank halo, and
+`chunk_gated_delta_rule` is a recurrent scan. So `reject_unsupported_ulysses_model`
 (`halo/distributed/context_parallel/model_rules.py`) raises on `Qwen3_5MoeGatedDeltaNet` and, on a meta
-shell, on any `linear_attention` entry in `layer_types`, because `causal_conv1d_fn` needs a cross-rank halo
-and `chunk_gated_delta_rule` is a recurrent scan. Long context comes from the activation headroom at 4–8
-nodes.
+shell, on any `linear_attention` entry in `layer_types`. You get long context from the activation headroom
+at 4–8 nodes.
 
 ## The 3-node case
 
@@ -270,65 +300,72 @@ nodes.
 nvlink_domain_size == 0` passes, and `ParallelismConfig` validates world 24 exactly as it does world
 16. What fails is the model, at both EP scopes.
 
-At world 24, global-scope EP must be a multiple of 3. `CrossNodeLayout` (built by
-`_reject_ep_group`) requires `ep_group_size % num_domains == 0` with `num_domains = 3`, and
-`nvlink_domain_size % members_per_domain == 0`, which leaves exactly `ep_size ∈ {3, 6, 12, 24}`.
-Since `512` is `2⁹`, every one of these fails `512 % ep_size == 0`.
+The only sizes that global-scope EP can take at world size 24 are multiples of 3. `CrossNodeLayout`,
+which is created by `_reject_ep_group`, requires `ep_group_size % num_domains == 0`, where
+`num_domains = 3`, and also requires `nvlink_domain_size % members_per_domain == 0`. That
+combination leaves only `ep_size ∈ {3, 6, 12, 24}`. Since `512` is `2⁹`, all of those fail the
+`512 % ep_size == 0` check in `reject_unsupported_model`, which raises off `config.json` at the top
+of the model load, before any process group is created.
 
-`reject_unsupported_model` raises that off `config.json` at the top of the model load, before any
-process group. `_reject_ep_group` refuses the rest at global scope, in order: `ep_size=16` first, on
-`reject_cross_node_ep_group` (`24 % 16 ≠ 0`), then `ep_size ∈ {2, 4, 8}` on `CrossNodeLayout`,
-because they cannot tile 3 domains equally.
+`_reject_ep_group` rejects the rest of the options at the global scope. It first rejects
+`ep_size=16` on `reject_cross_node_ep_group`, since `24 % 16 ≠ 0`, and then rejects
+`ep_size ∈ {2, 4, 8}` on `CrossNodeLayout`, since they cannot evenly tile the 3 domains.
 
-The single EP+ETP shape at world 24 is `ep_size=3, expert_tp_size=8`, which fails on the same
-divisor.
+At world 24, there is only one EP+ETP shape, `ep_size=3, expert_tp_size=8`, and it fails on the same divisor.
 
-Node-scope EP caps `X` at 8. `_reject_ep_group` requires `nvlink_domain_size % ep_group_size == 0`,
-so `ep_size ∈ {2, 4, 8}`, and you still need `8·P_e/8 = 386 GB` of experts per rank before anything
-else. The same ceiling rules out node-scope EP at 2, 4 and 8 nodes too.
+With node-scope EP, `X` is capped at 8. This comes from `_reject_ep_group`, which requires
+`nvlink_domain_size % ep_group_size == 0`, so `ep_size ∈ {2, 4, 8}`. Even at 8, you still need
+`8·P_e/8 = 386 GB` of experts per rank before anything else. This limit also rules out node-scope EP at 2, 4
+and 8 nodes.
 
-No EP layout works here without PP. At 24 GPUs, only `pp3 × ep8` fits outside experimental PP+ETP. Each stage is
-one node, holding 20, 24 or 16 of the 60 layers, so `ep8` node-local divides the 512 experts and stage 1 carries
-155 GB of them ([Pipeline-parallel cells](#pipeline-parallel-cells)). `pp3 × etp8` also passes the config gate
-with the same expert share per rank, but PP+ETP is only verified on tiny models. `pp3 × ep2` passes the gate but
-does not fit. Without PP, use 2 nodes (`ep16` global) or 4 (`ep32` global).
+There is no EP layout that works here without PP. At 24 GPUs, the only layout that fits outside of
+experimental PP+ETP is `pp3 × ep8`. Each pipeline stage is a single node, containing 20, 24 or 16 of the 60
+layers, so node-local `ep8` divides the 512 experts, and stage 1 has 155 GB of them
+([Pipeline-parallel cells](#pipeline-parallel-cells)). `pp3 × etp8` also passes the config gate, and it has
+the same expert share per rank, but PP+ETP is only verified on tiny models. `pp3 × ep2` passes the config
+gate, but it does not fit. Without PP, use 2 nodes (`ep16` global) or 4 (`ep32` global).
 
 ## Pipeline-parallel cells
 
-`Qwen3_5MoeTextModel` is [PP-registered](pipeline-parallelism.md#model-support), so with whole-node
-stages and `ep8` inside each, every dispatch stays on NVLink and only the boundary activations cross
-RDMA. The default split is head-weighted on the 4-layer `layer_types` period (`[32, 28]` at `pp2`,
-`[20, 24, 16]` at `pp3`, `[16, 16, 16, 12]` at `pp4`). The matrix row is the stage with the highest peak,
-which is stage 0 at `pp2`, and at `pp3` stage 1 at 8k and stage 0 at 32k. It differs from an unsplit run
-in three ways:
+`Qwen3_5MoeTextModel` is [PP-registered](pipeline-parallelism.md#model-support), so you can use whole nodes
+as pipeline stages and keep `ep8` inside a node. All expert dispatch then happens over NVLink and only the
+boundary activations use RDMA. The default pipeline split is head-weighted on the 4-layer `layer_types`
+period, giving `[32, 28]` at `pp2`, `[20, 24, 16]` at `pp3` and `[16, 16, 16, 12]` at `pp4`. The matrix row
+is the stage with the highest peak, which is stage 0 at `pp2`, and at `pp3` is stage 1 at 8k and stage 0 at
+32k.
 
-- the experts and the replicated router and shared expert hold only the stage's layers:
-  `8·P_e·L_stage/60/ep_size`;
-- the FSDP term adds the unsharded stage gradient the schedule holds across the microbatch loop:
-  `4·P_f,stage + 8·P_f,stage/F`, with `F` the stage's 8 ranks;
-- under 1F1B stage `s`, counted from 0, keeps up to `pp_size - s` microbatches' layer inputs and GC replay
-  caches in flight, so stage 0 keeps `pp_size`, and at `pp3` stage 1 keeps the two behind its 198 GB at 8k.
+The memory is different from that of an unsplit run in three ways:
 
-Under PP, the 8192 tokens/rank cross-node dispatch ceiling does not apply (node-local `ep8` still
-needs `ep_buffer_backend: legacy` past about 64k tokens per rank), and 3 nodes become usable. EP is
-still the recommended layout wherever one fits, because of three PP limits:
+- The expert memory is `8·P_e·L_stage/60/ep_size`, since the experts only hold the layers for their PP
+  stage. Similarly, the router and shared expert, which are replicated, only hold the layers for their PP
+  stage.
+- The FSDP memory term is now `4·P_f,stage + 8·P_f,stage/F`, where `F` is the 8 ranks in the stage. The
+  extra memory is the unsharded stage gradient that the schedule holds across the microbatch loop.
+- Under 1F1B, stage `s` (counted from 0) can hold the layer inputs and GC replay caches of up to
+  `pp_size - s` microbatches in flight. Stage 0 therefore holds `pp_size` microbatches. At `pp3`, stage 1
+  holds the two microbatches behind its 198 GB peak at 8k.
 
-- **No router balancing.** The split severs the aux-loss path and Qwen3.5 has no checkpoint slot for a
-  bias, so the run takes `moe_balancing: none` and its 512 experts at top-10 train unbalanced
+With PP you can use 3 nodes, and the per-rank cross-node dispatch ceiling of 8192 tokens does not apply. You
+still need `ep_buffer_backend: legacy` for node-local `ep8` if you go above about 64k tokens per rank.
+
+EP is still the recommended layout wherever one fits, because PP has three limitations:
+
+- **No router balancing.** The split severs the aux loss path, and Qwen3.5 does not have a checkpoint slot for
+  a bias, so the run uses `moe_balancing: none` and its 512 experts at top-10 are trained without balancing
   ([PP + EP](pipeline-parallelism.md#pp--ep-moe)).
-- **The bubble.** With `9 × (pp_size − 1)` microbatches, the bubble stays at 10%, and
-  `per_device_train_batch_size` must be a multiple of the microbatch count
+- **The bubble.** The bubble stays at 10% when you use `9 × (pp_size − 1)` microbatches, and
+  `per_device_train_batch_size` must be a multiple of the number of microbatches
   ([Configuration](pipeline-parallelism.md#configuration)).
-- **The PP refusals.** `save_sharded_ep`, PEFT and expert LoRA, and layer-indexed
-  `unfreeze_layers_patterns` are refused ([Rejected combinations](pipeline-parallelism.md#rejected-combinations)),
-  and `fp32_grad_reduce` doubles the held stage gradient
+- **The PP refusals.** `save_sharded_ep`, PEFT and expert LoRA, and layer-indexed `unfreeze_layers_patterns`
+  are refused ([Rejected combinations](pipeline-parallelism.md#rejected-combinations)), and `fp32_grad_reduce`
+  doubles the held stage gradient
   ([Attention, masks, and checkpointing](pipeline-parallelism.md#attention-masks-and-checkpointing)).
 
 ## Recommended cell
 
-On an 8-GPU domain, every EP-only layout puts the dispatch on RDMA. Pick the widest EP group that
-loads, and narrow the dispatch group (EP+ETP) if the fabric is latency-bound. PP keeps the dispatch
-on NVLink, at the [costs above](#pipeline-parallel-cells).
+Any EP-only layout uses RDMA for the dispatch on an 8-GPU domain. Use the widest EP group that
+loads, and narrow the dispatch group (EP+ETP) if you are latency-bound on the fabric. PP keeps the
+dispatch on NVLink, at the [costs above](#pipeline-parallel-cells).
 
 | Nodes | Cell | Crosses on | Steady `b1 s8192` | Why |
 |---|---|---|---:|---|
@@ -340,38 +377,36 @@ on NVLink, at the [costs above](#pipeline-parallel-cells).
 **On NVL72, declare a 64-GPU domain, not 72.** `_reject_ep_group` requires
 `nvlink_domain_size % ep_group_size == 0`, and `72 % 64 = 8`.
 
-At `NVLINK_DOMAIN_SIZE=72`, only `ep2` and `ep72` pass validation: `ep4`/`ep8` are caught by the racy-EP guard (which
-is scope-blind on a single domain) and `ep16`/`ep32`/`ep64` by the divisibility rule. `512 % 72 ≠ 0` then rejects
-`ep72` at model load, so of these widths a 512-expert model only keeps `ep2`, whose `8·P_e/2` of expert state per
-rank does not fit on any GPU.
+At `NVLINK_DOMAIN_SIZE=72`, only `ep2` and `ep72` pass validation. The racy-EP guard, which is scope-blind on
+a single domain, rejects `ep4` and `ep8`, and the divisibility rule rejects `ep16`, `ep32` and `ep64`. Then
+`ep72` is rejected at model load, because `512 % 72 ≠ 0`. Of these widths, that leaves `ep2` for a 512-expert
+model, and its `8·P_e/2` of expert state per rank does not fit on any GPU.
 
-The working recipe is `NVLINK_DOMAIN_SIZE=64` over 16 of the rack's 18 compute trays, with
-`ep_size=64, ep_scope=node`. This gives one dispatch group per rack, 8 experts per rank and about 48 GB of expert
-state, with `requires_rdma` false. The cost is 8 of 72 GPUs idle, 11%. The domain is the tiling unit, so the
-legal `ep_group_size` values are its divisors ([Multi-Node](multi-node.md#gb200gb300-nvl72-multi-node-nvlink)).
+The recipe that works is `NVLINK_DOMAIN_SIZE=64`, over 16 of the rack's 18 compute trays, with
+`ep_size=64, ep_scope=node`. You get one dispatch group per rack, with 8 experts and about 48 GB of expert
+state on each rank, and `requires_rdma` is false. It leaves 8 of the 72 GPUs idle, 11%. The legal
+`ep_group_size` values are the divisors of the domain, because the domain is the tiling unit
+([Multi-Node](multi-node.md#gb200gb300-nvl72-multi-node-nvlink)).
 
-With `world=512` across 8 racks at domain 64, every node-scope `ep_size` that divides 64 is accepted
-(the racy guard is a no-op across multiple domains). `ep64` gives 8 EP groups, one per rack, averaged
-by the deferred cross-replica sweep.
+With `world=512` across 8 racks at domain 64, every node-scope `ep_size` that divides 64 is accepted, because
+the racy guard is a no-op across multiple domains. `ep64` gives you 8 EP groups, one per rack, and the
+deferred cross-replica sweep averages them.
 
-At 2 nodes, freezing layers is the lever. `unfreeze_layers_patterns` leaves untouched parameters at 2 bytes
-each, since they keep the weight but have no gradient or optimizer state. Unfreezing the top 20 of 60 layers,
-plus routers and `lm_head`, halves the expert term from `8·P_e/X` to `4·P_e/X`, from 193 to 97 GB at `X=16`.
+At 2 nodes, the lever is to freeze layers. The parameters that `unfreeze_layers_patterns` leaves untouched
+take 2 bytes each, because they keep the weight but have no gradient or optimizer state. If you unfreeze the
+top 20 of 60 layers, plus the routers and `lm_head`, you halve the expert term from `8·P_e/X` to `4·P_e/X`.
+At `X=16` that takes it from 193 to 97 GB.
 
-If the fabric is the bottleneck, narrow the dispatch group. Cross-node EP over EFA is latency-bound
-in proxy-Gin ([DeepEP → AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)).
+If the fabric is the bottleneck, use a smaller dispatch group. Cross-node EP over EFA is latency bound in proxy-Gin ([DeepEP → AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)).
 
-`ep64` gives each rank 56 cross-node dispatch partners, while `ep8 + expert_tp_size=8` gives the same `X=64`
-with 7, because `_reject_expert_tp` enforces exactly one ETP group per NVLink domain, so
-`expert_tp_size == members_per_domain` and `ep_size == num_domains`. EP+ETP is an experimental axis, and its
-expert-TP reduce happens in token space, outside the span of the DeepEP dispatch and combine.
+With `ep64`, each rank has 56 cross-node dispatch partners. You can get the same `X=64` with `ep8 + expert_tp_size=8`, which gives each rank 7 of them, because `_reject_expert_tp` enforces that there is exactly one ETP group per NVLink domain, so `expert_tp_size == members_per_domain` and `ep_size == num_domains`. EP+ETP is an experimental axis. The expert-TP reduce happens in token space, outside of the span of the DeepEP dispatch and combine.
 
-On InfiniBand, Gin can be device-initiated (IBGDA), which removes the CPU proxy from each operation. Before choosing plain `ep64` there, measure it against `ep8 + etp8`, and size its microbatch against the arena term above. The dispatch group of `ep8 + etp8` is 8 wide, so its arena is an eighth of `ep64`'s at the same tokens/rank.
+On InfiniBand, Gin can be device-initiated (IBGDA), which removes the CPU proxy from each operation. If you are considering plain `ep64` on InfiniBand, you should measure it against `ep8 + etp8` first, and size its microbatch against the arena term above. At the same tokens/rank, the arena of `ep8 + etp8` is an eighth of the arena of `ep64`, because its dispatch group is 8 wide.
 
 ## Launch recipes
 
-Launch one `torchrun` per node. There is no 397B config shipped, so start from the 122B sibling
-config and change it per [YAML knobs](#yaml-knobs).
+Launch one `torchrun` on each node. There is no shipped config for 397B, so start from the 122B
+sibling config and change it per [YAML knobs](#yaml-knobs).
 
 ```bash
 torchrun --nnodes=$NNODES --node_rank=$NODE_RANK --nproc_per_node=8 \
@@ -389,9 +424,10 @@ torchrun --nnodes=$NNODES --node_rank=$NODE_RANK --nproc_per_node=8 \
 
 ### Environment
 
-The fabric env is the standard one from [Multi-Node → RDMA fabrics](multi-node.md#rdma-fabrics) (EFA
-or InfiniBand, proxy GIN), and the rest comes from
-[Launch Recipes](launch-recipes.md#environment-variables). This model changes these variables:
+The usual fabric env (EFA or InfiniBand, proxy GIN) is described in
+[Multi-Node → RDMA fabrics](multi-node.md#rdma-fabrics). For everything else, see
+[Launch Recipes](launch-recipes.md#environment-variables). This model changes the following
+variables:
 
 ```bash
 export DIST_NCCL_TIMEOUT_MINUTES=90    # default 30; a 397B gathered save takes minutes
@@ -401,15 +437,16 @@ export DIST_STORE_TIMEOUT_HOURS=8      # default 4; a single-rank 794 GB downloa
 export NVLINK_DOMAIN_SIZE=64
 ```
 
-`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` works with the `ElasticBuffer` and addresses
-allocator fragmentation under variable-shape packing. It costs throughput under EP, so only set it
-if the run does not fit without it
-([measured](../optimization/throughput-benchmarks.md#allocator-expandable-segments)).
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is compatible with the `ElasticBuffer` and
+addresses allocator fragmentation under variable-shape packing. However, it does come at a cost to
+throughput when using EP
+([measured](../optimization/throughput-benchmarks.md#allocator-expandable-segments)), so only set
+this variable if your run does not fit without it.
 
 ### YAML knobs
 
-Base your config on `examples/sft/qwen3_5/qwen3.5-122b-a10b-ep.yaml`, which is the closest shipped
-shape. The following values differ from it or are load-bearing at 397B:
+Start with `examples/sft/qwen3_5/qwen3.5-122b-a10b-ep.yaml`, the closest shipped shape. The
+following values differ from it or are load-bearing at 397B:
 
 | Knob | Value | Why |
 |---|---|---|
@@ -422,27 +459,29 @@ shape. The following values differ from it or are load-bearing at 397B:
 | `fp32_experts` / `fp32_non_ep_params` | omit | the 35B configs set them; fp32 masters would take the expert term to 16 bytes per parameter and OOM every cell |
 | `text_only_model` | `true` | loads `Qwen3_5MoeForCausalLM`, which drops the vision tower and MTP tail from the build and the export ([Qwen3.5 → EP layer](../models/qwen3_5.md#ep-layer)). `aux_loss` trains on either class |
 | `moe_balancing` | `aux_loss` | trains and exports by construction. Strict `bias_update` raises, since Qwen3.5 has no checkpoint slot for a routing bias ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)) |
-| `router_balancing_rate` | well below `1e-3`, only under `bias_update_transient` (the 122B recipe's mode) | refused under an explicit `aux_loss` or `none`. The sign step lands on softmax probabilities, whose uniform scale is `1/512` here — the default γ is ~50% of it |
+| `router_balancing_rate` | well below `1e-3`, only under `bias_update_transient` (the 122B recipe's mode) | refused under an explicit `aux_loss` or `none`. The sign step is applied to softmax probabilities. With their uniform scale at `1/512` here, the default γ is ~50% of that scale |
 | `fp32_router` | `true` | +1 GB per rank (the 0.13 B router weights at 16 B/param, not in the matrix columns) |
 | `fp32_grad_reduce` | `true` | a bf16 reduce's error grows with world size (fp32 is about 2.2× tighter on 8 GPUs, [BF16 optimizer](../optimization/bf16-optimizer.md#master-weight-and-grad-reduce-options)); no storage cost outside PP, where it doubles the held stage gradient |
 | `use_grouped_gemm` / `use_liger_kernel` | `true` / `true` | one grouped launch replaces a matmul per local expert ([Grouped GEMM](../optimization/grouped-gemm.md)) |
 | `liger_kernel_config.fused_linear_cross_entropy` | `true` | opt-in: this family defaults to Liger's plain cross-entropy. The fused loss never materializes `[b, S, 248320]` — 4 GB per copy at `S=8192` |
 | `max_concurrent_loading` | leave unset | this gate is node-local: unset, it adapts to the node (`min(4, max(1, local_world_size // 2))`, so 4 on an 8-GPU node and 2 on a 4-GPU tray), and an explicit value is used verbatim. The lazy EP checkpoint load bypasses it, so at load it bounds the EP fallback and an `init_from_scratch` draw outside PP, whose stages draw unthrottled. It also bounds the optimizer-shard reads in a resume |
-| `save_sharded_ep` | `true` on the pure-EP cells (`ep16`/`ep32`/`ep64`) | every rank writes its own shard, which avoids funneling 794 GB through one rank. This requires a single EP group spanning all ranks (`ep_group_size == world_size`, exactly these cells) and a shared output filesystem. It is **rejected under ETP**, so the `ep8+etp8` cell uses the layer-streaming gathered save. Merge before serving ([Checkpoints](../reference/checkpoints.md#expert-parallelism-ep-eptp-epcp)) |
+| `save_sharded_ep` | `true` on the pure-EP cells (`ep16`/`ep32`/`ep64`) | every rank writes its own shard, instead of a single rank writing out 794 GB. You need a shared output filesystem and a single EP group over all ranks (`ep_group_size == world_size`, exactly these cells). It is **rejected under ETP**, so the `ep8+etp8` cell uses the layer-streaming gathered save. Merge before serving ([Checkpoints](../reference/checkpoints.md#expert-parallelism-ep-eptp-epcp)) |
 | `per_device_train_batch_size` | `1` | the activation column is `b=1`; raise only at 8 nodes and only after step 1's peak is known |
 | `max_length` | `8192` on every `ep_scope=global` cell | doubling it doubles the activation column, but on cross-node EP the hard limit is the 8192 tokens/rank dispatch ceiling above, not memory. Only raise the ceiling after validating a larger dispatch end-to-end on your fabric ([DeepEP → AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)) |
 | `unfreeze_layers_patterns` | required at 2 nodes | see [Recommended cell](#recommended-cell) |
 | `save_total_limit: 1` + `save_only_model: true` | as shipped | a bf16 checkpoint is ~800 GB per save |
 
-Pre-shard the corpus with `scripts/before_training/prepare_dataset.py --num_shards N`,
-`N >= data_parallel_size`, because at 64 ranks the on-the-fly path materializes the dataset per rank.
+Pre-shard the dataset with `scripts/before_training/prepare_dataset.py --num_shards N` (with
+`N >= data_parallel_size`), because with 64 ranks, the on-the-fly path materializes the dataset once
+per rank.
 
 ## Other 300B-class checkpoints
 
-The table below applies the same arithmetic to the other three checkpoints in the 200–320B class on 8 × B300
-([Budget](#per-rank-memory-model)): 8 bytes per parameter on the trained experts, `X = ep_size × expert_tp_size`,
-non-expert weights gathered whole under ZeRO-2. Every figure is arithmetic except the three GLM-5.3-Flash rows marked
-measured ([rates](../models/glm5-next.md#throughput)).
+The table below does the same calculation for the other three checkpoints in the 200–320B class on 8 × B300
+([Budget](#per-rank-memory-model)). The same assumptions apply: 8 bytes per parameter for the trained experts,
+`X = ep_size × expert_tp_size`, and the non-expert weights are gathered whole under ZeRO-2. All of the numbers
+in it are arithmetic, except for the three GLM-5.3-Flash rows that are marked measured
+([rates](../models/glm5-next.md#throughput)).
 
 | Checkpoint | Routed experts | Cell | Expert leg / rank | Static / rank | What binds |
 |---|---:|---|---:|---:|---|
@@ -461,65 +500,66 @@ All `ep16` rows use cross-node EP, so they inherit its
 
 ### Before the launch
 
-- `512 % ep_size == 0`, `expert_tp_size | moe_intermediate_size`, TP head divisibility and the
-  declared tokens/rank budget are checked off `config.json` before any weight is read
-  (`reject_unsupported_model`, at the top of `load_distributed_model`, after
-  the checkpoint download). The Ulysses and PP structure refusals run on a meta-device shell, also
-  before any weight is read.
-- Scratch: a single checkpoint is about 800 GB with `save_only_model: true` (as shipped), and about
-  2.4 TB with optimizer shards (AdamWBF16 adds 4 bytes per parameter).
+- `reject_unsupported_model` runs at the top of `load_distributed_model`, after the checkpoint
+  download. It checks `config.json` against `512 % ep_size == 0`,
+  `expert_tp_size | moe_intermediate_size`, TP head divisibility and the declared tokens/rank
+  budget, before loading any weights. The Ulysses and PP structure refusals also run before any
+  weights are loaded (on a meta-device shell).
+- A single checkpoint takes up about 800 GB of scratch space with `save_only_model: true` (as
+  shipped). Including optimizer shards, it is about 2.4 TB, because AdamWBF16 adds 4 bytes per
+  parameter.
 
-    Rotation deletes the previous checkpoint only after the new one completes, so
-    `save_total_limit: 1` still transiently holds both. Budget about 1.6 TB free per save, and about
-    4.8 TB with optimizer shards. The trainer checks the peak against `output_dir`'s volume at construction
-    ([Checkpoints](../reference/checkpoints.md#warm-restart-vs-exact-resume-torchrun)). Confirm the volume with `findmnt`/`df -h` before pointing `HF_HOME`,
-    `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` at it.
+    When checkpoints rotate, the previous one is not deleted until the new one completes, so even with `save_total_limit: 1` the volume transiently holds both. Budget about 1.6 TB of free space for each save, or about 4.8 TB if you are saving optimizer shards. When the trainer is constructed, it checks this peak against the volume of `output_dir` ([Checkpoints](../reference/checkpoints.md#warm-restart-vs-exact-resume-torchrun)). Before you point `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` at a volume, check it with `findmnt`/`df -h`.
 
-    Budget for the merge too on the `save_sharded_ep` cells. `merge_ep_shards.py` streams, so its peak host
-    RAM is about one merged MoE layer, not the 800 GB artifact, but `--delete_input_shards` only frees the
-    per-rank shards once the merged checkpoint is complete, so the volume briefly holds both.
+    On the `save_sharded_ep` cells, also budget for the merge. The peak host RAM of `merge_ep_shards.py` is only about one merged MoE layer, not the 800 GB artifact, because it streams. The volume briefly holds both sets of files, though, since `--delete_input_shards` only deletes the per-rank shards once the merged checkpoint is complete.
 
-- Host RAM at load: the EP lazy path reads safetensors straight to GPU and needs almost none. Every
-  slice is a view over the mmapped shard, so anonymous RSS stays near the process baseline (about
-  one tensor at a time) and `max_concurrent_loading` never applies.
+- Host RAM at load: the EP lazy path needs almost none, since it reads safetensors directly to the
+  GPU. Each slice is a view into the mmapped shard. This keeps anonymous RSS close to the process
+  baseline, at about one tensor at a time, and `max_concurrent_loading` never applies.
 
-    `free` shows page cache the size of the checkpoint (about 800 GB here; 398 / 628 / 582 GB for the
-    Step-3.7 / GLM-5.3 / DeepSeek-V4 Flash artifacts of [the 300B table](#other-300b-class-checkpoints)),
-    which is shared by the node's ranks and can be reclaimed. Each rank's file-backed RSS reaches its
-    dense and own expert slices while its shard handles are open, and this is not a leak.
+    `free` shows page cache as big as the checkpoint. That is about 800 GB here, and 398 / 628 / 582 GB
+    for the Step-3.7 / GLM-5.3 / DeepSeek-V4 Flash artifacts of
+    [the 300B table](#other-300b-class-checkpoints). The page cache is shared by the ranks on a node and
+    can be reclaimed. A growing file-backed RSS is not a leak either. On each rank it climbs to the size
+    of the dense and own expert slices while the shard handles are open.
 
-    The gate+up fan-in costs a 2× transient on the GPU (about 1 GB per layer). If `ep_lazy_loading` is off
-    or the checkpoint layout is lazy-incompatible, the fallback stages the entire model in CPU RAM for
-    each concurrent loader, so set `max_concurrent_loading: 1` when `free -g` is tight. `fp32_experts`
-    doubles the expert bank it stages ([EP → Model loading](expert-parallelism.md#model-loading)).
+    On the GPU, there is a 2× transient from the gate+up fan-in, about 1 GB per layer. If
+    `ep_lazy_loading` is off, or the checkpoint layout is not compatible with lazy loading, the fallback
+    is to load the entire model into CPU RAM for each concurrent loader, so set
+    `max_concurrent_loading: 1` when `free -g` is tight. `fp32_experts` doubles the expert bank that the
+    fallback stages ([EP → Model loading](expert-parallelism.md#model-loading)).
 
-- Host RAM at save and resume: a run that keeps optimizer state (`save_only_model: false`) sends each rank's
-  optimizer shard through host RAM, about 28 GB per rank at `ep64` and 102 GB at `ep16`. At `ep16`, an 8-GPU
-  node holds about 410 GB during a save, where the default `max_concurrent_loading` admits 4 ranks at a time,
-  and 820 GB during a resume, where every rank keeps its copy until the collective apply.
+- Host RAM at save and resume. A run with `save_only_model: false` (one that keeps optimizer state) passes
+  each rank's optimizer shard through host RAM, about 28 GB per rank at `ep64` and 102 GB at `ep16`. At
+  `ep16`, an 8-GPU node uses about 410 GB during a save (the default `max_concurrent_loading` lets 4 ranks
+  through at a time) and 820 GB during a resume (every rank keeps its copy in host RAM until the collective
+  apply).
 
-    Every recommended cell runs one EP group, so each rank has its own expert state. If you run a job
-    wide enough to hold several EP groups, which are DP replicas, the expert state is written once per
-    replica group instead
+    Every one of the recommended cells runs a single EP group, and so each rank holds its own expert
+    state. If you run a job that is wide enough to have multiple EP groups (which are DP replicas), then
+    the expert state is written once per replica group instead
     ([Checkpoints](../reference/checkpoints.md#warm-restart-vs-exact-resume-torchrun)).
 
-    A `save_sharded_ep` save, with or without optimizer state, also holds each rank's entire expert slice
-    in host RAM at once, unthrottled: about 48 GB per rank and 386 GB per 8-GPU node at `ep16`, with the
-    numbers halving as `ep_size` doubles. Rank 0 holds about 20 GB more for the replicated half.
+    A `save_sharded_ep` save, with or without optimizer state, also requires each rank to hold its entire
+    expert slice in host RAM at the same time (unthrottled). That is about 48 GB per rank and 386 GB per
+    8-GPU node at `ep16`, and it halves for each doubling of `ep_size`.
 
-- Run the hardware gates on every node: `scripts/profiling/nvlink_health.py` (a non-zero exit means a
-  degraded lane that silently caps or hangs the EP all-to-all), `nvidia-smi` (8 GPUs, near-zero used
-  memory, no ECC/Xid), and the fabric check for your interconnect
-  ([RDMA fabrics](multi-node.md#rdma-fabrics)).
+    Rank 0 holds about 20 GB more for the replicated half.
+
+- Check the hardware on every node. Run `scripts/profiling/nvlink_health.py`, where a non-zero exit
+  indicates a degraded lane that silently caps or hangs the EP all-to-all. Then run `nvidia-smi` and check
+  that you have 8 GPUs, near-zero used memory and no ECC/Xid. Finally, run the fabric check for your
+  interconnect ([RDMA fabrics](multi-node.md#rdma-fabrics)).
 
 - Shard the dataset to `num_shards >= data_parallel_size`, which is `stage_world_size / max(tp, cp, etp)`,
-  not the GPU count.
+  not the number of GPUs.
 
-- Before loading the real weights, dry-run on the smaller Qwen3.5 MoE sibling (`Qwen/Qwen3.5-35B-A3B`).
-  One 8-GPU host cannot form a recommended cell, because each needs its own node count, but two `torchrun`
-  agents on that host ([`--nnodes=2 --nproc_per_node=4`](pipeline-parallelism.md#measured-throughput))
-  train `pp2` × `ep4` and pass the config gates for `ep8 --ep_scope=global` and `ep2` + `etp4`. To check
-  the real cell's config, build a `ParallelismConfig` with its `world_size` and `gpus_per_node` on CPU.
+- Before you load the real weights, do a dry run on the smaller Qwen3.5 MoE sibling
+  (`Qwen/Qwen3.5-35B-A3B`). A single 8-GPU host cannot form a recommended cell, since each one needs its
+  own node count. But you can run two `torchrun` agents on that host
+  ([`--nnodes=2 --nproc_per_node=4`](pipeline-parallelism.md#measured-throughput)) to train `pp2` × `ep4`,
+  and they pass the config gates for `ep8 --ep_scope=global` and `ep2` + `etp4`. To check the config for
+  the real cell, build a `ParallelismConfig` with its `world_size` and `gpus_per_node` on CPU.
 
 ### After step 1
 
@@ -532,4 +572,4 @@ All `ep16` rows use cross-node EP, so they inherit its
 | Expert balance (`MoEMetricsCallback`, or `BalancingBiasCallback` under a bias-update mode) | no expert at 0 tokens across a step | raise `router_aux_loss_coef` under `aux_loss`; under `bias_update_transient` raise `router_balancing_rate` — but see the 512-expert scale caveat in [Callbacks](../training-methods/callbacks.md#balancingbiascallback) before doubling it |
 | Achieved TFLOPS | compare this model's cells at the same `X`, e.g. `ep64` against `ep8 + etp8`, which have the same parameters per rank. Achieved TFLOPS is only comparable across layouts with equal parameters per rank ([Metrics](../optimization/throughput-benchmarks.md#metrics)). tok/s/GPU on an `ep8 + etp8` cell looks lower by construction, since eight ETP partners share one batch, so compare TFLOPS, which counts each rank's own compute | a 2×+ shortfall on EFA is the proxy-Gin per-operation latency: narrow the dispatch group (`ep8 + etp8`) |
 | Step time variance | stable after 3 warmup steps | a slow rank is usually a degraded NVLink lane or a straggler NIC |
-| First checkpoint | written, and loadable with `from_pretrained` — on the `save_sharded_ep` cells only after `merge_ep_shards.py`, since the artifact is per-rank (`format: "ep_sharded"`) and every loader refuses it unmerged. The gathered `ep8+etp8` row loads directly | raise `DIST_NCCL_TIMEOUT_MINUTES` before blaming the fabric |
+| First checkpoint | written, and loadable with `from_pretrained`, except on the `save_sharded_ep` cells, where you need to run `merge_ep_shards.py` first. The artifact there is per-rank (`format: "ep_sharded"`), and every loader refuses it unmerged. The gathered `ep8+etp8` row loads directly | raise `DIST_NCCL_TIMEOUT_MINUTES` before blaming the fabric |

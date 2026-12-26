@@ -1,10 +1,10 @@
 # Trainer Architecture
 
-All distributed trainers inherit from `DistributedTrainerMixin` (`halo/trainers/distributed_trainer.py`),
-which sits next to a base trainer class (`SFTTrainer`, `Trainer`, `GRPOTrainer`) and overrides the
-parallelism-sensitive methods, delegating the rest. Its own module holds construction
-(`_init_distributed_config`), post-wrap orchestration (`_configure_distributed_modes`), the HF overrides
-(`training_step`, `prediction_step`, `log`, `create_optimizer`, `get_total_train_batch_size`,
+All distributed trainers inherit from `DistributedTrainerMixin` (`halo/trainers/distributed_trainer.py`).
+It sits next to a base trainer class (`SFTTrainer`, `Trainer`, `GRPOTrainer`), overrides the methods that
+are sensitive to the parallelism and delegates the rest. The mixin's own module contains the construction
+(`_init_distributed_config`), the post-wrap orchestration (`_configure_distributed_modes`), the HF
+overrides (`training_step`, `prediction_step`, `log`, `create_optimizer`, `get_total_train_batch_size`,
 `_move_model_to_device`) and the reference-model hooks. The remaining logic is split into modules by
 concern:
 
@@ -33,18 +33,21 @@ calls in the HF overrides (the checkpoint methods, `evaluate`, `create_accelerat
 `_inner_training_loop`) must reach the base Trainer, and
 `tests/cpu/trainers/test_mixin_composition.py` fails if a sibling base intercepts one.
 
-Three mixins in `halo/trainers/` are not part of that composition. `StoredMetricsMixin` (`metrics/stored_metrics.py`)
-is mixed in directly by SMPO, teacher and self distillation, and SDPG for buffered per-step metric logging. `log`
-reports each metric's row-weighted world mean through one `WorldMetrics` flush per log call, and ranks that stored
-different keys raise on every rank. `store_metrics(..., rows=n)` weights a value by the real rows it averages. Every
-eval store passes `rows=eval_split_rows(n)` (pairs for SMPO) and computes its values over those rows. The distillation
-and SDPG trainers do it through `store_batch_metrics`, which gives a train micro-batch a weight of 1. The eval losses
-read the same rows, except SDPG's GRPO term, which TRL computes over the whole batch. TRL's DPO, KTO and reward
-trainers log through their own `_metrics` and accelerate's gather instead, so their eval metrics keep the final round's
-padding. They also keep TRL's loss call and its metric reductions, which gather each metric across the world and read
-it back to the host for every micro-batch: about 15 gathers for DPO, 14 for KTO and 4 for reward, and about 8
-reductions for TRL's GRPO loss, which online and async GRPO and SDPG run. The added latency grows with the rank count;
-SFT and the trainers above fold theirs once per log.
+Three mixins in `halo/trainers/` are not part of that composition. The first is `StoredMetricsMixin`
+(`metrics/stored_metrics.py`), which SMPO, teacher and self distillation, and SDPG mix in directly for
+buffered per-step metric logging. Its `log` reports the row-weighted world mean of each metric through one
+`WorldMetrics` flush per call, and ranks that stored different keys raise on every rank.
+`store_metrics(..., rows=n)` weights a value by the real rows it averages. Every eval store passes
+`rows=eval_split_rows(n)` (pairs for SMPO) and computes its values over those rows. The distillation and SDPG
+trainers do this through `store_batch_metrics`, which gives a train micro-batch a weight of 1. The eval losses
+read the same rows, except for SDPG's GRPO term, which TRL computes over the whole batch.
+
+TRL's DPO, KTO and reward trainers log through their own `_metrics` and accelerate's gather instead, so their
+eval metrics keep the final round's padding. They also keep TRL's loss call and its metric reductions, which
+gather each metric across the world and read it back to the host for every micro-batch. That is about 15
+gathers for DPO, 14 for KTO and 4 for reward. TRL's GRPO loss, which online and async GRPO and SDPG run, has
+about 8 reductions per micro-batch. The added latency grows with the rank count. SFT and the trainers that mix
+in `StoredMetricsMixin` fold theirs once per log.
 
 The offline GRPO trainer, the embedding trainer, and the online and async GRPO trainers keep their own
 `log`. The offline GRPO trainer reads the train/eval bucket off `model.training`, where the mixin
@@ -142,60 +145,63 @@ on the concrete trainer class:
 | `LOSS_IS_OWN_MEAN` | `False` | `compute_loss` normalizes its own loss, so HF keeps its `/gradient_accumulation_steps` division and applies none of its loss-kwargs scaling ([below](#training-loop-integration)) |
 | `REFERENCE_ALTERNATIVES` | the preference text | the trainer's way around holding a frozen reference, named by every reference warning and refusal |
 
-The refusal texts are `<Trainer> does not support Context Parallelism (CP). Use Expert Parallelism (EP)
-and/or Tensor Parallelism (TP) instead, or remove context_parallel_size.` and `<Trainer> does not
-support Pipeline Parallelism (PP): <PP_REFUSAL>. Use ... or remove pipeline_parallel_size.`
+The refusal messages are
+`<Trainer> does not support Context Parallelism (CP). Use Expert Parallelism (EP) and/or Tensor Parallelism (TP) instead, or remove context_parallel_size.`
+and
+`<Trainer> does not support Pipeline Parallelism (PP): <PP_REFUSAL>. Use ... or remove pipeline_parallel_size.`
 
-Every PP-refusing trainer declares its own `PP_REFUSAL` text.
+Each trainer that refuses PP declares its own `PP_REFUSAL` text.
 
-**CP** is only supported where the loss can be computed from a sequence chunk. Everything else keeps
+**CP** is only supported when the loss can be computed from a sequence chunk. All other trainers keep
 the default `SUPPORTS_CP = False`.
 
-The reason differs by trainer:
+The reason CP is not supported depends on the trainer:
 
 - Async GRPO with Environments uses `logits_to_keep`.
-- DPO and KTO need global log-probability sums.
-- Classification, reward and embedding need full-sequence pooling.
+- DPO and KTO require global log-probability sums.
+- Classification, reward and embedding pool over the full sequence.
 - Distillation wraps two models.
-- Self distillation, SDPG and online GRPO run a separate-length privileged-teacher or rollout sequence.
+- Self distillation, SDPG and online GRPO run a rollout or privileged-teacher sequence of a separate
+  length.
 
-Offline GRPO scores boundary-aligned local hidden states through the chunked head and reduces its
-token objective across CP with the shared autograd SUM. Its CP path rejects adapters; its
-[full-FT reference](../training-methods/grpo/offline.md#reference-model) is persisted, not
-recomputed from trained weights on resume.
+Offline GRPO runs the chunked head over boundary-aligned local hidden states, and reduces its token objective
+across CP with the shared autograd SUM. Its CP path rejects adapters. Its
+[full-FT reference](../training-methods/grpo/offline.md#reference-model) is persisted so that a resume does
+not recompute it from trained weights.
 
-**PP** needs a single-forward objective on one stage's logits. The conditions in the rows above are checked in
-the constructor and are not class attributes.
+**PP** requires a single-forward objective on the logits of one stage. The conditions in the rows above are
+checked in the constructor and are not class attributes.
 
-`PipelineTrainerMixin._split_pipeline_stage` rejects the generic blockers on every trainer
-(`halo/trainers/parallelism/pipeline_rules.py`):
-an unset `max_length`, `save_sharded_ep`, reentrant gradient checkpointing, `peft_config` or a model
-already PEFT-wrapped (a `PeftModel`, or one carrying PEFT tuner layers), TRL's `activation_offloading`,
-`torch_compile`, image-bearing data on a multimodal checkpoint, an eval batch size differing from train, and
-`push_to_hub` on a per-node output filesystem across nodes. Padding-free collation is rejected at the collator
-wrap, because its flattened width varies every step. Packing passes at one packed row per microbatch, except
-on a model whose sequence mixers read no document boundary
-([PP packing](../parallelism/pipeline-parallelism.md#packing)).
+`PipelineTrainerMixin._split_pipeline_stage` rejects the same general blockers on every trainer
+(`halo/trainers/parallelism/pipeline_rules.py`): an unset `max_length`, `save_sharded_ep`, reentrant gradient
+checkpointing, `peft_config` or a model that is already PEFT-wrapped (a `PeftModel`, or a model with PEFT
+tuner layers), TRL's `activation_offloading`, `torch_compile`, image-bearing data on a multimodal checkpoint,
+an eval batch size different from train, and `push_to_hub` on a per-node output filesystem across nodes.
+Padding-free collation is also rejected, but at the collator wrap, because the flattened width varies every
+step. Packing is allowed at one packed row per microbatch, except on a model whose sequence mixers do not read
+document boundaries ([PP packing](../parallelism/pipeline-parallelism.md#packing)).
 
-`pipeline_rules.py` also holds the extra refusals for the preference and offline-GRPO wrappers, through the
-`_reject_unsupported_pp_options` hook or their own gate. These cover a live `ref_model`, missing
-precomputed reference columns, and `compute_metrics` (no PP reduction reproduces their non-PP prediction
-convention). A tied-embedding checkpoint, live MTP tail layers, a family that is refused or not registered
-in `PP_FAMILY_SPECS`, and aux-loss MoE balancing are rejected later, at the model split
-(`halo/distributed/pipeline_parallel/model_rules.py`). See
+The preference and offline-GRPO wrappers have extra refusals of their own, which are also in
+`pipeline_rules.py` and go through the `_reject_unsupported_pp_options` hook or the wrapper's own gate.
+These cover a live `ref_model`, missing precomputed reference columns, and `compute_metrics` (no PP
+reduction reproduces their non-PP prediction convention). Later, the model split
+(`halo/distributed/pipeline_parallel/model_rules.py`) rejects a tied-embedding checkpoint, live MTP tail
+layers, a family that is refused or not registered in `PP_FAMILY_SPECS`, and aux-loss MoE balancing. See
 [Pipeline Parallelism](../parallelism/pipeline-parallelism.md).
 
 ## Modality support
 
-Modality routing differs by method. SFT, SMPO, DPO, reward modeling, offline GRPO and the distillation scripts
-route on the run (`is_vlm_run_across_ranks`). The VLM data path requires a multimodal checkpoint and declared
-image data, so text-only rows on a natively-multimodal model (Qwen3.5/3.6, Gemma 4, Inkling) train through the
-text pipeline, with packing available ([declaration rules](../data/dataset-formats.md#sft-vlm)).
+The way modality is routed differs by method. The SFT, SMPO, DPO, reward modeling, offline GRPO and
+distillation scripts route on the run (`is_vlm_run_across_ranks`). The VLM data path requires a multimodal
+checkpoint and declared image data. Text-only rows on a natively multimodal model (Qwen3.5/3.6, Gemma 4,
+Inkling) therefore go through the text path, and packing is available (see
+[declaration rules](../data/dataset-formats.md#sft-vlm)).
 
-KTO's data path depends on the dataset (TRL's own column probe), as `scripts/training/preference/kto.py`
-says. The model class always follows the checkpoint. For SFT, DPO, KTO, SMPO and distillation, the
-processing class is loaded by the rule in [SFT — VLMs](../training-methods/sft.md#vision-language-models).
-For reward modeling and offline GRPO, the processor is loaded for an image run only.
+KTO's data path depends on the dataset (TRL's own column probe), as `scripts/training/preference/kto.py` says.
+
+The model class always follows the checkpoint. For SFT, DPO, KTO, SMPO and distillation, the processing class
+is loaded according to the rule in [SFT — VLMs](../training-methods/sft.md#vision-language-models). For reward
+modeling and offline GRPO, the processor is loaded only for an image run.
 
 | Method | Vision | Notes |
 |---|---|---|
@@ -210,10 +216,11 @@ For reward modeling and offline GRPO, the processor is loaded for an image run o
 | GRPO (online / async) | No | Text rollouts |
 | Embedding | No | Text towers only |
 
-The methods share the same data contract. Conversations use typed content parts
-(`{"type": "text" | "image", ...}`), and a per-modality top-level column is injected into the
-conversation at map time. The model's processor expands the placeholders, and media extraction is
-driven by part type. Adding a new modality means adding a part type and a column field.
+All of these methods use the same data contract. Conversations have typed content parts
+(`{"type": "text" | "image", ...}`). Each modality has its own top-level column, which is injected
+into the conversation at map time, and the model's processor expands the placeholders. Media is
+extracted based on the part type. To add support for a new modality, add a part type and a column
+field.
 
 ## Lifecycle
 
@@ -233,43 +240,54 @@ class MyDistributedTrainer(DistributedTrainerMixin, SomeBaseTrainer):
         self._configure_distributed_modes()  # apply parallelism after the model exists
 ```
 
-**`_init_distributed_config(kwargs, training_args=None, ctor_args=(), ctor_positions=None, **explicit)`** pops Halo's
-own kwargs before the base trainer sees them: `parallelism_config`, the checkpoint knobs `save_sharded_ep`,
-`save_max_shard_size` and `allow_optimizer_warm_restart`, the [step guard](#non-finite-steps)'s limit
-`max_consecutive_nonfinite_steps`, `moe_balancing`, `dataset_presharded`, and `bf16_optimizer`. `parallelism_config` is
-a `ParallelismConfig`; passing `None` raises `ValueError`. `_apply_training_args_overrides` then sets `fsdp = ""` on the
-training args, since the mixin owns sharding, hands TRL its router aux-loss coefficient, and reconciles
-`save_on_each_node`, the Liger config and the GC `use_reentrant` kwarg with the requested mode and the model
-([reentrant rule](../optimization/flash-attention.md#usage)). Finally, `_init_distributed_config` runs the construction
-refusals (`reject_undeclared_axes`, `reject_pp_named_optimizer`, `reject_custom_parallelism_under_accelerate`, the
-determinism gates) and the PP split. `distributed_trainer_kwargs` (`halo/entrypoints/script.py`) is the bundle every
-entry script passes.
+**`_init_distributed_config(kwargs, training_args=None, ctor_args=(), ctor_positions=None, **explicit)`**
+removes Halo's own kwargs before the base trainer sees them. `parallelism_config` is expected to be a
+`ParallelismConfig`, and if it is `None`, a `ValueError` is raised. The others are the checkpoint knobs
+`save_sharded_ep`, `save_max_shard_size` and `allow_optimizer_warm_restart`, `max_consecutive_nonfinite_steps`
+(the limit of the [step guard](#non-finite-steps)), `moe_balancing`, `dataset_presharded` and
+`bf16_optimizer`.
 
-A trainer that forwards `**kwargs` calls it as above. One that names those parameters in its `__init__` passes them
-through `**explicit` instead (SMPO, Classification, offline GRPO, teacher distillation), with kwargs-style values
-taking precedence over explicit ones. The model and `training_args` default to the ctor's `model` / `args`, taken from
-`kwargs` or, for positionals, from their slots in `ctor_positions` (positionals without the table raise). Online and
-async GRPO resolve the training args first and pass `training_args=` as well. `EmbeddingTrainer` passes a synthetic
-`{"model": model, "args": args}`, since a `SentenceTransformer`'s `config` is its backbone's.
+After that, `_apply_training_args_overrides` runs. The mixin owns sharding, so it sets `fsdp = ""` on the
+training args. It also gives the router aux-loss coefficient to TRL, and reconciles `save_on_each_node`, the
+Liger config and the GC `use_reentrant` kwarg with the requested mode and the model
+([reentrant rule](../optimization/flash-attention.md#usage)).
 
-`ParallelismConfig` validates the combination and exposes mode-flag properties (`has_ep_group`,
-`is_cp_mode`, `is_tp_mode`, `is_expert_tp_mode`, `is_pp_mode`); `has_ep_group` is `ep_group_size > 1`,
-covering both EP and pure ETP.
+Finally, `_init_distributed_config` runs the construction refusals (`reject_undeclared_axes`,
+`reject_pp_named_optimizer`, `reject_custom_parallelism_under_accelerate`, the determinism gates) and the PP
+split. The bundle that every entry script passes is `distributed_trainer_kwargs`
+(`halo/entrypoints/script.py`).
+
+A trainer that forwards `**kwargs` calls it as above. SMPO, Classification, offline GRPO and teacher
+distillation name those parameters in their `__init__` and pass them through `**explicit` instead. If a value
+comes in both ways, the kwargs-style one takes precedence over the explicit one.
+
+By default, the model and `training_args` are the ctor's `model` / `args`, which come from `kwargs` or, if
+they were passed as positionals, from their slots in `ctor_positions` (positionals without the table raise).
+Online and async GRPO resolve the training args first and also pass `training_args=`. The `config` of a
+`SentenceTransformer` is its backbone's, so `EmbeddingTrainer` passes a synthetic
+`{"model": model, "args": args}`.
+
+`ParallelismConfig` validates the combination and exposes a set of mode-flag properties: `has_ep_group`,
+`is_cp_mode`, `is_tp_mode`, `is_expert_tp_mode` and `is_pp_mode`. `has_ep_group` is `ep_group_size > 1`,
+which includes both EP and pure ETP.
 
 **`create_accelerator_and_postprocess()`** (`AcceleratorMixin`) is overridden during base init, but only on
-the custom path. If `_needs_custom_accelerator()` is false, it delegates to the base.
-`build_plain_accelerator` does not wrap the model in DDP, because gradient sync is manual. It sets bf16/fp16
-autocast, and it sets `gradient_accumulation_steps=1` because the Trainer drives accumulation.
+the custom path. If `_needs_custom_accelerator()` is false, then it delegates to the base.
+`build_plain_accelerator` sets bf16/fp16 autocast. It does not wrap the model in DDP, because gradient
+synchronization is done manually, and it sets `gradient_accumulation_steps=1`, because the Trainer drives
+accumulation.
 
-On either path the trainer clears `accelerator.native_amp`, which drops the fp32 logits upcast that can
-cost many GB at long sequence. It stays under `fp16`, where `native_amp` also gates GradScaler unscaling,
-so clearing it would clip and step on scaled gradients.
+The fp32 logits upcast can cost many GB at long sequence, so on both paths the trainer clears
+`accelerator.native_amp`, which removes it. Under `fp16`, `native_amp` stays, since there it also gates
+GradScaler unscaling and clearing it would clip and step on scaled gradients.
 
-**`_configure_distributed_modes()`** undoes TRL's construction-time writes (`_restore_trl_overrides`) and runs
-the pre-wrap gates (adapters under TP, inert router logits, `load_best_model_at_end`), then aligns the PEFT
-and fp32-master dtypes, wraps the model, and runs the post-wrap gates (`reject_unsynced_trainable_params`, the
-expert-LoRA rules) before the installs (`_configure_wrapped_model`). The wrap,
-`ModeSetupMixin._wrap_for_parallel_mode()`, dispatches on the mode flags in this order:
+**`_configure_distributed_modes()`** undoes the changes TRL makes at construction time
+(`_restore_trl_overrides`) and runs the pre-wrap gates (adapters under TP, inert router logits,
+`load_best_model_at_end`). It then aligns the PEFT and fp32-master dtypes and wraps the model. After the wrap
+it runs the post-wrap gates (`reject_unsynced_trainable_params`, the expert-LoRA rules), and then the installs
+(`_configure_wrapped_model`).
+
+The wrap is `ModeSetupMixin._wrap_for_parallel_mode()`, which dispatches on the mode flags in this order:
 
 ```text
 is_pp_mode                 -> _configure_pipeline_parallel()  # stage-scoped (EP-aware) FSDP, runner, clip
@@ -282,30 +300,39 @@ accelerate-managed         -> accelerate FSDP / DDP           # refuses EP layer
 else                       -> plain DP FSDP2 (QLoRA: the DP sweep)
 ```
 
-TP and CP come before the EP branch because `use_grouped_gemm` defaults to True even for dense models. Without
-this ordering, a TP-only dense model would enter the EP path with the wrong DP size. If the config does not
-declare a model's EP layers, the EP branch takes the model only outside an accelerate launch. A dense
-accelerate launch therefore never moves to the mixin's FSDP2, and an MoE whose experts are already wrapped
-under `accelerate launch` raises.
+TP and CP come before the EP branch, because `use_grouped_gemm` defaults to True even for a dense model. If
+they didn't, a TP-only dense model would fall through to the EP branch and get the wrong DP size.
 
-The EP branch patches gradient clipping and installs the EP gradient sync, which applies FSDP2 with EP modules in
-`ignored_params`, except where FSDP2 manages the experts ([Gradient synchronization](#gradient-synchronization)).
-CP setup requires the model to already be a `UlyssesModel`, wrapped at load time (`require_ulysses_model`). FSDP2
-(`fully_shard`, `reshard_after_forward` from `fsdp_reshard_after_forward`) handles the non-EP gradient sync
-wherever DP > 1, and pure TP and EP+TP at DP=1 skip the wrap entirely. The wrap leaves out frozen parameters of a
-dtype no trainable parameter shares, and raises if it would leave out a trainable parameter that nothing else
-syncs ([Data Parallelism](../parallelism/data-parallelism.md#fsdp2-strategy-by-mode)).
+If the config doesn't declare a model's EP layers, then the EP branch only takes the model if you are not
+using `accelerate launch`. So if you are using `accelerate launch`, a dense model is never moved to the
+mixin's FSDP2, and an MoE whose experts are already wrapped raises.
 
-QLoRA skips FSDP2 on both the plain-DP and CP paths, since `fully_shard` cannot wrap bnb's non-float
-`Params4bit`. `_install_qlora_grad_sync` sets a flag instead of installing per-parameter hooks, which fire
-per rank and would hang a job whose microbatch touches different adapters on each rank. It also gives every
-floating-point parameter rank 0's copy, because the sync averages gradients only and otherwise adapters the
-ranks drew from their own RNG streams would stay apart for the whole run.
+The EP branch also patches gradient clipping and installs the EP gradient sync, which applies FSDP2 with EP
+modules in `ignored_params`, except when FSDP2 manages the experts (see
+[Gradient synchronization](#gradient-synchronization)).
 
-The sync is a single bucketed all-reduce over every trainable gradient, once per optimizer step, with
-membership agreed by a gradient-presence mask so that no rank reduces alone. It runs ahead of the clip,
-since otherwise each rank would clip by its own coefficient. A step-pre-hook runs it for a step that does
-not reach the clip.
+CP requires the model to already be a `UlyssesModel`, wrapped at load time (`require_ulysses_model`).
+
+FSDP2 (`fully_shard`, `reshard_after_forward` from `fsdp_reshard_after_forward`) is used for the non-EP
+gradient sync when DP > 1. With pure TP or EP+TP at DP=1, the wrap is skipped entirely. The wrap excludes
+frozen parameters of a dtype that no trainable parameter has, and raises if it would exclude a trainable
+parameter that nothing else syncs (see
+[Data Parallelism](../parallelism/data-parallelism.md#fsdp2-strategy-by-mode)).
+
+QLoRA does not use FSDP2 on the plain-DP path or the CP path. That is because `fully_shard` cannot wrap
+bnb's `Params4bit`, which are not floating point.
+
+Instead of installing per-parameter hooks, which would fire per rank and thus hang a job whose microbatch
+touches different adapters on each rank, `_install_qlora_grad_sync` sets a flag.
+
+It also gives every floating-point parameter the copy from rank 0. The sync only averages gradients, and
+without this the adapters that the ranks drew from their own RNG streams would stay apart for the whole
+run.
+
+The sync is a single bucketed all-reduce over all the trainable gradients, done once per optimizer step. It
+uses a gradient-presence mask to agree on the membership, so that no rank reduces alone. It runs before the
+clip, because otherwise each rank would clip by its own coefficient. A step-pre-hook runs it for a step
+that does not reach the clip.
 
 ## Parallelism modes
 
@@ -336,9 +363,9 @@ In CP-only mode each rank computes partial gradients from its chunk and FSDP ave
 correct global mean (`effective_grad = (1/cp_size) * sum(partial_grad_i)`). In EP+TP with DP=1,
 DTensor and the EP sync are enough; with DP>1, FSDP2 syncs non-EP parameters across nodes.
 
-Clipping and sync read the TP and DP mesh groups through the accessors `tp_group` and `dp_group` in
-`halo/distributed/mesh.py`, and the dispatch-EP, expert-TP and expert-replica groups off `EPConfig`, so no
-call site derives them again.
+The clipping and sync paths read the TP and DP mesh groups from the accessors `tp_group` and `dp_group` in
+`halo/distributed/mesh.py`, and the dispatch-EP, expert-TP and expert-replica groups from `EPConfig`, so
+no call site re-derives these.
 
 ### EP-aware gradient clipping
 
@@ -364,59 +391,68 @@ fused step, and the gradients stay unscaled until then.
 
 ## Optimizer construction
 
-Each optimizer module under `halo/optimizers/` has its own builder. Every builder takes the model,
-args and decay parameters and returns an optimizer, without touching trainer state.
+Every optimizer module under `halo/optimizers/` has its own builder. Each builder takes the model,
+args and decay parameters, and returns an optimizer, without touching any trainer state.
 `create_optimizer` picks the builder and assigns `self.optimizer`:
 
 | Condition | Optimizer |
 |---|---|
 | `bf16_optimizer` | `AdamWBF16` (stochastic rounding) |
 | `args.optim` present in the `NAMED_OPTIMIZER_BUILDERS` registry (`halo/optimizers/registry.py`; Muon, FlashAdamW) | That builder |
-| `fp32_non_ep_params` (or `optim: sgd` on a model with EP layers) | Param groups split by `(weight_decay, dtype, is_dtensor)`, each fused under `optim: adamw_torch_fused` and single-tensor otherwise, `foreach` off (one foreach/fused update cannot mix DTensor and plain-tensor params, and torch refuses foreach beside fused) |
+| `fp32_non_ep_params` (or `optim: sgd` on a model with EP layers) | Param groups are split by `(weight_decay, dtype, is_dtensor)`. Each group is fused under `optim: adamw_torch_fused` and single-tensor otherwise. `foreach` is disabled, because a single foreach or fused update cannot mix DTensor and plain-tensor parameters, and torch refuses foreach beside fused |
 | else | The base Trainer optimizer |
 
-`build_optimizer` (`halo/trainers/construction/optimizer_selection.py`) returns `None` for that last row, and
-`reject_stock_adamw_on_mixed_params` checks the stock build first. It raises when the stock optimizer is fused or
-foreach AdamW and either `ep_group_size > 1` or the EP layers hold the experts and FSDP2 does not
-(`experts_fsdp_managed` false). Without the check `aten._fused_adamw_` raises "mixed torch.Tensor and DTensor" over
-that parameter set at the first step. The refusal names AdamWBF16 and `fp32_non_ep_params` as the two supported
-shapes.
+`build_optimizer` in `halo/trainers/construction/optimizer_selection.py` returns `None` for the last row. The
+stock build is checked first, by `reject_stock_adamw_on_mixed_params`.
 
-An optimizer passed as `optimizers=` is built before the trainer sets up the model, so it can hold a parameter
-that the FSDP2 wrap or the dtype cast of tensor-parallel LoRA factors later replaces. If it does, its steps
-would leave the live parameter untrained, and construction raises (`reject_optimizer_over_replaced_params`).
-Use `args.optim` instead. A single-process run keeps the optimizer.
+When the stock optimizer is fused or foreach AdamW, this check raises if `ep_group_size > 1`, or if the EP
+layers hold the experts and FSDP2 does not (that is, `experts_fsdp_managed` is false). Otherwise you would get
+a "mixed torch.Tensor and DTensor" error from `aten._fused_adamw_` on that parameter set at the first step.
+The message explains that the two supported shapes are AdamWBF16 and `fp32_non_ep_params`.
 
-If a trainer's constructor takes `optimizer_cls_and_kwargs`, it builds that class under `bf16_optimizer=False`, with
-an `optim` of transformers' own and without expert parallelism, tensor-parallel LoRA or `fp32_non_ep_params`. Under
-`bf16` and a stock AdamW `optim`, it otherwise builds AdamWBF16 and ignores the class. An `optim` that names one of
-Halo's builders also ignores the class.
+If you pass an optimizer with `optimizers=`, it is built before the trainer sets up the model. It can
+therefore hold a parameter that is later replaced by the FSDP2 wrap, or by the dtype cast of tensor-parallel
+LoRA factors. If so, it would update a parameter that is no longer live (and the live parameter would be left
+untrained), and construction raises (`reject_optimizer_over_replaced_params`). Use `args.optim` instead. A
+single-process run is the exception, and it keeps the optimizer.
 
-Each gradient sweep happens inside the patched `clip_grad_norm_`. Even though transformers does not clip when
-`max_grad_norm <= 0`, it still calls the function every step to get an unclipped norm. It passes an infinite
-threshold, which `is_clipping_enabled` treats as no clipping, so no gradient is rescaled. The non-finite step guard
-reads that norm.
+If a trainer's constructor takes `optimizer_cls_and_kwargs`, then it builds that class when all three of these
+are true: `bf16_optimizer=False` is set, `optim` is one of transformers' own, and the run has no expert
+parallelism, tensor-parallel LoRA or `fp32_non_ep_params`. Otherwise, under `bf16` and a stock AdamW `optim`,
+the trainer builds AdamWBF16 and ignores the class. If you pass an `optim` that names one of Halo's builders,
+then it also ignores the class.
 
-`create_optimizer` also registers three step-pre-hooks (`_register_grad_sync_step_hooks`) as backstops for a step
-that misses the call: the TP replicated-gradient sync, the deferred EP sweep (`runs_post_backward_sweep`), and the
-QLoRA DP sweep. Each sweep is marked once per step, so a hook only acts when the clip did not run it. The TP hook
-no-ops when `max_grad_norm > 0`. The EP hook checks whether the sweep already ran this step and never looks at
-`max_grad_norm`. Every hook skips the zero-LR step torch takes to materialize an empty optimizer's state, which
-happens on a shard restore and on a shard save for an optimizer that keeps no state (plain SGD). A sweep on that
-step would use up the mark that belongs to the next real step. See
+The gradient sweeps happen inside the patched `clip_grad_norm_`. When `max_grad_norm <= 0`, transformers does
+not clip, but it still calls the function each step to get the unclipped norm. It passes an infinite
+threshold, which `is_clipping_enabled` treats as no clipping, so no gradient is rescaled. The non-finite step
+guard uses that norm.
+
+`create_optimizer` also registers three step-pre-hooks (`_register_grad_sync_step_hooks`) as a safety net for
+a step that misses the call: the TP replicated-gradient sync, the deferred EP sweep
+(`runs_post_backward_sweep`), and the QLoRA DP sweep.
+
+Each sweep is marked as having run once per step, so a hook only acts if the clip did not already run that
+sweep. The TP hook does nothing if `max_grad_norm > 0`. The EP hook does not check `max_grad_norm`, only
+whether the sweep already ran this step.
+
+All the hooks skip the zero-LR step torch does to materialize an empty optimizer's state, which happens on a
+shard restore and on a shard save for an optimizer that does not keep any state (plain SGD). Running a sweep
+on that step would consume the mark that is meant for the next real step. See
 [BF16 Optimizer](../optimization/bf16-optimizer.md).
 
 ## Non-finite steps
 
-An optimizer step whose global gradient norm is NaN or inf is never applied (`halo/trainers/loop/step_guard.py`).
-Without this guard, one such step would write NaN into every parameter and both Adam moments, leaving the model
-NaN from the next forward on. Halo's clips pass a NaN norm through as coefficient 1.0, and torch's multiplies it
-into every gradient. The norm transformers computes right before `optimizer.step()` is all-reduced by every clip
-path, so every rank reaches the same verdict. How the verdict is applied depends on the optimizer:
+An optimizer step whose global gradient norm is NaN or inf is never applied
+(`halo/trainers/loop/step_guard.py`). Without this guard, one such step would write NaN into all the
+parameters and both Adam moments, and the model would be NaN from the next forward on.
+
+Halo's clips pass a NaN norm through as coefficient 1.0, and torch's multiplies it into every gradient. The
+norm transformers computes right before `optimizer.step()` is all-reduced by every clip path, so all ranks
+arrive at the same verdict. How the verdict is applied depends on the optimizer:
 
 | Optimizer | Skip | Host read of the norm |
 |---|---|---|
-| AdamWBF16 and Muon (`DeviceStepSkipMixin`, `halo/optimizers/step_skip.py`) | On the device: the step runs under a 0-dim flag, set for a non-finite norm, and its kernels write no parameter or moment; transformers' per-step `zero_grad` drops the gradients | Late, without a stall: the norm is copied non-blocking to pinned memory and read at the first of the next step's norm, a step that logs, evaluates or saves, the end of training, and the next `train()` call |
+| AdamWBF16 and Muon (`DeviceStepSkipMixin`, `halo/optimizers/step_skip.py`) | On the device: the step runs under a 0-dim flag. If the norm is non-finite, the flag is set and the step's kernels do not write to any parameter or moment. transformers' per-step `zero_grad` then drops the gradients | Late, without a stall: the norm is copied non-blocking to pinned memory and read at the first of the next step's norm, a step that logs, evaluates or saves, the end of training, and the next `train()` call |
 | Any other: torch's, and FlashAdamW, whose third-party kernel takes no flag | On the host: the step is not called, and its gradients are discarded through the optimizer's `zero_grad` | Before every step |
 
 | Step | Outcome |
@@ -445,15 +481,16 @@ whatever the logging strategy, and later windows remain finite. Both divide by t
 each is the mean over the steps that were applied. A window none of whose steps was applied logs `loss: nan`, even
 with `logging_nan_inf_filter` on, and so does `train_loss` for a run none of whose steps was applied.
 
-A step that saves reads the unread verdict first, so a checkpoint's optimizer state only counts the applied steps. If
-a run was interrupted with a verdict unread, the next `train()` call reads it before loading any checkpoint, and its
-warning or raise happens there. No other part of the guard is checkpointed, so a resumed run starts with no streak.
+A step that saves reads the unread verdict first, so the optimizer state in a checkpoint only counts the
+applied steps. If a run was interrupted before a verdict was read, the next call to `train()` reads it before
+loading any checkpoint, and the warning or raise happens there. No other part of the guard is checkpointed, so
+a resumed run starts with no streak.
 
-Router balancing biases (the bias-update modes'
-[BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback)) still update on a skipped step.
-The update doesn't read the gradient. It is a sign step of at most `router_balancing_rate` per bias, based on the
-expert-load counts the step's forward recorded, which are finite token counts whatever the gradients held. A
-skipped step can therefore move a bias no further than an applied one and cannot make it non-finite.
+Router balancing biases (the [BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback)
+used by the bias-update modes) still get updated on a skipped step. The update does not read the gradient. It
+is a sign step of at most `router_balancing_rate` per bias, based on the expert-load counts that the step's
+forward pass recorded, which are finite token counts no matter what the gradients held. A skipped step can
+therefore move a bias no further than an applied one, and cannot make it non-finite.
 
 Under fp16, accelerate's optimizer wrapper steps through the loss scaler, which handles overflow steps,
 so the guard takes no verdict. Halo's no-wrap prepare keeps the raw optimizer, so no scaler steps it
@@ -464,85 +501,96 @@ skipped.
 
 ## DataLoader and data parallelism
 
-`DataParallelLoaderMixin` overrides `get_train_dataloader()`, `get_eval_dataloader()` and `get_test_dataloader()`
-(the eval body, used by `predict()`) to build dataloaders with a custom DP size and rank, so that ranks in the
-same TP, CP or ETP group or pipeline chain receive the same data. The custom path is used when more than one rank
-sees each batch (TP, CP, ETP or PP, `non_dp_replication_factor > 1`) or when the dataset is pre-sharded per DP
-rank. EP alone does not trigger it, because EP is orthogonal to DP.
+Ranks in the same TP, CP or ETP group or pipeline chain get the same data. For this, `DataParallelLoaderMixin`
+overrides `get_train_dataloader()`, `get_eval_dataloader()` and `get_test_dataloader()` (the eval body, used
+by `predict()`) to build dataloaders with a custom DP size and rank. The custom path is used when more than
+one rank sees each batch (TP, CP, ETP or PP, `non_dp_replication_factor > 1`), or when the dataset is
+pre-sharded per DP rank. EP alone does not trigger it, because EP is orthogonal to DP.
 
-Some trainers do this differently. SMPO sets custom tokenized signature columns, while Classification sets
-`remove_unused_columns=False` by default. Online and async GRPO scale the batch by `steps_per_generation`
-and rebuild TRL's `RepeatSampler` at the DP consumption rate
-([batch geometry](../training-methods/grpo/online.md#data-flow-and-batch-construction)), and offline GRPO
-uses `MultiGroupSampler`.
+Some trainers do this differently. SMPO sets custom tokenized signature columns, and Classification sets
+`remove_unused_columns=False` by default. In online and async GRPO, the batch is scaled by
+`steps_per_generation` and TRL's `RepeatSampler` is rebuilt at the DP consumption rate
+([batch geometry](../training-methods/grpo/online.md#data-flow-and-batch-construction)). Offline GRPO uses
+`MultiGroupSampler`.
 
 `ParallelismConfig` computes the DP size as `data_parallel_size`
-([Stacking the dimensions](../parallelism/README.md#stacking-the-dimensions)) and each rank's shard index per
-mode in `get_data_parallel_rank()` ([per-mode derivation](../parallelism/data-loading.md)).
+([Stacking the dimensions](../parallelism/README.md#stacking-the-dimensions)) and the shard index of each rank
+for each mode in `get_data_parallel_rank()` ([per-mode derivation](../parallelism/data-loading.md)).
 
-`_prepare_dataloader()` passes the computed size/rank to `accelerate.prepare_data_loader()` as `num_processes`
-/ `process_index`. If the dataset is already sharded per DP rank, it passes `1` / `0` instead, so accelerate
-places batches on the device without re-sharding away `(N-1)/N` of each slice. Offline GRPO does the same,
-since its `MultiGroupSampler` has already sharded. accelerate's dispatching loader (its default for an
-iterable dataset) ignores both and slices rank 0's batches by global rank, so a loader sharded fewer ways than
-the world never dispatches. An iterable dataset is sharded by DP rank instead, and an explicit
-`accelerator_config.dispatch_batches: true` raises. The final round of an iterable eval split sharded that way
-repeats the split's first rows. There is no length to count them by, so the metrics include them and the eval
-loader warns.
+`_prepare_dataloader()` passes the computed size and rank to `accelerate.prepare_data_loader()` as
+`num_processes` and `process_index`. If the dataset is already sharded per DP rank, it passes `1` and `0`
+instead, so that accelerate places the batches on the device without re-sharding and dropping `(N-1)/N` of
+each slice. Offline GRPO does the same thing, since its `MultiGroupSampler` has already sharded the dataset.
 
-With `even_batches`, accelerate fills every rank's last eval batch with the split's first rows, so all
-ranks run the same rounds. Without it, the last batch is short, but HF still repeats each rank's scalar
-loss `eval_batch_size` times. The split's own rows fill that final round in rank order, and the loader's
-`BatchSamplerShard` gives their number: the rows its sampler draws (`num_generations` per prompt under
-TRL's `RepeatSampler`), modulo one round (`final_round_split_rows`).
+accelerate's dispatching loader (its default for an iterable dataset) ignores both arguments. It slices the
+batches of rank 0 by global rank, so a loader that is sharded fewer ways than the world never dispatches.
 
-This count is trusted only for torch's `BatchSampler` iteration over a sampler whose length is its rows (sequential,
-random, subset, group-by-length, `RepeatSampler`), which is what sentence-transformers' default batch sampler does. A
-batch sampler with its own iteration is counted off its dataset only where its trainer declares in
-`DATASET_DRAWING_BATCH_SAMPLERS` that it draws every row once. The embedding trainer declares its no-duplicates sampler,
-whose count is exact while only its last batch is short. Any other batch sampler is not counted, so nothing is cut;
-group-by-label, for example, draws fewer rows than its dataset holds.
+An iterable dataset is sharded by DP rank instead, and an explicit `accelerator_config.dispatch_batches: true`
+raises. The final round of an iterable eval split that is sharded in this way repeats the first rows of the
+split. There is no length to count them by, so the metrics include them and the eval loader warns.
 
-`eval_split_rows(n)` gives a rank its share of a batch of `n`, the same on every rank that shares the batch. The
-evaluation gather installed on every trainer cuts the gathered final round by the same geometry, per rank. It
-keeps only the head of each rank's chunk, the part for that rank's own real rows, rounded up, so a rank with any
-real row keeps its loss even where HF's loss repeat is narrower than the loader batch. Where the loader is
-DP-sharded, the gather first keeps one chunk per DP rank and then cuts. A loader sharded any other number of
-ways (one built around `get_eval_dataloader` / `get_test_dataloader`) raises on its first batch. The object
-gather (`eval_use_gather_object`, or a non-tensor input) keeps the same ranks and cuts each one's entries the
-same way. accelerate's own `remainder` counts the dataset instead, which miscounts a `RepeatSampler` and trims
-real rows from a one-process loader (pre-sharded data, offline GRPO).
+With `even_batches`, accelerate fills every rank's last eval batch with the split's first rows, so that every
+rank runs the same rounds. Without it, the last batch is short, but HF still repeats the scalar loss of each
+rank `eval_batch_size` times.
 
-A half-padded rank's scalar loss still averages over its padding, except where the eval loss reads
-`eval_split_rows` (SMPO, classification, teacher and self distillation). SFT's eval loss is TRL's
-model-forward mean over rows, which packing and padding-free collation flatten across examples, so
-no row cut reaches it.
+The split's own rows fill that final round in rank order. Their number is given by the `BatchSamplerShard` of
+the loader. It is the number of rows its sampler draws (`num_generations` per prompt for TRL's
+`RepeatSampler`), modulo one round (`final_round_split_rows`).
 
-If the eval dataloader yields a different number of batches per rank, or has no length, `evaluate()` replaces
-the per-step metric gather with the identity, since otherwise the ranks would deadlock. It warns that the eval
-loss and `compute_metrics` values it logs are then rank 0's shard, not the global value. A dict of named
-splits is checked split by split.
+Halo only trusts this number for torch's `BatchSampler` iteration over a sampler whose length is its rows.
+This is true for the sequential, random, subset and group-by-length samplers and for `RepeatSampler`, and it
+is what sentence-transformers' default batch sampler does. A batch sampler that has its own iteration is
+counted from its dataset, but only if its trainer declares in `DATASET_DRAWING_BATCH_SAMPLERS` that it draws
+every row once. The embedding trainer declares its no-duplicates sampler, whose count is exact as long as only
+its last batch is short. Any other batch sampler is not counted, so nothing is cut. For example,
+group-by-label draws fewer rows than its dataset holds.
+
+`eval_split_rows(n)` gives a rank its share of a batch of `n`, which is the same on every rank that shares the
+batch.
+
+The evaluation gather that is installed on every trainer cuts the gathered final round by the same geometry,
+per rank. If the loader is DP-sharded, the gather first keeps one chunk per DP rank. Then it keeps only the
+head of each rank's chunk, which is the part for that rank's own real rows, rounded up. A rank that has any
+real row therefore keeps its loss, even in the case where HF's loss repeat is narrower than the loader batch.
+A loader sharded any other number of ways (one built around `get_eval_dataloader` / `get_test_dataloader`)
+raises on its first batch.
+
+The object gather (`eval_use_gather_object`, or a non-tensor input) keeps the same ranks and cuts each rank's
+entries the same way. accelerate's own `remainder` counts the dataset instead. That is wrong for a
+`RepeatSampler`, and it also trims real rows from a one-process loader (pre-sharded data, offline GRPO).
+
+A half-padded rank still averages its scalar loss over its padding, unless the eval loss reads
+`eval_split_rows`, which is the case for SMPO, classification, and teacher and self distillation. SFT's eval
+loss is TRL's model-forward mean over rows, and packing and padding-free collation flatten those rows across
+examples, so no row cut reaches it.
+
+If the eval dataloader gives a different number of batches per rank, or has no length, `evaluate()` replaces
+the per-step metric gather with the identity, since otherwise the ranks would deadlock in it. It warns that
+the eval loss and the `compute_metrics` values it logs are then those of rank 0's shard, not the global value.
+If you pass a dict of named splits, this is checked per split.
 
 ## Training loop integration
 
-HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which would normally wrap the model in
-DDP. `AcceleratorMixin` replaces `prepare()` with `no_wrap_prepare` for model, optimizer, and scheduler when
+HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which normally wraps the model in
+DDP. `AcceleratorMixin` replaces `prepare()` with `no_wrap_prepare` for the model, optimizer and scheduler
+when
 `_fsdp_wrapped or _qlora_grad_sync or _mixin_manages_ep_layers or is_tp_mode or is_expert_tp_mode or is_pp_mode`.
-`_mixin_manages_ep_layers` is `needs_ep_layers and not accelerate-managed`. `needs_ep_layers` alone defaults to
-True even for dense models, so the second half prevents the mixin from taking over an accelerate-managed DDP or
-FSDP launch.
+
+`_mixin_manages_ep_layers` is `needs_ep_layers and not accelerate-managed`. `needs_ep_layers` alone defaults
+to True even for dense models, so the second half is what prevents the mixin from taking over an
+accelerate-managed DDP or FSDP launch.
 
 In CP mode, `DistributedSFTTrainer` sets `model_accepts_loss_kwargs = False`, which disables HuggingFace's
-`num_items_in_batch` loss scaling. CP ranks process chunks of the same sequence, so FSDP averaging already
-produces correct gradients. With the scaling enabled, both the loss and `grad_norm` would be inflated by
+`num_items_in_batch` loss scaling. The CP ranks process chunks of the same sequence, so FSDP averaging already
+produces correct gradients. With the loss scaling enabled, both the loss and `grad_norm` would be inflated by
 `cp_size`.
 
-HuggingFace infers that flag from the model's forward signature alone (any `**kwargs` makes it True)
-and then drops its own `/gradient_accumulation_steps` division. A trainer whose `compute_loss`
-normalizes its own loss (a batch mean, or offline GRPO's share of the optimizer step's normalizer) therefore
-declares `LOSS_IS_OWN_MEAN`, which `_configure_distributed_modes`
-applies once for every trainer that declares it. It also sets `loss_is_scaled_for_ga = False`, since a
-`compute_loss_func` drops the same division.
+HuggingFace infers that flag from the model's forward signature alone. Any `**kwargs` makes it True, and
+HuggingFace then drops its own `/gradient_accumulation_steps` division. A trainer that normalizes the loss
+itself in `compute_loss` (a batch mean, or offline GRPO's share of the optimizer step's normalizer)
+therefore declares `LOSS_IS_OWN_MEAN`, which `_configure_distributed_modes` applies once for each trainer
+that does. That method also sets `loss_is_scaled_for_ga = False`, because a `compute_loss_func` drops the
+same division.
 
 ## SFT loss and metrics
 
@@ -585,13 +633,13 @@ packages, and, at the top level, `early_stop.py` and the shared modules below.
   `_reference_policy`, the model the KL reference forward runs (a held `ref_model`, otherwise the PEFT policy with
   its adapters disabled).
 
-The support code is in `objective/`, which holds the pure loss-side functions, and `rollout/`, which holds
-`trl_vllm_client.py` and three more modules:
+The support code is split between `objective/`, which contains the pure loss-side functions, and `rollout/`,
+which contains `trl_vllm_client.py` and three more modules:
 
 - `weight_push.py`: the push and its construction gate
 - `engine_preflight.py`: the COLLECTIVE rollout-server preflights
-- `completions_logging.py`: `DecoupledCompletionsLogMixin`, which both on-policy trainers compose to write the
-  completions record under `save_completions` and the console table under TRL's `log_completions`
+- `completions_logging.py`: `DecoupledCompletionsLogMixin`. Both on-policy trainers compose this mixin to
+  write the completions record under `save_completions`, and the console table under TRL's `log_completions`
 
 `offline/` holds `trainer.py`, `group_sampler.py`, `pipeline_loss.py` and four more modules:
 
@@ -637,63 +685,66 @@ applied manually with `fully_shard`, with accelerate in MULTI_GPU mode, so the d
 through as they are. The `torch.cat` in the sync's `pack_tensors` would then trigger a DTensor dispatch that
 deadlocks against the trainer-to-vLLM NCCL group.
 
-`_generate_single_turn` broadcasts the per-rank rollout result from the TP-group leader. Without it,
-TRL slices the broadcast by `process_index`, so each TP rank gets different completions and the
-first forward deadlocks on its first all-reduce.
+`_generate_single_turn` broadcasts the per-rank rollout result from the TP-group leader. Without this, TRL
+slices the broadcast by `process_index`. Each TP rank then ends up with different completions, and the first
+forward deadlocks on its first all-reduce.
 
-`_distributed_sync_weights` calls `sync_trainer_weights` (`halo/trainers/grpo/rollout/weight_push.py`), which
-gathers, sends, and closes the engine's update with `finish_weight_update`.
-[The gather](../training-methods/grpo/online.md#weight-sync) lists what it collects. After the first push,
-`verify_first_push_parity` checks the served model against the trainer's own log-probs. EP layers are found
-by `isinstance(module, EPMoELayerBase)`, not by probing for an `ep_config`, because a PEFT `modules_to_save`
-wrapper forwards `__getattr__` and would match. PEFT/LoRA is folded out of place into each base weight as it
-is sent, under base-model parameter names, without writing the frozen base
+`_distributed_sync_weights` calls `sync_trainer_weights` (`halo/trainers/grpo/rollout/weight_push.py`). This
+function gathers the weights, sends them, and closes the engine's update with `finish_weight_update`.
+[The gather](../training-methods/grpo/online.md#weight-sync) explains what it collects. After the first push,
+`verify_first_push_parity` checks the model being served against the trainer's own log-probs.
+
+EP layers are found via `isinstance(module, EPMoELayerBase)`, and not by checking for an `ep_config`
+attribute, because PEFT `modules_to_save` wrappers forward `__getattr__` and would match that check. A
+PEFT/LoRA adapter is folded out of place into each base weight as it is sent, so the frozen base is not
+written. The tensors are sent under base-model parameter names
 ([PEFT](../optimization/peft.md#weight-sync-to-the-rollout-server-in-online-rl)).
 
 ## FSDP2 output capturing
 
-Transformers models use a `capture_outputs` decorator keyed on `_CAN_RECORD_REGISTRY` to capture auxiliary
-outputs (router logits, hidden states, attention weights). The registry takes the model, derives `str(class)`
-from it and maps that key to capturable flags. At wrap time FSDP2 `fully_shard` swaps in a dynamic subclass
-(`GptOssModel` becomes `FSDPGptOssModel`), which is not in the registry. An unregistered subclass captures
-nothing, so a `router_logits` request comes back empty and the aux loss is the int 0.
+Transformers models use a `capture_outputs` decorator that is keyed off `_CAN_RECORD_REGISTRY` to capture auxiliary outputs (router logits, hidden states, attention weights). The registry takes the model, computes `str(class)` from it and maps that key to a set of flags for the outputs that can be recorded. At wrap time FSDP2 `fully_shard` swaps in a dynamic subclass (`GptOssModel` becomes `FSDPGptOssModel`), which is not in the registry. An unregistered subclass captures nothing, so a `router_logits` request comes back empty and the aux loss is the int 0.
 
 `_register_output_capturing_for_fsdp()` walks the wrapped model's backbone and registers the modules with `_can_record_outputs` that are not registered yet. It runs from `_configure_distributed_modes()` only when `_fsdp_wrapped=True` (the torchrun path). Accelerate-managed FSDP2 wraps the model inside `train()`, after this point, and registers nothing.
 
 ## Checkpoint save and load
 
-For the save flow, the saver ladder, the on-disk formats and every resume path, see
-[Checkpoints & Resume](checkpoints.md). On the trainer side, `_checkpoint_context` is the only place
-a saver's trainer state is read. The ladder reads rank-uniform state only, so every rank picks the
-same saver (`None` falls through to `Trainer.save_model`).
+The save flow, the saver ladder, the on-disk formats and all the resume paths are documented in
+[Checkpoints & Resume](checkpoints.md). On the trainer side, the only place that reads a saver's trainer state
+is `_checkpoint_context`. The ladder reads rank-uniform state only, so every rank picks the same saver. If it
+picks `None`, the save falls through to `Trainer.save_model`.
 
-Weight resume goes through `load_resume_weights()` over `_weights_load_context()`, and the per-rank
-optimizer shards through `OptimizerShardStore` (`halo/checkpoint/parallel/`) over
-`_checkpoint_load_context()`. Where `load_resume_weights()` declines, `_load_weights_through_base` runs
-the base Trainer's own load, and `_load_best_model` routes through `_load_from_checkpoint` too. A trainer
-whose saves write a sub-module's names overrides the two hooks. The embedding trainer's overrides load the backbone
-and call sentence-transformers' own reload.
+Weight resume goes through `load_resume_weights()`, over `_weights_load_context()`. If it declines,
+`_load_weights_through_base` runs the base Trainer's own load. The per-rank optimizer shards are loaded
+through `OptimizerShardStore` (`halo/checkpoint/parallel/`), over `_checkpoint_load_context()`.
+`_load_best_model` also goes through `_load_from_checkpoint`. If a trainer's saves write the names of a
+sub-module, it overrides the two weight-load hooks, `_weights_load_context()` and
+`_load_weights_through_base`. The embedding trainer does that. Its overrides load the backbone and call
+sentence-transformers' own reload.
 
-The mixin also handles the non-weight parts of a checkpoint. `_save_checkpoint`
-defers `save_total_limit` rotation until the new checkpoint is complete, and keeps the base's
-`optimizer.pt` out of a save whose shard store writes per-rank shards. The LR-scheduler and
-`router_balancing_biases.pt` sidecars are in `halo/checkpoint/parallel/sidecars.py`.
-`_persist_trainer_sidecars` is a trainer's own hook, called on every rank before rotation.
-`_restore_trainer_sidecars` reads its files back and is called on every rank of a resume (never a best-model
-load). The shared reference mixin overrides the write for DPO/KTO and offline GRPO's `reference_logps.pt`.
-DPO/KTO read it back during TRL's `__init__`, and offline GRPO restores it during construction,
-not through the resume hook. The async GRPO rollout mixin overrides both for its pending prefetch
-rounds. Each trainer lists the overriding mixin ahead of `DistributedTrainerMixin` in its bases,
-and each override calls `super()` first, so the defaults still run: they write and read back
-`moe_expert_token_counts.json` ([Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)).
+The mixin also takes care of the non-weight parts of a checkpoint. `_save_checkpoint` delays
+`save_total_limit` rotation until the new checkpoint is complete, and leaves the base's `optimizer.pt` out of
+a save whose shard store writes per-rank shards. The LR-scheduler and `router_balancing_biases.pt` sidecars
+are in `halo/checkpoint/parallel/sidecars.py`.
 
-`load_best_model_at_end` is refused at construction for every shape whose end-of-run reload is
-guaranteed to be refused: `cp_size > 1`, a MoE carrying EP layers (`ep_size: 1`
-plain FSDP2 included, since `use_grouped_gemm` defaults on), and `tp_size > 1` with
-`data_parallel_size > 1`. The reload would otherwise fail after the whole run and export the last weights.
+`_persist_trainer_sidecars` is a trainer's own hook. It runs on every rank, before rotation.
+`_restore_trainer_sidecars` reads the files back, on every rank of a resume but never on a best-model load.
+For `reference_logps.pt`, the shared reference mixin of DPO/KTO and offline GRPO overrides the write. DPO/KTO
+read that file back during TRL's `__init__`, and offline GRPO restores it during construction, not via the
+resume hook. The async GRPO rollout mixin overrides both the write and the read for its pending prefetch
+rounds.
 
-Adapter-only runs reload in place and are exempt, except under `merge_expert_lora_on_save`, which folds
-the adapter into a full base checkpoint that the loader refuses like any other.
+In its bases, each trainer lists the overriding mixin ahead of `DistributedTrainerMixin`. Each override calls
+`super()` first, so the default behavior still runs, which is to write and read back
+`moe_expert_token_counts.json`
+([Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)).
+
+`load_best_model_at_end` is refused at construction for every shape whose end-of-run reload is guaranteed
+to be refused: `cp_size > 1`, a MoE with EP layers (including plain FSDP2 with `ep_size: 1`, since
+`use_grouped_gemm` defaults on), and `tp_size > 1` with `data_parallel_size > 1`. Otherwise the run would
+train to the end, then fail to reload, and export the last weights.
+
+Adapter-only runs are exempt, because they reload in place. The exception is `merge_expert_lora_on_save`,
+which folds the adapter into a full base checkpoint that the loader refuses like any other.
 
 ## Related pages
 

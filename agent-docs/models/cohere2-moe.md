@@ -15,18 +15,20 @@ with top-8 sigmoid selection and top-k renorm, and 4 shared experts combined by 
 (`(routed + shared) / 2`). The embeddings are tied and the lm_head output is multiplied by `logit_scale`
 (the config default is `0.0625`).
 
-The [compatibility matrix](README.md#compatibility-matrix) lists per-axis support. Pipeline parallelism
-refuses the shipped checkpoints at the tie gate, before the registry check, because they tie `lm_head` to
-`embed_tokens`.
+The [compatibility matrix](README.md#compatibility-matrix) has the per-axis support. Pipeline parallelism does
+not work on the shipped checkpoints, because they tie `lm_head` to `embed_tokens`. It refuses them at the tie
+gate, before the registry check.
 
-`tests/gpu/parallelism/test_moe_all_parallelism.py --family cohere2_moe` covers ep8, cp8, tp8, ep8+cp2,
-ep8+tp2, etp8 and ep2+etp4 on a tiny synthetic checkpoint. The EP=2 equivalence, SFT and CPU contract
-suites are `tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family cohere2_moe`,
+The ep8, cp8, tp8, ep8+cp2, ep8+tp2, etp8 and ep2+etp4 tests are in
+`tests/gpu/parallelism/test_moe_all_parallelism.py --family cohere2_moe`. They use a tiny synthetic
+checkpoint. The EP=2 equivalence, SFT and CPU contract suites are
+`tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family cohere2_moe`,
 `tests/gpu/trainers/sft/test_sft_ep_roundtrip.py --family cohere2_moe` and
 `tests/cpu/models/test_cohere2_moe_support.py`.
-LoRA is verified on the tiny model by `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family cohere2_moe`
-(expert and mixed adapters at ep2, ep1 and ep2+cp2, merged save and exact resume). No LoRA has run at
-full scale.
+
+No LoRA has run at full scale. LoRA is verified on the tiny model by
+`tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family cohere2_moe`, with expert and mixed adapters
+at ep2, ep1 and ep2+cp2, including merged save and exact resume.
 
 ## EP layer
 
@@ -34,22 +36,23 @@ full scale.
 `Cohere2MoeSparseMoeBlock`. Layers whose `mlp_layer_types` entry is `dense` instantiate a plain MLP
 and are never wrapped.
 
-- `Cohere2MoeTopKRouter` picks top-k on the raw logits, then activates only the selected scores, with
-  softmax over the k scores or with sigmoid and `norm_topk_prob` renorm. The EP layer re-derives
-  exactly that from the router's logits. It still calls the router module, so the HF `router_logits`
-  recorder keeps firing.
+- `Cohere2MoeTopKRouter` picks the top-k on the raw logits, and then only activates the selected scores. The
+  activation is softmax over the k scores, or sigmoid with `norm_topk_prob` renorm. The EP layer re-derives
+  exactly this from the router's logits. It still calls the router module, so the HF `router_logits` recorder
+  keeps firing.
 
-- This architecture has no bias slot, so `moe_balancing: bias_update` raises. It has no `router_aux_loss_coef`, and its
-  loss never reads `router_logits`, so `aux_loss` cannot work either. `auto` resolves to `none` with a warning, and an
-  explicit `bias_update_transient` is the trainer-only opt-in
+- This architecture doesn't have a bias slot, so `moe_balancing: bias_update` raises. It also doesn't have
+  `router_aux_loss_coef`, and its loss never reads `router_logits`, so `aux_loss` cannot work either. `auto`
+  resolves to `none` with a warning. The trainer-only opt-in is an explicit `bias_update_transient`
   ([balancing modes](../training-methods/callbacks.md#moe-balancing-modes)).
 
-- The routed experts are `Cohere2MoeExperts`, with fused `gate_up_proj [E, 2I, H]` and
-  `down_proj [E, H, I]`. Qwen3.5 and GLM-4 use the same layout, so the shared fused-GLU helpers run its
+- The routed experts are `Cohere2MoeExperts`, with a fused `gate_up_proj [E, 2I, H]` and a
+  `down_proj [E, H, I]`. This is the same layout as Qwen3.5 and GLM-4, so the shared fused-GLU helpers run its
   compute with grouped GEMM in 2 calls and the fused SwiGLU Triton combine.
-- The shared experts are one fused `Cohere2MoeMLP` of intermediate size `intermediate_size *
-  num_shared_experts`, replicated per rank and combined after the DeepEP combine by `sum` or `average`.
-  Under `average` the EP layer scales the summed output by 0.5.
+
+- The shared experts are a single fused `Cohere2MoeMLP` with an intermediate size of
+  `intermediate_size * num_shared_experts`. It is replicated per rank, and the output is combined after the
+  DeepEP combine by `sum` or `average`. Under `average`, the EP layer scales the summed output by 0.5.
 - The hub stores one tensor per expert (`experts.{i}.{gate,up,down}_proj.weight`), which
   transformers fuses on load and reverts on save. The gather emits the fused pair, and
   `scripts/after_training/unfuse_moe_experts.py` rewrites a gathered save into the hub's per-expert
@@ -58,11 +61,15 @@ and are never wrapped.
 ## CP wrapper
 
 `Cohere2MoeUlyssesAttention` (`halo/distributed/context_parallel/families.py`) replaces
-`Cohere2MoeAttention` on the optimized `[B, S, H, D]` path. It applies RoPE only where the HF layer
-does, on sliding-window layers and under the `force_rope` dense-prefix override. Full-attention
-layers otherwise pass Q and K through untouched (NoPE). The rotary is the interleaved GPT-J form in
-fp32, matching `apply_rotary_pos_emb` bit-for-bit in bf16. The real checkpoint has 8 KV heads, so
-`cp_size` is capped at 8. CP requires a flash attention implementation.
+`Cohere2MoeAttention` on the optimized `[B, S, H, D]` path.
+
+RoPE is only applied to the layers that the HF layer applies it to, which are the sliding-window
+layers and those under the `force_rope` dense-prefix override. The other full-attention layers pass
+Q and K through without modification (NoPE). The rotary is the interleaved GPT-J form in fp32, and
+it matches `apply_rotary_pos_emb` bit-for-bit in bf16.
+
+The real checkpoint has 8 KV heads, so `cp_size` is capped at 8. CP requires a flash attention
+implementation.
 
 ## TP
 
@@ -72,47 +79,51 @@ replicated. TP skips the MoE blocks, which EP owns.
 
 ## Packing
 
-Packed documents are isolated on every backend without a Halo patch. The model forward feeds `position_ids`
-into mask construction and passes them through layer kwargs to the attention interface, so both the dense
-packed mask and the flash varlen path engage. `tests/cpu/models/test_cohere2_moe_support.py` pins this
-plumbing, so if transformers drops it, the spy test fails and the family needs the position-ids injection Zaya
-runs (`install_packed_position_ids_injection`).
+Packed documents are isolated on every backend without any Halo patch. The model forward passes `position_ids`
+to the mask construction, and through the layer kwargs to the attention interface, which is what engages both
+the dense packed mask and the flash varlen path. `tests/cpu/models/test_cohere2_moe_support.py` pins this
+plumbing. If transformers ever drops it, the spy test fails and the family needs the position-ids injection
+Zaya runs (`install_packed_position_ids_injection`).
 
-A text-only dataset uses the text pipeline, where packing is supported, while an image dataset uses
-the VLM processor pipeline, which rejects it. The shipped config keeps `packing: false` to stay on
-its memory-validated shape.
+The shipped config keeps `packing: false` to stay on its memory-validated shape. Text-only datasets use the
+text pipeline, which supports packing, but image datasets use the VLM processor pipeline, which rejects it.
 
 ## Loading and serving
 
-- No lazy load of the Command A+ checkpoint has been checked against `from_pretrained`, so lazy loading
-  is off (`supports_lazy_loading=False` on its spec) and every load routes through `from_pretrained`.
-  Each rank admitted at a time stages the whole expert set in host memory, and `max_concurrent_loading` bounds
-  how many do ([ParallelismArguments](../reference/configuration-reference.md#parallelismconfig)).
-- A gathered save writes the hub namespace
-  ([Checkpoints](../reference/checkpoints.md#serving-on-vllm--sglang)): the SigLIP tower under
-  `model.vision_tower.vision_model.*`, the text tower under `model.language_model.*`, no
-  `lm_head.weight` (the head is tied), and the fused expert pair.
+- No lazy load of the Command A+ checkpoint has been checked against `from_pretrained`, so lazy loading is off
+  (`supports_lazy_loading=False` on its spec) and every load goes through `from_pretrained`. Each rank
+  admitted at a time stages the full set of experts in host memory. The number of ranks that do this at once
+  is bounded by `max_concurrent_loading`
+  ([ParallelismArguments](../reference/configuration-reference.md#parallelismconfig)).
+- A gathered save is written in the hub namespace
+  ([Checkpoints](../reference/checkpoints.md#serving-on-vllm--sglang)): the SigLIP tower is under
+  `model.vision_tower.vision_model.*`, and the text tower is under `model.language_model.*`, with the fused
+  expert pair. There is no `lm_head.weight`, because the head is tied.
 
-    vLLM 0.32.0 registers `Cohere2VisionForConditionalGeneration` and `Cohere2MoeForCausalLM`, and its
-    weight loader reads the save as written, fused pair included. It takes the tower only with its
-    `vision_model` level, so a flattened tower key raises. A top-level `lm_head.weight` in the
-    composite raises too. Its Cohere2 MoE model computes logits from the input embeddings, so an export
-    whose training untied the head does not load as the composite, while the text-only class drops the
-    head and serves the tied one without an error.
+    vLLM 0.32.0 registers both `Cohere2VisionForConditionalGeneration` and `Cohere2MoeForCausalLM`. Its
+    weight loader reads the save as it was written, including the fused pair. It only takes the tower
+    with its `vision_model` level, so if a tower key is flattened, the load raises. A top-level
+    `lm_head.weight` in the composite raises too.
 
-    SGLang 0.5.22 registers both too, but its Cohere2 expert loader reads per-expert keys only and
-    drops the fused pair without an error, so run `unfuse_moe_experts.py` first. Its tower loader takes
-    either spelling.
+    The Cohere2 MoE model in vLLM computes logits from the input embeddings, so if training untied the
+    head, the export does not load as the composite, while the text-only class drops the head and
+    serves the tied one without an error.
+
+    SGLang 0.5.22 also registers both. Its tower loader takes either spelling, but its Cohere2 expert
+    loader only reads per-expert keys and drops the fused pair without an error, so run
+    `unfuse_moe_experts.py` first.
 
     Both verdicts come from the pinned engines' loaders, but no export of this family has been served
     end to end.
-- RL weight sync is refused right after the script reads the config (the spec's `weight_sync_refusal`),
-  because no end-to-end sync has been validated on either pinned engine
+- RL weight sync is refused as soon as the script has read the config, by the spec's
+  `weight_sync_refusal`, because no end-to-end sync has been validated on either pinned engine
   ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
-- Liger covers the fused SwiGLU (`Cohere2MoeMLP`, i.e. the dense and shared-expert path), cross-entropy,
-  the norm when the checkpoint sets `rms_norm_eps`, and, on a text-only `cohere2_moe` checkpoint, the
-  fused loss ([Liger Kernels](../optimization/liger-kernels.md#supported-models)).
+- Liger is used for the fused SwiGLU (`Cohere2MoeMLP`, the dense and shared-expert path), cross-entropy,
+  and the norm if the checkpoint sets `rms_norm_eps`. If the checkpoint is a text-only `cohere2_moe`,
+  the fused loss is used as well ([Liger Kernels](../optimization/liger-kernels.md#supported-models)).
 
 ## Configs
 
-`examples/sft/cohere2_moe/command-a-plus-ultrachat-ep.yaml` runs text-only SFT of the VLM checkpoint at `ep8`. Under `flash_attention_2`, `max_length: 1024` peaked at about 255 GiB of the B300's 267.7 GiB, and 4096 ran out of memory when DeepEP resized its elastic buffer. The recipe pins `model_revision` to the layout these numbers hold for and leaves attention unset, so the loader picks FA4 on Blackwell (128-wide heads, sliding window included). This shape has not been run under FA4.
+`examples/sft/cohere2_moe/command-a-plus-ultrachat-ep.yaml` is text-only SFT of the VLM checkpoint at `ep8`. With `flash_attention_2`, `max_length: 1024` peaked at about 255 GiB out of the B300's 267.7 GiB, and 4096 ran out of memory when DeepEP resized its elastic buffer.
+
+The recipe pins `model_revision` to the layout these numbers hold for. It leaves the attention setting unset, which makes the loader pick FA4 on Blackwell (128-wide heads, sliding window included). This shape has not been run under FA4.

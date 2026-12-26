@@ -1,10 +1,14 @@
 # BF16 Master Weights with Stochastic Rounding
 
-`AdamWBF16` keeps model weights and optimizer states in bf16, 6 B per parameter, and uses stochastic rounding (SR) so that small updates still move the weights. It uses a fused Triton kernel that steps faster than `adamw_torch_fused`. The optimizer is in `halo/optimizers/adamw_bf16.py` and its auto-enable is in `halo/trainers/construction/optimizer_selection.py`. For what stays fp32 and where master weights fit, see [GPU Training Theory → What stays fp32 in a bf16 run](../reference/gpu-training-theory.md#what-stays-fp32-in-a-bf16-run).
+`AdamWBF16` uses bf16 for both weights and optimizer states, 6 B per parameter, and relies on stochastic rounding (SR) so that small updates still move the weights. It uses a fused Triton kernel that steps faster than `adamw_torch_fused`.
+
+The optimizer is in `halo/optimizers/adamw_bf16.py`, and its auto-enable is in `halo/trainers/construction/optimizer_selection.py`. For what stays fp32 and how master weights fit in, see [GPU Training Theory → What stays fp32 in a bf16 run](../reference/gpu-training-theory.md#what-stays-fp32-in-a-bf16-run).
 
 ## Stale weights in bf16
 
-BF16 has a 7-bit mantissa, so it has about 0.8% relative precision. If the update `lr * adam_step` is smaller than half the gap to the next bf16 value (1/512 to 1/256 of the weight's magnitude), nearest rounding truncates it to zero, so the weight stops moving. The standard fix is to keep fp32 master weights and cast to bf16 for the forward and backward pass, but this doubles the optimizer memory:
+BF16 has a 7-bit mantissa, and so only has about 0.8% relative precision. That means that if the update, `lr * adam_step`, is smaller than half the gap to the next bf16 value (1/512 to 1/256 of the weight's magnitude), then nearest rounding truncates it to zero and the weight stops moving.
+
+The standard solution is to keep fp32 master weights, and cast to bf16 for the forward and backward pass. But this doubles the memory for the optimizer:
 
 | Approach | Weight | States | Total/param |
 |---|---|---|---|
@@ -12,58 +16,78 @@ BF16 has a 7-bit mantissa, so it has about 0.8% relative precision. If the updat
 | FP32 master weights | 4B fp32 (+2B bf16 working copy) | 8B fp32 | **12B** (+2B) |
 | **bf16 + SR (AdamWBF16)** | **2B bf16** | **4B bf16** | **6B** |
 
-At 20B parameters, that is 120 GB against 240 GB of weights and optimizer state, before the fp32 run's bf16 working copy.
+For a 20B model, that is 120 GB of weights and optimizer state, versus 240 GB with fp32 master weights. That
+240 GB does not count the bf16 working copy the fp32 run also keeps.
 
 ## Stochastic rounding
 
-SR rounds up with probability `dropped_bits / 2^16` and down otherwise, so the rounding error is unbiased and small updates accumulate over many steps.
+SR rounds up with probability `dropped_bits / 2^16` and down otherwise. This makes the rounding error unbiased and allows small updates to accumulate over many steps.
 
-The two moments round differently:
+The two moments are rounded differently:
 
-- `exp_avg`, the first moment, uses nearest rounding: it is a signed EMA with a mean near zero, so truncation is already unbiased and SR would only add noise.
-- `exp_avg_sq`, the second moment, takes SR. It is a non-negative accumulator that changes each step by `1 - beta2` (0.1% at 0.999) of the difference between the squared gradient and its current value. Once that change is less than half the gap to the next bf16 value, nearest rounding drops it and the accumulator stops moving. The running variance is then off by more than 15%, in a direction that depends on the gradient regime (`tests/cpu/optimizers/test_optimizer_sr.py` pins this against fp32). This biases `sqrt(v)`, and with it the effective step, away from `lr`. SR keeps the running variance unbiased.
+- The first moment, `exp_avg`, is rounded to nearest. It is a signed EMA whose mean is close to zero, so truncation is already unbiased, and SR would only add noise.
+- The second moment, `exp_avg_sq`, is rounded with SR. It is a non-negative accumulator. In each step, it changes by `1 - beta2` (0.1% at 0.999) of the difference between the squared gradient and its current value. With nearest rounding, this change is lost as soon as it is smaller than half the gap to the next bf16 value. At that point, the accumulator stops moving. The running variance is then off by more than 15%, in a direction that depends on the gradient regime (`tests/cpu/optimizers/test_optimizer_sr.py` checks this against fp32). This in turn biases `sqrt(v)`, and with it the effective step, away from `lr`. SR keeps the running variance unbiased.
 
-The kernel computes both EMAs and the weight update in fp32, rounding only on store-back, so the update always sees the exact fp32 second moment.
+The kernel computes both EMAs and the weight update in fp32, and only rounds when storing back, so the update always sees the exact fp32 second moment.
 
-SR seeds do not come from a generator. `sr_seed_pair` (`halo/optimizers/stochastic_rounding.py`) hashes the parameter's optimizer step (`state["step"]`) and its name under a per-optimizer key. The name comes from the `param_names` each group carries, so the optimizer refuses groups built without them. Replicas that hold the same parameter and receive the same averaged gradient therefore round it identically and stay bit-for-bit in sync, including HSDP `dp_replicate` groups, DDP, EP replica groups and expert-TP partners. This holds even when the ranks' optimizers hold different parameter lists, as GPT-OSS keeps an expert's `down_proj_bias` on expert-TP rank 0 only.
+The stochastic rounding seeds do not come from a generator. They are computed with `sr_seed_pair` (`halo/optimizers/stochastic_rounding.py`), which hashes the optimizer step of the parameter (`state["step"]`) and its name under a per-optimizer key. The name is taken from the `param_names` of the group the parameter is in, so the optimizer refuses groups that were built without them.
 
-A resumed run restores `step` along with the optimizer state, so it rounds exactly as the uninterrupted run would have. No generator state needs to be checkpointed, and the zero-LR step torch runs to materialize state before a restore consumes nothing. Each element's noise is keyed by its offset in the rank's local shard, so it reproduces within one sharding layout, which an optimizer-shard resume must keep, but not across layouts.
+Replicas that hold the same parameter and receive the same averaged gradient therefore round it in the same way and stay bit-for-bit in sync. This covers HSDP `dp_replicate` groups, DDP, EP replica groups and expert-TP partners. Even if the ranks' optimizers hold different parameter lists, as with GPT-OSS, which keeps the `down_proj_bias` of an expert only on expert-TP rank 0, the replicas are still in sync.
+
+Resuming a run restores `step` along with the optimizer state, so the run rounds exactly as it would have without the interruption. There is no need to checkpoint any generator state, and the zero-LR step that torch runs to materialize state before a restore consumes nothing.
+
+The noise for each element is keyed by its offset in the rank's local shard. It is reproducible within one sharding layout but not across layouts, and an optimizer-shard resume must keep the layout.
 
 ## Fused launch
 
-On sm_100 and sm_103 (B200, B300), one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches regardless of how many parameters there are. Each launch goes out as soon as its 256 parameters are collected, while the host builds the rest. On any other GPU, including Hopper, each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
+On sm_100 and sm_103 (B200, B300), a step takes only a few launches, no matter how many parameters there are, because one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization. Each launch is sent as soon as its 256 parameters are collected, while the host builds the rest. On any other GPU, including Hopper, one launch steps one parameter.
 
-Each step copies a table to the device, pinned and non-blocking, with one row per tensor holding its local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor, which it finds by binary search over the first-program column (8 probes at the cap). The block's index within its tensor keys the Philox counter, so every element draws the noise a launch over its tensor alone would, and the result is bit-identical to stepping each tensor in its own launch.
+The optimizer's build line says which step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
 
-Every launch on a device searches a table of that device's launch width and leaves its tensor count unspecialized, so the number of tensors in a launch does not select a kernel variant. A step whose set of gradient-bearing tensors changes, such as an EP rank that gets no tokens for its local experts in a layer, compiles a variant mid-run only for a grad dtype, divisibility or clip/skip mode that no earlier step launched.
+Each step copies a table to the device, pinned and non-blocking. The table has one row per tensor, with the tensor's local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor. It finds that tensor by binary search over the first-program column, which takes 8 probes at the cap.
 
-The kernel is capped at a lone launch's 32 registers, so an SM can hold as many of its programs as of a lone launch's. Each tensor gets the specialization Triton's launcher would give it alone, based on whether its element count is a multiple of 16 and which of its four local tensors start 16-byte aligned. It therefore compiles to the same per-element code as its lone launch, with the same vector widths and register layout.
+The result is bit-identical to stepping each tensor in its own launch, because the Philox counter is keyed by the block's index within its tensor and every element therefore draws the same noise that a launch over that tensor alone would have used.
 
-Because the compiled FMA association of an element depends on its register, a launch hinted with any other alignment can change the element's last bit. Most LLM parameters and FSDP2 shards are aligned throughout, and an FSDP2 grad view shifted off the boundary still keeps its parameter and moments vectorized. The step refuses a local shard that is not contiguous or not element-aligned, because the kernel's flat indexing would misread it.
+The number of tensors in a launch does not select a kernel variant, because every launch on a device searches a table of that device's launch width and leaves the tensor count unspecialized. The set of gradient-bearing tensors can change between steps, for instance on an EP rank that gets no tokens for its local experts in a layer. Such a step only compiles a new variant mid-run if it launches a grad dtype, divisibility or clip/skip mode that no earlier step has launched.
+
+The kernel is also capped at 32 registers, the same as a lone launch, so an SM can hold as many of its programs as it can of a lone launch's. Each tensor is specialized the way Triton's launcher would specialize it alone, based on whether its element count is a multiple of 16 and which of its four local tensors start 16-byte aligned. Its per-element code is therefore the same as in its lone launch, down to the vector widths and register layout.
+
+The FMA association that the compiled kernel uses for an element depends on which register the element is in, so if a launch is hinted with any other alignment, the element's last bit can change. Most LLM parameters and FSDP2 shards are aligned throughout, and even when an FSDP2 grad view is shifted off the boundary, its parameter and moments stay vectorized.
+
+The kernel indexes flat across a local shard and would misread one that is not contiguous or not element-aligned, so the step refuses such a shard.
 
 ## Clipping and skipping inside the step
 
-`defer_grad_scale(coef)` hands the step a device scalar that the kernel multiplies into each gradient as it reads it. The EP clip uses it in place of a `_foreach_mul_` over every gradient, whose fp32-scalar-on-bf16 form runs one unvectorized kernel per parameter. It does this whenever the optimizer exposes the hook and the optimizer's parameters with gradients are exactly the clipped ones. The gradients stay unscaled until the step, and `zero_grad` drops a scale that no step consumed. A `TrainerCallback.on_pre_optimizer_step`, which Hugging Face documents as running after clipping, therefore sees the unclipped gradients. The reported `grad_norm` is the pre-clip norm either way.
+`defer_grad_scale(coef)` passes a device scalar into the step, which the kernel then multiplies into each gradient as it reads it. The EP clip uses this instead of a `_foreach_mul_` over every gradient, which in its fp32-scalar-on-bf16 form launches a single unvectorized kernel per parameter. It does so whenever the optimizer exposes the hook and the optimizer's parameters with gradients are exactly the ones the clip covers.
 
-`skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. When the flag is set, the fused kernel steps no block, and the eager bf16 path keeps every old value. The fp32 path carries the flag through its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can become +0.0.
+The gradients are not scaled until the step. A `TrainerCallback.on_pre_optimizer_step`, which Hugging Face documents as running after clipping, therefore sees the unclipped gradients. The reported `grad_norm` is the pre-clip norm either way. If no step consumes a scale, `zero_grad` drops it.
 
-The host bookkeeping (`state["step"]` and first-step state) still moves until `settle_step(skipped)` rolls it back, and `settle_step` drops the copy of the old state either way. With the flag unset, the step writes exactly what a step without the flag writes, bit for bit. The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) skips this way, so it never waits for its verdict.
+`skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) is how you hand the next step a 0-dim device bool. When the flag is set, the fused kernel steps no block. In the eager bf16 path, every old value is kept. The fp32 path carries the flag through its own ops, by setting the decay factors to one, setting `eps` to infinity and selecting -0.0 as the gradient, one select per parameter. Its weights and moments are then left alone (except that a -0.0 weight can become +0.0).
+
+The bookkeeping on the host (`state["step"]` and first-step state) still moves until `settle_step(skipped)` rolls it back. `settle_step` also drops the copy of the old state, whether or not the step was skipped. When the flag is not set, the step writes exactly what a step without the flag writes, bit for bit.
+
+The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) uses this mechanism, so it never waits for its verdict.
 
 ## Benchmarks
 
-Measured on Halo 1.1.0 or earlier, except for the fused launch.
+All numbers here were measured on Halo 1.1.0 or earlier, except for the fused launch.
 
-The fused launch matches one tensor per launch bit for bit. It gains 4.1% under FSDP2, 2.1% at ep1 and 1.5% at ep8, and changes ep2 by −0.1% (Halo 1.2.0, 8× B300, 4,096-token sequences). The fixed launch table compiles no variant mid-run, so the worst ep8 step is 1.01× the median, against 1.44–1.48× on a table that grows.
+The fused launch is bit for bit identical to one tensor per launch. It gains 4.1% under FSDP2, 2.1% at ep1 and 1.5% at ep8. It changes ep2 by −0.1%. Those runs are on 8× B300 with 4,096-token sequences, on Halo 1.2.0.
 
-On GPT-OSS-20B, an AdamWBF16 step takes 31.8 ms against 62.0 ms for `adamw_torch_fused` (−49%), with the same 134.2 GB peak memory and the same bf16 (4B) state dtype. The model has 24 layers, 32 experts and 20.91B parameters, of which about 14B are trainable with the first 8 layers frozen. The run is on one B300 (SM103) in the Blackwell image.
+The fixed launch table does not compile any variant during the run, so the worst step at ep8 is 1.01× the median. On a table that grows during the run, it is 1.44–1.48× the median.
 
-The kernel is faster because it fuses the state EMAs, the weight update and SR into one pass over memory, 14 B per element. Each lane handles four consecutive elements and one `tl.randint4x` Philox call, whose 4 × 32 bits give every element its two independent 16-bit SR draws. This gets 6.5 TB/s effective on a 254M-element expert tensor on one B300, against 3.9 TB/s with one Philox call per element. This comparison is between two bf16-state optimizers, so the memory saving against fp32-state AdamW, 6 against 12 bytes per parameter, does not show here.
+On GPT-OSS-20B, an AdamWBF16 step takes 31.8 ms, compared to 62.0 ms for `adamw_torch_fused` (−49%). It uses the same 134.2 GB of peak memory and the same bf16 (4B) state dtype. GPT-OSS-20B has 24 layers, 32 experts and 20.91B parameters, of which about 14B are trainable with the first 8 layers frozen. The step was measured on one B300 (SM103) in the Blackwell image.
 
-In a 200-step run of a 4-layer FFN with 50M parameters, AdamWBF16 with SR on the weight and `exp_avg_sq` ends about 0.00008 in loss from fp32 master weights, about 5× closer than weight-only SR (about 0.0004), because the unbiased second moment keeps the effective learning rate at `lr`. Pure bf16 (fused) lags by 0.27.
+The kernel is faster because a single pass over memory, 14 B per element, covers the state EMAs, the weight update and SR. Each lane takes four consecutive elements and makes one `tl.randint4x` Philox call for them. The 4 × 32 bits it generates give each element its own two independent 16-bit SR draws. On a 254M-element expert tensor on one B300, this gets 6.5 TB/s effective, compared to 3.9 TB/s with one Philox call per element.
+
+Both optimizers in this comparison keep bf16 states, so it doesn't show the memory saving over fp32-state AdamW, which is 6 against 12 bytes per parameter.
+
+With SR on the weight and `exp_avg_sq`, AdamWBF16 ends a 200-step run of a 4-layer FFN with 50M parameters about 0.00008 in loss from fp32 master weights, about 5× closer than weight-only SR (about 0.0004), because the second moment is unbiased and keeps the effective learning rate at `lr`. Pure bf16 (fused) is 0.27 behind.
 
 ## Usage
 
-AdamWBF16 is auto-enabled when `bf16: true` and `optim` is the default AdamW, with no flag of its own:
+AdamWBF16 needs no flag of its own. It is auto-enabled when `bf16: true` and `optim` is the default
+AdamW:
 
 ```bash
 torchrun --nproc_per_node=8 \
@@ -79,17 +103,23 @@ adam_beta2: 0.999
 optim: adamw_torch  # adamw_torch / adamw_torch_fused both auto-enable AdamWBF16 under bf16: true; any other optim (e.g. adamw_bnb_8bit) suppresses it
 ```
 
-You can override the auto-enable with `bf16_optimizer`, a `ParallelismArguments` field that every training script parses. `true` forces AdamWBF16 on where the auto path would not use it, either under replicated DDP or with an `optim` other than `adamw_torch` and `adamw_torch_fused`. Combining `true` with `optim: muon` or `optim: flash_adamw` raises, because both select an optimizer and the bf16 path would silently win. `false` turns AdamWBF16 off, so the run builds the optimizer `optim` names. With `adamw_torch` or `adamw_torch_fused`, that is the stock AdamW over the parameters as loaded, which are bf16 under `bf16: true`. Its master weights and moments are then bf16 too, not fp32, with the round-to-nearest stall of [Stale weights in bf16](#stale-weights-in-bf16). fp32 masters come from `fp32_non_ep_params` (non-expert parameters), `fp32_router` and `fp32_experts` (EP routers and experts), or `bf16: false`.
+If you don't want the automatic choice, you can set `bf16_optimizer`, a field in `ParallelismArguments` that all of the training scripts parse.
 
-`false` is rejected when the run mixes plain-tensor experts with FSDP2 DTensors, which happens when `ep_group_size` (`ep_size × expert_tp_size`) is above 1, or when `ep_group_size == 1` and `fsdp_shard_ep1_experts: false`. Setting `fp32_non_ep_params` lifts the rejection by using a per-tensor-type grouped AdamW with fp32 masters on the non-expert parameters. The rejection is raised when the optimizer is built, after config time but before the first step. Dense runs, and MoE with `ep_size == expert_tp_size == 1` and the default `fsdp_shard_ep1_experts: true`, are allowed.
+Setting it to `true` forces AdamWBF16 on in cases where the auto path would not use it, which are replicated DDP and an `optim` other than `adamw_torch` or `adamw_torch_fused`. Setting it to `true` with `optim: muon` or `optim: flash_adamw` raises an error. Both of those select an optimizer, and the bf16 path would silently win.
 
-To construct it directly, call `AdamWBF16(model.named_parameters(), lr=1e-4, betas=(0.9, 0.999), eps=1e-8)` or pass the named decay and no-decay groups that `decay_groups` builds (`halo/optimizers/param_groups.py`). `use_triton=False` selects the eager PyTorch path, which also runs when CUDA is unavailable. It is functionally equivalent but slower, because it does several memory passes instead of the fused kernel's one. The eager path seeds its SR noise from the same `sr_seed_pair`, so replica bit-identity and exact resume hold there too.
+Setting it to `false` turns AdamWBF16 off, so the run builds the optimizer that `optim` names. For `adamw_torch` and `adamw_torch_fused`, this means the stock AdamW, which operates over the parameters as they were loaded. If you have `bf16: true`, these parameters are bf16, so the master weights of this optimizer, as well as its moments, are also bf16, not fp32. This leads to the round-to-nearest stall described in [Stale weights in bf16](#stale-weights-in-bf16).
+
+To get fp32 master weights, use `fp32_non_ep_params` for the non-expert parameters, `fp32_router` and `fp32_experts` for EP routers and experts, or set `bf16: false`.
+
+`false` is rejected if the run mixes plain-tensor experts and FSDP2 DTensors, which happens when `ep_group_size` (`ep_size × expert_tp_size`) is above 1, or when `ep_group_size == 1` and `fsdp_shard_ep1_experts: false`. You can get around this by setting `fp32_non_ep_params`, which uses a per-tensor-type grouped AdamW with fp32 masters on the non-expert parameters. The rejection is raised when the optimizer is constructed, after config time and before the first step. Dense runs, and MoE with `ep_size == expert_tp_size == 1` and the default `fsdp_shard_ep1_experts: true`, are allowed.
+
+To use the optimizer directly, call `AdamWBF16(model.named_parameters(), lr=1e-4, betas=(0.9, 0.999), eps=1e-8)`, or pass in the named decay and no-decay groups that `decay_groups` builds (`halo/optimizers/param_groups.py`). `use_triton=False` uses the eager PyTorch path, which is also what you get if CUDA is unavailable. The eager path is functionally equivalent, but slower, because it does multiple memory passes, as opposed to one for the fused kernel. The eager path also uses the same `sr_seed_pair` for its SR noise, so you get replica bit-identity and exact resume there too.
 
 ## Master-weight and grad-reduce options
 
-AdamWBF16 chooses the update by each parameter's dtype: bf16 parameters use the fused Triton SR path, and fp32 parameters use standard in-place AdamW (DTensor-aware). It therefore composes with `fp32_router` and `fp32_experts`, which keep their parameters in fp32, and with `fp32_non_ep_params`.
+AdamWBF16 decides how to update each parameter based on its dtype. It uses the fused Triton SR path for bf16 parameters, and standard in-place AdamW (DTensor-aware) for fp32 parameters. It can therefore be used with `fp32_router` and `fp32_experts`, which keep their parameters in fp32, and with `fp32_non_ep_params`.
 
-`fp32_non_ep_params: true` stores the non-expert parameters in fp32 (12 bytes per parameter) for exact updates, while the experts stay bf16 with SR. It is useful for headroom on a large-vocabulary `lm_head` and embeddings. On a MoE with `ep_size: 1`, you also need `fsdp_shard_ep1_experts: false`. Otherwise the FSDP-managed experts would stay bf16 inside an fp32 shard group, so the loader's `reject_unsupported_model` refuses the pair ([Precision control](../parallelism/expert-parallelism.md#precision-control)).
+`fp32_non_ep_params: true` stores the non-expert parameters in fp32 (12 bytes per parameter), so they are updated exactly, while the experts stay bf16 with SR. It is useful for headroom on a large-vocabulary `lm_head` and embeddings. If you have a MoE with `ep_size: 1`, you also need `fsdp_shard_ep1_experts: false`. Otherwise the FSDP-managed experts would remain bf16 inside an fp32 shard group, so the loader's `reject_unsupported_model` refuses the combination ([Precision control](../parallelism/expert-parallelism.md#precision-control)).
 
 These rows were measured on gpt-oss-20b at EP=2 with 4,096-token sequences at batch 4, on 8× B300 with FA4 in the Blackwell image (Halo 1.1.0 or earlier).
 
@@ -100,13 +130,13 @@ These rows were measured on gpt-oss-20b at EP=2 with 4,096-token sequences at ba
 | `fp32_non_ep_params` + `fp32_grad_reduce` | 18,741 | 86.5 GiB | fp32 grad reduction on top of the row above (−6%: 2× bandwidth on the grad all-reduce) |
 | stock AdamW (`bf16_optimizer=False`) | — | — | fused AdamW is rejected here, since it cannot mix the plain-tensor expert FFN with FSDP2 DTensors (`aten._fused_adamw_ got mixed torch.Tensor and DTensor`); see [Usage](#usage) |
 
-The `fp32_non_ep_params` delta is small for gpt-oss because its non-expert parameters are a small fraction. It is larger for large-vocabulary or attention-heavy models.
+The `fp32_non_ep_params` delta is small for gpt-oss, since its non-expert parameters are a small fraction. It is larger for large-vocabulary or attention-heavy models.
 
-`fp32_grad_reduce: true` upcasts gradients to fp32 for every cross-rank reduction the mixin owns, and then stores the averaged result in bf16. This covers FSDP2's `reduce_dtype` for dense parameters, the EP router grad-sync hooks and deferred sweep, the TP replicated-grad sync and the QLoRA adapter all-reduce. It changes only the reduction, and the master weights remain bf16 at 6 bytes per parameter, unlike `fp32_non_ep_params`, which changes the storage. An fp32 reduction is the default in TorchTitan, Megatron and DeepSpeed.
+With `fp32_grad_reduce: true`, the gradients are upcast to fp32 for every cross-rank reduction that the mixin owns, and the averaged gradients are then stored in bf16. This covers FSDP2's `reduce_dtype` for dense parameters, the EP router grad-sync hooks and deferred sweep, the TP replicated-grad sync and the QLoRA adapter all-reduce. It only changes the reduction, and the master weights remain bf16, 6 bytes per parameter, unlike with `fp32_non_ep_params`, which changes the storage. TorchTitan, Megatron and DeepSpeed use an fp32 reduction by default.
 
-NCCL's bf16 all-reduce accumulates in bf16, so its error grows with world size. On 8× B300 with real bf16 gradients (Halo 1.1.0 or earlier), the fp32 reduction is about 2.2× tighter (0.17% against 0.37% of signal), and the gap widens with scale, at the cost of doubling the bytes of that one collective.
+NCCL does its bf16 all-reduce with bf16 accumulation, so the error grows with world size. A reduction in fp32 is about 2.2× tighter on 8× B300 with real bf16 gradients (0.17% against 0.37% of signal, Halo 1.1.0 or earlier), and the gap widens with scale. The cost is that it doubles the bytes of that one collective.
 
-Under `fp32_grad_reduce`, the bucketed sweeps hold 3× `HALO_GRAD_BUCKET_MB` per in-flight bucket, because each chunk keeps its bf16 flat buffer alive for the scatter-back while it holds the fp32 upcast it reduces. The sweeps that go through `reduce_grads_bucketed` are the deferred cross-replica EP sweep, the TP replicated and per-head-norm sweep, and the QLoRA sweep.
+With `fp32_grad_reduce`, each in-flight bucket of the bucketed sweeps holds 3× `HALO_GRAD_BUCKET_MB`, because each chunk keeps its bf16 flat buffer alive for the scatter-back while it also holds the fp32 copy that it reduces. Three sweeps go through `reduce_grads_bucketed`: the deferred cross-replica EP sweep, the TP replicated and per-head-norm sweep, and the QLoRA sweep.
 
 At the default bucket size of 256 MB with 2 buckets in flight, this is about 1.5 GB. It is allocated after backward, when every gradient is still live, which is when the step's memory peaks on the multi-node EP path. If the step runs out of memory at the sweep there, halve `HALO_GRAD_BUCKET_MB`.
 
@@ -143,9 +173,9 @@ torchrun --nproc_per_node=8 \
 CUDA_VISIBLE_DEVICES=0 python tests/gpu/optimizers/bench_adamw_bf16.py
 ```
 
-`test_adamw_bf16.py` covers the single-GPU claims: SR statistics for weight and `exp_avg_sq` (both paths), mixed dtypes, decay groups, state-dict round-trip, and that restored AdamWBF16 and Muon round bit-identically to the uninterrupted run. It also checks that AdamWBF16 and Muon advance `param._version` in their step, and that the low-precision weight cache serves the stepped weight after a step of AdamWBF16, Muon, FlashAdamW or torch's fused AdamW. [Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path) lists the weight caches' own tests.
+`test_adamw_bf16.py` covers the single-GPU claims: SR statistics for the weight and `exp_avg_sq` through both paths, mixed dtypes, decay groups and the state-dict round-trip. A restored AdamWBF16 or Muon also has to round bit-identically to the uninterrupted run. The same file checks that both optimizers advance `param._version` in their step, and that the low-precision weight cache serves the stepped weight after a step of AdamWBF16, Muon, FlashAdamW or torch's fused AdamW. For the weight caches' own tests, see [Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path).
 
-`test_bf16_optimizer_ep.py` runs full and LoRA training under EP=8 and asserts the two distributed SR claims: `exp_avg_sq` on a local expert shard tracks an fp32 reference (de-bias), and the SR-rounded weight is bit-identical across the EP replicate group.
+`test_bf16_optimizer_ep.py` runs full and LoRA training under EP=8 and asserts both distributed SR claims. One is that `exp_avg_sq` on a local expert shard tracks an fp32 reference (de-bias). The other is that the SR-rounded weight is bit-identical across the EP replicate group.
 
 ## References
 

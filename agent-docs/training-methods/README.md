@@ -19,12 +19,11 @@ Every method is YAML-driven and runs through the same distributed parallelism sy
 | [Distillation](distillation/README.md) | `DistributedTeacherDistillationTrainer`, `DistributedSelfDistillationTrainer`, `DistributedSDPGTrainer` | SFT conversations (`conversation_field`), or `prompt`, `answer` (online SDPG) | Compress a teacher, or self-distill from a privileged hint (offline or online SDPG) |
 | [Embedding](embedding.md) | `EmbeddingTrainer` | text pairs or triplets, optional `label` / `score` | Retrieval and similarity models, 10 SBERT losses and Matryoshka |
 
-The [Preference](preference/README.md) and [GRPO](grpo/README.md) pages give an overview of each family.
-
-For the column types and per-script defaults, see
-[Dataset Formats](../data/dataset-formats.md#required-columns-by-method), and for the scripts and their
-flags, see the [Scripts Reference](../reference/scripts-reference.md). If you have not yet chosen a method,
-see [Choosing a method](../../human-docs/choosing-a-method.md).
+The [Preference](preference/README.md) and [GRPO](grpo/README.md) pages give an overview of each family,
+and [Dataset Formats](../data/dataset-formats.md#required-columns-by-method) has the column types and the
+defaults per script. The [Scripts Reference](../reference/scripts-reference.md) covers the scripts and
+their flags. If you have not chosen a method yet, go to
+[Choosing a method](../../human-docs/choosing-a-method.md).
 
 ## Vision-language support
 

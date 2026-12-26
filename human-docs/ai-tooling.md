@@ -14,9 +14,9 @@ Start it from a shell inside the container, with your own subscription or API ke
 cd /workspace && claude
 ```
 
-Describe the task. The `parallelism`, `optimize`, `debug`, `docs`, `voice` and `visuals` skills will
-trigger on their own when relevant. The rest only run when you name them: `/launch`, `/checkpoints`,
-`/data`, `/add-model`, `/rl-setup`, `/write-tests`.
+Describe what you want to do. Some skills kick in on their own when they're relevant: `parallelism`,
+`optimize`, `debug`, `docs`, `voice` and `visuals`. The rest only run when you name them: `/launch`,
+`/checkpoints`, `/data`, `/add-model`, `/rl-setup` and `/write-tests`.
 
 | Skill | What it does |
 | --- | --- |
@@ -35,11 +35,11 @@ trigger on their own when relevant. The rest only run when you name them: `/laun
 
 ## What the agent reads
 
-Every skill works from [`agent-docs/`](../agent-docs/README.md) ↗, the same reference this guide
-points to. The skills live in [`skills/`](../skills/) ↗ at the repo root as plain Markdown in the
-[Agent Skills](https://agentskills.io) format, so any tool can read them. They're tracked in the
-repo and copied into the images, so a local checkout and the in-image agent both find them with no
-extra setup.
+Every skill works from the same reference this guide points to,
+[`agent-docs/`](../agent-docs/README.md) ↗. The skills themselves are plain Markdown in
+[`skills/`](../skills/) ↗ at the root of the repo, in the [Agent Skills](https://agentskills.io)
+format, so any tool can read them. They're tracked in the repo and copied into the images, so you
+don't need any extra setup for a local checkout or the in-image agent to find them.
 
-The agent reads its rules from `CLAUDE.md`, which is also symlinked as `AGENTS.md` for other
+The rules the agent reads are in `CLAUDE.md`, which is also symlinked as `AGENTS.md` for other
 scaffolds.

@@ -4,71 +4,83 @@ Poolside's `LagunaForCausalLM` (`poolside/Laguna-S-2.1`, `poolside/Laguna-XS-2.1
 
 Transformers ships `transformers.models.laguna` natively, and the released checkpoints also load through `auto_map`, so you can use either implementation. The shipped configs set `trust_remote_code: true` with a pinned `model_revision` (the revisions the EP path was validated against). With it off, the same checkpoints load into the in-library classes, which compute the same forward. The EP layer claims both, by class name and by `model_type`, and Liger patches both ([Configs](#configs)).
 
-The [compatibility matrix](README.md#compatibility-matrix) lists per-axis support. Pipeline parallelism cuts on whole four-layer `layer_types` periods ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)) and refuses `aux_loss` with a nonzero coefficient. The released checkpoints ship `0.0`.
+The [compatibility matrix](README.md#compatibility-matrix) shows the per-axis support. Pipeline parallelism splits on whole four-layer `layer_types` periods ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)) and refuses `aux_loss` with a nonzero coefficient. The released checkpoints ship `0.0`.
 
 ## EP layer
 
-`EPLagunaMoELayer` (`halo/distributed/expert_parallel/families/laguna.py`) subclasses GLM-4 MoE Lite's `EPGlm4MoELayer` and claims `LagunaSparseMoeBlock` (`model_type: laguna`). The two families share the whole contract (sigmoid routing, fused `gate_up_proj`/`down_proj` 3D storage, a shared expert on every token, and the per-expert hub checkpoint layout), so the gather and the sharded merge are inherited unchanged.
+`EPLagunaMoELayer` (`halo/distributed/expert_parallel/families/laguna.py`) is a subclass of `EPGlm4MoELayer`, from GLM-4 MoE Lite's family, and it claims `LagunaSparseMoeBlock` (`model_type: laguna`).
 
-The layer adds the routing-knob opt-out, which gives the normalizing top-k default, and the floor-free top-k sum below. The key renames between hub and module are on the spec, and the served-bias warnings read `DROPPED_BALANCING_BIAS_MODEL_TYPES` from the vLLM client. Together with the GLM-4 behaviors the layer inherits, these decide a Laguna load:
+The two families share the whole contract, so the gather and the sharded merge are inherited unchanged. They both use sigmoid routing, store `gate_up_proj` and `down_proj` as fused 3D tensors, run a shared expert on every token and use the per-expert hub checkpoint layout.
 
-- **Shared-expert attribute** (inherited). Both in-library blocks name it `shared_experts`, and `shared_expert` is the hub (and remote-code) spelling. The wrapper registers the submodule under whichever name its block actually used and records it in `_shared_expert_attr`.
+This layer is responsible for the opt-out of the routing knobs, which gives you the default normalizing top-k, and for the floor-free top-k sum below. The key renames between the hub and the module are on the spec, and the warnings about the served bias read `DROPPED_BALANCING_BIAS_MODEL_TYPES` from the vLLM client.
 
-    This is the name used for the export key in `replicated_named_params`, and `EPSharedExpertsMoELayerBase` reads the same attribute in its `forward`, so the shared leg runs for both.
+Together with the GLM-4 behaviors that this layer inherits, this is what determines how a Laguna model is loaded:
 
-- **Top-k weight normalization.** `LagunaTopKRouter.forward` divides the gathered sigmoid scores by their sum unconditionally, and `LagunaConfig` declares no `norm_topk_prob` at all (`modular_laguna` deletes the inherited field), so nothing on the in-library block, gate or config can supply it.
+- **Shared-expert attribute** (inherited). Both of the in-library blocks call the submodule `shared_experts`, but the hub and the remote code call it `shared_expert`. The wrapper registers the submodule using the name that its block actually uses, and records the name in `_shared_expert_attr`.
 
-    `EPLagunaMoELayer` therefore opts the knob out (`_OPTIONAL_ROUTING_KNOBS`), which resolves it to the normalizing default. GLM-4 MoE Lite, whose gate and config both declare it, requires it and raises on an upstream rename. Skipping the division scales every token's routed output by the sum of its top-k scores (about 0.9-2.0x, data dependent) with no shape or dtype signal.
+    The same name is the export key used in `replicated_named_params`, and `EPSharedExpertsMoELayerBase` checks for this same attribute in its `forward`, so the shared leg runs for both.
 
-    The sum has no floor (`_TOPK_WEIGHT_NORM_EPS = 0.0`), as in the in-library router and both pinned remote revisions, so an all-zero top-k sum gives NaN, the same as upstream. An fp32 sigmoid reaches zero below a logit of about -88.
+- **Top-k weight normalization.** Nothing on the in-library block, gate or config can supply `norm_topk_prob`. `LagunaTopKRouter.forward` divides the gathered sigmoid scores by their sum unconditionally, and `LagunaConfig` does not declare the field at all, because `modular_laguna` deletes the inherited one.
+
+    `EPLagunaMoELayer` therefore opts this knob out in `_OPTIONAL_ROUTING_KNOBS`, so it resolves to the normalizing default. GLM-4 MoE Lite, whose gate and config both declare the knob, requires it and raises if it is ever renamed upstream. Skipping the division would scale every token's routed output by the sum of its top-k scores (about 0.9-2.0x, data dependent), with no shape or dtype signal.
+
+    The sum has no floor (`_TOPK_WEIGHT_NORM_EPS = 0.0`), as in the in-library router and both pinned remote revisions, so an all-zero top-k sum gives NaN, the same as upstream. An fp32 sigmoid goes to zero below a logit of about -88.
 
 - **Where the routing knobs live.** In-library GLM-4 puts `routed_scaling_factor`, `num_group`, `topk_group` and `norm_topk_prob` on the router and leaves `n_routed_experts` and `n_group` on the config. The Laguna remote-code revisions put `norm_topk_prob` on the router and declare no groups.
 
-    `EPGroupLimitedMoELayerBase._adopt_routing` resolves each knob from the block, then the gate, then the config, accepting both the `n_group` and `num_group` spellings. An explicit declaration always wins over the default. If no group knob is declared at all, group-limited selection degenerates to a plain top-k. Both families list exactly the knobs they lack in `_OPTIONAL_ROUTING_KNOBS`, and any other missing knob raises.
+    `EPGroupLimitedMoELayerBase._adopt_routing` checks for a knob in three places, in this order: the block, the gate and the config. It accepts both `n_group` and `num_group`.
 
-- **A missing router bias** (inherited). A checkpoint without `e_score_correction_bias` would leave it on meta under lazy loading, and the first routing matmul would fault. The EP layer therefore materializes it at zero, which is a no-op additive bias. The released Laguna checkpoints carry it.
-- **Hub vs module key spelling.** Laguna is the only family whose spec declares `export_key_renames`: module `mlp.shared_experts.` is hub `mlp.shared_expert.`, and module `mlp.gate.e_score_correction_bias` is hub `mlp.experts.e_score_correction_bias`.
+    For each knob, an explicit declaration always takes precedence over the default. If no group knob is declared at all, group-limited selection degenerates to a plain top-k.
 
-    Transformers declares both as `WeightRenaming` entries, which `from_pretrained` and the lazy loader apply on read. `LAGUNA.export_key_renames` mirrors them for the three save-side paths that bypass transformers: the gather, the RL weight sync and `merge_ep_shards.py`. Without them the export writes keys vLLM silently skips.
+    If a knob is missing, an error is raised, unless the family has listed the knob in `_OPTIONAL_ROUTING_KNOBS`. Both families list exactly the knobs that they don't have.
 
-    The pairs apply only when the live name actually differs, so a remote-code revision already spelling `shared_expert` is untouched. See [Checkpoints](../reference/checkpoints.md#expert-parallelism-ep-eptp-epcp).
+- **A missing router bias** (inherited). If a checkpoint does not have `e_score_correction_bias`, lazy loading would leave it on the meta device and the first routing matmul would fault. The EP layer therefore materializes it at zero, which is a no-op additive bias. The released Laguna checkpoints do have it.
+- **Hub vs module key spelling.** Laguna is the only family that declares `export_key_renames` in its spec. The module key `mlp.shared_experts.` is `mlp.shared_expert.` on the hub, and the module key `mlp.gate.e_score_correction_bias` is `mlp.experts.e_score_correction_bias` on the hub.
 
-The rest of routing is unchanged. The EP layer takes the sigmoid of the logits, adds the correction bias (and any `moe_balancing: bias_update` bias) for selection only, and gates with the unbiased scores. `LagunaTopKRouter.forward` returns `(logits, weights, indices)`, but the EP layer keeps only the logits and recomputes the weights and indices itself, because the cached pair predates routing replay and balancing.
+    Transformers declares both renames as `WeightRenaming` entries, so they are applied on read by `from_pretrained` and the lazy loader. `LAGUNA.export_key_renames` mirrors the same two pairs for the three save paths that bypass transformers: the gather, the RL weight sync and `merge_ep_shards.py`. Without them the export writes keys vLLM silently skips.
 
-Gathered saves restore the hub layout `experts.{i}.{gate,up,down}_proj.weight` through the spec's `FUSED_SPLIT_PER_EXPERT` `ExpertLayout`.
+    The renames are only applied if the live name is different, so if a remote-code revision already uses the name `shared_expert`, it is left as is. See [Checkpoints](../reference/checkpoints.md#expert-parallelism-ep-eptp-epcp).
 
-The two families balance differently. `LagunaForCausalLM.forward` declares `output_router_logits`, so `moe_balancing: auto` resolves to `aux_loss`, while GLM-4 MoE Lite's does not, so it resolves to `bias_update` there. The released checkpoints set `router_aux_loss_coef: 0.0`, so that term stays off, with a warning, unless you set a coefficient through `model_init_kwargs`. The term is transformers' shared switch-style aux loss. It softmaxes the raw router logits and counts their top-k, so it balances the unbiased routing, not the selection `e_score_correction_bias` shifts.
+Everything else about routing is the same. The EP layer applies the sigmoid to the logits, adds the correction bias (and any `moe_balancing: bias_update` bias) for selection only, and uses the unbiased scores for the gating. `LagunaTopKRouter.forward` returns `(logits, weights, indices)` but the EP layer only uses the logits and computes the weights and indices itself, since the ones it would get from the router are cached and predate routing replay and balancing.
 
-The inherited `SUPPORTS_BIAS_BALANCING` still accepts an explicit `bias_update` ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)). Under it, the sign updates are applied to the gate's own `e_score_correction_bias` (the inherited native-slot adoption), so the trained bias is part of the checkpoint and a transformers reload routes on it.
+For gathered saves, the spec's `FUSED_SPLIT_PER_EXPERT` `ExpertLayout` restores the hub format, which is `experts.{i}.{gate,up,down}_proj.weight`.
 
-vLLM 0.32.0 does not route on the bias. Its Laguna loader registers that tensor under a different internal name and silently drops the exported `mlp.experts.e_score_correction_bias` key, so the served copy never routes on the trained bias (by the loader's code, the served bias keeps its zero initialization). The balancing enable path warns about this at run start. The on-policy trainers warn at construction when a checkpoint has a nonzero bias, because the trainer routes on it and the engine does not, which leaves a systematic gap on every prompt. Set `routing_replay: rollout` to train through the engine's selection instead. Its passing rows are on Laguna-XS-2.1 ([Coverage](../infrastructure/rollout-servers.md#coverage)), and none has run on Laguna-S.
+The two families are balanced differently. `LagunaForCausalLM.forward` declares `output_router_logits`, so `moe_balancing: auto` resolves to `aux_loss`, and GLM-4 MoE Lite's forward does not, so it resolves to `bias_update` there. The released checkpoints have `router_aux_loss_coef: 0.0`, which means that the term is off, with a warning, unless you set a coefficient through `model_init_kwargs`. That term is the shared switch-style aux loss from transformers. It takes a softmax over the raw router logits and counts their top-k, so it balances the routing before the bias is added, not the selection that `e_score_correction_bias` shifts.
 
-RL weight sync runs on vLLM only. SGLang 0.5.22's Laguna loader asserts every routed-expert tensor of every sparse layer in each `load_weights` call, which a chunked online update cannot satisfy, so `rollout_backend: sglang` is refused right after the script reads the config ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
+You can still set `bias_update` explicitly ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)), because the layer inherits `SUPPORTS_BIAS_BALANCING`. The sign updates then go to the gate's own `e_score_correction_bias` (the inherited native-slot adoption). This way the trained bias is part of the checkpoint and a transformers reload routes on it.
+
+A copy served by vLLM 0.32.0 never routes on the trained bias. In vLLM's Laguna loader the tensor is registered under a different internal name and the exported `mlp.experts.e_score_correction_bias` key is silently dropped. By the loader's code the served bias keeps its zero initialization. The balancing enable path warns about this at run start.
+
+If a checkpoint has a non-zero bias, the trainer routes on it and the engine does not, which leaves a systematic gap on every prompt. The on-policy trainers warn about this at construction. To train through the engine's selection instead, set `routing_replay: rollout`. Its passing rows are on Laguna-XS-2.1 ([Coverage](../infrastructure/rollout-servers.md#coverage)), and none has run on Laguna-S.
+
+Weight syncing for RL only runs on vLLM. SGLang 0.5.22's Laguna loader asserts that every routed expert tensor in every sparse layer is present in each `load_weights` call. An online update that is done in chunks cannot satisfy this, so `rollout_backend: sglang` is refused right after the script reads the config ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 
 ## RL chat template
 
-Env-GRPO pins `jinja-templates/laguna/laguna-reasoning-effort.jinja` with `force_chat_template: true` and serves the
-same file ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)). It is Laguna-S-2.1's hub
-template (XS-2.1's plus `preserve_thinking`, thinking on by default) with a line added to the system block after the
-system text that states the episode's `reasoning_effort`, which the hub has no variable for
+Env-GRPO uses `jinja-templates/laguna/laguna-reasoning-effort.jinja`, pinned with `force_chat_template: true`,
+and the same file is served ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)). It is
+Laguna-S-2.1's hub template, which is XS-2.1's plus `preserve_thinking`, with thinking on by default. The hub
+has no variable for the episode's `reasoning_effort`, so the file adds a line that states it to the system
+block, right after the system text
 ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
-`tests/cpu/config/test_laguna_effort_template.py` checks it against both hub templates.
+`tests/cpu/config/test_laguna_effort_template.py` checks this template against both hub templates.
 
-- Thinking is on unless you set `enable_thinking` to `false`, which opens the generation prompt and every assistant
-  turn with a bare `</think>`, matching the hub
-  ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)). XS-2.1's own template defaults to
-  thinking off, but its model card serves it on.
-- With thinking on, a turn renders `<think>`, its reasoning and `</think>`. A turn that carries no reasoning renders an
-  empty block, or the bare `</think>` of a turn without thinking when `preserve_thinking` is `false`. The model card
-  serves preserved thinking and warns that dropping reasoning can stop the model reasoning in later steps.
-  `carry_reasoning` keeps that form. Whether a run that carries no reasoning does better with empty blocks or with
-  `rollout_chat_template_kwargs: {preserve_thinking: false}` is unmeasured.
-- Serve with `VLLM_REASONING_PARSER=poolside_v1` alongside the `poolside_v1` tool parser
-  ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)). The reasoning parser splits a turn only when
-  the request's template kwargs include `enable_thinking: true`, which vLLM derives from the request's
-  `reasoning_effort`. If your run has no level, add
-  `VLLM_EXTRA_ARGS="--default-chat-template-kwargs '{\"enable_thinking\": true}'"`, or the reasoning of every turn
-  ends up in its content.
+- Thinking is on by default. You can turn it off by setting `enable_thinking` to `false`, in which case the
+  generation prompt and every assistant turn open with a bare `</think>`, as on the hub
+  ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)). XS-2.1's own template defaults
+  to thinking off, but its model card serves it on.
+- When thinking is on, a turn is rendered as `<think>`, its reasoning and `</think>`. A turn that has no
+  reasoning is rendered with an empty block or, if `preserve_thinking` is `false`, with the bare `</think>` of
+  a turn without thinking. The model card serves with preserved thinking, and warns that dropping reasoning
+  can stop the model reasoning in later steps. `carry_reasoning` keeps that form. It is not measured whether a
+  run that does not carry reasoning does better with empty blocks or with
+  `rollout_chat_template_kwargs: {preserve_thinking: false}`.
+- Serve with `VLLM_REASONING_PARSER=poolside_v1`, in addition to the `poolside_v1` tool parser
+  ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)). The reasoning parser only splits a
+  turn when the request's template kwargs include `enable_thinking: true`. vLLM derives this from the
+  request's `reasoning_effort`. If your run has no level, add
+  `VLLM_EXTRA_ARGS="--default-chat-template-kwargs '{\"enable_thinking\": true}'"`, or the reasoning of every
+  turn ends up in its content.
 
 ## Fused SwiGLU
 
@@ -81,18 +93,24 @@ Both are gated by a registry, and Laguna is not in either one:
 - **CP** needs a Ulysses attention wrapper. `LagunaAttention` is absent from `ULYSSES_ATTENTION_MAP`, the registered wrappers in `halo/distributed/context_parallel/families.py`, so CP, and therefore EP+CP, is rejected.
 - **TP** on a MoE model takes the selective attention-only path (HF's `tp_plan="auto"` mis-shards expert weights), gated on `TP_SHARDABLE_ATTENTION_CLASSES` (`halo/distributed/tensor_parallel/parallelize_attention.py`). `LagunaAttention` is not listed, so there is nothing for the DTensor path to shard.
 
-ETP is reachable, because the experts use the shared fused-GLU storage and `_init_fused_glu_params` handles `expert_tp_size > 1`. It is only verified on the tiny model, where pure ETP and EP+ETP train, save and resume (`tests/gpu/parallelism/ep/test_ep_preference_precompute_resume.py --family laguna --mode etp2` and `--mode ep2etp2`). The released checkpoints are not run under ETP.
+ETP is reachable, because the experts use the shared fused-GLU storage and `_init_fused_glu_params` handles `expert_tp_size > 1`. The released checkpoints are not run under ETP, so it is only verified on the tiny model. There, pure ETP and EP+ETP both train, save and resume, which is tested in `tests/gpu/parallelism/ep/test_ep_preference_precompute_resume.py --family laguna --mode etp2` and `--mode ep2etp2`.
 
 ## Configs
 
-Two configs ship: `examples/sft/laguna/laguna-s-2.1-ultrachat-ep.yaml` (EP=8 on eight GPUs, 32 of the 256 experts per rank, packed 8,192-token rows) and `examples/sft/laguna/laguna-xs-2.1-ultrachat.yaml`. The S config fills the node with 8,192 tokens per micro-batch, 65,536 tokens per optimizer step, and trains without gradient checkpointing. A row holds about 114 GB of activations on top of about 75 GB of EP8 state, which fits a B300. This fit is computed, since this shape has not been run on the full-size model. For smaller GPUs, pass `--gradient_checkpointing=true`. For a four-GPU launch, pass `--expert_parallel_size=4`. There, `ep_size=4` is one dispatch group, but on 8 GPUs it is two racy 4-rank groups, which `ParallelismConfig` rejects at config time. Two more settings matter here:
+Two configs are provided: `examples/sft/laguna/laguna-s-2.1-ultrachat-ep.yaml`, which uses EP=8 on eight GPUs, 32 of the 256 experts per rank, and packs rows of 8,192 tokens, and `examples/sft/laguna/laguna-xs-2.1-ultrachat.yaml`.
 
-- `attn_implementation: sdpa` is set because the pinned revision's modeling code never passes `sliding_window` to the attention function. A flash backend would run its sliding-window layers as full attention, while SDPA applies the sliding mask. The loader enforces this for remote code itself: with the label unset it takes SDPA with a warning, and a pinned flash label raises. SDPA is not a varlen backend, so the collator factory ([Collators](../data/collators.md)) rejects `padding_free` outright. Through the pinned remote code the model runs plain SDPA. The in-library classes (`trust_remote_code: false`) are built as `sdpa_flex_sliding`, FlexAttention on the sliding layers and on packed full layers ([Flash Attention](../optimization/flash-attention.md#sliding-window-and-wide-head-layers-on-sdpa)).
+The S config uses 8,192 tokens per micro-batch to fill the node, 65,536 tokens per optimizer step, and no gradient checkpointing. A row holds about 114 GB of activations on top of about 75 GB of EP8 state, which fits a B300. This fit is computed, because the shape has not been run on the full-size model. For smaller GPUs, pass `--gradient_checkpointing=true`. For a four-GPU launch, pass `--expert_parallel_size=4`. With `ep_size=4`, there is one dispatch group on four GPUs, but two racy 4-rank groups on eight GPUs, and `ParallelismConfig` rejects those at config time.
 
-    The configs use `packing: true`, which keeps documents isolated but materializes a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of consuming `cu_seqlens`.
+Two other settings matter here:
 
-- `pad_token: "〈|PAD|〉"` and `eos_token: "〈|EOS|〉"` use the CJK angle brackets U+3008/U+3009 of Laguna's vocabulary. ASCII `<`/`>` silently adds new tokens instead of resolving the existing ones.
+- `attn_implementation: sdpa` is set because the pinned revision of the modeling code never passes `sliding_window` to the attention function. A flash backend would run the sliding-window layers as full attention, while SDPA applies the sliding mask. The loader enforces this for remote code itself: with the label unset, it takes SDPA with a warning, and a pinned flash label raises. SDPA is not a varlen backend, so the collator factory ([Collators](../data/collators.md)) rejects `padding_free` outright. Through the pinned remote code, the model runs plain SDPA. The in-library classes (`trust_remote_code: false`) are built as `sdpa_flex_sliding`, FlexAttention on the sliding layers and on packed full layers ([Flash Attention](../optimization/flash-attention.md#sliding-window-and-wide-head-layers-on-sdpa)).
 
-[Liger](../optimization/liger-kernels.md)'s `laguna` spec patches both implementations. It takes the in-library classes and, through `remote_classes`, the `LagunaRMSNorm`, `LagunaMLP` and `LagunaForCausalLM` of the pinned hub modeling file, which are the in-library classes verbatim. Under either load it covers RMSNorm, the fused SwiGLU on the dense and shared-expert MLPs, cross-entropy and an opt-in fused loss. RoPE stays eager on either path, because Laguna's full-attention layers rotate half the head and its sliding layers all of it through one shared function.
+    The configs set `packing: true`. This keeps documents isolated, but instead of consuming `cu_seqlens` it materializes a dense mask over the flattened batch, with a side up to `per_device_train_batch_size * max_length`.
 
-CPU parity coverage lives in `tests/cpu/parallelism/test_laguna_ep.py`, built against the real `transformers.models.laguna` block and covering both it and a remote-code-shaped one.
+- Laguna's vocabulary uses the CJK angle brackets U+3008 and U+3009, so they are also in `pad_token: "〈|PAD|〉"` and `eos_token: "〈|EOS|〉"`. If you use ASCII `<` or `>`, new tokens are silently added instead of the existing ones being resolved.
+
+The `laguna` spec in [Liger](../optimization/liger-kernels.md) patches both implementations. It takes the in-library classes, and through `remote_classes` it also takes `LagunaRMSNorm`, `LagunaMLP` and `LagunaForCausalLM` from the pinned hub modeling file. Those are identical to the in-library classes.
+
+You get the RMSNorm, the fused SwiGLU on the dense and shared-expert MLPs, the cross-entropy and an opt-in fused loss with either of these load paths. RoPE stays eager on both, because the full-attention and sliding layers of Laguna rotate half and all of the head respectively, and they share one function.
+
+The CPU parity coverage is in `tests/cpu/parallelism/test_laguna_ep.py`. It is built against the real `transformers.models.laguna` block, and it also covers a block that is shaped like the remote code.

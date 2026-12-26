@@ -1,14 +1,28 @@
 # Grouped GEMM for MoE Expert Compute
 
-Grouped GEMM (`torch.nn.functional.grouped_mm`) batches a rank's per-expert matmuls into one kernel launch, which removes the per-expert launch overhead of MoE layers. It runs on SM90+ (Hopper, Blackwell) with the pinned PyTorch 2.11.x and is on by default; `use_grouped_gemm: false` runs the per-expert loop.
+Grouped GEMM (`torch.nn.functional.grouped_mm`) batches a rank's per-expert matmuls into a single kernel launch, which removes the per-expert launch overhead of MoE layers. It runs on SM90+ (Hopper, Blackwell) with the pinned PyTorch 2.11.x and is on by default. Set `use_grouped_gemm: false` to run the per-expert loop instead.
 
-The MoE expert step sorts tokens by expert into contiguous per-expert blocks, builds an int32 cumulative-offset tensor, runs one `F.grouped_mm` over all groups, then scatters the outputs back and applies the routing weights. The sort (`sort_routing_by_expert` in `halo/kernels/moe_route_sort.py`, called from `_sort_tokens_for_grouped_mm` in `halo/distributed/expert_parallel/moe_layer/compute.py`) drops the `-1` padding of a DeepEP dispatch, that is, the expert IDs outside `[0, experts_per_rank)`. An unfiltered padding ID misaligns the groups and produces NaN. At `ep_size == 1` nothing is dispatched and nothing is padded, so an ID outside that range is an error and raises a device-side assert of its own ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)). Under `lowp_backend: native` it raises a plain `RuntimeError` instead, because the padded sort counts the IDs on the host first.
+In the MoE expert step, tokens are sorted by expert into contiguous per-expert blocks, and an int32 cumulative-offset tensor is built from them. One `F.grouped_mm` then runs over all the groups, the outputs are scattered back and the routing weights are applied.
 
-On CUDA the sort is a counting sort in three Triton launches: a per-block histogram, a scan over the blocks that also writes the group offsets, and a placement that also builds the permute's `inv_map`. In the unpadded case, its outputs are sized by the sum of the dispatch's host-side receive counts at `ep_size > 1` and by every slot at `ep_size == 1`, where every ID is local. The sort therefore never syncs the host and copies nothing to the device, where a per-sort copy would take a pinned host block each time.
+The sort (`sort_routing_by_expert` in `halo/kernels/moe_route_sort.py`, called from `_sort_tokens_for_grouped_mm` in `halo/distributed/expert_parallel/moe_layer/compute.py`) also drops the `-1` padding of a DeepEP dispatch, meaning any expert ID outside `[0, experts_per_rank)`. If a padding ID is not filtered out, it misaligns the groups and produces NaN. At `ep_size == 1` there is no dispatch and no padding, so an ID outside that range is an error and raises a device-side assert of its own ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)). Under `lowp_backend: native` it raises a plain `RuntimeError` instead, because the padded sort counts the IDs on the host first.
 
-The CUDA sort does not launch a chain of small aten ops between the dispatch and the first grouped GEMM ([DeepEP](../infrastructure/deepep.md#how-halo-drives-deepep)), and it does not compile a kernel per size, while the torch construction's argsort picks its kernels by the slot count. Off CUDA, the sort is the torch construction: a stable argsort and a `scatter_add_` histogram. The two produce the same integers in the same order, gate-weight gradient included (`tests/cpu/kernels/test_moe_route_sort.py`).
+On CUDA, the sort is a counting sort that takes three Triton launches. The first launch builds a per-block histogram. The second launch scans over the blocks, and also writes the group offsets. The third launch does the placement, and also builds the `inv_map` for the permute.
 
-Under native DeepGEMM compute (`lowp_backend: native`) the sort pads each expert's group to whole 128-row segments (`pad_align`). A padding row holds token -1, weight 0 and expert -1: the permute gathers it as zeros (`take_padded_rows`, a copy off the receive's own row stride), the unpermute never reads it, and an expert bias adds zero to it. The counting sort places the padded groups itself, sizing them from the receive counts, or at `ep_size == 1` from one readback of the ids' histogram (`local_expert_counts`), and it refuses counts that would end a group past the rows they sized. The padding rows stay in every activation the expert FFN saves for the backward, up to 127 rows per local expert that holds a slot, while the peaks on the [kernels page](low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path) were measured on the dense layout. The layer passes the groups' layout to the native GEMMs with the sort (`seed_aligned_layout`), so they read no group end back. Outputs and token, router and expert-weight gradients match the unpadded layout bit for bit at `ep_size == 1` without expert-LoRA dropout, whose mask is drawn over the padded rows too (`tests/gpu/parallelism/ep/test_deepgemm_padded_groups.py`).
+In the unpadded case, the size of the output is known on the host. At `ep_size > 1`, it is the sum of the host-side receive counts of the dispatch. At `ep_size == 1`, where all the IDs are local, it is all the slots. So the sort never syncs the host and never copies anything to the device. A copy per sort would take a pinned host block each time.
+
+The CUDA sort does not launch a chain of small aten ops between the dispatch and the first grouped GEMM ([DeepEP](../infrastructure/deepep.md#how-halo-drives-deepep)). It also does not compile a kernel per size, whereas the torch construction's argsort picks its kernels by the number of slots.
+
+If you are not on CUDA, the sort is the torch construction, which is a stable argsort and a `scatter_add_` histogram. The two paths produce the same integers in the same order, including the gate-weight gradient (`tests/cpu/kernels/test_moe_route_sort.py`).
+
+With native DeepGEMM compute (`lowp_backend: native`), the sort pads each expert's group out to a whole number of 128-row segments (`pad_align`). A padding row carries token -1, weight 0 and expert -1. The permute gathers it as zeros (`take_padded_rows`, a copy off the receive's own row stride), the unpermute never reads it, and an expert bias adds zero to it.
+
+The counting sort places the padded groups itself. It sizes them from the receive counts, or at `ep_size == 1` from one readback of the histogram of the ids (`local_expert_counts`), and it refuses counts that would put the end of a group past the number of rows they sized.
+
+The padding rows are part of every activation the expert FFN saves for the backward, up to 127 rows per local expert that holds a slot. The peaks on the [kernels page](low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path), in contrast, were measured on the dense layout.
+
+The layer passes the groups' layout to the native GEMMs along with the sort (`seed_aligned_layout`), so they do not read the end of a group back.
+
+At `ep_size == 1` and without expert-LoRA dropout, the outputs and the token, router and expert-weight gradients are bit for bit equal to those of the unpadded layout (`tests/gpu/parallelism/ep/test_deepgemm_padded_groups.py`). The dropout mask is drawn over the padding rows as well.
 
 ## Performance
 
@@ -16,30 +30,35 @@ Every figure on this page is from Halo 1.1.0 or earlier, except the 1.2.0 rows t
 
 **Routing sort (1.2.0).** Compared to the torch construction, which issues about 31 small aten ops per MoE layer pass, the counting sort gives a **10.6%** gain on gpt-oss-20b `ep8 × cp2` and 9.0% on Qwen3.5-35B-A3B `ep8`. The other gpt-oss-20b gains are 6.8% at `ep2`, 5.7% at `ep8 × tp2` and 2.2% at `ep8`. All of them come from three rounds on 8× B300 at the [1.2.0 comparison's shapes](throughput-benchmarks.md#120-against-110), with equal peaks and a bitwise equal step-1 loss.
 
-**Row counts (1.2.0).** A plain bf16 GEMM runs [4 to 9 times slower](../reference/gpu-training-theory.md#multiples-of-8) when `K` or `N` is off a multiple of 8 and is not slowed by its row count. Expert row counts off a multiple of 8 cost grouped GEMM at most 1.23×, on GLM-5.3-Flash's 4096-wide `gate_up` product.
+**Row counts (1.2.0).** A plain bf16 GEMM is [4 to 9 times slower](../reference/gpu-training-theory.md#multiples-of-8) when `K` or `N` is off a multiple of 8, and its row count does not slow it. Expert row counts off a multiple of 8 cost grouped GEMM at most 1.23×, on GLM-5.3-Flash's 4096-wide `gate_up` product.
 
-**Receive counts (1.2.0).** Sizing the expert compute from DeepEP's host-side receive counts, with no device read-back, gains 6.6% on gpt-oss-20b `ep4 × etp2` and 2.4% on Qwen3.5-35B-A3B `ep8`. Every other row of the same shapes stays within 0.5%.
+**Receive counts (1.2.0).** Sizing the expert compute from DeepEP's host-side receive counts, with no device read-back, gives a 6.6% gain on gpt-oss-20b `ep4 × etp2` and 2.4% on Qwen3.5-35B-A3B `ep8`. Every other row of the same shapes stays within 0.5%.
 
-**Isolated kernel.** The forward runs about 10.2× faster than the per-expert loop, 0.11 ms against 1.12 ms (117.42 against 11.51 achieved TFLOPS). This is the median over 50 iterations on one B300 (compute capability 10.3, PyTorch 2.11) on the Blackwell image, at Qwen3-30B-A3B's dimensions (hidden 2048, `moe_intermediate` 768) with 128 experts, 4,096 routed rows (32 per expert) and one projection. `benchmark_grouped_mm.py` found the raw `grouped_mm` backward unavailable in that run, so it estimated the fwd+bwd row from the forward ratio, and no fwd+bwd figure was measured. The ratio grows with the expert count, since more launches are saved. The loop is paced by its launches, and the end-to-end gain is smaller.
+**Isolated kernel.** The forward is about 10.2× faster than the per-expert loop, taking 0.11 ms against 1.12 ms (117.42 against 11.51 achieved TFLOPS). This is the median over 50 iterations on one B300 (compute capability 10.3, PyTorch 2.11) on the Blackwell image, at Qwen3-30B-A3B's dimensions (hidden 2048, `moe_intermediate` 768) with 128 experts, 4,096 routed rows (32 per expert) and one projection. `benchmark_grouped_mm.py` found the raw `grouped_mm` backward unavailable in that run, so its fwd+bwd row is estimated from the forward ratio and no fwd+bwd figure was measured. The ratio grows with the expert count, since more launches are saved. The loop is paced by its launches, and the end-to-end gain is smaller.
 
 **End to end** the launch saving matters most at small batch and narrows as per-expert GEMMs grow (the Qwen3-30B `ep2` row below).
 
 ### Why grouped GEMM also saves memory
 
-The launch saving and the memory saving come from different mechanisms. A MoE layer runs `E × P` matmuls in the loop, where `P` is the number of projections per expert ([Supported models](#supported-models)). Each matmul creates an autograd node that keeps its saved input slice and weight alive from the forward to the backward.
+The memory savings come from a different mechanism than the launch savings. In the loop, a MoE layer runs `E × P` matmuls, where `P` is the number of projections per expert ([Supported models](#supported-models)). Each matmul creates an autograd node that holds onto its saved input slice and weight from the forward to the backward.
 
-Grouped GEMM collapses these to `P` nodes (Qwen3.6: 512 nodes become 2), so there are fewer saved-tensor buffers and less allocator fragmentation. The buffers hold about the same bytes either way, and the memory effect was not measured.
+With grouped GEMM, those `E × P` nodes become `P`, so there are fewer saved-tensor buffers and less allocator fragmentation. On Qwen3.6, that is 512 nodes becoming 2. The buffers hold about the same bytes either way, and the memory effect was not measured.
 
 ## Grouped vs the loop path
 
-Grouped GEMM is faster in every measured cell below, though it has less of an advantage with few local experts per rank
-and a larger per-expert M.
+Grouped GEMM is faster in all the measured cells below, although it has a smaller advantage when there are few local experts per rank and the per-expert M is larger.
 
-Grouped GEMM fuses launches across a rank's `num_experts / ep_size` local experts, so this count is what matters most. It saves the most at low EP, where a rank has many local experts, and less at high EP, since in the loop cuBLAS picks a kernel for each expert's actual `M`.
+Grouped GEMM fuses launches over a rank's `num_experts / ep_size` local experts, so that number matters most. It saves the most at low EP, where a rank has many local experts, and less at high EP, because in the loop cuBLAS picks a kernel for each expert's actual `M`.
 
-Per expert, `M = ep_size × tokens_per_rank × top_k / num_experts`. Tokens are pooled across the dispatch group, so the per-rank rows `tokens_per_rank × top_k` do not depend on EP and M increases with `ep_size`. `grouped_mm` uses a single tile for all groups, picked from the mean number of rows and the output width ([Tile selection](#tile-selection)), so its edge is greatest at low M and diminishes as M increases.
+Per expert, `M = ep_size × tokens_per_rank × top_k / num_experts`. Tokens are pooled across the dispatch group, so the per-rank rows `tokens_per_rank × top_k` don't change with EP, and M grows with `ep_size`. `grouped_mm` uses a single tile for all groups, chosen from the mean number of rows and the output width ([Tile selection](#tile-selection)), so it helps most at low M, and the advantage fades as M increases.
 
-The table compares grouped GEMM with the loop on gpt-oss-20b (32 experts, top-4) at 8,192-token rows on 8× B300, with FA4 and gradient checkpointing on. Qwen3-30B-A3B (128 experts, 64 local per rank at `ep2`) is included to show a high local expert count, on 2× B300 at the same row length with gradient checkpointing on. It runs 15,587 against 3,798 tok/s/GPU at b1 and 18,710 against 7,646 at b4. All rows were run on the Blackwell image. The gpt-oss-20b `ep8` row (median of 2) and the Qwen3.5 row each come from a separate run set.
+The table compares grouped GEMM with the loop on gpt-oss-20b (32 experts, top-4, 8,192-token rows, 8× B300, FA4 and gradient checkpointing on). Qwen3-30B-A3B is also included, for a high number of local experts (128 experts, 64 local per rank at `ep2`), on 2× B300 at the same row length, with gradient checkpointing on.
+
+The gpt-oss-20b `ep8` row (median of 2) and the Qwen3.5 row each come from a separate run set.
+
+All rows were run on the Blackwell image.
+
+For Qwen3-30B-A3B, grouped GEMM achieved 15,587 against 3,798 tok/s/GPU at b1 and 18,710 against 7,646 at b4.
 
 | Model | EP | local experts/rank | b1 | b2 | b4 |
 |---|----|:------------------:|:---:|:---:|:---:|
@@ -48,9 +67,15 @@ The table compares grouped GEMM with the loop on gpt-oss-20b (32 experts, top-4)
 | Qwen3-30B | `ep2` | 64 | grouped +310% | — | +145% |
 | Qwen3.5-35B | `ep2` | 128 | — | — | grouped +137% |
 
-Keep grouped GEMM on, since the loop is never faster at these shapes. The gap is smallest at high EP with large batches (+31% at `ep8` b4). See [GPU Training Theory → Why a small M is slow](../reference/gpu-training-theory.md#why-a-small-m-is-slow) for the roofline reasoning.
+Keep grouped GEMM on. The loop is never faster at these shapes. The gap is smallest at high EP with bigger batches (+31% at `ep8` b4). See [GPU Training Theory → Why a small M is slow](../reference/gpu-training-theory.md#why-a-small-m-is-slow) for the roofline reasoning.
 
-The 288-expert rosters (GLM-5.3-Flash and Step-3.7-Flash, both top-8) fall between the measured rows, where grouped GEMM is faster. At `ep8` a rank holds 36 local experts, with a per-expert M of 1,820 for 8,192 tokens per rank and 7,282 for 32k. At `ep16` it holds 18, with an M of 3,641 for 8,192 tokens per rank, the cross-node ceiling. Nemotron 3.5 Super (512 experts, top-22) at `ep8` holds 64 local experts, with an M of 2,816 for 8,192 tokens and 11,264 for 32k. All of these are derived from the table, not measured. Nemotron's gateless experts take two grouped calls per layer, and on one layer of the release at 8,192 tokens the backward takes 14 ms grouped, against 2.0 s for the loop.
+The rosters with 288 experts (GLM-5.3-Flash and Step-3.7-Flash, both top-8) are in between the measured rows, where grouped GEMM is faster. At `ep8` a rank holds 36 local experts, so a batch of 8,192 tokens per rank has an M of 1,820 per expert, and 32k tokens per rank gets an M of 7,282. At `ep16` a rank holds 18 local experts, and a batch of 8,192 tokens per rank (the cross-node ceiling) gets an M of 3,641.
+
+Nemotron 3.5 Super (512 experts, top-22) at `ep8` holds 64 local experts, so a batch of 8,192 tokens per rank gets an M of 2,816, and 32k tokens per rank gets an M of 11,264.
+
+All of these numbers are derived from the table, not measured.
+
+Nemotron's gateless experts use two grouped calls per layer, and on a single layer of the release, at 8,192 tokens, the backward pass takes 14 ms with grouped GEMM, compared to 2.0 s with the loop.
 
 Diagnose a slow step with power, utilization and the SM clock together. `utilization.gpu` is the share of time during which "one or more kernels was executing", so a kernel waiting on memory or on another GPU counts as busy.
 
@@ -62,38 +87,58 @@ Around the kernel are the token permutation and, for expert-bias models (GptOss)
 
 PyTorch's default backward for a duplicate-valued gather is `index_add_`, whose bf16 kernel has no native atomic add and emulates one with a CAS loop that serializes under the duplicate-row contention. On a profiled gpt-oss-20b EP step that atomic scatter took about 20% of all GPU time and lengthened the DeepEP combine wait.
 
-Never let a duplicate-valued gather fall back to the default `index_add_` backward in a training forward. Both gathers route through custom autograd Functions that keep the gather forward and replace the backward: `MoEGatherPermute` and `MoEExpertBiasGather` (`halo/kernels/moe_permute.py`).
+Never let a duplicate-valued gather fall back to the default `index_add_` backward in a training forward. Both gathers go through custom autograd Functions that keep the gather forward and replace the backward: `MoEGatherPermute` and `MoEExpertBiasGather` (`halo/kernels/moe_permute.py`).
 
-`MoEExpertBiasGather`, the bias gather in `EPGptOssMoELayer`'s grouped path, computes `grad_bias` as a single GEMM, `onehot(eids)ᵀ @ grad_out`, accumulating in fp32 on the tensor cores for a bf16 bias. It avoids atomics and is more accurate than the bf16 atomic add.
+`MoEExpertBiasGather` is the bias gather in the grouped path of `EPGptOssMoELayer`. It computes `grad_bias` as a single GEMM, `onehot(eids)ᵀ @ grad_out`, accumulating in fp32 on the tensor cores for a bf16 bias. That avoids atomics and is more accurate than the bf16 atomic add.
 
-The atomic-free path is about 5× faster than the default backward on that gpt-oss-20b EP step, and board power goes from about 34% to about 56% of the limit. Plain FSDP with grouped GEMM is about 1.65× faster. The loss curve is identical.
+On that gpt-oss-20b EP step, the atomic-free path is about 5× faster than the default backward, and board power goes from about 34% to about 56% of the limit. Plain FSDP with grouped GEMM is about 1.65× faster. The loss curve is identical.
 
 ### The atomic-free gather-reduce permute
 
-The token permute/unpermute (`MoEGatherPermute`, `MoEWeightedUnpermute`, `halo/kernels/moe_permute.py`) matters more than the bias gather for high-top_k MoE. On Qwen3.6 (top-8, 256 experts, 32 local per rank at `ep8`) the scatter-back `index_add_` takes about 32% of the step, 4.3 ms per call.
+For high-top_k MoE, the token permute and unpermute (`MoEGatherPermute`, `MoEWeightedUnpermute`, `halo/kernels/moe_permute.py`) matter more than the bias gather. On Qwen3.6 (top-8, 256 experts, 32 experts local to each rank at `ep8`), the scatter-back `index_add_` is responsible for about 32% of the step, at 4.3 ms per call.
 
-The permute avoids atomics by expressing both directions through a precomputed `inv_map`, which turns the scatter into a gather and a reduction. `inv_map` is a sentinel-padded `[recv_N, top_k]` table of the sorted positions that feed each received token. The routing sort's placement kernel writes it on CUDA, and `build_inv_map` writes it off CUDA. The permute matches `index_add_` to rounding, not bit for bit, because the kernels accumulate in fp32 and the unpermute skips the bf16 rounding of each weighted row. The forward and backward were checked against a float64 `index_add_`.
+Both directions use a precomputed `inv_map`, which turns the scatter into a gather and a reduction, and that is how the permute avoids atomics. The `inv_map` is a sentinel-padded `[recv_N, top_k]` table of the sorted positions that feed each received token. On CUDA it is written by the routing sort's placement kernel, and off CUDA by `build_inv_map`.
 
-It runs on every grouped-GEMM path, regardless of `top_k` or `ep_size`, and the EP warm-up compiles it with the routing sort's kernels. The gather-reduce makes one memory-bandwidth pass, while a bf16 `index_add_` is a CAS-loop atomic even when a received token lands on few local rows, as with gpt-oss top-4 at `ep8`. On packed chat data the atomic costs about 1.5 ms per call on gpt-oss-20b `ep8`, 108 ms of a 1.24 s step, and 161 ms of gpt-oss-120b's 1.57 s. That data is BFD-packed `HuggingFaceH4/ultrachat_200k` at 16k tokens per GPU per step, with gradient checkpointing on, on 8× B300.
+The permute matches `index_add_` to rounding, not bit for bit, because the kernels accumulate in fp32 and the unpermute does not round each weighted row to bf16. The forward and backward were checked against a float64 `index_add_`.
 
-On that data gpt-oss-20b `ep8` runs 16,574 tok/s/GPU at 4,096 tokens and batch 4 and 16,618 at 16,384 and batch 1, against 13,050 and 13,138 with `index_add_` (+27%). gpt-oss-120b `ep8` runs 12,832 against 10,301 (+25%). Those figures include the copy-free DeepEP padding ([DeepEP](../infrastructure/deepep.md#hidden-padding-hidden--256)), about 2 points at gpt-oss-20b `ep8`, where the permute alone gains 24%.
+All of the grouped-GEMM paths in Halo use this permute, regardless of `top_k` or `ep_size`. It is compiled during the EP warm-up, along with the kernels for the routing sort.
 
-The per-expert loop (`use_grouped_gemm: false`) does not use it. It gathers each expert's tokens with `index_select` and scatters the weighted outputs back with a bf16 atomic `index_add_`. At `ep_size > 1` it sizes each expert's slot read off the dispatch's receive count, so it does not sync the host either.
+This gather-reduce does a single memory-bandwidth pass, while an `index_add_` in bf16 is still a CAS-loop atomic, even if a received token only goes to a few local rows, as is the case for gpt-oss top-4 at `ep8`.
 
-Both reductions run as one Triton kernel (`halo/kernels/moe_permute.py`) that walks `inv_map` per output row and accumulates in fp32, so no `[recv_N, top_k, H]` transient or padded copy exists. The grouped path folds the routing-weight multiply into the unpermute (`MoEWeightedUnpermute`), and its backward writes the expert-output gradient and the routing-weight gradient in one pass. Routing weights that need no gradient leave the expert outputs unsaved, since only the routing-weight gradient reads them. The fused `[gate | up]` GLU output is read in place by the packed GLU kernel (`GluCombine.packed` in `halo/kernels/fused_glu.py`), whose backward writes one `[..., 2M]` gradient.
+On packed chat data, this atomic costs about 1.5 ms per call for gpt-oss-20b at `ep8`, or 108 ms of a 1.24 s step. It costs 161 ms of a 1.57 s step for gpt-oss-120b.
 
-This table is a same-session A/B of `index_add_` against the atomic-free permute in its padded-gather form (the `halo_padded_gather` baseline below) on Qwen3.6-35B-A3B at `ep8`, so only compare within it. For tuned absolute numbers, see [Throughput Benchmarks](throughput-benchmarks.md#ep-scaling-seq-4096).
+The data here is BFD-packed `HuggingFaceH4/ultrachat_200k` at 16k tokens per GPU per step, with gradient checkpointing enabled, on 8× B300.
+
+On that data, gpt-oss-20b `ep8` reaches 16,574 tok/s/GPU at 4,096 tokens, batch 4, and 16,618 at 16,384, batch 1, against 13,050 and 13,138 with `index_add_` (+27%). gpt-oss-120b `ep8` reaches 12,832 against 10,301 (+25%).
+
+These numbers include the copy-free DeepEP padding ([DeepEP](../infrastructure/deepep.md#hidden-padding-hidden--256)), which is worth about 2 points on gpt-oss-20b `ep8`. The permute alone is worth 24% there.
+
+The per-expert loop (`use_grouped_gemm: false`) does not use this permute. It uses `index_select` to get the tokens for each expert and a bf16 atomic `index_add_` to scatter the weighted outputs back. This doesn't sync the host at `ep_size > 1` either, since the loop sizes the slot read for each expert from the dispatch's receive count.
+
+Both reductions are a single Triton kernel (`halo/kernels/moe_permute.py`) that walks `inv_map` per output row and accumulates in fp32, so there is no `[recv_N, top_k, H]` transient or padded copy.
+
+When you use the grouped path, the routing-weight multiply is folded into the unpermute (`MoEWeightedUnpermute`). Its backward writes the expert-output gradient and the routing-weight gradient in one pass. If the routing weights don't need a gradient, the expert outputs are not saved, because only the routing-weight gradient reads them.
+
+The packed GLU kernel (`GluCombine.packed` in `halo/kernels/fused_glu.py`) reads the fused `[gate | up]` GLU output in place and writes a single `[..., 2M]` gradient in its backward.
+
+The numbers below are an A/B comparison of `index_add_` with the atomic-free permute in its padded-gather form, the `halo_padded_gather` baseline below. They are from the same session and are only meaningful relative to each other. The model is Qwen3.6-35B-A3B at `ep8`.
+
+For tuned absolute numbers, see [Throughput Benchmarks](throughput-benchmarks.md#ep-scaling-seq-4096).
 
 | Qwen3.6-35b `ep8` | `index_add_` | atomic-free (padded gather) | win |
 |---|---|---|---|
 | seq 4096  | 2,736 tok/s/GPU | 3,231 | +18% |
 | seq 16384 | 2,465 tok/s/GPU | 4,056 | +65% |
 
-The win grows with sequence length, since larger receive buffers mean more contention on the atomic.
+The advantage increases with the sequence length, since the contention on the atomic increases with the size of the receive buffers.
 
-The fused kernels take 2.19, 3.42 and 10.87 ms at 2k, 8k and 32k tokens, against 2.41, 4.95 and 16.51 ms for that padded-gather permute, and 3.7 against 6.5 GiB of peak transient memory at 32k. The padded-gather form runs a separate routing-weight multiply and a padded `[N, top_k, H]` gather-sum each way, with the same sort. Both ran forward and backward on the Gemma 4 26B-A4B expert block (hidden 2816, intermediate 704, 128 experts, top-8) on one B300, Blackwell image (`tests/gpu/profiling/benchmark_moe_block.py`, rows `halo` and `halo_padded_gather`).
+The fused kernels run in 2.19, 3.42 and 10.87 ms at 2k, 8k and 32k tokens, respectively, compared to 2.41, 4.95 and 16.51 ms for that padded-gather permute. They also use less peak transient memory, 3.7 GiB against 6.5 GiB at 32k.
 
-End to end, Gemma 4 26B-A4B full SFT at 2,048 tokens runs 1.24× faster, 11,152 cluster tok/s against 8,984, with these kernels, the fused GLU, torch's fused RMSNorm on four families and AdamWBF16's folded gradient clip together. Most of the gain comes from the optimizer. This ran on 2× B300 at `ep2`, with peak memory unchanged. At 4,096 tokens gpt-oss-20b is 1.25× faster, Qwen3-30B-A3B is 1.12× faster and GLM-4.7-Flash is 1.09× faster.
+The padded-gather permute runs a separate routing-weight multiply, and a padded `[N, top_k, H]` gather-sum, in each direction. It uses the same sort.
+
+Both ran the forward and backward pass on the Gemma 4 26B-A4B expert block (hidden 2816, intermediate 704, 128 experts, top-8) on one B300, using the Blackwell image (`tests/gpu/profiling/benchmark_moe_block.py`, rows `halo` and `halo_padded_gather`).
+
+End to end, Gemma 4 26B-A4B full SFT at 2,048 tokens is 1.24× faster with these kernels, the fused GLU, torch's fused RMSNorm on four families and AdamWBF16's folded gradient clip together. The run went from 8,984 to 11,152 cluster tok/s, and most of the gain comes from the optimizer. It used 2× B300 at `ep2`, and peak memory was unchanged. At 4,096 tokens gpt-oss-20b is 1.25× faster, Qwen3-30B-A3B is 1.12× faster and GLM-4.7-Flash is 1.09× faster.
 
 ## Throughput tuning beyond the kernel
 
@@ -117,17 +162,25 @@ Grouped GEMM requires SM90+ (Hopper H100/H200, Blackwell B200/B300) and the pinn
 
 ### Blackwell (SM100+) backward fix
 
-`F.grouped_mm` has a backward bug on Blackwell (B200, B300). It rejects zero-stride gradients, which you get from `.sum()` or any scalar reduction that broadcasts back through `grouped_mm`, with `"Invalid strides/sizes, got [0, 0, 0]"`. It also rejects int64 offsets, which `torch.cumsum` produces from int32 inputs, with `"Offsets have to be int32"`.
+There is a bug in the backward of `F.grouped_mm` on Blackwell (B200, B300). It rejects zero-stride gradients, which you get from a `.sum()` (or any other scalar reduction) that broadcasts back through `grouped_mm`, with `"Invalid strides/sizes, got [0, 0, 0]"`. It also rejects int64 offsets, which you get from `torch.cumsum` on int32 inputs. The error for that is `"Offsets have to be int32"`.
 
-The bf16 primitive `grouped_mm()` in `halo/kernels/grouped_mm.py`, where `expert_gemm()` sends every EP MoE layer's bf16 path, materializes zero-stride grads and auto-casts offsets to int32. Its overhead over the native op is under 3%, and the backward on `.sum()`-style losses runs 200–240× faster than the Python loop fallback.
+`grouped_mm()` in `halo/kernels/grouped_mm.py`, the bf16 primitive that `expert_gemm()` uses for the bf16 path of every EP MoE layer, handles both. It materializes zero-stride gradients and casts offsets to int32. The overhead over the native op is under 3%, and the backward on `.sum()`-style losses is 200–240× faster than the Python loop fallback.
 
-At `M == 0`, `.contiguous()` is a no-op that keeps the `[0, 0]` strides the kernel still validates, so a zero-row gradient takes a fresh `torch.empty`. EP hits this whenever a rank is routed zero tokens.
+A zero-row gradient has `[0, 0]` strides, and `.contiguous()` doesn't change them when `M == 0`, but the kernel still checks them. So for `M == 0`, the gradient takes a fresh `torch.empty`. This happens with EP whenever a rank is routed zero tokens.
 
 ### Tile selection
 
-On compute capability 9.x and 10.x, torch's bf16 grouped GEMM dispatches to a CUTLASS kernel per operand layout, with two tile choices (`<pytorch>/aten/src/ATen/native/cuda/GroupMM.cu`). The forward, input gradient and weight gradient each have their own kernel. It uses the small tile when either the rows per group or the output width is 128 or fewer, and the large tile otherwise. On SM10x, the small tile is 1-SM 128×256 and the large tile is 2-SM 256×256. On SM90, the small tile is a ping-pong 64×128 and the large tile is a cooperative 128×256.
+On compute capability 9.x and 10.x, torch's bf16 grouped GEMM dispatches to a CUTLASS kernel that depends on the operand layout (`<pytorch>/aten/src/ATen/native/cuda/GroupMM.cu`). The forward, input gradient and weight gradient each have their own kernel, and each kernel has a small and a large tile.
 
-The forward and the input gradient take the rows per group as the received rows over the local expert count (their mean, not any one expert's), which changes with every receive, under EP with the routing and at `ep_size` 1 with the micro-batch's token count. The weight gradient is ragged along its contraction, so its tile follows the weight's shape alone. Other dtypes and other architectures take a per-group matmul loop that reads the offsets back to the host. CUDA loads a kernel on its first launch, so the EP warm-up runs the expert FFN on both sides of the switch before the first dispatch ([Expert Parallelism](../parallelism/expert-parallelism.md#kernels)).
+The small tile is used if either the number of rows per group or the output width is 128 or less. Otherwise the large tile is used.
+
+On SM10x, the small tile is 1-SM 128×256 and the large tile is 2-SM 256×256. On SM90, the small tile is a ping-pong 64×128 and the large tile is a cooperative 128×256.
+
+The forward and the input gradient each take the rows per group as the number of received rows divided by the number of local experts. That is the average, not the number for any one expert. It changes with every receive. Under EP it depends on the routing, and at `ep_size` 1 it depends on the number of tokens in the micro-batch.
+
+The weight gradient is ragged along its contraction, so its tile follows the shape of the weight alone.
+
+Any other dtype or architecture results in a per-group matmul loop that reads the offsets back to the host. CUDA loads a kernel the first time you launch it, so before the first dispatch, the expert FFN is run on both sides of the switch in the EP warm-up ([Expert Parallelism](../parallelism/expert-parallelism.md#kernels)).
 
 ### Detection and disabling
 
@@ -137,14 +190,13 @@ At model load the EP MoE layer enables grouped GEMM when `use_grouped_gemm` is o
 
 Every EP MoE family ([roster](../parallelism/expert-parallelism.md#supported-models)) uses grouped GEMM, and
 the number of calls depends on the weight layout it stores. A family that keeps the fused `gate_up_proj` pair
-needs 2 calls (gate_up and down). Three families store the halves separately and need 3 calls (gate, up,
-down): Qwen3 MoE, which splits its pre-fused tensors at init, GPT-OSS, which de-interleaves its interleaved
-tensors, and Bailing/Ling, which stacks its per-expert modules. Nemotron-H experts have no gate and use 2
-calls (up and down).
+takes 2 calls, gate_up and down. Three families store the two halves separately, so they take 3 calls (gate,
+up and down). Qwen3 MoE splits its pre-fused tensors at init, GPT-OSS de-interleaves its interleaved tensors,
+and Bailing/Ling stacks its per-expert modules. Nemotron-H experts have no gate and use 2 calls, up and down.
 
-The GLU activation and multiply run as one fused Triton kernel wherever the family's activation allows
-([GLM-4 → Fused SwiGLU](../models/glm4.md#fused-swiglu) lists who gets which). GPT-OSS's clamped SwiGLU
-has its own kernel (`GluCombine.gptoss`, `halo/kernels/fused_glu.py`).
+The GLU activation and multiply run as a single fused Triton kernel wherever the family's activation allows
+it ([GLM-4 → Fused SwiGLU](../models/glm4.md#fused-swiglu) lists which family gets which). GPT-OSS's clamped
+SwiGLU has its own kernel (`GluCombine.gptoss`, `halo/kernels/fused_glu.py`).
 
 > [!NOTE]
 > **Expert Tensor Parallelism**
@@ -162,20 +214,24 @@ torchrun --nproc_per_node=8 scripts/training/sft.py \
     --expert_parallel_size=1 --use_grouped_gemm=true --fp32_non_ep_params=false
 ```
 
-The EP layer keeps the same packed-3D layout as at `ep_size > 1`, so checkpoints stay shape-compatible across `ep_size`. This mode requires `torchrun`, because the EP layers need the mixin-managed FSDP2 path. Under any `accelerate launch`, a MoE whose family has an EP layer class is rejected at load with `use_grouped_gemm: true`. Launch with torchrun or set `use_grouped_gemm: false`. With the latter, there is no EP layer to run [low precision](low-precision-moe-kernels.md#usage) on the experts, so a low-precision run there sets `lowp_apply_moe_experts: false`.
+The EP layer keeps the same packed-3D layout as at `ep_size > 1`, so checkpoints stay shape-compatible across `ep_size`.
 
-Liger's fused MoE kernel never runs the routed experts. Its `LigerExperts` swap is inert under the EP layer (`ep1` included), since that layer replaces the module the swap targets, and it is kept off wherever no EP layer is installed ([Liger Kernels](liger-kernels.md#routed-experts)). The non-expert Liger kernels (RMSNorm, RoPE, CrossEntropy/FusedLinearCE) still apply, and a family whose Halo spec also names the dense and shared-expert MLPs keeps its fused GLU ([Liger Kernels](liger-kernels.md#ep--cp--tp--pp-behavior)).
+This mode requires `torchrun`, because the EP layers need the mixin-managed FSDP2 path. Under any `accelerate launch`, a MoE whose family has an EP layer class is rejected at load if you set `use_grouped_gemm: true`. Either launch with torchrun or set `use_grouped_gemm: false`. If you choose the latter, there is no EP layer to run [low precision](low-precision-moe-kernels.md#usage) on the experts, so a low-precision run there sets `lowp_apply_moe_experts: false`.
+
+Liger's fused MoE kernel never runs the routed experts. Its `LigerExperts` swap is inert under the EP layer (including `ep1`), because the EP layer replaces the module the swap targets, and it is kept off wherever no EP layer is installed ([Liger Kernels](liger-kernels.md#routed-experts)). The non-expert Liger kernels (RMSNorm, RoPE, CrossEntropy/FusedLinearCE) still apply, and a family whose Halo spec also names the dense and shared-expert MLPs keeps its fused GLU ([Liger Kernels](liger-kernels.md#ep--cp--tp--pp-behavior)).
 
 ## Weight layout
 
-All EP MoE layers store expert weights in matmul convention `[E, K, N]` (so `A @ B[group]` works directly, no runtime transpose). Per-family init conversions:
+All EP MoE layers store their expert weights in matmul convention, i.e. in `[E, K, N]` shape, so you can do `A @ B[group]` on them directly without transposing at runtime.
 
-- **Qwen3**: pre-fused `gate_up_proj [E, 2M, H]` chunked to gate/up and transposed to `[E, H, M]`; `down_proj [E, H, M]` to `[E, M, H]` (`EPQwen3MoELayer` raises at construction if the experts container is not pre-fused).
-- **Fused-GLU families** (everything but Qwen3, Bailing, GptOss and Nemotron-H): transposed from `F.linear` convention in `_init_fused_glu_params`, `gate_up_proj` to `[E, H, 2M]` and `down_proj` to `[E, M, H]`.
-- **Nemotron-H**: `up_proj` and `down_proj` transposed the same way, at the latent's width L in place of the hidden's: `[E, L, M]` and `[E, M, L]`.
-- **GptOss**: matmul convention natively; the interleaved `gate_up_proj [E, H, 2M]` (`[g0,u0,g1,u1,…]`) is de-interleaved at init into `gate_proj_gmm`/`up_proj_gmm [E, H, M]` (even/odd cols), avoiding stride-2 slicing on `grouped_mm` output.
+The weight conversion that happens at initialization depends on the model family:
 
-Each family's `ExpertLayout` reverses the conversion when saving, so the checkpoints stay compatible with the original architecture and non-EP inference ([Checkpoints](../reference/checkpoints.md)).
+- **Qwen3**: The experts come pre-fused as `gate_up_proj [E, 2M, H]`, which is split into gate and up and then transposed to `[E, H, M]`. `down_proj [E, H, M]` is transposed to `[E, M, H]`. `EPQwen3MoELayer` raises an error at construction if the experts container is not pre-fused.
+- **Fused-GLU families** (all but Qwen3, Bailing, GptOss and Nemotron-H): Weights are in `F.linear` convention and are transposed in `_init_fused_glu_params`. Here `gate_up_proj` becomes `[E, H, 2M]` and `down_proj` becomes `[E, M, H]`.
+- **Nemotron-H**: `up_proj` and `down_proj` are also transposed the same way, but at the latent width L instead of the hidden width H: `[E, L, M]` and `[E, M, L]`.
+- **GptOss**: Weights are already in matmul convention. The interleaved `gate_up_proj [E, H, 2M]` (`[g0,u0,g1,u1,…]`) is de-interleaved at initialization into `gate_proj_gmm` and `up_proj_gmm [E, H, M]` (even and odd columns), avoiding stride-2 slicing on the `grouped_mm` output.
+
+On save, each family's `ExpertLayout` reverses the conversion, so the checkpoints stay compatible with the original architecture and with non-EP inference ([Checkpoints](../reference/checkpoints.md)).
 
 ## Running benchmarks
 

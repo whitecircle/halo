@@ -2,49 +2,55 @@
 
 Ray runs the rollout side of [Async GRPO with Environments](../training-methods/async-grpo/README.md).
 Each training rank (one per training GPU) manages a pool of `EnvironmentActor` processes. An actor
-plays one episode against the rollout servers and returns the trajectory with its reward. Ray only
-handles episode dispatch and results, while weight sync and gradients go over NCCL and generation goes
-over HTTP to [Rollout Servers](rollout-servers.md).
+plays one episode against the rollout servers and returns the trajectory with its reward.
+
+Ray only does episode dispatch and result handling. Weight sync and gradients go over NCCL, and
+generation goes over HTTP to [Rollout Servers](rollout-servers.md).
 
 On a single node, Ray configures itself. The implementation is in
-`halo/environments/rollouts/ray_actors.py` and the trainer's `_init_async_components`, and Ray is
-pinned to `ray[default] 2.58.x` in `pyproject.toml`. The [glossary](../reference/glossary.md) defines
-the terms.
+`halo/environments/rollouts/ray_actors.py` and the trainer's `_init_async_components`. Ray is pinned
+to `ray[default] 2.58.x` in `pyproject.toml`. The [glossary](../reference/glossary.md) defines the
+terms.
 
 ## Lifecycle
 
-Every rollout rank (each TP/ETP group's leader, or every rank if there is no TP/ETP) calls `ray.init` and builds
-its own actor pool at the start of `train()`, so a trainer that is built but never trained does not start Ray.
-There is no shared coordinator rank. With `ray_address: null`, the default, each rank starts a local Ray instance,
-unless `RAY_ADDRESS` is exported or a `ray start` instance is already running on the host, in which case
-`ray.init` joins that.
+At the start of `train()`, the rollout ranks (the leader of each TP/ETP group, or every rank if there is no
+TP/ETP) each call `ray.init` and create their own actor pool, so a trainer that is created but never trained
+does not start Ray.
 
-Three init settings differ from Ray's defaults:
+No rank acts as a shared coordinator. With `ray_address: null`, the default, each rank starts its own local
+Ray instance. The exceptions are when `RAY_ADDRESS` is exported or a `ray start` instance is already running
+on the host, in which case `ray.init` joins that.
+
+Halo changes three of Ray's default init settings:
 
 - **The dashboard is off** (`include_dashboard=False`): Ray's dashboard and jobs API have known RCE
-  and DNS-rebinding CVEs (CVE-2023-48022, CVE-2025-62593), so Halo never opens port 8265 on a Ray
-  instance it starts. There is no YAML knob to re-enable the dashboard, so monitor from the host
-  shell instead ([Monitoring](#monitoring)).
+  and DNS-rebinding CVEs (CVE-2023-48022, CVE-2025-62593), so Halo never starts a Ray instance with
+  port 8265 open. There is no YAML knob to turn the dashboard back on, so use the host shell to
+  monitor ([Monitoring](#monitoring)).
 
-    This setting governs only the instances `ray.init` starts. A head launched with `ray start` keeps its own setting
-    ([Multi-node](#multi-node)).
+    This only applies to instances that `ray.init` starts. If you launch a head with `ray start`, it keeps its
+    own setting ([Multi-node](#multi-node)).
 
-- **No idle-worker prestart**: each rank starts or joins Ray through `ensure_ray_initialized`, which sets
-  `RAY_prestart_worker_first_driver=0` for that `ray.init` call unless the variable is already exported, so an
-  instance the rank starts runs one worker per actor and no idle ones. The raylet reads this setting from its
-  own environment when it starts, so like the dashboard setting, it only governs instances that `ray.init`
-  starts. See [Multi-node](#multi-node) for how many threads the prestart adds and what to export for a
-  `ray start` raylet.
+- **No idle-worker prestart**: every rank starts or joins Ray by calling `ensure_ray_initialized`. This sets
+  `RAY_prestart_worker_first_driver=0` for that `ray.init` call, unless the variable is already exported. An
+  instance that the rank starts therefore runs one worker per actor and no idle ones. The raylet reads this
+  setting from its own environment when it starts, so like the dashboard setting, it only applies to instances
+  that `ray.init` starts. See [Multi-node](#multi-node) for how many threads the prestart adds, and what to
+  export for a raylet that was started with `ray start`.
 
-- **Temp-dir fallback**: Ray's object-store socket is an AF_UNIX path, which is capped at about 107
-  bytes. When Ray's temp root (`RAY_TMPDIR`, else `TMPDIR`) is longer than 40 characters, Halo points
-  Ray's temp dir at a short symlink under `/tmp` (`halo-ray-<uid>-<hash>`) to `<root>/ray`, so the
-  sockets use the short path while the session logs and spilled objects stay on the root's volume.
+- **Temp-dir fallback**: Ray's object-store socket is an AF_UNIX path, and those are limited to about 107
+  bytes. If Ray's temp root (`RAY_TMPDIR`, else `TMPDIR`) is longer than 40 characters, Halo points Ray's temp
+  dir at a short symlink under `/tmp`. The symlink is called `halo-ray-<uid>-<hash>`, and it points to
+  `<root>/ray`. The sockets then use the short path, but the session logs and any spilled objects still go on
+  the root's volume.
 
-Teardown runs in the `finally` block of `train()`. It stops the prefetch thread and cancels the rounds still
-collecting (their episodes run until the actor shutdown), awaits every actor's `shutdown()` in sequence, and
-closes the weight-sync communicators. It never calls `ray.shutdown()`, and the actors die by reference counting.
-A wedged actor can stall this teardown, so kill the trainer container if exit hangs.
+Teardown happens in the `finally` block of `train()`. It stops the prefetch thread and cancels the rounds that
+are still collecting (their episodes keep running until the actor shutdown). It then awaits the `shutdown()`
+of every actor in order, and closes the weight-sync communicators.
+
+It never calls `ray.shutdown()`. The actors die by reference counting. If an actor gets stuck, it can stall
+the teardown, so kill the trainer container if exit hangs.
 
 ## The actor pool
 
@@ -75,9 +81,9 @@ A wedged actor can stall this teardown, so kill the trainer container if exit ha
     stall, instead of spilling to the CPU actor tier.
 
 - **Environment build at start**: each actor builds its environment and reward scorers when the pool
-  starts, so a constructor that fails on a node, or a `whitecircle` term whose key that node lacks,
-  fails the run's start on every rank rather than erroring each episode on that node. A judge reads its
-  key per request, so a node without it records outages instead
+  starts, so if a constructor fails on a node, or a `whitecircle` term needs a key that node doesn't
+  have, the run fails at start on every rank, rather than erroring on each episode on that node. A
+  judge, however, reads its key for each request, so a node without the key records outages instead
   ([Outages](../training-methods/grpo/rewards/README.md#outages)).
 
     If the build raises, including from its own timeout, the start fails with the actor's error as Ray
@@ -93,26 +99,29 @@ with `turn_from_chat_completion` (`halo/environments/rollouts/engine_wire.py`) a
 rule, and turns any fault in the episode into a masked row, except when the episode outgrew the served window, in
 which case it keeps its row ([Context window](../training-methods/async-grpo/episodes.md#context-window)).
 
-A turn the engine aborts is re-issued for the
-same observation, up to `max_retries` times (default `3`), and is not stepped as a length cut. Past
-that the episode errors into a masked row.
+If the engine aborts a turn, the turn is re-issued for the same observation, up to `max_retries` times
+(default `3`), and it is not stepped as a length cut. After that, the episode errors into a masked row.
 
-Dispatch is round-robin over actors and over server URLs, with one asyncio task per prompt, gated by a semaphore of
-`max_concurrent_rollouts`. If unset, the cap is the larger of a train round's rows and `eval_rollout_batch_size`, so
-a round runs in one wave, and it never falls below the rank's actor count. If you set an explicit cap below a
-round's rows, Halo warns with the wave count it implies. The aiohttp connector is unlimited (`limit=0`), so a
-request never queues inside it, where the wait would count against its deadline.
+Dispatch is round-robin over actors and over server URLs. There is one asyncio task per prompt, gated by a
+semaphore of `max_concurrent_rollouts`. If you don't set it, the cap is the larger of a train round's rows and
+`eval_rollout_batch_size`, so a round runs in one wave. The cap never falls below the rank's actor count. If
+you set an explicit cap below a round's rows, Halo warns you with the wave count it implies.
 
-Each episode has an `episode_timeout` deadline and each request has a `request_timeout` deadline. Both count
-engine-serving time only, so a weight-sync pause is credited back
-([Rollout Servers](rollout-servers.md#weight-sync)). The actors read the pause from a zero-CPU clock actor that the
-rank's `RolloutManager` feeds at every sync. If a request's deadline reads a dead clock actor, its episode fails
-into a masked row, and the clock actor restarts with no pause on record. If the episode expires, the task is
-canceled and the episode returns as a masked row.
+The aiohttp connector is unlimited (`limit=0`), so a request never queues inside it, where the wait would
+count against its deadline.
 
-The cancel is `ray.cancel(force=False)`, since Ray forbids force-cancel on async-actor tasks, so a
-hard-wedged task cannot be killed. Any actor failure, including `RayActorError`, also becomes a
-masked row, and the in-flight episode is lost and not retried.
+Every episode has a deadline, `episode_timeout`, and so does every request, `request_timeout`. Both only count
+the time the engine is serving, so any time spent paused for a weight sync is credited back to the deadline
+([Rollout Servers](rollout-servers.md#weight-sync)).
+
+The actors are made aware of the pause by a zero-CPU clock actor that is updated by the rank's
+`RolloutManager` at every sync. If a request's deadline reads a dead clock actor, its episode fails and
+returns as a masked row, and the clock actor restarts with no pause on record. If the episode deadline is
+reached, the task is canceled and the episode returns as a masked row.
+
+The cancel that is used is `ray.cancel(force=False)`, since Ray does not allow force-cancel on async-actor
+tasks, so there is no way to kill a hard-wedged task. Any actor failure, including `RayActorError`, also
+results in a masked row. The episode in flight is lost and is not retried.
 
 ## Pool sizing
 
@@ -146,42 +155,46 @@ collective the leader joins, writes its prefetch sidecar with no pending rounds 
 Per-server load is `max_concurrent_rollouts × rollout ranks / num_servers` per round in flight
 ([Rollout Servers → Throughput](rollout-servers.md#throughput)).
 
-Actors are async, so HTTP concurrency does not determine the pool size. Size the pool to the
-environment's blocking cost per episode. Sandbox-backed environments (`code_contests`, `swe`) are
-CPU-bound and bursty. Search and MCP environments are latency-bound, and adding more actors there only
-helps until the remote endpoint rate-limits.
+Actors are async, so HTTP concurrency does not tell you how big the pool should be. Size it to the
+environment's blocking cost per episode.
 
-Leave the budget at its default unless you see `async/mean_rollout_latency` rise while the rollout servers are idle.
-See
+Sandbox-backed environments (`code_contests`, `swe`) are CPU-bound and bursty. Search and MCP environments are
+latency-bound, and adding more actors there only helps until the remote endpoint starts rate-limiting you.
+
+Unless you see `async/mean_rollout_latency` rise while the rollout servers are idle, leave the budget at its
+default. See
 [Async GRPO with Environments → Batch construction](../training-methods/async-grpo/objective.md#batch-construction)
-for the trainer-side batch knobs.
+for the trainer-side knobs that affect batch construction.
 
 ## What bounds actor concurrency
 
-The environment class is what limits it, and Ray does not:
+It is the environment class that limits concurrency, and not Ray:
 
-- **Sandbox-backed** (`code_contests`, `codeforces`, `swe`, any env with a `python`/code tool): a
-  gate of `HALO_SANDBOX_MAX_CONCURRENCY` slots (default: the CPUs the process may use), per
-  process. It gates only `local` and `bubblewrap`; `remote`, `modal`, `baseten` and `daytona` are ungated.
+- **Sandbox-backed** (`code_contests`, `codeforces`, `swe`, any environment with a `python` or code tool):
+  a gate with `HALO_SANDBOX_MAX_CONCURRENCY` slots (default: the number of CPUs the process is allowed to
+  use), per process. This only gates `local` and `bubblewrap`. The `remote`, `modal`, `baseten` and
+  `daytona` backends are not gated.
 
-    Each actor runs in its own process, so N actors on a node can run N × that many concurrent sandbox
-    subprocesses, unless you set the variable so that the slots sum to the core budget.
-    [Sandboxes](../training-methods/async-grpo/environments/sandbox.md#concurrency-and-sizing) covers per-run
-    rlimits and scratch sizing.
+    Each actor lives in its own process, so N actors on a node can run N times as many concurrent sandbox
+    subprocesses as one gate allows, unless you set the variable so that the slots add up to the core budget.
+    [Sandboxes](../training-methods/async-grpo/environments/sandbox.md#concurrency-and-sizing) covers the
+    per-run rlimits and how to size the scratch space.
 
 - **Network-bound** (`qa_search`, `react_search`, `mcp`, open-book `exam_qa`): these have no gate, so
   size them against the rate limit of the search or MCP endpoint, not against cores.
 
-On a single node the actors inherit the trainer's environment, so `HALO_SANDBOX_*` set at launch
-reaches them; on a shared cluster, [Multi-node](#multi-node) lists what to export.
+On a single node, the actors inherit the trainer's environment. Set `HALO_SANDBOX_*` variables at
+launch and they reach the actors.
+
+If you're on a shared cluster, see [Multi-node](#multi-node) for what to export.
 
 ## Multi-node
 
-The intended large topology is a training node (or nodes), GPU-less CPU nodes for the actor tier,
-and inference nodes for the rollout servers.
+The intended setup for a large run is one or more training nodes, plus GPU-less CPU nodes for the actor
+tier, and inference nodes for the rollout servers.
 [Async GRPO with Environments → Multi-node deployment](../training-methods/async-grpo/setup.md#multi-node)
-draws the two deployment scenarios.
-Start the cluster manually; there are no helper scripts:
+shows the two deployment scenarios. You have to start the cluster yourself, because there are no helper
+scripts:
 
 ```bash
 export RAY_prestart_worker_first_driver=0                # on every node, before ray start
@@ -189,50 +202,53 @@ ray start --head --port=6379 --include-dashboard=false   # head node
 ray start --address="head-node:6379"                     # each worker node
 ```
 
-Then set `ray_address: "head-node:6379"`. Pass `--include-dashboard=false` on the head, because `ray start`
-enables the dashboard wherever the `ray[default]` dashboard dependencies are installed, and the pin installs
-them. A `ray.init` that joins the head cannot disable it, so the head would expose the jobs API on port 8265.
+Then set `ray_address: "head-node:6379"`. You also need to pass `--include-dashboard=false` to `ray start` on
+the head node, because `ray start` enables the dashboard wherever the `ray[default]` dashboard dependencies
+are installed, and the pin installs them. You can't disable the dashboard from a `ray.init` that joins the
+head, so without this the head would expose the jobs API on port 8265.
 
-Export `RAY_prestart_worker_first_driver=0` before each `ray start` too, since the raylet reads it from its own
-environment. Without it, the raylet starts one idle worker per CPU it counts when the first trainer rank joins. A
-worker holds about 50 threads regardless of core count, and the actors in your pool need only a few workers, so on a
-192-core node the prestart adds about 9,600 threads, most of them in workers that sit idle. That can exhaust a
-container's process limit ([Monitoring](#monitoring)).
+Export `RAY_prestart_worker_first_driver=0` before each `ray start` too. The raylet reads this from its own
+environment, and without it, the raylet starts one idle worker per CPU it counts when the first trainer rank
+joins. A worker holds about 50 threads regardless of how many cores there are, and you only need a few workers
+for the actors in your pool. On a 192-core node, the prestart adds about 9,600 threads, most of them in
+workers that sit idle, which can exhaust the process limit of a container ([Monitoring](#monitoring)).
 
-Halo configures no other Ray ports, so upstream defaults apply. Across nodes, these must hold:
+Halo doesn't configure any other Ray ports, so the defaults from upstream apply. Across nodes, the following
+must be true:
 
-- **Rollout-server URLs must resolve from every actor node**: the actors talk to the servers directly over HTTP.
-  The trainer refuses a loopback URL in a run whose launch or Ray cluster spans several nodes, because an actor
-  on another node would reach a different engine or none, and with an engine on each node only the forwarding
-  rank's would get weight pushes.
+- **Rollout-server URLs must resolve from every actor node**: the actors communicate with the servers directly
+  over HTTP. If the launch or the Ray cluster spans several nodes, the trainer refuses a loopback URL, because
+  an actor on another node would connect to a different engine, or no engine at all, and with an engine on
+  each node, only the forwarding rank's engine would receive weight pushes.
 
-- **Actor nodes need the environment's runtime** and no GPU. The coding environments and `swe` need a sandbox and
-  a large `TMPDIR`, which holds the whole working tree of an SWE session for its episode. `react_search`,
-  `qa_search` and open-book `exam_qa` need outbound network and the backend's key, and `mcp` needs `npx`/`uvx`.
-  [Environments](../training-methods/async-grpo/environments/README.md) lists what each environment needs.
+- **Actor nodes need the environment's runtime** and no GPU. The coding environments and `swe` need a sandbox
+  and a large `TMPDIR`, which holds the entire working tree of an SWE session for the duration of its episode.
+  `react_search`, `qa_search` and open-book `exam_qa` need outbound network access and the key for the
+  backend, and `mcp` needs `npx`/`uvx`. [Environments](../training-methods/async-grpo/environments/README.md)
+  describes what each environment needs.
 
-- Every module a custom environment's factory reaches must import on each actor node
+- Every module that a custom environment's factory reaches must be importable on each actor node
   ([Register it](../training-methods/async-grpo/environments/custom.md#register-it)).
 
-- **Actor processes inherit the `ray start` daemon's environment, not the trainer's.** Export these before
-  `ray start` on each node: `TMPDIR`, the search and MCP keys (`SERPER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`,
-  `KEENABLE_API_KEY`), a hosted sandbox's credentials, any HF or proxy variables, and the reward terms' keys, since
-  the actors score the terms themselves (a judge's `OPENROUTER_API_KEY`, `OPENAI_API_KEY` or `api_key_env`, and
-  `WHITECIRCLE_API_KEY`). Of the trainer's variables only
-  `HALO_SANDBOX_BACKEND`, `HALO_SANDBOX_URL`, `HALO_SANDBOX_REPL` and `HALO_SANDBOX_MAX_CONCURRENCY`
-  travel with the job to remote actors.
+- **Actor processes inherit the `ray start` daemon's environment, not the trainer's.** Export the following
+  before you run `ray start` on each node: `TMPDIR`, the search and MCP keys (`SERPER_API_KEY`,
+  `BRAVE_API_KEY`, `TAVILY_API_KEY`, `KEENABLE_API_KEY`), the credentials for a hosted sandbox, any HF or
+  proxy variables, and the keys of the reward terms (a judge's `OPENROUTER_API_KEY`, `OPENAI_API_KEY` or
+  `api_key_env`, and `WHITECIRCLE_API_KEY`). The actors need those keys because they score the reward terms
+  themselves. Of the trainer's variables, only `HALO_SANDBOX_BACKEND`, `HALO_SANDBOX_URL`, `HALO_SANDBOX_REPL`
+  and `HALO_SANDBOX_MAX_CONCURRENCY` are propagated to remote actors.
 
 ## Data through the object store
 
-Episode results are the heavy Ray payload: a full multi-turn trajectory with token ids, per-token
-logprobs, and, under
-[R3 routing replay](../training-methods/async-grpo/objective.md#routing-replay),
-the routing mask, which stays base64-encoded end to end and so remains compact on this path. The
-trainer gathers lightweight per-episode summaries across ranks, never full trajectories.
+The heavy Ray payload is the episode results: a full multi-turn trajectory with token ids, per-token
+logprobs and, when you use
+[R3 routing replay](../training-methods/async-grpo/objective.md#routing-replay), the routing mask.
+The mask is kept base64-encoded end to end, so it stays compact on this path. The trainer never
+gathers the full trajectories across ranks. It only gathers lightweight per-episode summaries.
 
-The object store itself uses Ray's defaults, about 30% of RAM, capped by `/dev/shm`, and Halo does
-not configure spilling. The standard launch passes `--ipc=host`, so the container sees the host's
-`/dev/shm`, which is what caps the store, and `--shm-size` does not apply
+The object store itself uses Ray's defaults, about 30% of RAM, capped by `/dev/shm`. Halo doesn't
+configure spilling. The standard launch passes `--ipc=host`, so the container sees the host's
+`/dev/shm`, and that is what caps the object store. `--shm-size` doesn't apply
 ([Docker → Standard training launch](docker.md#standard-training-launch)).
 
 ## Monitoring
