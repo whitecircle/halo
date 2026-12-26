@@ -16,7 +16,6 @@ from typing import NamedTuple
 import torch
 from safetensors import safe_open
 from transformers import AutoConfig, PretrainedConfig
-from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import finalize_exported_config
@@ -29,7 +28,7 @@ from halo.checkpoint.tools.offline_export import (
     reject_in_place_conversion,
 )
 from halo.checkpoint.writing import StreamingShardWriter, is_tie_reconcile_key
-from halo.model_loading.checkpoint_keys import build_key_plan
+from halo.model_loading.checkpoint_keys import build_key_plan, config_conversions
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, build_config_meta_shell
 from halo.model_loading.model_preparation import (
@@ -38,7 +37,7 @@ from halo.model_loading.model_preparation import (
     resolve_build_config,
 )
 from halo.model_loading.quantization_routes import find_quantization_claim
-from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_model_types, config_sources
+from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
 from halo.models.introspection.param_roles import (
     declared_fp32_pins,
     fp32_pin_matches,
@@ -380,12 +379,7 @@ def _reject_quantized_input(source: str) -> None:
 def _balancing_keys(keys: list[str], config: PretrainedConfig) -> set[str]:
     """The ``keys`` storing a router-balancing tensor, read through the renames transformers loads the family with, as a
     release may spell one its own way (DeepSeek-V4's ``ffn.gate.bias``)."""
-    conversions = [
-        entry
-        for model_type in config_model_types(config)
-        for entry in get_checkpoint_conversion_mapping(model_type) or ()
-    ]
-    renamed = build_key_plan(keys, (), conversions, None).renamed_by_key
+    renamed = build_key_plan(keys, (), config_conversions(config), None).renamed_by_key
     return {key for key, name in renamed.items() if is_balancing_state_key(name)}
 
 

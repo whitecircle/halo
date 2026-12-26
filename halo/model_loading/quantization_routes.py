@@ -12,7 +12,6 @@ from huggingface_hub import try_to_load_from_cache
 from huggingface_hub.errors import HFValidationError
 from safetensors import safe_open
 from transformers import AutoConfig, FineGrainedFP8Config
-from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.format import HF_QUANT_CONFIG_FILE
@@ -25,6 +24,7 @@ from halo.checkpoint.reading import (
 )
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 from halo.kernels.lowp.static_fp8 import is_static_fp8_quantization
+from halo.model_loading.checkpoint_keys import config_conversions
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.families.qwen4_exp.releases import FLASH_NEXT_QUANTIZED_REFUSAL, find_flash_next_classes
 from halo.models.introspection.config_access import config_model_types
@@ -240,12 +240,7 @@ def reject_uneven_fp8_blocks(source: str, block_shape: tuple[int, int]) -> None:
 def _has_dequantizing_conversion(config) -> bool:
     """Whether a transformers conversion for one of ``config``'s model types dequantizes a ModelOpt release's experts
     into the bf16 weights (Inkling-2-Mini's)."""
-    conversions = (
-        entry
-        for model_type in config_model_types(config)
-        for entry in get_checkpoint_conversion_mapping(model_type) or ()
-    )
-    return any(map(dequantizes_loop_experts, conversions))
+    return any(map(dequantizes_loop_experts, config_conversions(config)))
 
 
 def _holds_frozen_slots(config, method: str | None) -> bool:

@@ -22,6 +22,7 @@ from trl.trainer.utils import (
 )
 
 from halo.checkpoint.format import REFERENCE_LOGPS_FILE
+from halo.data.pipeline.coordinated_map import coordinated_flatten
 from halo.kernels.logprobs import selective_logprobs
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
@@ -219,6 +220,7 @@ class TRLPreferenceMixin(ReferenceLogpsMixin):
         identity = self._reference_split_identity(
             dataset, name, {**self._reference_settings(), LOGPROB_PRECISION_KEY: self.LOGPROB_PRECISION}
         )
+        dataset = coordinated_flatten(dataset, identity["token_digests"], f"'{name}' rows for reference log-probs")
         restored = self._restore_reference_split(dataset, name, needed, identity)
         if restored is not None:
             return restored

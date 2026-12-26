@@ -309,7 +309,7 @@ several times the GC activation term
 recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
     flat, experts, weights, owner=self
 )
-output = self._compute_experts(recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts)
+output = self._compute_experts(recv_x, recv_topk_idx, recv_topk_weights, flat.dtype, recv_counts=recv_counts)
 combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 ```
 

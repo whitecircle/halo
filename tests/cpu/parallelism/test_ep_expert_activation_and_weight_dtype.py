@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Silent-failure invariants of the EP layers against real HF blocks: expert activation, the fused SwiGLU latch,
-fp32 routing weights. A restated ``F.silu`` trains the wrong non-linearity."""
+"""Silent-failure invariants of the EP layers against real HF blocks: expert activation, the fused SwiGLU latch, fp32
+routing weights, the expert GEMMs' dtype under autocast. A restated ``F.silu`` trains the wrong non-linearity."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSpars
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
 
+from halo.distributed.expert_parallel import config as ep_config_module
 from halo.distributed.expert_parallel.families.bailing import EPBailingMoELayer
 from halo.distributed.expert_parallel.families.cohere2_moe import EPCohere2MoELayer
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
@@ -41,8 +42,10 @@ from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELaye
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.qwen3_5 import EPQwen3_5MoELayer
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.fused_glu import GluCombine, is_silu_activation, silu_mul_eager
 from tests.common.parallelism import single_process_ep_config
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 E, H, M, K = 4, 16, 32, 2  # experts, hidden, moe intermediate, top_k
 ACT = "gelu"  # Deliberately not silu: no wrapper may assume it.
@@ -341,6 +344,41 @@ def test_routing_weights_reach_the_dispatch_boundary_in_fp32(
 
     assert seen, f"{name} never reached the dispatch boundary"
     assert seen == [torch.float32] * len(seen), f"{name} dispatched {seen[0]} routing weights"
+
+
+@pytest.mark.parametrize("family", TINY_MOE_FAMILIES)
+def test_autocast_runs_the_expert_gemms_of_fp32_weights_in_bf16(family, monkeypatch):
+    """``_grouped_mm`` has no autocast kernel on CPU or CUDA, so its operands show the layer's own cast. The warm-up's
+    and the backward's GEMMs count too. The layer still returns, and hands back a gradient, in its caller's dtype."""
+    monkeypatch.setattr(ep_config_module, "supports_grouped_mm", lambda: True)
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES[family]).train()
+    apply_ep_layers(model, single_process_ep_config(use_grouped_gemm=True))
+    gemm_operands: set[tuple[torch.dtype, torch.dtype]] = set()
+    outputs: list[tuple[torch.dtype, torch.dtype]] = []
+    input_grads: list[tuple[torch.dtype, torch.dtype]] = []
+    grouped_mm, dispatch_compute_combine = F.grouped_mm, EPMoELayerBase._dispatch_compute_combine
+
+    def recorded_grouped_mm(mat_a, mat_b, **kwargs):
+        gemm_operands.add((mat_a.dtype, mat_b.dtype))
+        return grouped_mm(mat_a, mat_b, **kwargs)
+
+    def recorded_dispatch(self, flat, experts, weights, input_dtype):
+        flat.register_hook(lambda grad: input_grads.append((grad.dtype, flat.dtype)))
+        output = dispatch_compute_combine(self, flat, experts, weights, input_dtype)
+        outputs.append((output.dtype, input_dtype))
+        return output
+
+    monkeypatch.setattr(F, "grouped_mm", recorded_grouped_mm)
+    monkeypatch.setattr(EPMoELayerBase, "_dispatch_compute_combine", recorded_dispatch)
+    ids = torch.arange(3, 27).view(2, -1)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss = model(input_ids=ids, labels=ids).loss
+    loss.backward()
+
+    assert gemm_operands == {(torch.bfloat16, torch.bfloat16)}
+    assert outputs and all(returned == requested for returned, requested in outputs), outputs
+    assert len(input_grads) == len(outputs) and all(grad == given for grad, given in input_grads), input_grads
 
 
 if __name__ == "__main__":

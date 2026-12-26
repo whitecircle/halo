@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
+from halo.models.router_precision import fp32_router_logits
 
 
 class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
@@ -27,8 +27,8 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32, as the upstream router; the weight is upcast too, since a loader may have cast it to the run
         dtype."""
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(self._router_input(flat).float(), self.gate.weight.float())
+        # ``_router_input`` unshards a router in its own FSDP2 group, which a checkpoint recompute can reach resharded.
+        return fp32_router_logits(self.gate, self._router_input(flat))
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning

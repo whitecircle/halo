@@ -1,5 +1,5 @@
-"""Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
-deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
+"""Rank-coordinated dataset map, filter, whole-dataset transform, pack and flatten: the load rank runs each operation
+to a deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
 import contextlib
 import copy
@@ -11,7 +11,7 @@ import os
 import shutil
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import datasets
@@ -25,6 +25,7 @@ from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
 from halo.data.pipeline.map_cache_key import (
+    flattened_cache_file_name,
     map_cache_file_name,
     packed_cache_file_name,
     stamp_cache_key,
@@ -42,7 +43,7 @@ from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks
-from halo.runtime.consensus import store_join_recorded_failure
+from halo.runtime.consensus import DeferredRankFailure, store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank, is_input_shared_filesystem
 from halo.runtime.ranks import get_global_rank, get_local_world_size, get_node_rank, is_local_main_process
 
@@ -583,4 +584,24 @@ def coordinated_pack(
         columns=source_format["columns"] + added,
         output_all_columns=source_format["output_all_columns"],
         **source_format["format_kwargs"],
+    )
+
+
+def coordinated_flatten(dataset: Dataset, token_digests: Mapping[str, str], what: str) -> Dataset:
+    """COLLECTIVE: ``dataset`` with its indices mapping applied, its rows in one cache file named by their content
+    (:func:`flattened_cache_file_name`), or ``dataset`` itself where it has no mapping. For a dataset about to take
+    new columns: concatenating them to an indexed one flattens every input on every rank."""
+    if dataset._indices is None:
+        return dataset
+    operation_name = f"Flattening the {what}"
+    guard = DeferredRankFailure(operation_name)
+    cache_file_name = guard.run(lambda: flattened_cache_file_name(dataset, token_digests))
+    guard.reject()
+    # flatten_indices runs this map but takes no load_from_cache_file.
+    return coordinated_dataset_operation(
+        functools.partial(dataset.map, batched=True, desc=operation_name),
+        dataset,
+        operation_name,
+        num_proc=None,
+        cache_file_name=cache_file_name,
     )

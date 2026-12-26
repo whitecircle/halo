@@ -23,7 +23,7 @@ from halo.distributed.fsdp import _apply_fsdp2, apply_fsdp2_for_dp
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin
 from tests.common.parallelism import make_parallelism_config
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import CHECKPOINTED_MOE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
 
 BF16, FP32 = torch.bfloat16, torch.float32
 # ``a @ b`` reaches a torch function mode as ``Tensor.matmul``.
@@ -150,24 +150,24 @@ def test_a_frozen_router_the_wrap_leaves_out_projects_in_fp32(family, single_ran
 
 
 @pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "non_reentrant"])
-@pytest.mark.parametrize("family", ["deepseek_v4", "inkling_text"])
+@pytest.mark.parametrize("family", CHECKPOINTED_MOE_FAMILIES)
 def test_a_router_group_recomputes_after_another_backward_resharded_it(family, single_rank_mesh, use_reentrant):
-    """These EP layers read the router weight outside the router's own forward. Two forwards, then their two backwards:
-    the end of the first reshards the router the second recomputes."""
+    """Two forwards, then their two backwards: the end of the first reshards the router the second recomputes."""
     config = _one_rank_config(fsdp_shard_ep1_experts=True)
 
     def router_gradients(forwards_first: bool) -> list[torch.Tensor]:
         model = _ep_model(family, config.ep_config())
         _fsdp2_wrap(model, single_rank_mesh)
-        routers = [layer.gate for _, layer in named_ep_layers(model)]
+        routers = [layer._live_router_module() for _, layer in named_ep_layers(model)]
         assert all(isinstance(router, FSDPModule) for router in routers), "premise: each router is its own group"
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
         model.enable_input_require_grads()
-        rows = torch.randint(3, model.config.vocab_size, (2, 1, 24), generator=torch.Generator().manual_seed(1))
+        vocab_size = model.config.get_text_config().vocab_size
+        rows = torch.randint(3, vocab_size, (2, 1, 24), generator=torch.Generator().manual_seed(1))
         losses = (model(input_ids=row, labels=row).loss for row in rows)
         for loss in list(losses) if forwards_first else losses:
             loss.backward()
-        return [router.weight.grad.full_tensor() for router in routers]
+        return [p.grad.full_tensor() for router in routers for p in router.parameters() if p.requires_grad]
 
     for resharded, reference in zip(router_gradients(True), router_gradients(False), strict=True):
         assert reference.dtype == FP32 and reference.abs().sum() > 0

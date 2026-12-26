@@ -24,6 +24,7 @@ from halo.distributed.expert_parallel.mok import MOK_ALIGN, MoKExperts, require_
 from halo.distributed.grad_reduce import AgreeAcrossGroup, SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.fp32_matmul import to_autocast_dtype
 from halo.kernels.fused_glu import is_silu_activation
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
@@ -394,7 +395,9 @@ class EPMoELayerBase(
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier. Under
-        ``moe_backend: mok`` the three run as MoK's fused kernels."""
+        ``moe_backend: mok`` the three run as MoK's fused kernels. The output comes back in ``input_dtype``."""
+        # Autocast reaches neither the grouped GEMM nor DeepEP's 2-byte wire, so fp32 hidden states would stay fp32.
+        (flat,) = to_autocast_dtype(flat)
         self._record_expert_load(experts)
 
         if self._capture_routing:
@@ -410,11 +413,11 @@ class EPMoELayerBase(
             with self._perf("ep.mok"):
                 return self.dispatcher(
                     self._rank_uniform_dispatch_input(flat, weights), experts, weights, banks, mxfp8
-                )
+                ).to(input_dtype)
 
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
-        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        self._warm_expert_kernels(flat.device, flat.dtype, flat.shape[-1], experts.shape[1])
 
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything
@@ -431,7 +434,7 @@ class EPMoELayerBase(
 
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(
-                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                recv_x, recv_topk_idx, recv_topk_weights, flat.dtype, recv_counts=recv_counts
             )
 
         with self._perf("ep.combine"):
@@ -442,7 +445,7 @@ class EPMoELayerBase(
             # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
-        return combined
+        return combined.to(input_dtype)
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
