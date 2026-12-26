@@ -39,6 +39,7 @@ from halo.model_loading.tokenizer_setup import pristine_model_max_length
 from halo.models.attention.gpt_oss_sinks import gpt_oss_sinks_restored
 from halo.models.introspection.config_access import config_export_ready, restore_config_fields
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.optimizers.registry import STOCK_ADAMW_OPTIMIZERS, optim_name
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_save_rank
 from halo.runtime.ranks import is_global_main_process
@@ -179,6 +180,12 @@ class CheckpointingMixin:
         """COLLECTIVE. Refuse a run whose output volume cannot hold its rotation peak of checkpoints."""
         if self.args.save_strategy == SaveStrategy.NO:
             return
+        # What create_optimizer will build: AdamWBF16 replaces a caller's optimizer_cls_and_kwargs but not its
+        # optimizer. The state a caller's own choice keeps is unknown here.
+        optimizer_is_adamw = self.optimizer is None and (
+            self._bf16_optimizer
+            or (self.optimizer_cls_and_kwargs is None and optim_name(self.args.optim) in STOCK_ADAMW_OPTIMIZERS)
+        )
         verify_checkpoint_disk_space(
             self._checkpoint_context(),
             self.args.output_dir,
@@ -186,6 +193,7 @@ class CheckpointingMixin:
             save_total_limit=self.args.save_total_limit,
             save_optimizer=not self.args.save_only_model,
             writes_optimizer_shards=self._optimizer_store().writes_shards,
+            optimizer_is_adamw=optimizer_is_adamw,
         )
 
     def _save_checkpoint(self, model, trial):

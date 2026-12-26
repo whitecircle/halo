@@ -89,6 +89,7 @@ _EXPECTED = {
     "EnvironmentalGRPOScriptArguments": {
         "answer_field": "'answer'",
         "context_fields": "None",
+        "dataset_num_proc": "None",
         "max_prompt_length": "None",
         "prompt_field": "'prompt'",
     },
@@ -112,6 +113,7 @@ _EXPECTED = {
         "answer_field": "'answer'",
         "balance_rank_tokens": "False",
         "balance_token_mass": "False",
+        "dataset_num_proc": "None",
         "drop_degenerate_groups": "False",
         "early_stop_entropy_band": "None",
         "early_stop_logratio_gap": "None",
@@ -230,6 +232,7 @@ _EXPECTED = {
         "system_prompt": "None",
         "teacher_model": "None",
         "teacher_model_revision": "None",
+        "teacher_targets": "None",
         "teacher_tokenizer_subfolder": "None",
         "train_on_completions_only": "True",
     },

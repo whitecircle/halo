@@ -444,6 +444,17 @@ def test_calibration_rows_are_a_seeded_draw():
         select_calibration_rows(iter(()), 1, seed=0)
 
 
+def test_drawing_calibration_rows_writes_no_file_beside_the_split(tmp_path):
+    """Every rank draws, so a shuffle caching its indices has all of them write into the cache the split is read
+    from."""
+    _rows().save_to_disk(str(tmp_path / "split"))
+    dataset = Dataset.load_from_disk(str(tmp_path / "split"))
+    files = set(tmp_path.rglob("*"))
+    drawn = select_calibration_rows(dataset, 6, seed=0)
+    assert set(tmp_path.rglob("*")) == files
+    assert drawn["input_ids"] == dataset.shuffle(seed=0).select(range(6))["input_ids"]
+
+
 def test_a_split_without_token_ids_is_refused_where_every_rank_draws():
     """Raw image rows reach the collator untokenized, and the fingerprint rank 0 alone takes reads token ids."""
     raw_images = Dataset.from_dict({"history": ["a", "b"], "tools_json": ["", ""]})
@@ -471,6 +482,24 @@ def test_the_fingerprint_follows_the_rows_and_their_boundaries():
     moved = Dataset.from_dict({"input_ids": [[0, 1], [2, 3, 4]]})
     joined = Dataset.from_dict({"input_ids": [[0, 1, 2], [3, 4]]})
     assert rows_fingerprint(moved)[0] != rows_fingerprint(joined)[0]
+
+
+def test_the_fingerprint_follows_the_documents_a_packed_row_holds():
+    """The packing collator reads seq_lengths for each document's positions and label mask, so the same tokens split
+    into other documents score otherwise."""
+    one = Dataset.from_dict({"input_ids": [[0, 1, 2, 3]], "seq_lengths": [[2, 2]]})
+    other = Dataset.from_dict({"input_ids": [[0, 1, 2, 3]], "seq_lengths": [[1, 3]]})
+    assert rows_fingerprint(one)[1] == rows_fingerprint(other)[1] == 4
+    assert rows_fingerprint(one)[0] != rows_fingerprint(other)[0]
+    assert rows_fingerprint(one)[0] != rows_fingerprint(one.remove_columns("seq_lengths"))[0]
+
+
+def test_one_packed_row_does_not_fingerprint_as_two_plain_rows():
+    """Each value list is hashed behind its length, so without the row count and the column names one row's
+    seq_lengths would hash as a second row's input_ids."""
+    packed = Dataset.from_dict({"input_ids": [[10, 11, 12, 13]], "seq_lengths": [[2, 2]]})
+    plain = Dataset.from_dict({"input_ids": [[10, 11, 12, 13], [2, 2]]})
+    assert rows_fingerprint(packed)[0] != rows_fingerprint(plain)[0]
 
 
 def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
@@ -662,6 +691,23 @@ def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
     assert manifest["sites"] == {"dense": {"kind": DENSE_SITE, "groups": 1, "unreached": 0}}
     assert tensors["dense.input_amax"].tolist() == [max(row[0] for row in drawn) + 1.0]
     assert tensors["dense.input_tokens"].tolist() == [manifest["rows"]["tokens"]]
+
+
+class _NaNTrainer(_StubTrainer):
+    """A pass whose dense input holds a NaN."""
+
+    def evaluate(self, eval_dataset):
+        self.evaluated.append(eval_dataset["input_ids"])
+        self.model.dense(torch.full((1, 3, 32), float("nan")))
+        return {"eval_loss": 2.25}
+
+
+def test_a_rank_other_than_0_refuses_a_non_finite_input_by_itself(tmp_path, monkeypatch):
+    """Every rank derives the scales from the same reduced sites, so a non-finite one raises on each, not on rank 0
+    alone while the others write nothing and wait."""
+    monkeypatch.setattr(lowp_calibration, "is_global_main_process", lambda: False)
+    with pytest.raises(ValueError, match="non-finite input"):
+        _pass(_NaNTrainer(LowpSpec(precision="fp4")), tmp_path)
 
 
 def test_the_pass_warns_of_every_expert_input_that_takes_its_layers_scale(tmp_path, monkeypatch, caplog):

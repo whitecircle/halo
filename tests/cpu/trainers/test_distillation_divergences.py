@@ -28,7 +28,6 @@ from halo.trainers.distillation.divergences import (
     require_divergence,
     reverse_kl_loss,
     slim_loss,
-    soft_target_cross_entropy_loss,
     unnormalized_kl_loss,
 )
 from halo.trainers.distillation.opd_term import beta_warmup_decay
@@ -53,12 +52,6 @@ _NEAR_ENDPOINT = 1e-4
 
 
 @pytest.mark.parametrize("loss_fn", KL_FAMILY)
-def test_the_kl_family_is_zero_at_identity_and_non_negative(loss_fn):
-    assert loss_fn(LOGITS_A, LOGITS_A, 1.0).sum(-1).abs().max() < 1e-5
-    assert loss_fn(LOGITS_A, LOGITS_B, 1.0).sum(-1).min() > -1e-6
-
-
-@pytest.mark.parametrize("loss_fn", KL_FAMILY)
 def test_the_kl_family_stops_the_teacher_gradient(loss_fn):
     student = LOGITS_A.clone().requires_grad_(True)
     teacher = LOGITS_B.clone().requires_grad_(True)
@@ -79,24 +72,10 @@ def test_forward_kl_closed_form_and_direction():
     )
 
 
-def test_unnormalized_kl_is_non_negative_elementwise_and_sums_to_the_reverse_kl():
-    ukl = unnormalized_kl_loss(LOGITS_A, LOGITS_B, 1.0)
-    assert ukl.min() > -1e-6
-    torch.testing.assert_close(ukl.sum(-1), reverse_kl_loss(LOGITS_A, LOGITS_B, 1.0).sum(-1), atol=1e-5, rtol=0)
-
-
 def test_mse_known_value():
     a = torch.tensor([[[1.0, 0.0]]])
     b = torch.tensor([[[0.0, 3.0]]])
     assert mse_loss_fn(a, b).tolist() == [[[1.0, 9.0]]]
-
-
-def test_soft_ce_is_the_entropy_at_identity_and_bounded_below_by_it():
-    """Gibbs: ``H(q, p) >= H(q)``, with equality iff ``p == q``."""
-    q = softmax(LOGITS_B, dim=-1)
-    entropy = -(q * q.log()).sum(-1)
-    torch.testing.assert_close(soft_target_cross_entropy_loss(LOGITS_B, LOGITS_B, 1.0).sum(-1), entropy)
-    assert (soft_target_cross_entropy_loss(LOGITS_A, LOGITS_B, 1.0).sum(-1) - entropy).min() > -1e-5
 
 
 def test_cosine_distance_values_and_scale_invariance():

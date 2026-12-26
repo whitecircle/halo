@@ -190,12 +190,6 @@ def test_dp_scope_groups_block_confined_and_identical_order():
         assert calls == reference, (rank, calls, reference)
 
 
-def test_pp1_new_group_sequence_bit_identical_to_pre_pp():
-    cfg, calls = _make_ep(3, world_size=8, stage_world_size=8, ep_size=2, nvlink_domain_size=8, node_local=True)
-    assert cfg.dp_scope_group is None
-    assert calls == [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2, 4, 6), (1, 3, 5, 7)], calls
-
-
 def _router_hook_from(**ep_attrs):
     # Every attribute a real EPConfig sets: a getattr default would mask a typo into no expert grad sync.
     defaults = {

@@ -126,16 +126,9 @@ def _checkpointed_loss(*, keep_input_grad_hook: bool) -> tuple[nn.Module, torch.
     return model, model(input_ids=input_ids, labels=input_ids).loss
 
 
-def test_gradient_checkpointing_enable_installs_the_hook_the_adapters_train_through():
-    model, loss = _checkpointed_loss(keep_input_grad_hook=True)
-    loss.backward()
-    grads = [param.grad for name, param in model.named_parameters() if "lora_B" in name]
-
-    assert grads and all(grad is not None and grad.abs().sum() > 0 for grad in grads)
-
-
-def test_without_the_hook_the_adapters_train_through_their_layers_own_input():
-    model, loss = _checkpointed_loss(keep_input_grad_hook=False)
+@pytest.mark.parametrize("keep_input_grad_hook", [True, False], ids=["hook", "layers-own-input"])
+def test_the_adapters_train_through_a_reentrant_checkpoint(keep_input_grad_hook):
+    model, loss = _checkpointed_loss(keep_input_grad_hook=keep_input_grad_hook)
     loss.backward()
     grads = [param.grad for name, param in model.named_parameters() if "lora_B" in name]
 

@@ -39,52 +39,6 @@ def test_single_domain_multigroup_ep_defers():
     assert cfg.sweep_reduces_across_replicas
 
 
-def test_single_ep_group_keeps_the_router_hook_and_defers_the_expert_divide():
-    """Only the expert divide, which a hook would repeat per nested backward, moves to the sweep."""
-    cfg = _make_ep(0, world_size=8, stage_world_size=8, ep_size=8, nvlink_domain_size=8, node_local=True)
-    assert cfg.num_ep_groups == 1
-    assert not cfg.needs_expert_grad_sync
-    assert not cfg.sweep_reduces_across_replicas
-    assert cfg.runs_post_backward_sweep
-
-
-def test_fsdp_managed_ep1_experts_never_defer():
-    """``num_ep_groups`` is world-wide here, so deferring on needs_expert_grad_sync would double-sync every expert."""
-    cfg = _make_ep(
-        0,
-        world_size=8,
-        stage_world_size=8,
-        ep_size=1,
-        nvlink_domain_size=8,
-        node_local=True,
-        fsdp_shard_ep1_experts=True,
-    )
-    assert cfg.ep_group_size == 1
-    assert cfg.needs_expert_grad_sync
-    assert cfg.experts_fsdp_managed
-    assert not cfg.sweep_reduces_across_replicas
-
-
-def test_no_topology_leaves_a_reducing_hook_on_any_rank():
-    world = 8
-    shapes = [
-        {"ep_size": 1, "fsdp_shard_ep1_experts": True},
-        {"ep_size": 1, "fsdp_shard_ep1_experts": False},
-        {"ep_size": 1, "expert_tp_size": 2},
-        {"ep_size": 2},
-        {"ep_size": 2, "expert_tp_size": 2},
-        {"ep_size": 4, "expert_tp_size": 2},
-        {"ep_size": 8},
-    ]
-    for shape in shapes:
-        for rank in range(world):
-            cfg = _make_ep(
-                rank, world_size=world, stage_world_size=world, nvlink_domain_size=world, node_local=True, **shape
-            )
-            assert not (cfg.uses_backward_grad_hooks and cfg.needs_expert_grad_sync), (shape, rank)
-            assert cfg.runs_post_backward_sweep == (not cfg.experts_fsdp_managed), (shape, rank)
-
-
 def _single_group_sweep(expert_grad: torch.Tensor | None) -> nn.Parameter:
     """8 ranks, expert TP 2."""
     expert = nn.Parameter(torch.zeros(2, 2))

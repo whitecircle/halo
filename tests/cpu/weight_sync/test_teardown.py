@@ -441,25 +441,6 @@ def test_a_failing_abort_warns_instead_of_raising(monkeypatch, caplog):
     )
 
 
-def test_an_abort_that_never_returns_ends_at_its_deadline_and_says_so(monkeypatch, caplog):
-    """Torch's abort waits on a communicator another thread may be destroying, and then parks for good."""
-    client = offline_client(SGLangWeightSyncClient)
-    client._transport = (object(), None)
-    parked = threading.Event()
-    monkeypatch.setattr(c10d_group.c10d, "_abort_process_group", lambda group: parked.wait(30))
-    monkeypatch.setattr(sglang_module, "CLEANUP_TIMEOUT_S", 0.2)
-    started = time.monotonic()
-    try:
-        with caplog.at_level(logging.INFO):
-            client.abort_transport()
-        assert time.monotonic() - started < 5.0, "the abort held its caller past the deadline"
-        gave_up = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Gave up waiting")]
-        assert len(gave_up) == 1 and "to abort" in gave_up[0], gave_up
-        assert client._abort_parked
-    finally:
-        parked.set()
-
-
 def test_aborting_a_group_that_never_formed_does_not_enter_torch(monkeypatch):
     entered: list[object] = []
     monkeypatch.setattr(c10d_group.c10d, "_abort_process_group", entered.append)

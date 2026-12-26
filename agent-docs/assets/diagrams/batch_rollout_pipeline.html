@@ -24,14 +24,20 @@
 
   .key span:first-child { color: var(--secondary); }
 
+  /* A place's mark: one box size for every shape, so the names after it share one left edge. */
   .key i,
   .card .name i {
     flex: none;
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
+    width: 14px;
+    height: 14px;
     background: var(--hue);
   }
+
+  i.shape-circle { clip-path: circle(6px); }
+
+  i.shape-square { clip-path: inset(1.5px); }
+
+  i.shape-triangle { clip-path: polygon(50% 0.5px, 100% 12.5px, 0 12.5px); }
 
   .card {
     padding: 22px 15px 24px;
@@ -160,10 +166,11 @@
   const ROUND = BS * GA;
   const GROUPS = ROUND / GEN;
 
+  /** Where a step runs. Indigo and violet merge for a protanope, so each place has its own shape too. */
   const PLACES = {
-    trainer: { name: "Trainer rank", hue: "var(--halo-blue)" },
-    actor: { name: "Ray actor", hue: "var(--halo-indigo)" },
-    engine: { name: "Rollout engine", hue: "var(--halo-violet)" },
+    trainer: { name: "Trainer rank", hue: "var(--halo-blue)", shape: "circle" },
+    actor: { name: "Ray actor", hue: "var(--halo-indigo)", shape: "square" },
+    engine: { name: "Rollout engine", hue: "var(--halo-violet)", shape: "triangle" },
   };
 
   const PUSH = {
@@ -230,14 +237,14 @@
     },
   ];
 
-  function dot(hue) {
-    const node = el("i");
-    node.style.setProperty("--hue", hue);
+  function mark(place) {
+    const node = el("i", `shape-${place.shape}`);
+    node.style.setProperty("--hue", place.hue);
 
     return node;
   }
 
-  /** A card: its name with the dot of where it runs, when it has one, then its lines. */
+  /** A card: its name with the mark of where it runs, when it has one, then its lines. */
   function card(spec, className, node) {
     const box = node ?? el("div", className === undefined ? "card" : `card ${className}`);
 
@@ -245,7 +252,7 @@
       const name = el("div", "name");
 
       if (spec.at !== undefined) {
-        name.append(dot(PLACES[spec.at].hue));
+        name.append(mark(PLACES[spec.at]));
       }
 
       name.append(spec.name);
@@ -268,7 +275,7 @@
 
   for (const place of Object.values(PLACES)) {
     const item = el("span");
-    item.append(dot(place.hue), place.name);
+    item.append(mark(place), place.name);
     key.append(item);
   }
 

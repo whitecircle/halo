@@ -160,49 +160,41 @@ def test_convert_to_bf16_refuses_a_per_rank_sharded_checkpoint(tmp_path):
     assert not out.exists(), "a refused conversion must not create its output directory"
 
 
-def test_unfuse_moe_experts_emits_the_familys_own_projection_names(tmp_path):
-    """Emitting GLM-4's spelling exits 0 over keys nothing reads, and the whole expert bank re-initializes on load."""
-    tensors = _fused_moe_tensors()
-    src = _write_gathered_checkpoint(tmp_path / "lfm2", tensors, model_type="lfm2_moe", config_extra=_FUSED_MOE_CONFIG)
+_W_NAMES = ("w1", "w3", "w2")
+_GLU_NAMES = ("gate_proj", "up_proj", "down_proj")
+
+
+@pytest.mark.parametrize(
+    ("model_type", "names"),
+    [
+        ("lfm2_moe", _W_NAMES),
+        ("deepseek_v4", _W_NAMES),
+        ("glm4_moe_lite", _GLU_NAMES),
+        # ``use_grouped_gemm: false`` and no EP, where the gathered save skips ``save_pretrained``'s revert.
+        ("qwen3_moe", _GLU_NAMES),
+        ("qwen3_5_moe", _GLU_NAMES),
+        ("glm5_next", _GLU_NAMES),
+    ],
+)
+def test_unfuse_moe_experts_emits_the_familys_own_projection_names(tmp_path, model_type, names):
+    """Another family's spelling exits 0 over keys nothing reads, and the whole expert bank re-initializes on load."""
+    prefix, config = "model.layers.0.mlp", _FUSED_MOE_CONFIG
+    if model_type == "glm5_next":  # A composite: the split must land at the wrapper prefix.
+        prefix, config = (
+            "model.language_model.layers.1.mlp",
+            {"text_config": {"model_type": "glm5_next_text", **config}},
+        )
+    tensors = _fused_moe_tensors(prefix=prefix)
+    src = _write_gathered_checkpoint(tmp_path / "src", tensors, model_type=model_type, config_extra=config)
     out = tmp_path / "out"
     unfuse_checkpoint(str(src), str(out))
 
+    gate_up, down = tensors[f"{prefix}.experts.gate_up_proj"], tensors[f"{prefix}.experts.down_proj"]
     written = load_file(os.path.join(out, "model.safetensors"))
-    gate_up = tensors["model.layers.0.mlp.experts.gate_up_proj"]
-    for i in range(gate_up.shape[0]):
-        for name, expected in (("w1", gate_up[i, :3]), ("w3", gate_up[i, 3:])):
-            key = f"model.layers.0.mlp.experts.{i}.{name}.weight"
-            assert key in written, f"missing {key}; got {sorted(written)[:4]}"
-            assert torch.equal(written[key], expected)
-    assert not [k for k in written if "gate_proj" in k or "up_proj" in k], "emitted GLM-4's spelling"
-
-
-def test_unfuse_moe_experts_emits_glm4_spelling_for_glm4(tmp_path):
-    src = _write_gathered_checkpoint(
-        tmp_path / "glm4", _fused_moe_tensors(), model_type="glm4_moe_lite", config_extra=_FUSED_MOE_CONFIG
-    )
-    out = tmp_path / "out"
-    unfuse_checkpoint(str(src), str(out))
-
-    written = load_file(os.path.join(out, "model.safetensors"))
+    assert set(written) == {f"{prefix}.experts.{i}.{name}.weight" for i in range(2) for name in names}
     for i in range(2):
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            assert f"model.layers.0.mlp.experts.{i}.{name}.weight" in written
-
-
-def test_unfuse_moe_experts_converts_a_fused_qwen3_moe_checkpoint(tmp_path):
-    """Reachable with ``use_grouped_gemm: false`` and no EP, where the gathered save skips ``save_pretrained``'s
-    revert; this is what the tool repairs."""
-    src = _write_gathered_checkpoint(
-        tmp_path / "qwen3", _fused_moe_tensors(), model_type="qwen3_moe", config_extra=_FUSED_MOE_CONFIG
-    )
-    out = tmp_path / "out"
-    unfuse_checkpoint(str(src), str(out))
-
-    written = load_file(os.path.join(out, "model.safetensors"))
-    for i in range(2):
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            assert f"model.layers.0.mlp.experts.{i}.{name}.weight" in written
+        for name, expected in zip(names, (gate_up[i, :3], gate_up[i, 3:], down[i]), strict=True):
+            assert torch.equal(written[f"{prefix}.experts.{i}.{name}.weight"], expected), name
 
 
 @pytest.mark.parametrize("model_type", ["mistral4", "zaya", "step3p7"])
@@ -216,53 +208,6 @@ def test_unfuse_moe_experts_refuses_a_fused_only_family(tmp_path, model_type):
     with pytest.raises(ValueError, match="does not store one tensor per expert"):
         unfuse_checkpoint(str(src), str(out))
     assert not out.exists(), "a refused conversion must not create its output directory"
-
-
-def test_unfuse_moe_experts_converts_a_qwen3_5_checkpoint(tmp_path):
-    """A gathered save that bypassed the revert is what this script exists to repair."""
-    src = _write_gathered_checkpoint(
-        tmp_path / "qwen35", _fused_moe_tensors(), model_type="qwen3_5_moe", config_extra=_FUSED_MOE_CONFIG
-    )
-    out = tmp_path / "out"
-    unfuse_checkpoint(str(src), str(out))
-
-    keys = set(load_file(os.path.join(out, "model.safetensors")))
-    assert "model.layers.0.mlp.experts.0.gate_proj.weight" in keys
-    assert "model.layers.0.mlp.experts.0.up_proj.weight" in keys
-    assert "model.layers.0.mlp.experts.0.down_proj.weight" in keys
-
-
-def test_unfuse_moe_experts_converts_a_glm5_next_composite_checkpoint(tmp_path):
-    """The split must land under the family's ``gate/up/down_proj`` names at the wrapper prefix."""
-    prefix = "model.language_model.layers.1.mlp"
-    src = _write_gathered_checkpoint(
-        tmp_path / "glm5",
-        _fused_moe_tensors(prefix=prefix),
-        model_type="glm5_next",
-        config_extra={"text_config": {"model_type": "glm5_next_text", **_FUSED_MOE_CONFIG}},
-    )
-    out = tmp_path / "out"
-    unfuse_checkpoint(str(src), str(out))
-
-    keys = set(load_file(os.path.join(out, "model.safetensors")))
-    assert keys == {
-        f"{prefix}.experts.{i}.{name}.weight" for i in range(2) for name in ("gate_proj", "up_proj", "down_proj")
-    }
-
-
-def test_unfuse_moe_experts_writes_deepseek_v4_under_its_own_w_names(tmp_path):
-    """Emitting GLM-4's spelling would re-initialize the whole expert bank."""
-    src = _write_gathered_checkpoint(
-        tmp_path / "dsv4", _fused_moe_tensors(), model_type="deepseek_v4", config_extra=_FUSED_MOE_CONFIG
-    )
-    out = tmp_path / "out"
-    unfuse_checkpoint(str(src), str(out))
-
-    keys = set(load_file(os.path.join(out, "model.safetensors")))
-    assert "model.layers.0.mlp.experts.0.w1.weight" in keys
-    assert "model.layers.0.mlp.experts.0.w3.weight" in keys
-    assert "model.layers.0.mlp.experts.0.w2.weight" in keys
-    assert not any(key.endswith(".gate_proj.weight") for key in keys)
 
 
 def test_unfuse_moe_experts_refuses_an_unregistered_model_type(tmp_path):
@@ -320,51 +265,39 @@ def test_unfuse_moe_experts_convertible_set_is_the_declared_per_expert_families(
     assert not convertible & {"zaya", "gpt_oss", "gemma4", "mistral4"}
 
 
-def test_convert_mistral4_bf16_refuses_a_per_rank_sharded_checkpoint(tmp_path, monkeypatch):
-    """Without the refusal each partial expert slice is streamed through and re-indexed as the whole tensor."""
-    ep = _write_ep_sharded_checkpoint(tmp_path / "ep", model_type="mistral4")
+_CONVERTERS = pytest.mark.parametrize(
+    ("tool", "model_type"),
+    [(convert_mistral4_bf16, "mistral4"), (convert_glm5_bf16, "glm5_next"), (convert_deepseek_v4_bf16, "deepseek_v4")],
+    ids=["mistral4", "glm5", "deepseek_v4"],
+)
+
+
+def _run_converter(tool, src, out, monkeypatch):
+    monkeypatch.setattr(sys, "argv", [f"{tool.__name__}.py", "--model_id", str(src), "--output_dir", str(out)])
+    tool.main()
+
+
+@_CONVERTERS
+def test_a_converter_refuses_a_per_rank_sharded_checkpoint(tmp_path, monkeypatch, tool, model_type):
+    """Without the refusal each partial expert slice is dequantized and re-indexed as the whole tensor, and
+    ``from_pretrained`` cannot tell a per-rank save from a whole one."""
+    ep = _write_ep_sharded_checkpoint(tmp_path / "ep", model_type=model_type)
     before = sorted(os.listdir(ep))
     out = tmp_path / "out"
-    monkeypatch.setattr(sys, "argv", ["convert_mistral4_bf16.py", "--model_id", str(ep), "--output_dir", str(out)])
     with pytest.raises(ValueError, match="per-rank sharded checkpoint"):
-        convert_mistral4_bf16.main()
+        _run_converter(tool, ep, out, monkeypatch)
     assert sorted(os.listdir(ep)) == before, "the refused input directory must be left untouched"
     assert not out.exists(), "a refused conversion must not create its output directory"
 
 
-def test_convert_glm5_bf16_refuses_a_per_rank_sharded_checkpoint(tmp_path, monkeypatch):
-    """Without the refusal each partial expert slice is block-dequantized and re-indexed as the whole tensor."""
-    ep = _write_ep_sharded_checkpoint(tmp_path / "ep", model_type="glm5_next")
-    before = sorted(os.listdir(ep))
-    out = tmp_path / "out"
-    monkeypatch.setattr(sys, "argv", ["convert_glm5_bf16.py", "--model_id", str(ep), "--output_dir", str(out)])
-    with pytest.raises(ValueError, match="per-rank sharded checkpoint"):
-        convert_glm5_bf16.main()
-    assert sorted(os.listdir(ep)) == before, "the refused input directory must be left untouched"
-    assert not out.exists(), "a refused conversion must not create its output directory"
-
-
-def test_convert_deepseek_v4_bf16_refuses_a_per_rank_sharded_checkpoint(tmp_path, monkeypatch):
-    """``from_pretrained`` cannot tell a per-rank save from a whole one, so the converter would write ~580 GB with
-    no experts in it."""
-    ep = _write_ep_sharded_checkpoint(tmp_path / "ep", model_type="deepseek_v4")
-    before = sorted(os.listdir(ep))
-    out = tmp_path / "out"
-    monkeypatch.setattr(sys, "argv", ["convert_deepseek_v4_bf16.py", "--model_id", str(ep), "--output_dir", str(out)])
-    with pytest.raises(ValueError, match="per-rank sharded checkpoint"):
-        convert_deepseek_v4_bf16.main()
-    assert sorted(os.listdir(ep)) == before, "the refused input directory must be left untouched"
-    assert not out.exists(), "a refused conversion must not create its output directory"
-
-
-def test_convert_deepseek_v4_bf16_refuses_an_in_place_conversion(tmp_path, monkeypatch):
-    """``save_pretrained`` clears the ``model*.safetensors`` it does not overwrite, destroying the FP8 source the
-    run still reads."""
-    src = _write_gathered_checkpoint(tmp_path / "src", _fused_moe_tensors(), model_type="deepseek_v4")
+@_CONVERTERS
+def test_a_converter_refuses_an_in_place_conversion(tmp_path, monkeypatch, tool, model_type):
+    """``save_pretrained`` clears the ``model*.safetensors`` it does not overwrite, destroying the source the run
+    still reads."""
+    src = _write_gathered_checkpoint(tmp_path / "src", _fused_moe_tensors(), model_type=model_type)
     before = sorted(os.listdir(src))
-    monkeypatch.setattr(sys, "argv", ["convert_deepseek_v4_bf16.py", "--model_id", str(src), "--output_dir", str(src)])
     with pytest.raises(ValueError, match="input and output directory are the same"):
-        convert_deepseek_v4_bf16.main()
+        _run_converter(tool, src, src, monkeypatch)
     assert sorted(os.listdir(src)) == before, "the refused input directory must be left untouched"
 
 
@@ -552,18 +485,13 @@ def test_patch_vocab_refuses_reset_sinks_on_a_family_that_has_none(tmp_path, mon
     assert not out.exists(), "a refused patch must not create its output directory"
 
 
-@pytest.mark.parametrize(
-    ("tool", "model_type"),
-    [(convert_mistral4_bf16, "mistral4"), (convert_glm5_bf16, "glm5_next"), (convert_deepseek_v4_bf16, "deepseek_v4")],
-    ids=["mistral4", "glm5", "deepseek_v4"],
-)
+@_CONVERTERS
 def test_a_converter_refuses_a_source_that_stores_no_fp8(tmp_path, monkeypatch, tool, model_type):
     """Each would otherwise write a plain copy of a checkpoint that needs no conversion and report success."""
     src = _write_gathered_checkpoint(tmp_path / "src", _fused_moe_tensors(), model_type=model_type)
     out = tmp_path / "out"
-    monkeypatch.setattr(sys, "argv", [f"{tool.__name__}.py", "--model_id", str(src), "--output_dir", str(out)])
     with pytest.raises(ValueError, match="the checkpoint is not the fp8"):
-        tool.main()
+        _run_converter(tool, src, out, monkeypatch)
     assert not out.exists(), "a refused conversion must not create its output directory"
 
 

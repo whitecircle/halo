@@ -102,6 +102,7 @@ Layout
   gemma4_sft/data/             dataset builders and checksums
   gemma4_sft/<framework>/      the framework's launch script, configs and helpers, and its Dockerfiles where the
                                official image needed a derived one
+  gemma4_sft/hf_trainer/       the Trainer callback the Unsloth and MS-SWIFT runs record their steps with
   gemma4_sft/halo/launch.sh    the Halo rows in the published image
   On Halo 1.2.0 only the Halo path has run (results/halo_1.0.0_vs_1.2.0.tsv). The Axolotl, NeMo AutoModel, Unsloth,
   Megatron Bridge and MS-SWIFT scripts are untested on that release.

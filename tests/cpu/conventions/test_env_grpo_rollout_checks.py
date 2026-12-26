@@ -8,21 +8,65 @@ import pytest
 from ray import cloudpickle
 
 from halo.environments.registry import build_environment
+from tests.common import weight_sync
 from tests.common.env_grpo_e2e import (
     DRAW_PROMPT,
     DRAW_RANGE,
     DRAW_TOOL,
     MAX_TURNS,
     DrawNumberEnvironment,
+    _async_config,
     record_first_step_gradient,
     record_routing_replay,
     routing_flip_bar,
 )
+from tests.common.ports import free_port
 
 _BAR_CHECK = "routing_replay_flip_rate_within_the_measured_bar"
 # Probe ends of the shape the CPU forwards of the real checkpoints measured (Qwen3-30B-A3B floor 0.084, gpt-oss-20b
 # 0.020; a one-token shift 0.94-0.995).
 _PROBE = {"floor": 0.04, "misplaced": 0.95, "stale": 0.6}
+
+
+def _server_config(urls, knob):
+    return _async_config(
+        backend="vllm",
+        server_url="http://first:8000",
+        pool_urls=urls,
+        group_port_knob=knob,
+        model_name="test",
+        thinking_budget=None,
+        routing_replay="none",
+        prefetch_depth=None,
+        chunked=False,
+        length_ordered=None,
+        phase_times=False,
+        stop_tokens=[],
+    )
+
+
+@pytest.mark.parametrize("knob", [None, "HALO_TEST_VLLM_GROUP_PORT"])
+def test_pool_uses_a_separate_held_port_per_server(monkeypatch, knob):
+    monkeypatch.delenv("HALO_TEST_VLLM_GROUP_PORT", raising=False)
+    # Descending draws rule out a coincidental match with base + index.
+    first, second = sorted((free_port(), free_port()), reverse=True)
+    monkeypatch.setattr(weight_sync, "free_port", iter((first, second)).__next__)
+    urls = ("http://first:8000", "http://second:8000")
+    config = _server_config(urls, knob)
+    assert config.rollout_server_configs == [
+        {"url": urls[0], "group_port": first},
+        {"url": urls[1], "group_port": second},
+    ]
+
+
+@pytest.mark.parametrize(("base", "second"), [(52000, 52001), (0, 0)])
+def test_pool_respects_a_pinned_base_or_kernel_assignment(monkeypatch, base, second):
+    knob = "HALO_TEST_VLLM_GROUP_PORT"
+    monkeypatch.setenv(knob, str(base))
+    config = _server_config(("http://first:8000", "http://second:8000"), knob)
+    assert [s["group_port"] for s in config.rollout_server_configs] == [base, second]
+    single = _server_config((), knob)
+    assert single.rollout_server_configs is None and single.rollout_group_port == base
 
 
 def _environment() -> DrawNumberEnvironment:

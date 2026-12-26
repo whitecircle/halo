@@ -10,9 +10,7 @@ expert tensors, so this tool dequantizes block-wise and re-saves sharded BF16, s
 shard-by-shard with no full-model RAM footprint. Every tensor the release keeps unquantized (the KDA
 linear-attention stack, norms, router, hyper-connection tensors and vision tower, per
 ``modules_to_not_convert``) passes through at its stored dtype, which keeps the family's fp32 pins
-(transformers' ``_keep_in_fp32_modules_strict``: ``e_score_correction_bias``, ``conv1d``,
-``dt_bias``, ``A_log``) fp32. The ``hc_*`` tensors are not among them (the mHC mapping upcasts its
-input in the forward) and ride through at whatever dtype the release stores. The MTP layer
+(agent-docs/models/glm5-next.md lists them) fp32. The MTP layer
 (checkpoint layer 45) is carried across dequantized; transformers drops it on load, so exports ship
 without it. The emitted ``config.json`` loses its ``quantization_config``.
 

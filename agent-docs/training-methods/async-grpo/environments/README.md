@@ -1,16 +1,17 @@
 # Environments
 
-An environment is the multi-turn task an [Async GRPO with Environments](../README.md) run trains against. The protocol (`EnvironmentBase`, `halo/environments/environment_base.py`):
+An environment is the multi-turn task an [Async GRPO with Environments](../README.md) run trains against. Its
+protocol is `EnvironmentBase` (`halo/environments/environment_base.py`):
 
 - `reset(prompts, contexts)` opens one episode per prompt.
 - `step(episode_ids, actions, contexts)` executes a model turn and returns the next observation.
-- `get_trajectories(episode_ids)` hands back the messages and the final reward.
+- `get_trajectories(episode_ids)` returns the messages and the final reward.
 
 An episode ends when the environment reports it done, or at `max_turns`.
 
 ## Registry
 
-`environment_type` resolves through `build_environment` (`halo/environments/registry.py`). `get_registered_environments()` lists the live set; `register_environment` extends it ([Custom Environments](custom.md)).
+`environment_type` is resolved through `build_environment` (`halo/environments/registry.py`). Use `get_registered_environments()` to see what's available, and `register_environment` to add your own ([Custom Environments](custom.md)).
 
 | `environment_type` | Class | Tools | Default `max_turns` |
 |---|---|---|---|
@@ -28,7 +29,7 @@ An episode ends when the environment reports it done, or at `max_turns`.
 
 The last column is the class's own turn budget, which `max_turns: null` keeps.
 
-The ReAct presets parse the action out of the text. Every other environment uses native tool calls, so the server needs the family's `--tool-call-parser` ([Tool calls](../episodes.md#tool-calls)).
+The ReAct presets parse the action out of the text, but every other environment uses native tool calls, so the server needs the `--tool-call-parser` for the model family ([Tool calls](../episodes.md#tool-calls)).
 
 ## Actor runtime
 
@@ -38,7 +39,7 @@ Actors run environments on CPU and inherit the `ray start` daemon's environment,
 |---|---|
 | `code_contests`, `codeforces`, `swe` | A sandbox backend and a large `TMPDIR` ([Code Execution Sandboxes](sandbox.md)) |
 | `react_math`, `native_math`, `native_coding`, closed-book `exam_qa` | Nothing beyond the image (in-process tools) |
-| `react_search`, `qa_search`, `native_combined`, open-book `exam_qa` | Outbound network. `SERPER_API_KEY` / `BRAVE_API_KEY` / `TAVILY_API_KEY` / `KEENABLE_API_KEY` picks a keyed search backend, else keyless DuckDuckGo. `search_backend` names one instead ([QA Benchmarks](tasks/qa-benchmarks.md#configuration)) |
+| `react_search`, `qa_search`, `native_combined`, open-book `exam_qa` | Outbound network. `SERPER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, or `KEENABLE_API_KEY` selects a keyed search backend, and otherwise keyless DuckDuckGo is used. `search_backend` selects a backend directly ([QA Benchmarks](tasks/qa-benchmarks.md#configuration)) |
 | `mcp` | The preset's launcher on `PATH` (`npx`; `uvx` for `fetch`) and its credential. An SSE server needs only network to `server_url` |
 
 ## Configuration
@@ -56,26 +57,31 @@ environment_kwargs:
   tool_error_penalty: 0.1
 ```
 
-- Any other constructor parameter of the resolved class that YAML can spell is settable from `environment_kwargs`; one taking a Python object, and `mcp`'s custom `server_command` / `server_args` / `server_env` ([From Python](protocols/mcp.md#from-python)), is not. A key no constructor binds (a typo, or another `environment_type`'s option) raises `TypeError` at construction.
+- Any other constructor parameter of the resolved class that YAML can spell can be set in
+  `environment_kwargs`. This does not include parameters that take a Python object, nor `mcp`'s custom
+  `server_command`, `server_args`, or `server_env` ([From Python](protocols/mcp.md#from-python)). A key
+  that no constructor binds, such as a typo or an option for another `environment_type`, raises
+  `TypeError` when the environment is constructed.
 - A boolean knob takes YAML `true` or `false`; any other value, `no` and `off` included, raises at construction.
-- The ReAct presets refuse a set `system_prompt`, `mcp` reads `mcp_server` in its factory, and `native_combined` reads `search_backend` in its own.
+- The ReAct presets refuse `system_prompt` if you set it. `mcp` reads `mcp_server` in its factory, and `native_combined` reads `search_backend` in its own.
 - `rewards` reaches the constructor as `reward_terms` ([Reward Terms](../../grpo/rewards/README.md#environment-arm)).
 
 ## Common knobs
 
-Every environment accepts these `environment_kwargs`, beside the top-level `max_turns` and `rewards` ([Configuration](#configuration)).
+Every environment accepts these `environment_kwargs`, in addition to the top-level `max_turns` and `rewards` ([Configuration](#configuration)).
 
 | Knob | Default | Effect |
 |---|---|---|
 | `tool_success_reward` / `tool_error_penalty` | `0.05` / `0.1` (`mcp` pays `0.1`; code contests `0` / `0`) | Paid per successful tool call, charged per failed one, logged as `reward/turn_shaping`. A call a sandbox outage ended is unpriced ([Sandbox faults](sandbox.md#sandbox-faults)) |
-| `tool_reward_cap` | `tool_success_reward × max_turns` | Episode cap on successful-call pay, so call spam cannot out-earn the objective. A closed-book `exam_qa`, with no tool to price, refuses all three pricing knobs |
+| `tool_reward_cap` | `tool_success_reward × max_turns` | The episode cap on successful-call pay, so spamming calls can't out-earn the objective. A closed-book `exam_qa` has no tool to price, so it refuses all three pricing knobs |
 | `max_observation_chars` | `16384` | Longer tool observations are truncated; an integer `>= 0`, `0` = no cap |
 | `reasoning_effort` | `None` (code contests `medium`) | `low` / `medium` / `high` / `random` CoT steer ([Effort levels](../reasoning.md#effort-levels)) |
 | `carry_reasoning` | `false` | Sends the last assistant turn's reasoning back to the engine; vLLM only ([Carried reasoning](../episodes.md#carried-reasoning)) |
 | `max_length_cutoff_recoveries` | `null` | Unproductive turns (engine-cut, or no visible content and no tool call) one episode may retry; an integer `>= 0`, `null` = all within `max_turns` ([Unproductive turns](../episodes.md#unproductive-turns)) |
 | `requires_answer` | `false`; `true` for code contests, `exam_qa`, `qa_search`, the ReAct presets and [`swe`](tasks/swe.md#reward) (unless judge-only) | The reward grades against the dataset's `answer` column, so a dataset without one is refused at trainer construction; code contests refuse `false` |
 
-Reward and penalty knobs are magnitudes (≥ 0); a negative value raises. A bare `environment_kwargs:` header reads as null and raises: comment it out, or list its keys.
+Reward and penalty knobs are magnitudes, so they must be ≥ 0, and a negative value raises. A bare
+`environment_kwargs:` header parses as null and raises, so either comment it out or list its keys.
 
 ## Pages
 

@@ -3,8 +3,6 @@
 all of them with the reason instead of leaving a peer in the next collective."""
 
 import datetime
-import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +11,7 @@ import torch
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.mtp_head import attach_mtp_head
 from halo.models.mtp.spec import MtpHeadRequest, MtpObjective
-from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo import gloo_rank_results
 from tests.common.mtp_heads import MTP_TINY_FAMILIES, write_checkpoint_with_tail
 from tests.common.tiny_models import tiny_family_model
 
@@ -23,7 +21,7 @@ _COLLECTIVE_TIMEOUT = datetime.timedelta(seconds=30)
 _NAME = "qwen3_5_moe_text"
 
 
-def _load_on_rank(rank: int, directory: str, source_of_rank: list[str]) -> None:
+def _load_on_rank(rank: int, source_of_rank: list[str]) -> dict:
     torch.manual_seed(1)
     model = tiny_family_model(MTP_TINY_FAMILIES[_NAME]).to(torch.bfloat16)
     path = source_of_rank[rank]
@@ -37,20 +35,15 @@ def _load_on_rank(rank: int, directory: str, source_of_rank: list[str]) -> None:
             wraps_experts=False,
             preserve_checkpoint_precision=False,
         )
-        outcome = {"sum": float(head.fc.weight.float().abs().sum())}
+        return {"sum": float(head.fc.weight.float().abs().sum())}
     except RuntimeError as error:
-        outcome = {"refused": str(error)}
-    (Path(directory) / f"rank_{rank}.json").write_text(json.dumps(outcome))
-
-
-def _outcomes(tmp_path, sources: list[str]) -> list[dict]:
-    run_gloo_ranks(_load_on_rank, _WORLD, str(tmp_path), sources, pg_timeout=_COLLECTIVE_TIMEOUT)
-    return [json.loads((tmp_path / f"rank_{rank}.json").read_text()) for rank in range(_WORLD)]
+        return {"refused": str(error)}
 
 
 def test_every_rank_loads_one_head(tmp_path):
     tail = write_checkpoint_with_tail(_NAME, tmp_path / "ckpt", per_expert=True)
-    first, second = _outcomes(tmp_path, [str(tmp_path / "ckpt")] * _WORLD)
+    sources = [str(tmp_path / "ckpt")] * _WORLD
+    first, second = gloo_rank_results(_load_on_rank, _WORLD, sources, pg_timeout=_COLLECTIVE_TIMEOUT)
     assert first == second
     assert first["sum"] == pytest.approx(float(tail["mtp.fc.weight"].float().abs().sum()))
 
@@ -62,7 +55,7 @@ def test_a_tail_one_rank_cannot_read_refuses_on_every_rank(tmp_path, failing_ran
         _NAME, tmp_path / "bad", per_expert=True, edit=lambda stored: stored.pop("mtp.fc.weight")
     )
     sources = [str(tmp_path / ("bad" if rank == failing_rank else "good")) for rank in range(_WORLD)]
-    for outcome in _outcomes(tmp_path, sources):
+    for outcome in gloo_rank_results(_load_on_rank, _WORLD, sources, pg_timeout=_COLLECTIVE_TIMEOUT):
         assert "lacks 1 tensor" in outcome.get("refused", ""), outcome
 
 

@@ -67,6 +67,7 @@ from tests.common.thinking_budget import (
     record_budget_enforcement,
     record_thinking_budget_checks,
 )
+from tests.common.weight_sync import weight_transfer_port
 
 # Default for the vLLM legs; the SGLang and 4-GPU wrappers own their own knob.
 MODEL_NAME = env_str("HALO_TEST_ENV_GRPO_MODEL", QWEN3_30B_A3B)
@@ -242,7 +243,7 @@ def _async_config(
     backend: str,
     server_url: str,
     pool_urls: tuple[str, ...],
-    group_port: int,
+    group_port_knob: str | None,
     model_name: str,
     thinking_budget: int | None,
     routing_replay: str,
@@ -253,14 +254,13 @@ def _async_config(
     stop_tokens: list[str],
     maxrl: bool = False,
 ) -> AsyncRolloutConfig:
+    """Collective: reserve each server's port separately, since a draw does not hold the next port."""
+    ports = [weight_transfer_port(group_port_knob, offset=i) for i in range(len(pool_urls) or 1)]
+    servers = [{"url": url, "group_port": ports[i]} for i, url in enumerate(pool_urls)]
     return AsyncRolloutConfig(
         rollout_backend=backend,
-        **(
-            {"rollout_server_configs": [{"url": url} for url in pool_urls]}
-            if pool_urls
-            else {"rollout_server_url": server_url}
-        ),
-        rollout_group_port=group_port,
+        **({"rollout_server_configs": servers} if servers else {"rollout_server_url": server_url}),
+        rollout_group_port=ports[0],
         rollout_connection_timeout=180.0,
         rollout_actor_budget=2,
         max_concurrent_rollouts=2,
@@ -543,8 +543,8 @@ def run_env_grpo_e2e(
     *,
     backend: str,
     server_url: str,
-    group_port: int,
     layout: PolicyLayout,
+    group_port_knob: str | None = None,
     peft: str | None = None,
     resume: bool = False,
     model_name: str = MODEL_NAME,
@@ -599,7 +599,7 @@ def run_env_grpo_e2e(
         backend=backend,
         server_url=server_url,
         pool_urls=pool_urls,
-        group_port=group_port,
+        group_port_knob=group_port_knob,
         model_name=model_name,
         thinking_budget=thinking_budget,
         routing_replay=routing_replay,

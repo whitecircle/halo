@@ -444,3 +444,18 @@ def run_two_phase_resume(
     cleanup_memory()
     ctx.barrier()
     return shape_checks | checks
+
+
+def restore_tiny_token_ids(ctx, checkpoint: str) -> None:
+    """COLLECTIVE. TRL copies the full-size tokenizer's special-token ids into the tiny config, which fails a reload's
+    padding_idx assert; put back ids inside the tiny vocab."""
+    if ctx.rank == 0:
+        for name in ("config.json", "generation_config.json"):
+            path = os.path.join(checkpoint, name)
+            if os.path.isfile(path):
+                with open(path) as handle:
+                    saved = json.load(handle)
+                saved["pad_token_id"], saved["eos_token_id"] = 0, 1
+                with open(path, "w") as handle:
+                    json.dump(saved, handle)
+    ctx.barrier()

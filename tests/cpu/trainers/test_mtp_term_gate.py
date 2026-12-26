@@ -9,14 +9,12 @@ import torch.nn as nn
 
 from halo.trainers import distributed_trainer
 from halo.trainers.construction.trainer_rules import reject_unreachable_mtp_term
-from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
-from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.mtp_heads import tiny_model_with_head
+from tests.common.rosters import generation_round_trainer_classes
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 
@@ -176,7 +174,7 @@ def test_the_spine_hands_the_gate_the_eval_batch_only_where_the_run_evaluates(
 
 @pytest.mark.parametrize(
     "trainer",
-    [DistributedOnlineGRPOTrainer, DistributedAsyncEnvironmentalGRPOTrainer, DistributedSDPGTrainer],
+    generation_round_trainer_classes(),
     ids=lambda trainer: trainer.__name__,
 )
 def test_a_trainer_that_syncs_a_generator_refuses_a_head_at_construction(trainer):

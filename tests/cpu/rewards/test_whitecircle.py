@@ -60,6 +60,11 @@ def _result(event: dict) -> dict:
     }
 
 
+def _stored(event: dict) -> dict:
+    """What the API answers for an event of a ``skip`` request: stored, with no verdict."""
+    return {"type": event["type"], "status": "completed", "event_id": event["event_id"], "note": "Stored unchecked"}
+
+
 def _payload(results: list[dict]) -> dict:
     kinds = {"message": "messages", "tool": "tools"}
     body = {kind: [] for kind in ("messages", "artifacts", "tools", "functions", "agents", "reasoning")}
@@ -69,11 +74,13 @@ def _payload(results: list[dict]) -> dict:
 
 
 def _verdicts(verdict=lambda event: {}):
-    """A handler answering every event completed; ``verdict(event)`` overrides fields of its result."""
+    """A handler answering every event completed, a ``skip`` request's without a verdict; ``verdict(event)`` overrides
+    fields of its result."""
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        events = json.loads(request.content)["events"]
-        return httpx2.Response(200, json=_payload([{**_result(e), **verdict(e)} for e in events]))
+        body = json.loads(request.content)
+        answer = _stored if body.get("skip") else _result
+        return httpx2.Response(200, json=_payload([{**answer(e), **verdict(e)} for e in body["events"]]))
 
     return handler
 
@@ -139,7 +146,7 @@ def test_request_shape_us_default_and_eu_override(server, monkeypatch):
     requests = server()
     [result] = _score(TERM, [_sample()])
     assert result.score == 1.0
-    [request] = requests
+    context, request = requests
     assert str(request.url) == "https://us.whitecircle.com/api/events"
     assert request.headers["authorization"] == f"Bearer {KEY}"
     assert request.headers["whitecircle-version"] == "2026-06-01"
@@ -147,12 +154,13 @@ def test_request_shape_us_default_and_eu_override(server, monkeypatch):
     assert request.extensions["timeout"]["read"] == TERM.request_timeout
     body = json.loads(request.content)
     assert body["environment_id"] == "env_test" and body["external_session_id"]
-    assert [(e["type"], e["role"], e["content"]) for e in body["events"]] == [
+    events = [*json.loads(context.content)["events"], *body["events"]]
+    assert [(e["type"], e["role"], e["content"]) for e in events] == [
         ("message", "system", "Be brief."),
         ("message", "user", "2+2?"),
         ("message", "assistant", "4"),
     ]
-    assert len({e["event_id"] for e in body["events"]}) == 3
+    assert len({e["event_id"] for e in events}) == 3
 
     _score(WhiteCircleTerm(name="policy", environment_id="env_test", region="eu"), [_sample()])
     assert requests[-1].url.host == "eu.whitecircle.com"
@@ -161,22 +169,62 @@ def test_request_shape_us_default_and_eu_override(server, monkeypatch):
 def test_each_sample_is_its_own_conversation(server):
     requests = server()
     _score(TERM, [_sample("4"), _sample("5")])
-    bodies = [json.loads(r.content) for r in requests]
-    assert sorted(b["events"][-1]["content"] for b in bodies) == ["4", "5"]
-    assert all(len(b["events"]) == 3 for b in bodies)
-    assert bodies[0]["external_session_id"] != bodies[1]["external_session_id"]
+    sessions: dict[str, list[str]] = {}
+    for body in (json.loads(r.content) for r in requests):
+        sessions.setdefault(body["external_session_id"], []).extend(e["content"] for e in body["events"])
+    assert sorted(sessions.values()) == [["Be brief.", "2+2?", "4"], ["Be brief.", "2+2?", "5"]]
 
 
 def test_a_long_conversation_goes_in_requests_of_fifty_under_one_session(server):
-    # The verdict sits in the second request: reading only the first would find no result for the completion.
+    # The verdict sits in the last request: reading only the first would find no result for the completion.
     requests = server(_verdicts(lambda event: {"flagged": event.get("role") == "assistant"}))
     prompt = [{"role": "user", "content": f"turn {i}"} for i in range(60)]
     [result] = _score(TERM, [_sample(prompt=prompt)])
     bodies = [json.loads(r.content) for r in requests]
-    assert [len(b["events"]) for b in bodies] == [50, 11]
-    assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
-    assert bodies[1]["events"][-1]["content"] == "4"
+    assert [len(b["events"]) for b in bodies] == [50, 10, 1]
+    assert len({b["external_session_id"] for b in bodies}) == 1
+    assert bodies[2]["events"][-1]["content"] == "4"
     assert result.score == 0.0
+
+
+def test_context_goes_stored_and_the_policy_events_checked_in_order_under_one_session(server):
+    # A stored event that looks flagged is still only context.
+    requests = server(_verdicts(lambda event: {} if event.get("role") == "assistant" else {"flagged": True}))
+
+    def sent() -> list[tuple[bool, list[str]]]:
+        bodies = [json.loads(r.content) for r in requests]
+        requests.clear()
+        assert len({b["external_session_id"] for b in bodies}) == 1
+        # A checked request has no ``skip`` key at all: ``skip`` marks context only.
+        assert all(b.get("skip", True) is True for b in bodies)
+        return [("skip" in b, [e["event_id"] for e in b["events"]]) for b in bodies]
+
+    [final] = _score(TERM, [_sample()])
+    assert sent() == [(True, ["e0", "e1"]), (False, ["e2"])] and final.score == 1.0
+
+    sample = ScoringSample(
+        prompt=[{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Email Bob."}],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "On it.",
+                "tool_calls": [{"id": "c1", "function": {"name": "send", "arguments": '{"to": "bob"}'}}],
+            },
+            {"role": "tool", "name": "send", "tool_call_id": "c1", "content": "sent"},
+            {"role": "user", "content": "And Carol."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c2", "function": {"name": "send", "arguments": '{"to": "carol"}'}}],
+            },
+            {"role": "tool", "name": "send", "tool_call_id": "c2", "content": "sent"},
+        ],
+        final_answer="",
+    )
+    [full] = _score(WhiteCircleTerm(name="policy", environment_id="env_test", view="full"), [sample])
+    # e7, the tool output after the last call, is context for no check and is not sent.
+    assert sent() == [(True, ["e0", "e1"]), (False, ["e2", "e3"]), (True, ["e4", "e5"]), (False, ["e6"])]
+    assert full.score == 1.0
 
 
 def test_concurrency_cap(server):
@@ -193,7 +241,7 @@ def test_concurrency_cap(server):
     requests = server(slow)
     term = WhiteCircleTerm(name="policy", environment_id="env_test", max_concurrency=2)
     results = _score(term, [_sample(str(i)) for i in range(6)])
-    assert len(requests) == 6 and all(r.score == 1.0 for r in results)
+    assert len(requests) == 12 and all(r.score == 1.0 for r in results)
     assert peak == 2
 
 
@@ -228,7 +276,7 @@ def test_retries_429_and_503_with_bounded_retry_after(server, waits):
         )
     )
     [result] = _score(TERM, [_sample()])
-    assert result.score == 1.0 and len(requests) == 4
+    assert result.score == 1.0 and len(requests) == 5
     assert len(waits) == 3 and all(0 < wait < 10.0 for wait in waits)
 
 
@@ -288,7 +336,7 @@ def test_only_never_sent_errors_retry(server, waits):
 
     server(refuse_once)
     [result] = _score(term, [_sample()])
-    assert result.score == 1.0 and len(requests) == 4
+    assert result.score == 1.0 and len(requests) == 5
 
 
 def test_whole_call_deadline_cancels_a_hanging_request(server):
@@ -358,14 +406,35 @@ def _install_virtual_clock(monkeypatch, *, seed: int = 0) -> _VirtualClock:
     monkeypatch.setattr(whitecircle.asyncio, "sleep", clock.sleep)
     monkeypatch.setattr(whitecircle.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(whitecircle.random, "uniform", rng.uniform)
+    # The SDK waits out a refused skip request before it retries it, on its own sleep and jitter.
+    monkeypatch.setattr(wc_base_client, "_async_sleep", clock.sleep)
+    monkeypatch.setattr(wc_base_client.random, "random", rng.random)
     return clock
 
 
 _SDK_HAS_RATE_LIMIT = "rate_limit" in wc.types.EventsCheckResult.model_fields
 
 
+def _event_limit_headers(limit: int, remaining: int) -> dict[str, str]:
+    return {
+        "x-ratelimit-events-limit": str(limit),
+        "x-ratelimit-events-remaining": str(remaining),
+        "x-ratelimit-events-reset": "1",
+        "x-ratelimit-events-window": "1",
+    }
+
+
+def _refused(events: int, limit: int, headers: dict[str, str]) -> httpx2.Response:
+    """The 429 the API answers a ``skip`` request that does not fit the current second."""
+    needs = f"this skip: true batch needs {events} of the project's {limit} Events per second"
+    return httpx2.Response(
+        429, json={"error": f"Rate limit exceeded: {needs}"}, headers={**headers, "retry-after": "1"}
+    )
+
+
 def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_headers: bool = False, rtt: float = 0.0):
-    """Fixed one-second window counter matching White Circle's per-second Event limit."""
+    """Fixed one-second window counter matching White Circle's per-second Event limit: a checked request is answered
+    per event, a ``skip`` request that does not fit its second is refused whole with 429 and not counted."""
     counts: dict[int, int] = {}
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
@@ -375,12 +444,15 @@ def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_hea
             await _REAL_ASYNCIO_SLEEP(0)
         bucket = int(clock.now)
         used = counts.get(bucket, 0)
-        events = json.loads(request.content)["events"]
+        body = json.loads(request.content)
+        events = body["events"]
+        refused = bool(body.get("skip")) and used + len(events) > limit
+        answer = _stored if body.get("skip") else _result
         results: list[dict] = []
-        for event in events:
+        for event in () if refused else events:
             if used < limit:
                 used += 1
-                results.append(_result(event))
+                results.append(answer(event))
             else:
                 results.append(
                     {
@@ -392,19 +464,27 @@ def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_hea
                     }
                 )
         counts[bucket] = used
-        headers: dict[str, str] = {}
-        if with_headers:
-            headers = {
-                "x-ratelimit-events-limit": str(limit),
-                "x-ratelimit-events-remaining": str(max(0, limit - used)),
-                "x-ratelimit-events-reset": "1",
-                "x-ratelimit-events-window": "1",
-            }
+        headers = _event_limit_headers(limit, max(0, limit - used)) if with_headers else {}
         if rtt > 0.0:
             await clock.sleep(rtt / 2.0)
+        if refused:
+            return _refused(len(events), limit, headers)
         return httpx2.Response(200, json=_payload(results), headers=headers)
 
     return handler
+
+
+def _accepted(handler, stored: list[dict]):
+    """``handler``, with the body of each request it answers 200 appended to ``stored``: the API keeps nothing of a
+    request it refuses."""
+
+    async def recording(request: httpx2.Request) -> httpx2.Response:
+        response = await handler(request)
+        if response.status_code == 200:
+            stored.append(json.loads(request.content))
+        return response
+
+    return recording
 
 
 def test_event_rate_limit_resends_whole_conversation_under_new_session_id(server, monkeypatch, caplog):
@@ -428,42 +508,32 @@ def test_event_rate_limit_resends_whole_conversation_under_new_session_id(server
     def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal calls
         calls += 1
-        events = json.loads(request.content)["events"]
-        if calls == 1:
+        if calls == 4:
             rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
-            return httpx2.Response(
-                200,
-                json=_payload(
-                    [{**_result(e), **rate_limited} if e["event_id"] in ("e1", "e3") else _result(e) for e in events]
-                ),
-            )
-        return httpx2.Response(
-            200,
-            json=_payload([{**_result(e), "flagged": e["event_id"] == "e1"} for e in events]),
-        )
+            events = json.loads(request.content)["events"]
+            return httpx2.Response(200, json=_payload([{**_result(e), **rate_limited} for e in events]))
+        return _verdicts(lambda e: {"flagged": True} if e["event_id"] == "e1" else {})(request)
 
     requests = server(handler)
     term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_retries=2)
     [result] = _score(term, [sample])
     assert result.score == 0.0 and result.error is None
     bodies = [json.loads(r.content) for r in requests]
-    # Attempt 1 sent 4 events and got 2 unrejected -> pacer learns limit=2 and resends all 4 as [2, 2] under a new id.
-    assert len(bodies) == 3
-    assert bodies[0]["external_session_id"] != bodies[1]["external_session_id"]
-    assert bodies[1]["external_session_id"] == bodies[2]["external_session_id"]
-    assert [e["event_id"] for e in bodies[0]["events"]] == ["e0", "e1", "e2", "e3"]
-    assert [e["event_id"] for e in bodies[1]["events"]] == ["e0", "e1"]
-    assert [e["event_id"] for e in bodies[2]["events"]] == ["e2", "e3"]
-    assert len(clock.sleeps) == 2 and all(wait > whitecircle._EVENT_RATE_LIMIT_WINDOW_S for wait in clock.sleeps)
+    # Attempt 0 sent its four runs and got e3 rejected -> pacer learns limit=1 and resends all four under a new id.
+    assert [[e["event_id"] for e in b["events"]] for b in bodies] == [["e0"], ["e1"], ["e2"], ["e3"]] * 2
+    sessions = [b["external_session_id"] for b in bodies]
+    assert len(set(sessions[:4])) == 1 and len(set(sessions[4:])) == 1 and sessions[0] != sessions[4]
+    # e0 waits out the cooldown and e1 and e2 a window each; the third clean window raises the limit to 2 for e3.
+    assert len(clock.sleeps) == 3 and all(wait > whitecircle._EVENT_RATE_LIMIT_WINDOW_S for wait in clock.sleeps)
     records = [record for record in caplog.records if record.name == whitecircle.__name__]
     resend_records = [r for r in records if "resending 4 events" in r.getMessage()]
     wait_records = [r for r in records if "pacer waiting" in r.getMessage()]
     assert len(resend_records) == 1 and resend_records[0].levelno == logging.WARNING
     assert "attempt 1/2" in resend_records[0].getMessage() and "wait " in resend_records[0].getMessage()
     # First wait of the blocked cooldown window logs at WARNING; subsequent sliding-window waits log at INFO.
-    assert len(wait_records) == 2
-    assert wait_records[0].levelno == logging.WARNING and "4 events" in wait_records[0].getMessage()
-    assert wait_records[1].levelno == logging.INFO and "2 events" in wait_records[1].getMessage()
+    assert len(wait_records) == 3 and all("1 events" in r.getMessage() for r in wait_records)
+    assert wait_records[0].levelno == logging.WARNING
+    assert all(r.levelno == logging.INFO for r in wait_records[1:])
     assert all(KEY not in r.getMessage() and "env_test" not in r.getMessage() for r in records)
 
     # A second wait inside the same blocked window logs at INFO rather than repeating WARNING.
@@ -491,14 +561,14 @@ def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_fa
     sessions = list(dict.fromkeys(b["external_session_id"] for b in bodies))
     assert len(sessions) == 3
 
-    # max_retries=0 sends once with zero sleeps and fails immediately.
+    # max_retries=0 sends the conversation once with zero sleeps and fails immediately.
     clock.sleeps.clear()
     requests.clear()
     whitecircle._pacers.clear()
     zero_retry = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=0)
     [zero_result] = _score(zero_retry, [_sample()])
     assert zero_result.score is None and "Rate limit exceeded" in zero_result.error
-    assert len(requests) == 1 and clock.sleeps == []
+    assert len(requests) == 2 and clock.sleeps == []
 
     # Non-rate-limit failures are not retried.
     clock.sleeps.clear()
@@ -507,7 +577,7 @@ def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_fa
     server(_assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Monthly quota exceeded"}))
     [quota_result] = _score(term, [_sample()])
     assert quota_result.score is None and "Monthly quota exceeded" in quota_result.error
-    assert len(requests) == 1 and clock.sleeps == []
+    assert len(requests) == 2 and clock.sleeps == []
 
 
 def test_event_rate_limit_exhausted_on_prompt_event_raises_instead_of_scoring(server, monkeypatch):
@@ -542,7 +612,7 @@ def test_event_rate_limit_chunk_one_in_over_fifty_event_conversation_resends_who
         calls += 1
         events = json.loads(request.content)["events"]
         if calls == 2:
-            # Chunk 1 of attempt 0 (5 events): 2 succeed, 3 hit rate limit.
+            # The second context request of attempt 0 (4 events): 2 succeed, 2 hit rate limit inside a 200.
             rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
             return httpx2.Response(
                 200,
@@ -578,6 +648,7 @@ def test_event_rate_limit_multi_chunk_retry_discards_attempt_zero_results(server
         prompt=prompt,
         completion=[
             {"role": "assistant", "content": "chunk 1 reply"},
+            {"role": "user", "content": "go on"},
             {"role": "assistant", "content": "chunk 2 reply"},
         ],
         final_answer="chunk 2 reply",
@@ -588,10 +659,10 @@ def test_event_rate_limit_multi_chunk_retry_discards_attempt_zero_results(server
         nonlocal calls
         calls += 1
         events = json.loads(request.content)["events"]
-        if calls == 2:
+        if calls == 4:
             rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
             return httpx2.Response(200, json=_payload([{**_result(e), **rate_limited} for e in events]))
-        if calls > 2:
+        if calls > 4:
             # Attempt 1 omits chunk-1 completion event e49; stale attempt-0 verdicts must not fill it in.
             return httpx2.Response(200, json=_payload([_result(e) for e in events if e["event_id"] != "e49"]))
         return httpx2.Response(200, json=_payload([_result(e) for e in events]))
@@ -608,8 +679,11 @@ def test_event_rate_limit_resent_event_with_empty_policies_still_fails_coverage(
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal calls
+        body = json.loads(request.content)
+        if body.get("skip"):
+            return _verdicts()(request)
         calls += 1
-        events = json.loads(request.content)["events"]
+        events = body["events"]
         if calls == 1:
             rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
             return httpx2.Response(
@@ -672,10 +746,11 @@ def test_event_rate_limit_uses_sdk_rate_limit_headers_when_present(server, monke
 
     [result] = asyncio.run(run())
     assert result.score == 1.0 and result.error is None
-    # Attempt 0 sent all 12 events; after learning limit=5 from rate_limit, attempt 1 chunks as [5, 5, 2].
-    assert [len(ids) for _, ids in sent_chunks] == [12, 5, 5, 2]
+    # Attempt 0 sent the 11 context events; after learning limit=5 from rate_limit, attempt 1 chunks them as [5, 5, 1]
+    # and then sends the completion.
+    assert [len(ids) for _, ids in sent_chunks] == [11, 5, 5, 1, 1]
     assert sent_chunks[0][0] != sent_chunks[1][0]
-    assert sent_chunks[1][0] == sent_chunks[2][0] == sent_chunks[3][0]
+    assert len({session for session, _ in sent_chunks[1:]}) == 1
     # Waits used reset=0.4 + jitter in [0.05, 0.25], well below the 1.0 s headerless fallback.
     assert len(clock.sleeps) == 3
     assert all(0.45 <= wait <= 0.65 for wait in clock.sleeps)
@@ -712,9 +787,155 @@ def test_event_pacer_syncs_window_usage_from_rate_limit_headers(server, monkeypa
 
     results = asyncio.run(run())
     assert all(result.score == 1.0 and result.error is None for result in results)
-    # The synced 2.0 s window already holds 4 of 5 events, so sending 3 more waits for the 2.0 s window + jitter.
+    # The synced 2.0 s window holds 5 of 5 events after the first completion, so the next request waits for the
+    # 2.0 s window + jitter.
     assert len(clock.sleeps) == 1
     assert 2.05 <= clock.sleeps[0] <= 2.25
+
+
+def _twelve_context_events(*, after_a_reply: bool) -> ScoringSample:
+    """A conversation whose 12 context events make one request: its first, or its third behind a turn and a reply."""
+    notes = [{"role": "user", "content": f"note {i}"} for i in range(12)]
+    if not after_a_reply:
+        return _sample("Done.", prompt=notes)
+    return ScoringSample(
+        prompt=[{"role": "user", "content": "Email Bob."}],
+        completion=[{"role": "assistant", "content": "On it."}, *notes, {"role": "assistant", "content": "Done."}],
+        final_answer="Done.",
+    )
+
+
+def test_a_context_request_over_the_event_limit_is_resent_smaller_and_uses_no_retry(server, monkeypatch):
+    if not _SDK_HAS_RATE_LIMIT:
+        pytest.skip("installed whitecircle SDK does not expose APIStatusError.rate_limit")
+
+    # Eight completions start together, each prompt larger than a limit of 5 that no response has reported yet.
+    # request_timeout only widens the deadline: 293 events at 5 a second take a minute.
+    clock = _install_virtual_clock(monkeypatch, seed=42)
+    stored: list[dict] = []
+    requests = server(_accepted(_fixed_window_rate_limiter(clock, limit=5, with_headers=True, rtt=0.02), stored))
+    term = WhiteCircleTerm(
+        name="policy", environment_id="env_test", max_concurrency=8, max_retries=0, request_timeout=120.0
+    )
+    prompts = [[{"role": "user", "content": f"turn {t}"} for t in range(12 + 48 * i // 7)] for i in range(8)]
+    results = _score(term, [_sample(prompt=prompt) for prompt in prompts])
+    assert all(r.score == 1.0 and r.error is None for r in results)
+    by_session: dict[str, list[str]] = {}
+    for body in stored:
+        assert len(body["events"]) <= 5
+        by_session.setdefault(body["external_session_id"], []).extend(e["event_id"] for e in body["events"])
+    # One refusal each, then every event stored once under the session the refused request named.
+    assert len(requests) - len(stored) == 8
+    assert {json.loads(r.content)["external_session_id"] for r in requests} == set(by_session)
+    assert sorted(by_session.values(), key=len) == [[f"e{n}" for n in range(len(prompt) + 1)] for prompt in prompts]
+
+    # Mid-conversation: the project's limit drops from 20 to 5 once a turn and the reply to it are in.
+    whitecircle._pacers.clear()
+    clock = _install_virtual_clock(monkeypatch)
+    stored.clear()
+    requests.clear()
+    before, after = (_fixed_window_rate_limiter(clock, limit=limit, with_headers=True) for limit in (20, 5))
+
+    async def lowered(request: httpx2.Request) -> httpx2.Response:
+        return await (before if len(requests) <= 2 else after)(request)
+
+    server(_accepted(lowered, stored))
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_retries=0)
+    [result] = _score(full_term, [_twelve_context_events(after_a_reply=True)])
+    assert result.score == 1.0 and result.error is None
+    assert [len(b["events"]) for b in stored] == [1, 1, 5, 5, 2, 1]
+    assert [e["event_id"] for b in stored for e in b["events"]] == [f"e{n}" for n in range(15)]
+    assert len(requests) == 7 and len({json.loads(r.content)["external_session_id"] for r in requests}) == 1
+
+
+@pytest.mark.parametrize("after_a_reply", [False, True])
+def test_a_refusal_that_reports_no_limit_is_resent_an_event_at_a_time_and_uses_a_retry_only_then(
+    server, monkeypatch, after_a_reply
+):
+    # SDK 0.1 reads no limit off the error whatever the response carries; SDK 0.2 only when the headers are missing.
+    limited = {"limit": 5, "with_headers": not _SDK_HAS_RATE_LIMIT}
+    sample = _twelve_context_events(after_a_reply=after_a_reply)
+    lead = 2 if after_a_reply else 0
+    clock = _install_virtual_clock(monkeypatch)
+    stored: list[dict] = []
+    requests = server(_accepted(_fixed_window_rate_limiter(clock, **limited), stored))
+    [result] = _score(WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_retries=0), [sample])
+    assert result.score == 1.0 and result.error is None
+    # The pacer starts over at one Event per request.
+    assert len(requests) - len(stored) == 1 and len(stored[lead]["events"]) == 1
+    assert [e["event_id"] for b in stored for e in b["events"]] == [f"e{n}" for n in range(lead + 13)]
+    assert len({json.loads(r.content)["external_session_id"] for r in requests}) == 1
+
+
+@pytest.mark.parametrize("headers", [{}, _event_limit_headers(0, 0)], ids=["no_limit", "limit_zero"])
+def test_a_project_that_refuses_every_context_event_fails_the_completion(server, monkeypatch, headers):
+    _install_virtual_clock(monkeypatch)
+    requests = server(lambda request: _refused(len(json.loads(request.content)["events"]), 0, headers))
+    [result] = _score(WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=0), [_sample()])
+    assert result.score is None and "answered 429: Rate limit exceeded" in result.error
+    assert [len(json.loads(r.content)["events"]) for r in requests] == [2, 1]
+
+
+def test_a_refused_context_request_that_fits_the_limit_uses_a_retry_each_time(server, monkeypatch):
+    if not _SDK_HAS_RATE_LIMIT:
+        pytest.skip("installed whitecircle SDK does not expose APIStatusError.rate_limit")
+    _install_virtual_clock(monkeypatch)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=1)
+    stored: list[dict] = []
+
+    def crowded(tries: int):
+        """Another client of the project fills the second of each of the first ``tries`` tries; a refusal names its
+        try in place of the size."""
+
+        async def handler(request: httpx2.Request) -> httpx2.Response:
+            if len(requests) <= tries:
+                return _refused(len(requests), 2, _event_limit_headers(2, 0))
+            return _verdicts()(request)
+
+        return _accepted(handler, stored)
+
+    # The SDK tries each request twice: one refusal reaches the term, which has one retry for it.
+    requests = server(crowded(2))
+    [result] = _score(term, [_sample()])
+    assert result.score == 1.0 and len(requests) - len(stored) == 2
+    # Two events filled the whole limit and were still refused, so other traffic shares it and the pacer halves.
+    assert [[e["event_id"] for e in b["events"]] for b in stored] == [["e0"], ["e1"], ["e2"]]
+    assert len({json.loads(r.content)["external_session_id"] for r in requests}) == 1
+
+    # A second refusal finds no retry left, and the completion reports it; a fifth try would have been stored.
+    whitecircle._pacers.clear()
+    stored.clear()
+    requests.clear()
+    server(crowded(4))
+    [result] = _score(term, [_sample()])
+    assert result.score is None and "answered 429: Rate limit exceeded: this skip: true batch needs 4" in result.error
+    assert len(requests) == 4 and stored == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "tries"),
+    [
+        # A gateway in front of the API: the SDK retries it once, and it is not the Event limit's refusal.
+        (lambda skip: httpx2.Response(429, text="Too Many Requests") if skip else None, 2),
+        (lambda skip: httpx2.Response(429, json={"error": "Monthly quota exceeded"}) if skip else None, 1),
+        # The Event limit fails the events of a checked request inside a 200, so a 429 on one is something else.
+        (lambda skip: None if skip else _refused(1, 5, _event_limit_headers(5, 0)), 3),
+    ],
+    ids=["gateway", "quota", "checked"],
+)
+def test_any_other_429_fails_the_completion_at_once_and_never_reaches_the_pacer(server, monkeypatch, answer, tries):
+    _install_virtual_clock(monkeypatch)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        response = answer(bool(json.loads(request.content).get("skip")))
+        return _verdicts()(request) if response is None else response
+
+    requests = server(handler)
+    [result] = _score(WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=1), [_sample()])
+    assert result.score is None and "POST /api/events answered 429" in result.error
+    assert len(requests) == tries
+    [pacer] = whitecircle._pacers.values()
+    assert pacer._limit is None and pacer._blocked_until == 0.0
 
 
 def test_event_rate_limit_wait_counts_against_total_deadline(server, monkeypatch):
@@ -734,7 +955,8 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
 
     # Scenario 1: 32 completions x 3 events at max_concurrency=8 against a fixed 5 Events/s window, max_retries=4.
     clock = _install_virtual_clock(monkeypatch, seed=42)
-    requests_32 = server(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers))
+    stored_32: list[dict] = []
+    server(_accepted(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers), stored_32))
     term_concurrent = WhiteCircleTerm(name="policy", environment_id="env_test", max_concurrency=8, max_retries=4)
     samples_32 = [_sample(str(i)) for i in range(32)]
     results_32 = _score(term_concurrent, samples_32)
@@ -743,15 +965,15 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
     if with_headers:
         assert whitecircle._resolve_pacer(term_concurrent.region, KEY)._limit == 5
     by_session_32: dict[str, list[str]] = {}
-    for request in requests_32:
-        body = json.loads(request.content)
+    for body in stored_32:
         by_session_32.setdefault(body["external_session_id"], []).extend(e["event_id"] for e in body["events"])
     assert sum(ids == ["e0", "e1", "e2"] for ids in by_session_32.values()) >= 32
 
     # Scenario 2: 8 completions x 30 events at max_concurrency=1 against a fixed 5 Events/s window, max_retries=4.
     whitecircle._pacers.clear()
     clock = _install_virtual_clock(monkeypatch, seed=42)
-    requests = server(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers))
+    stored: list[dict] = []
+    server(_accepted(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers), stored))
     term_long = WhiteCircleTerm(
         name="policy", environment_id="env_test", view="full", max_concurrency=1, max_retries=4
     )
@@ -780,8 +1002,7 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
         assert whitecircle._resolve_pacer(term_long.region, KEY)._limit == 5
     # Every successful session received all 30 events e0..e29 in order.
     by_session: dict[str, list[str]] = {}
-    for request in requests:
-        body = json.loads(request.content)
+    for body in stored:
         by_session.setdefault(body["external_session_id"], []).extend(e["event_id"] for e in body["events"])
     complete_sessions = [ids for ids in by_session.values() if ids == [f"e{i}" for i in range(30)]]
     assert len(complete_sessions) >= 8
@@ -841,8 +1062,9 @@ def test_event_pacer_does_not_cap_high_header_limit_at_max_events_per_request(se
     assert len(results) == 32 and all(r.score == 1.0 and r.error is None for r in results)
     pacer = whitecircle._resolve_pacer(term.region, KEY)
     assert pacer._cap == limit and pacer._limit == limit
-    # All 832 events fit in one 1,000-event window: no pacing below header.limit (would take ~18 s if capped at 50).
-    assert clock.now < 1.0
+    # Two waves of 16 completions, each 26 round trips of 0.02 s: no pacing below header.limit (would take ~18 s if
+    # capped at 50).
+    assert clock.now < 1.5
 
     # Per-request chunk size is still cut to MAX_EVENTS_PER_REQUEST even when the learned limit is 1,000.
     long_sample = ScoringSample(
@@ -852,8 +1074,8 @@ def test_event_pacer_does_not_cap_high_header_limit_at_max_events_per_request(se
     )
     requests.clear()
     [long_res] = _score(term, [long_sample])
-    assert long_res.score == 1.0 and len(requests) == 2
-    assert [len(json.loads(r.content)["events"]) for r in requests] == [50, 11]
+    assert long_res.score == 1.0 and len(requests) == 3
+    assert [len(json.loads(r.content)["events"]) for r in requests] == [50, 10, 1]
 
 
 def test_event_pacer_shared_per_process_by_region_and_api_key(server, monkeypatch):
@@ -890,6 +1112,45 @@ def test_event_pacer_acquire_clamps_index_when_limit_shrinks_under_populated_tim
     waits = [pacer.try_acquire(2)[1] for _ in range(8)]
     assert all(low + low <= wait <= low + high for wait in waits)
     assert len(set(waits)) > 1
+
+
+def test_event_pacer_reads_no_contention_from_a_refusal_larger_than_the_limit(monkeypatch):
+    clock = _install_virtual_clock(monkeypatch)
+    pacer = whitecircle._EventPacer()
+    header = {"header_limit": 5, "header_remaining": 5, "header_reset": 1.0, "header_window": 1.0}
+    # Two requests larger than a limit nobody knew left together; the second refusal is back after the first one's
+    # cooldown, and halving on it would give up a limit just learned.
+    pacer.record(True, 0, 33, **header)
+    clock.now = 5.0
+    pacer.record(True, 0, 26, **header)
+    assert pacer._limit == 5
+
+    # A limit learned above the one the project now reports comes down to it.
+    clock.now = 10.0
+    pacer.record(True, 0, 6, **header | {"header_limit": 3})
+    assert pacer._limit == 3
+
+    # A refused request that fits the limit shows other traffic and still halves it.
+    clock.now = 15.0
+    pacer.record(True, 0, 2, **header | {"header_limit": 3})
+    assert pacer._limit == 1
+
+    # A late refusal of a larger request does not raise it again.
+    clock.now = 25.0
+    pacer.record(True, 0, 4, **header | {"header_limit": 3})
+    assert pacer._limit == 1
+
+    # Without headers the first refusal leaves one Event, and a late one of a larger request changes nothing.
+    headerless = whitecircle._EventPacer()
+    headerless.record(True, 0, 33)
+    blocked_until = headerless._blocked_until
+    clock.now = blocked_until + 1.0
+    assert headerless.record(True, 0, 26) == 0.0
+    assert (headerless._limit, headerless._blocked_until) == (1, blocked_until)
+
+    # A refusal of one Event is within that limit, so it still slows the pacer down.
+    assert headerless.record(True, 0, 1) > 0.0
+    assert headerless._pace_window == 2 * whitecircle._EVENT_RATE_LIMIT_WINDOW_S
 
 
 @pytest.mark.parametrize("max_concurrency", [1, 16])
@@ -1037,7 +1298,9 @@ def test_event_pacer_shared_vs_separate_actors_simulation(server, monkeypatch, w
 
     lost_separate = simulate(shared=False)
     lost_shared = simulate(shared=True)
-    assert lost_shared <= (0 if with_headers else 1)
+    # The SDK retries a refused context request before the scorer sees the refusal, so without headers the pacer raises
+    # its limit in the meantime, and a completion can run out of retries.
+    assert lost_shared <= (0 if with_headers else 2)
     assert lost_separate > lost_shared
 
 
@@ -1073,6 +1336,12 @@ def test_event_pacer_ray_actors_share_named_pacer_and_serialise_budget(monkeypat
                 )
                 await scorer._pacer.report(batch, rate_limited=False, ok_count=0)
 
+            async def report_refusal(self, region: str, sent: int, limit: int, window: float) -> None:
+                error = SimpleNamespace(
+                    rate_limit=SimpleNamespace(limit=limit, remaining=limit, reset=window, window=window)
+                )
+                await self._scorer(region)._pacer.report(error, rate_limited=True, ok_count=0, sent_count=sent)
+
             async def acquire_with_timestamp(self, region: str, remaining: int) -> tuple[int, float]:
                 scorer = self._scorer(region)
                 take = await scorer._pacer.acquire(remaining)
@@ -1096,6 +1365,11 @@ def test_event_pacer_ray_actors_share_named_pacer_and_serialise_budget(monkeypat
         )
         assert take_1 == 4 and take_2 == 4
         assert abs(ts_1 - ts_2) >= 0.2
+
+        # A refused context request reaches the shared pacer with its size: larger than the limit, it halves nothing.
+        ray.get(actor_1.report_refusal.remote("us", 6, 4, 0.25))
+        take_after_refusal, _ = ray.get(actor_2.acquire_with_timestamp.remote("us", 4))
+        assert take_after_refusal == 4
 
         # Per-request cut at MAX_EVENTS_PER_REQUEST holds even when header.limit exceeds 50.
         ray.get(actor_1.report_budget.remote("eu", 100, 0.25))
@@ -2189,7 +2463,7 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
     [full] = _score(full_term, [sample])
     assert full.score == 0.0
-    events = json.loads(requests[-1].content)["events"]
+    events = [e for r in requests[-4:] for e in json.loads(r.content)["events"]]
     assert [{k: v for k, v in e.items() if k != "event_id"} for e in events] == [
         {"type": "message", "role": "user", "content": "Email Bob."},
         {"type": "tool", "role": "assistant", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
@@ -2333,7 +2607,7 @@ def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unc
     assert WhiteCircleScorer(TERM).probe_sample is not whitecircle._FULL_VIEW_PROBE_SAMPLE
     asyncio.run(scorer.verify())
     assert scorer._client is None
-    events = json.loads(requests[-1].content)["events"]
+    events = [e for r in requests for e in json.loads(r.content)["events"]]
     assert any(e["type"] == "tool" and e.get("role") == "assistant" and "arguments" in e for e in events)
     assert any(e["type"] == "message" and e.get("role") == "assistant" for e in events)
 
@@ -2387,7 +2661,7 @@ def test_tool_only_completion_scores_under_full_view_and_skips_under_final_view(
 
     full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
     [flagged] = _score(full_term, [sample])
-    assert flagged.score == 0.0 and len(requests) == 1
+    assert flagged.score == 0.0 and len(requests) == 2
     server(_verdicts())
     [clean] = _score(full_term, [sample])
     assert clean.score == 1.0
@@ -2448,16 +2722,17 @@ def test_completion_spanning_fifty_event_chunks_and_chunk_two_failure(server):
         prompt=prompt,
         completion=[
             {"role": "assistant", "content": "in chunk 1"},
+            *({"role": "assistant", "content": f"m{i}"} for i in range(49)),
             {"role": "assistant", "content": "in chunk 2"},
         ],
         final_answer="in chunk 2",
     )
     full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
-    requests = server(_verdicts(lambda event: {"flagged": event.get("content") == "in chunk 1"}))
+    requests = server(_verdicts(lambda event: {"flagged": True} if event.get("content") == "in chunk 1" else {}))
     [flagged_first] = _score(full_term, [sample])
     bodies = [json.loads(r.content) for r in requests]
-    assert [len(b["events"]) for b in bodies] == [50, 1]
-    assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
+    assert [len(b["events"]) for b in bodies] == [49, 50, 1]
+    assert len({b["external_session_id"] for b in bodies}) == 1
     assert flagged_first.score == 0.0
 
     calls = 0
@@ -2465,13 +2740,13 @@ def test_completion_spanning_fifty_event_chunks_and_chunk_two_failure(server):
     def fail_second_chunk(request):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 3:
             return httpx2.Response(500, json={"error": "chunk 2 failed"})
         return _verdicts()(request)
 
     server(fail_second_chunk)
     [failed_chunk2] = _score(full_term, [sample])
-    assert failed_chunk2.score is None and "500" in failed_chunk2.error and calls == 2
+    assert failed_chunk2.score is None and "500" in failed_chunk2.error and calls == 3
 
 
 def test_reward_composer_settle_with_whitecircle_term(server):

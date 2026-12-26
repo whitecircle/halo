@@ -41,6 +41,7 @@ _ACCEPTED = [
     ("node-ep2-etp2", 8, 2, 2, "node"),
     ("global-single-group", 16, 16, 1, "global"),
     ("cross-node-one-etp-group-per-domain", 16, 2, 8, "global"),
+    ("cross-node-one-etp-group-per-domain-six-domains", 48, 6, 8, "global"),
 ]
 
 

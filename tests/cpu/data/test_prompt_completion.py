@@ -167,6 +167,34 @@ def test_jointly_tokenized_completions_count_the_moved_prompt_tokens(case):
     assert overlap == int(case in MERGING_JOINT_CASES)
 
 
+def test_joint_split_walks_back_past_multi_token_merges():
+    """A prompt cut inside a word can merge two or more trailing prompt tokens with the completion; the split must walk
+    back to the longest common prefix so prompt + completion stays equal to the jointly tokenized sequence."""
+    tokenizer = copy.deepcopy(load_cached_tokenizer(QWEN3_0_6B))
+    prompt = "The imple"
+    completions = ("mentation", " plan")
+    full_ids = [tokenizer(prompt + text, add_special_tokens=False)["input_ids"] for text in completions]
+    eos = [tokenizer.eos_token_id]
+
+    prompt_ids, completion_ids = tokenize_prompt_completions(
+        prompt,
+        completions,
+        tokenizer,
+        max_prompt_length=None,
+        max_completion_length=None,
+        truncation_mode="keep_end",
+        joint_boundary=True,
+        eos_token_ids=frozenset({QWEN_IM_END}),
+    )
+    assert [prompt_ids + ids for ids in completion_ids] == [ids + eos for ids in full_ids]
+
+    joint_completions, overlap = tokenize_completions_jointly(
+        prompt, completions, tokenizer, max_completion_length=None, eos_token_ids=frozenset({QWEN_IM_END})
+    )
+    assert overlap >= 2
+    assert joint_completions == completion_ids
+
+
 QWEN_CASES = {
     "joint-merge": (
         {"joint_boundary": True, "max_prompt_length": None, "max_completion_length": None},

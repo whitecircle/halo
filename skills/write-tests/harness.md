@@ -91,11 +91,13 @@ Build checks from these rather than re-deriving them per file:
 | `record_routed_first_step` / `capturing_routed_forwards` / `pinned_reference_routing` / `routed_first_step_checks` | `tests/common/routed_first_step.py` | the routed half `first_step.py` leaves out: a parallel run's EP layers (picks, routed outputs, whole router and expert gradients) against a stock reference whose MoE blocks route on the run's own top-k picks, so a bf16 near-tie cannot move a token between experts; the checks also refuse a pick outside the near-tie bound and a token naming one expert twice |
 | `skip_unless_local_checkpoint(path, env_var)` | `tests/common/harness.py` | the `SKIP:` exit for a suite whose local checkpoint is absent, called under `__main__` before `run()` |
 | `skip_unless_blackwell(what)` | `tests/common/harness.py` | the same `SKIP:` exit for a suite or row that runs FlashAttention 4, on a pre-Blackwell GPU |
+| `skip_unless_mok()` | `tests/common/harness.py` | the same `SKIP:` exit for a suite or row that runs `moe_backend: mok`, where `require_mok` raises: an image without the `mok` package, or a GPU other than SM103 (B300) |
 | `cuda_syncs_are_errors()` | `tests/common/harness.py` | CUDA's sync debug mode at `error` over a block, for a path that must not synchronize the host |
 | `recorded_launch_keys(kernels)` / `moved_arguments` | `tests/common/triton_launch_keys.py` | the Triton specialization key of each launch of kernels run under `TRITON_INTERPRET=1`, and the arguments whose specialization differs between two keys, so a CPU test compares the binaries two launches would run |
 | `max_or_nan(values, *, default=)` | `tests/common/numerics.py` | the largest value, NaN when any is NaN; the builtin `max` drops a NaN anywhere but first, so a bound on it would pass |
 | `ModeLadder` / `per_rank_lora_model` / `per_rank_draws` | `tests/common/replica_start.py` | the trainer's parallel-mode ladder on a bare model, and a tiny model whose adapters and one added embedding row each rank draws from its own stream |
 | `run_gloo_ranks(worker, nprocs, *args, pg_timeout=, env=)` | `tests/common/gloo.py` | `nprocs` spawned ranks sharing one gloo group, for a CPU test that needs a real process group; a rank that raises, dies or hangs fails the call. A hang is a run in which no rank used 1% of a core (its own CPU, not its children's) over `GLOO_STALL_TIMEOUT_S`; the harness then kills the ranks with a `TimeoutError` that gives each live rank's thread states and its Python stacks. A thread in state D waits on the host, such as a write on a busy disk, and one waiting on a peer sleeps in S. A rank writes its stacks into a pipe of its own rather than the stderr it shares, and the harness asks for them through a thread not in D, since a signal sent to the process waits for a main thread in D until its wait ends. A rank waiting in gloo still uses about 0.14% of a core per group it holds, so a hang of ranks holding eight groups or more ends at their collective timeout or at `GLOO_RUN_CEILING_S`. A healthy run must keep one rank above the 1% in every such stretch: ranks that take turns or wait on child processes can be killed on a starved host. The rendezvous store is served from the calling process, and no worker starts before every rank has initialized the group: a rank that finishes first tears down neither the store nor a pair a peer is still connecting. The ranks of a multi-rank run are spawned with torchrun's `OMP_NUM_THREADS=1` unless the caller exports its own (one passed in `env` comes too late for OpenMP), so accelerate's `PartialState` keeps the rank's thread count instead of sizing it to the node's cores |
+| `gloo_rank_results(worker, nprocs, *args, pg_timeout=, env=)` | `tests/common/gloo.py` | the same run, returning what `worker` returned on each rank, in rank order |
 | `UnsplitReference` / `build_pp_sft_trainer` / `compare_stage_grads_vs_reference` / `check_expert_grads_vs_reference` | `tests/common/pp_equivalence.py` | the PP gradient-equivalence blocks: an unsplit reference's loss and gradients, a real trainer on a hand-built PP config, and each stage's parameter and expert gradients scored against that reference |
 | `build_pp_trainer` / `build_pp_args` / `expect_construction_error` / `losses_identical_across_ranks` | `tests/common/pp_trainers.py` | a real trainer under PP with its runner's `step` and `eval_loss` spied (each call's batch, normalizer and extra targets), its PP training args, a construction refusal recorded as a check, and whether every rank logged the same losses (collective) |
 | `hf_eval_loss_reference` / `eval_loss_over_examples` | `tests/common/distributed.py` | two independent oracles for a run's `eval_loss` from per-rank reference losses: HF's gather with the DP-scoped dedup and accelerate's tail trim, and an example-by-example walk of the eval set (collective) |
@@ -219,10 +221,10 @@ body (`trainers/grpo/test_env_grpo_e2e.py --backend`, `trainers/grpo/test_online
 
 ## Ports, tolerances, reporting
 
-- **Ports** (`tests/common/ports.py`) — the launcher calls `free_port()` (a port below the kernel's
-  ephemeral range, from this xdist worker's own slice of the pool) and passes it via env, where your
-  script's `init_distributed()` reads it; a CPU test that spawns ranks or starts a server takes its port
-  from `free_port()` too. Never hardcode one ([conventions](../../agent-docs/contributing/README.md#tests)).
+- **Ports** (`tests/common/ports.py`) — the launcher passes a port from `free_port()` through the
+  environment to `init_distributed()`. A CPU test that spawns ranks or starts a server calls
+  `free_port()` too. The worker holds the socket until exit, so the listener must set
+  `SO_REUSEADDR` before binding. Never hardcode a port ([conventions](../../agent-docs/contributing/README.md#tests)).
 - **Hub files** (`tests/common/tokenizers.py`) — load a real tokenizer, processor, config or
   chat template through these helpers, and name its repo in `tests/common/models.py`. `make
   seed-hf-cache` fetches a seed derived from that module and the `examples/` configs, and an
@@ -271,7 +273,7 @@ SIGTERMs would overwrite the real cause. It then classifies:
   a 2-GPU `core` smoke is a real ERROR — that config must fit); an unreachable
   `vllm_server`/`sglang_server` engine, unless `HALO_TEST_REQUIRE_SERVER` names it (then a
   `UsageError`); or an exit-0 run that printed a `SKIP:` line (`skip_unless_local_checkpoint`,
-  `skip_unless_blackwell`).
+  `skip_unless_blackwell`, `skip_unless_mok`).
   **Zero** visible GPUs is a `UsageError`, never a skip.
 
 All of this runs inside the Docker image; selection is by marker, e.g. `pytest -m "gpu and

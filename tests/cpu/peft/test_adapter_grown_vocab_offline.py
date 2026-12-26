@@ -34,13 +34,12 @@ from halo.checkpoint.parallel.adapters import (
     save_resume_adapter,
 )
 from halo.checkpoint.tools.adapter_merge import merge_peft_adapter
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.adapter_rules import reject_unsaved_grown_vocabulary
 from tests.common.checkpoint_io import save_context
+from tests.common.cp_model import one_rank_cp
 from tests.common.ep_stubs import StubEPLayerBase
 from tests.common.grown_vocab import GROWING_TOKENS, WORDS, build_word_level_checkpoint, grow_vocabulary
 from tests.common.parallelism import make_parallelism_config
@@ -87,7 +86,7 @@ def _policy(*, seed: int | None, cp: bool = False, lora: dict = LORA) -> tuple[P
     if cp:
         # Built eager (flash-attn cannot instantiate on CPU) but declaring what the CP validator reads.
         model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-        model = UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+        model = one_rank_cp(model)
     tokenizer = grow_vocabulary(model, AutoTokenizer.from_pretrained(REPO), GROWING_TOKENS)
     peft_model = get_peft_model(model, LoraConfig(**lora))
     with torch.no_grad():
@@ -339,6 +338,7 @@ class _ModeSetupHost(DistributedTrainerMixin):
     _accelerate_manages_ddp = False
     label_smoother = None
     compute_loss_func = None
+    optimizer = None
 
     def __init__(self, model, *, accelerate_manages_fsdp: bool):
         self.model = model

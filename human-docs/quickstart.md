@@ -5,8 +5,8 @@ have a container yet, start with [Installation](installation.md).
 
 ## 1. Pick a recipe
 
-`examples/` holds a config per method and model family. These make good first
-runs. Check the hardware column before you launch.
+`examples/` has a config for each method and model family. The ones below are good first runs, but
+check the hardware column before you launch.
 
 | Recipe | Config | Hardware |
 | --- | --- | --- |
@@ -23,12 +23,11 @@ runs. Check the hardware column before you launch.
 The offline GRPO and async GRPO configs ship with a placeholder `dataset`. Point
 it at your data first.
 
-[Choosing a method](choosing-a-method.md) matches your data to a trainer. Each
-[training method](training-methods/README.md) page lists its data format and
-keys.
+[Choosing a method](choosing-a-method.md) helps you find the right trainer for your data, and each
+[training method](training-methods/README.md) page lists its data format and keys.
 
-The online RL recipes also need a separate [rollout server](rollout-servers.md).
-Start with SFT and set that up later.
+The online RL recipes also need a separate [rollout server](rollout-servers.md), but you can start
+with SFT and set that up later.
 
 ## 2. Launch it
 
@@ -51,8 +50,9 @@ To change a field without editing the file, add it after the config path:
 every method. See [The `halo` CLI](cli.md) and
 [Writing a config](configuration.md).
 
-The three recipes above set `report_to: wandb`. If your `.env` holds no
-`WANDB_API_KEY`, add `--report_to=none` to the command.
+The three recipes above set `report_to: wandb`, so if you don't have a `WANDB_API_KEY` in your
+`.env`, add `--report_to=none`. For a quick test of one of them with `--max_steps`, also add
+`--eval_strategy=no`, or the run will end with a pass over the whole eval split.
 
 For a long run, detach the container. In the `docker run` command, replace `-it`
 with `-d --name myrun` and pass `bash -lc "halo launch ..."` as the command.
@@ -66,20 +66,18 @@ full fine-tune above:
 tail -f checkpoints/sft-qwen3-4b-ultrachat/log/run.log
 ```
 
-Most examples set `report_to: wandb`. With `WANDB_API_KEY` in your `.env`, the
-run shows up in Weights & Biases with loss and learning rate. Most MoE runs also
-log `moe/*` expert-load keys, and throughput metrics are opt-in
-([what gets logged](monitoring.md#what-gets-logged)).
+Most examples set `report_to: wandb`. If you have `WANDB_API_KEY` in your `.env`, your run shows up
+in Weights & Biases with loss and learning rate. Most MoE runs also report `moe/*` expert-load keys,
+and throughput metrics are opt-in ([what gets logged](monitoring.md#what-gets-logged)).
 
 ## 4. Use the result
 
-Checkpoints land in `output_dir` as standard HuggingFace models. Load them with
-`from_pretrained`, or upload a checkpoint directory to the Hub without its
-training state ([Uploading to the HuggingFace Hub](checkpoints.md#uploading-to-the-huggingface-hub)).
-Most families also serve on vLLM directly; a few need a conversion first or have
-no serving path.
+Checkpoints are saved to `output_dir` as standard HuggingFace models, so you can load them with
+`from_pretrained` or upload a checkpoint directory to the Hub without its training state
+([Uploading to the HuggingFace Hub](checkpoints.md#uploading-to-the-huggingface-hub)). Most families
+can be served on vLLM directly, but a few need a conversion first or have no serving path.
 
-Three kinds of run need one more step:
+A few kinds of run need one more step:
 
 - A LoRA run saves an adapter. Load it with `PeftModel.from_pretrained`, or merge
   it into the base.

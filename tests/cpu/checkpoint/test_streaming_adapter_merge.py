@@ -39,9 +39,7 @@ from halo.checkpoint.sidecars import PROVENANCE_GPT_OSS_SINKS
 from halo.checkpoint.tools import adapter_stream_merge
 from halo.checkpoint.tools.adapter_merge import merge_peft_adapter
 from halo.checkpoint.tools.adapter_stream_merge import _FUSED_GATE_UP_KINDS, _required_attrs
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
@@ -55,6 +53,7 @@ from halo.models.moe.balancing import is_balancing_state_key
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from tests.common.checkpoint_io import safetensors_state_dict, save_context
+from tests.common.cp_model import one_rank_cp
 from tests.common.inkling2 import TINY_INKLING2_TEXT, write_tiny_inkling2_release
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG, TINY_QWEN3_CONFIG, TINY_QWEN35_CONFIG
 from tests.common.muse_spark_release import EXPERTS_KEY, TINY_MUSE_SPARK_PACKED_LAYERS, write_tiny_muse_spark_release
@@ -329,7 +328,7 @@ def test_a_mixed_run_adapter_folds_both_halves(tmp_path, cp_size):
     model.name_or_path = str(base)  # as from_pretrained leaves it, where get_peft_model reads the base's path
     if run.is_cp_mode:
         model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-        model = UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+        model = one_rank_cp(model)
     peft_model = get_peft_model(
         model, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM")
     )

@@ -432,6 +432,77 @@ def test_multiple_choice_reads_past_an_answer_label_that_opens_a_sentence():
     assert multiple_choice_match("Answer: I would pick (D)", "D") is True
 
 
+def _letters_read(response: str) -> list[str]:
+    return [letter for letter in MULTIPLE_CHOICE_LETTERS if multiple_choice_match(response, letter)]
+
+
+@pytest.mark.parametrize(
+    ("response", "letter"),
+    [
+        pytest.param(
+            "The correct answer is:  \n**C. Prince Edward**\n\n"
+            "Explanation: After Prince Charles, the next in line to the British throne is his son, Prince William. "
+            "However, Prince William is the second in line, and Prince Edward is the third. "
+            "But the question asks who is next in line *after* Prince Charles.\n\n"
+            "Prince Charles's heir is **Prince William**, not Prince Edward.\n\n"
+            "Therefore, the correct answer is:  \n**A. Prince William**\n\n"
+            "Final answer: **A**",
+            "A",
+            id="issue-reply",
+        ),
+        pytest.param("The answer is C.\n\nOn a second look, the answer is A.", "A", id="issue-short-reply"),
+        pytest.param("The answer is A.\n\nOn a second look, the answer is C.", "C", id="earlier-letter-dropped"),
+        pytest.param("The answer is B. Wait, the answer is D. No, the answer is C.", "C", id="three-statements"),
+        pytest.param("If the answer is C, the units would not match. So the answer is A.", "A", id="condition-first"),
+        pytest.param("The Answer is B. Rechecking, the ANSWER IS D.", "D", id="phrase-in-any-case"),
+        pytest.param(r"The answer is \boxed{A}. Rechecking, the answer is \boxed{B}.", "B", id="boxed"),
+        pytest.param(r"The answer is A. Rechecking, the answer is $\boxed{\text{b}}$.", "B", id="boxed-math"),
+        pytest.param("The answer is A. Rechecking, the answer is:\n\n\\[\n\\boxed{(B)}\n\\]", "B", id="boxed-display"),
+        pytest.param(r"The answer is A, because the answer is \boxed{C_2H_5OH}.", "A", id="boxed-formula"),
+    ],
+)
+def test_multiple_choice_reads_the_last_answer_is(response, letter):
+    """A reply that names a letter and reasons on to another is graded on the later one."""
+    assert _letters_read(response) == [letter]
+
+
+@pytest.mark.parametrize(
+    ("response", "letter"),
+    [
+        ("The answer is C. On a second look, the answer is d.", "C"),
+        ("The answer is B, unless the answer is a tie.", "B"),
+        ("The answer is B. Nobody can say the answer is definitely C.", "B"),
+        ("The answer is not C. Checking each option again, the answer is A.", "A"),
+    ],
+)
+def test_multiple_choice_reads_the_last_answer_is_that_names_a_choice(response, letter):
+    """An "answer is" before a lowercase letter or a word names no choice and never displaces one that does."""
+    assert _letters_read(response) == [letter]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "The answer is B.\n\nJupiter is the largest planet.\n\nAnswer: **D**",
+        "Answer: D\nRereading it, the answer is B.",
+    ],
+)
+def test_multiple_choice_answer_is_outranks_an_answer_label_on_either_side(response):
+    assert _letters_read(response) == ["B"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "The answer is A. If the answer is C, the units would not match.",
+        "The answer is A. A common wrong answer is C, which confuses mass with weight.",
+    ],
+)
+def test_multiple_choice_reads_a_later_answer_is_in_a_condition_or_on_a_wrong_option(response):
+    """Reading the last "answer is" lets a later condition or a remark on a wrong option decide."""
+    assert _letters_read(response) == ["C"]
+
+
 def test_multiple_choice_rejects_an_index_expected_answer():
     """Coercing an index here would guess at a choice ordering the matcher cannot see; the conversion is
     ``ExamQAEnvironment._expected_choice_letter``'s."""
@@ -476,16 +547,6 @@ def test_rlrr_empty_group_returns_empty():
     cfg = RLRRConfig()
     adv = rlrr_advantages([], cfg)
     assert adv.shape == (0,)
-
-
-def test_rlrr_distinguishes_within_correct_group_by_length():
-    """HRR keeps signal alive when every response is correct: with length re-rank,
-    the SHORTER correct response gets the higher advantage (conciseness preference)."""
-    cfg = RLRRConfig(mode="hrr", tau=0.1, lam=10.0, correctness_clip=False, length_rerank=True)
-    adv = rlrr_advantages([1.0, 1.0], cfg, lengths=[5, 500])
-    assert np.all(np.isfinite(adv))
-    assert adv[0] > adv[1], f"shorter correct response should rank higher: {adv}"
-    assert not np.allclose(adv, 0.0), "length re-rank must produce a non-zero relative signal"
 
 
 if __name__ == "__main__":

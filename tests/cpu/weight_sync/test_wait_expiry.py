@@ -109,11 +109,14 @@ def test_a_call_that_failed_otherwise_is_not_logged_as_expired(caplog):
 
 
 def test_an_abort_that_never_returns_says_it_gave_up(monkeypatch, caplog, parked, short_bounds):
+    """Torch's abort waits on a communicator another thread may be destroying, and then parks for good."""
     client = offline_client(SGLangWeightSyncClient)
     client._transport = (object(), None)
     monkeypatch.setattr(c10d_group.c10d, "_abort_process_group", lambda group: parked.wait(30))
+    started = time.monotonic()
     with caplog.at_level(logging.INFO):
         client.abort_transport()
+    assert time.monotonic() - started < 5.0, "the abort held its caller past the deadline"
     _expect_one_expiry(caplog, client, "abort")
 
 

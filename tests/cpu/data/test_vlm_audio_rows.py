@@ -3,6 +3,7 @@
 beside bare audio placeholders, and the collator hands the processor each clip decoded, in batch order, with the
 audio span's ids kept out of the labels. A stand-in processor expands placeholders the way Gemma 4's does."""
 
+import datetime
 import io
 import json
 import math
@@ -15,6 +16,7 @@ import datasets
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 from datasets import Audio, Dataset, DatasetDict, LargeList, List, Sequence
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
@@ -36,8 +38,10 @@ from halo.data.vlm_render import (
     resolve_media_token_ids,
     run_vlm_processor,
 )
-from halo.entrypoints.data_setup import resolve_preference_vlm_run, resolve_vlm_run
+from halo.entrypoints.data_setup import prepare_raw_vlm_split, resolve_preference_vlm_run, resolve_vlm_run
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.runtime.filesystem import is_input_shared_filesystem
+from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_GEMMA4_AUDIO_CONFIG
 from tests.common.vlm_fakes import FakeVLMProcessorBase, FakeVLMTokenizer
 
@@ -47,6 +51,8 @@ RATE = 16_000
 _SAMPLES_PER_TOKEN = 640
 _AUDIO_TOKEN_ID, _BOA_TOKEN_ID, _EOA_TOKEN_ID = 90, 91, 92
 _BOI_TOKEN_ID, _EOI_TOKEN_ID = 93, 94
+# Two nodes of two ranks: every input scope holds a rank that is not its load rank.
+_WORLD_SIZE, _RANKS_PER_NODE = 4, 2
 
 
 def _wav(samples, *, rate: int = RATE, channels: int = 1, width: int = 2) -> bytes:
@@ -348,6 +354,105 @@ def test_a_clip_stored_by_path_refreshes_the_cache_when_its_contents_change(monk
     refreshed = prepare()
     assert refreshed[0][VLM_AUDIO_COLUMN] == [replacement]
     assert rank_stable_dataset_id(refreshed) != first_key
+
+
+def _prepare_by_path(shards: list[int], *, dataset_presharded: bool = False) -> Dataset:
+    """Rows naming the working directory's ``clip<shard>.wav``, stamped as the loader stamps them."""
+    split = Dataset.from_dict(
+        {
+            "messages": [_audio_turns()] * len(shards),
+            VLM_AUDIO_COLUMN: [[{"path": f"clip{shard}.wav"}] for shard in shards],
+        }
+    )
+    stamp_cache_key(split, f"rows{shards}")
+    processor = _AudioProcessor()
+    train, _, _ = prepare_raw_vlm_split(
+        DatasetDict({"train": split, "test": split}),
+        SFTScriptArguments(conversation_field="messages", train_on_completions_only=False),
+        SimpleNamespace(dataset_num_proc=1, max_length=4096, remove_unused_columns=True),
+        processor,
+        processor.tokenizer,
+        None,
+        None,
+        desc="audio rows by path",
+        dataset_presharded=dataset_presharded,
+    )
+    return train
+
+
+def _path_clips_worker(rank: int, tmp_dir: str, presharded: bool, lost: str) -> None:
+    """Prepare twice, so the second pass opens clips for their digest alone, then again without the ``lost`` file."""
+    os.environ.update(LOCAL_RANK=str(rank % _RANKS_PER_NODE), LOCAL_WORLD_SIZE=str(_RANKS_PER_NODE))
+    node = 0 if is_input_shared_filesystem() else rank // _RANKS_PER_NODE
+    os.chdir(os.path.join(tmp_dir, f"node{node}"))
+    os.environ["HF_DATASETS_CACHE"] = os.path.abspath("cache")
+    shards = [rank % 2] if presharded else [0, 1]
+    opened, real_xopen = [], vlm_rows.xopen
+
+    def recording_xopen(path, *args):
+        opened.append(path)
+        return real_xopen(path, *args)
+
+    vlm_rows.xopen = recording_xopen
+    _prepare_by_path(shards, dataset_presharded=presharded)
+    opened.clear()
+    rows = _prepare_by_path(shards, dataset_presharded=presharded)
+    outcome = {"key": rank_stable_dataset_id(rows), "opened": list(opened), "error": None}
+    dist.barrier()
+    if rank == 0:
+        os.remove(os.path.join(tmp_dir, lost))
+    dist.barrier()
+    try:
+        _prepare_by_path(shards, dataset_presharded=presharded)
+    except BaseException as error:
+        outcome["error"] = f"{type(error).__name__}: {error}"
+    with open(os.path.join(tmp_dir, f"rank{rank}.json"), "w") as handle:
+        json.dump(outcome, handle)
+
+
+@pytest.mark.parametrize(
+    ("shared", "presharded", "hashing", "lost", "failing"),
+    [
+        (True, False, [0], "node0/clip1.wav", [0]),
+        (False, False, [0, 2], "node1/clip1.wav", [2]),
+        (True, True, [0, 1, 2, 3], "node0/clip1.wav", [1, 3]),
+    ],
+    ids=["shared", "per-node", "presharded"],
+)
+def test_one_rank_per_input_scope_hashes_the_clips_stored_by_path(
+    monkeypatch, tmp_path, shared, presharded, hashing, lost, failing
+):
+    """The ranks of a presharded load hold other clips each, so there every rank hashes its own. Each rank keys its map
+    as one process preparing the same rows does, and a clip one rank cannot read raises on all of them."""
+    for node in range(_WORLD_SIZE // _RANKS_PER_NODE):
+        (tmp_path / f"node{node}").mkdir()
+        for shard in range(2):
+            (tmp_path / f"node{node}" / f"clip{shard}.wav").write_bytes(_wav(np.arange(800) + 10 * node + shard))
+    names = [["clip0.wav"], ["clip1.wav"]] * 2 if presharded else [["clip0.wav", "clip1.wav"]] * _WORLD_SIZE
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "one_process"))
+    keys = []
+    for rank in range(_WORLD_SIZE):
+        monkeypatch.chdir(tmp_path / f"node{0 if shared else rank // _RANKS_PER_NODE}")
+        keys.append(rank_stable_dataset_id(_prepare_by_path([rank % 2] if presharded else [0, 1])))
+    assert len(set(keys)) == (1 if shared and not presharded else 2), "the layout gives no two ranks other clips"
+
+    run_gloo_ranks(
+        _path_clips_worker,
+        _WORLD_SIZE,
+        str(tmp_path),
+        presharded,
+        lost,
+        pg_timeout=datetime.timedelta(seconds=30),
+        env={"DIST_SHARED_FILESYSTEM": str(int(shared))},
+    )
+
+    outcomes = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(_WORLD_SIZE)]
+    for rank, outcome in enumerate(outcomes):
+        assert outcome["opened"] == (names[rank] * 2 if rank in hashing else []), f"rank {rank}: {outcomes}"
+        assert outcome["key"] == keys[rank], f"rank {rank} mapped under another digest: {outcomes}"
+        cause = "FileNotFoundError" if rank in failing else "RuntimeError: Hashing path-backed WAV clips failed on"
+        assert (outcome["error"] or "").startswith(cause), f"rank {rank}: {outcomes}"
+        assert "clip1.wav" in outcome["error"], f"rank {rank} was not told the cause: {outcomes}"
 
 
 def _prepare_one_clip(monkeypatch, tmp_path, clip: bytes, processor=None):

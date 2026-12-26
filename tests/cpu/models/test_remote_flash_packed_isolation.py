@@ -19,7 +19,8 @@ from halo.models.attention.selection import VARLEN_ATTN_IMPLEMENTATIONS
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.segment_markers import packed_row_varlen_kwargs
 from tests.common.models import BAILING_MOE_RING_MINI
-from tests.common.packed_flash_varlen import MULTI_DOCUMENT_ROWS, VARLEN_KEYS, padding_tokenizer
+from tests.common.packed_flash_varlen import MULTI_DOCUMENT_ROWS, VARLEN_KEYS
+from tests.common.padding_tokenizer import padding_tokenizer
 from tests.common.tiny_models import TINY_BAILING_LING3_MLA_FAMILY, TINY_MOE_FAMILIES, word_level_tokenizer
 from tests.common.tokenizers import load_cached_config
 

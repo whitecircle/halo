@@ -577,7 +577,9 @@ def test_a_text_only_load_of_the_composite_saves_the_text_class(tmp_path, caplog
     assert payload["model_type"] == "nemotron_h" and payload["architectures"] == ["NemotronHForCausalLM"]
     assert not {"auto_map", "llm_config", "vision_config"} & set(payload)
     assert not [name for name in _NEMOTRON_MODULES if (export / name).exists()]
-    assert not caplog.records, "a text-only export is the intended outcome, not a degraded one"
+    assert not [record for record in caplog.records if record.name == config_export.logger.name], (
+        "a text-only export is the intended outcome, not a degraded one"
+    )
     assert AutoConfig.from_pretrained(export).to_diff_dict() == model.config.to_diff_dict()
 
 

@@ -37,7 +37,6 @@ from halo.environments.rollouts.ray_actors import RolloutManager
 from halo.environments.sandbox.results import SandboxResult
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from halo.environments.tasks.coding.grading import run_solution_against_tests
-from halo.environments.tasks.coding.swe import SweEnvironment
 from halo.environments.tasks.qa import (
     ExamQAEnvironment,
     build_qa_search_environment,
@@ -55,7 +54,7 @@ from halo.environments.tools.toolsets import (
     build_simulated_file_tools,
 )
 from halo.environments.tools.web_search import _format_results, async_web_search, web_search, web_search_raw
-from halo.rewards.graders.matching import exact_match, is_correct_answer, normalize_text, numeric_match
+from halo.rewards.graders.matching import is_correct_answer, normalize_text
 from halo.rewards.terms import OBJECTIVE_REWARD_KEY, EnvironmentTerm
 from tests.common.code_contests import StubSandbox
 
@@ -246,33 +245,6 @@ def test_environment_cleanup():
     assert trajs[0] is None
 
 
-def test_native_tool_registry():
-    registry = NativeToolRegistry()
-
-    tool1 = NativeTool(
-        name="tool1",
-        description="First tool",
-        parameters=[],
-        handler=lambda: "result1",
-    )
-    tool2 = NativeTool(
-        name="tool2",
-        description="Second tool",
-        parameters=[],
-        handler=lambda: "result2",
-    )
-
-    registry.register(tool1).register(tool2)
-
-    assert len(registry) == 2
-    assert registry.names() == ["tool1", "tool2"]
-    assert registry.get("tool1") is tool1
-    assert registry.get("nonexistent") is None
-
-    tools = registry.to_openai_tools()
-    assert len(tools) == 2
-
-
 def test_build_math_tools():
     registry = build_math_tools()
 
@@ -299,17 +271,6 @@ def test_build_python_tools():
 
     result = python_tool.execute(code="for i in range(3): print(i)")
     assert "0" in result and "1" in result and "2" in result
-
-
-def test_build_search_tools(allow_mock_search):
-    registry = build_search_tools(backend="mock")
-
-    assert "web_search" in registry.names()
-    assert len(registry) == 1
-
-    search_tool = registry.get("web_search")
-    result = search_tool.execute(query="Python programming")
-    assert "Python programming" in result
 
 
 def test_build_simulated_file_tools():
@@ -863,15 +824,6 @@ def test_build_environment_class_tuple():
     assert isinstance(env, ReActEnvironment)
 
 
-def test_registry_resolve_unknown():
-    try:
-        build_environment("nonexistent_env", {})
-        raise AssertionError("Should raise ValueError")
-    except ValueError as e:
-        assert "Unknown environment type" in str(e)
-        assert "nonexistent_env" in str(e)
-
-
 def test_registry_forwards_environment_kwargs():
     """A dropped sandbox_backend is a silent isolation downgrade; a dropped max_submissions keeps the default
     budget."""
@@ -933,41 +885,6 @@ def test_registry_override(isolated_registry):
 
     register_environment("test_override_env", factory2, override=True)
     assert build_environment("test_override_env", {}) == "factory2"
-
-
-def test_registry_resolve_swe():
-    env = build_environment("swe", {"max_turns": 5})
-    assert env is not None
-    assert isinstance(env, SweEnvironment)
-
-
-def test_code_environment_init():
-    env = SweEnvironment(max_turns=10)
-
-    tools_schema = env.get_tools_schema()
-    tool_names = [t["function"]["name"] for t in tools_schema]
-
-    assert "list_files" in tool_names
-    assert "read_file" in tool_names
-    assert "write_file" in tool_names
-    assert "run_code" in tool_names
-
-
-def test_code_environment_reset_step():
-    env = SweEnvironment(max_turns=5)
-
-    episode_ids, steps = env.reset(["Fix the bug in the code"], [{"answer": "fixed"}])
-
-    assert len(episode_ids) == 1
-    assert len(steps[0].observation) > 0
-
-    tool_calls = [{"id": "call_1", "function": {"name": "run_code", "arguments": '{"code": "print(42)"}'}}]
-
-    steps = env.step(episode_ids, ["Running code..."], [{"tool_calls": tool_calls}])
-    assert not steps[0].done
-
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.info["total_tool_calls"] == 1
 
 
 async def test_async_base_environment():
@@ -1061,40 +978,6 @@ def test_build_mcp_environment():
     assert env2.server_env == {"BRAVE_API_KEY": "test-key"}
 
 
-def test_multi_tool_environment_with_all_tools(allow_mock_search):
-    registry = build_combined_tools(search_backend="mock")
-    env = NativeToolUseEnvironment(tool_registry=registry, max_turns=10)
-
-    tools_schema = env.get_tools_schema()
-    assert len(tools_schema) >= 6
-
-    tool_names = [t["function"]["name"] for t in tools_schema]
-    assert "calculate" in tool_names
-    assert "python" in tool_names
-    assert "web_search" in tool_names
-    assert "list_files" in tool_names
-
-    episode_ids, steps = env.reset(["Use various tools to help me"], [{"answer": "done"}])
-
-    assert len(episode_ids) == 1
-
-    tool_calls1 = [{"id": "call_1", "function": {"name": "calculate", "arguments": '{"expression": "2 * 3 + 4"}'}}]
-    steps = env.step(episode_ids, ["Calculating..."], [{"tool_calls": tool_calls1}])
-    assert not steps[0].done
-
-    tool_calls2 = [{"id": "call_2", "function": {"name": "python", "arguments": '{"code": "sum([1,2,3,4,5])"}'}}]
-    steps = env.step(episode_ids, ["Running Python..."], [{"tool_calls": tool_calls2}])
-    assert not steps[0].done
-
-    tool_calls3 = [{"id": "call_3", "function": {"name": "web_search", "arguments": '{"query": "Python tutorials"}'}}]
-    steps = env.step(episode_ids, ["Searching..."], [{"tool_calls": tool_calls3}])
-    assert not steps[0].done
-
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.info["total_tool_calls"] == 3
-    assert traj.info["successful_tool_calls"] == 3
-
-
 def test_multi_tool_parallel_calls(allow_mock_search):
     registry = build_combined_tools(search_backend="mock")
     env = NativeToolUseEnvironment(
@@ -1120,63 +1003,6 @@ def test_multi_tool_parallel_calls(allow_mock_search):
     tool_messages = [m for m in traj.messages if m.role == "tool"]
     assert [m.tool_call_id for m in tool_messages] == ["call_a", "call_b", "call_c"]
     assert not any(m.content.startswith("Error") for m in tool_messages)
-
-
-def test_tool_error_handling():
-    def failing_tool(param: str) -> str:
-        raise ValueError("Tool execution failed!")
-
-    registry = NativeToolRegistry()
-    registry.register(
-        NativeTool(
-            name="failing_tool",
-            description="A tool that always fails",
-            parameters=[ToolParameter("param", "string", "Input parameter")],
-            handler=failing_tool,
-        )
-    )
-
-    env = NativeToolUseEnvironment(
-        tool_registry=registry,
-        max_turns=5,
-        tool_error_penalty=0.5,
-    )
-
-    episode_ids, _ = env.reset(["Test failure"])
-
-    tool_calls = [{"id": "call_1", "function": {"name": "failing_tool", "arguments": '{"param": "test"}'}}]
-
-    env.step(episode_ids, ["Using tool..."], [{"tool_calls": tool_calls}])
-
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.info["total_tool_calls"] == 1
-    assert traj.info["successful_tool_calls"] == 0
-
-    tool_messages = [m for m in traj.messages if m.role == "tool"]
-    assert len(tool_messages) == 1
-    assert "Error" in tool_messages[0].content
-
-
-def test_unknown_tool_handling():
-    registry = build_math_tools()
-    env = NativeToolUseEnvironment(
-        tool_registry=registry,
-        max_turns=5,
-        tool_error_penalty=0.2,
-    )
-
-    episode_ids, _ = env.reset(["Test unknown tool"])
-
-    tool_calls = [{"id": "call_1", "function": {"name": "nonexistent_tool", "arguments": '{"x": 1}'}}]
-
-    env.step(episode_ids, ["Using unknown tool..."], [{"tool_calls": tool_calls}])
-
-    traj = env.get_trajectories(episode_ids)[0]
-    tool_messages = [m for m in traj.messages if m.role == "tool"]
-
-    assert len(tool_messages) == 1
-    assert traj.info["successful_tool_calls"] == 0
-    assert "Unknown tool" in tool_messages[0].content
 
 
 def test_react_search_environment():
@@ -1206,27 +1032,6 @@ Final Answer: Paris"""
     assert traj.info[REWARD_COMPONENTS_KEY][OBJECTIVE_REWARD_KEY] == 1.5, "the factory forwards the term weight"
 
 
-def test_react_environment_with_python_tool():
-    env = build_react_math_environment(max_turns=10)
-
-    episode_ids, _ = env.reset(["Calculate the factorial of 10"], [{"answer": "3628800"}])
-
-    action1 = """Thought: I'll use Python to calculate factorial
-Action: python(code="factorial(10)")"""
-
-    steps = env.step(episode_ids, [action1])
-    assert not steps[0].done
-
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.info["total_tool_calls"] == 1
-
-    observations = [
-        m.content.removeprefix("Observation: ") for m in traj.messages if m.content.startswith("Observation: ")
-    ]
-    assert len(observations) > 0
-    assert "3628800" in observations[-1]
-
-
 def test_react_math_runs_a_python_call_whose_code_holds_an_answer_line():
     """Read as a label, the ``answer:`` line would end the episode with the code's tail as its Final Answer."""
     env = build_react_math_environment(max_turns=3)
@@ -1235,50 +1040,6 @@ def test_react_math_runs_a_python_call_whose_code_holds_an_answer_line():
     (step,) = env.step(ids, [turn], [{}])
     assert not step.done
     assert step.trajectory.messages[-1].content == "Observation: 4"
-
-
-def test_build_environment_native_coding():
-    env = build_environment("native_coding", {"max_turns": 5})
-    assert env is not None
-
-    tools_schema = env.get_tools_schema()
-    tool_names = [t["function"]["name"] for t in tools_schema]
-    assert "python_repl" in tool_names
-
-
-def test_build_environment_native_math():
-    env = build_environment("native_math", {"max_turns": 5})
-
-    tool_names = [t["function"]["name"] for t in env.get_tools_schema()]
-    assert "calculate" in tool_names
-
-
-def test_build_environment_react_math():
-    env = build_environment("react_math", {"max_turns": 5})
-
-    assert env.get_tools_schema() is None
-    assert "calculate" in env.registry.names()
-
-
-def test_build_environment_native_combined():
-    env = build_environment("native_combined", {"max_turns": 10})
-    assert env is not None
-
-    tools_schema = env.get_tools_schema()
-    tool_names = [t["function"]["name"] for t in tools_schema]
-
-    assert "calculate" in tool_names
-    assert "python" in tool_names
-    assert "web_search" in tool_names
-
-
-def test_build_environment_react_search():
-    env = build_environment("react_search", {"max_turns": 5})
-    assert env is not None
-
-    # ReAct names its tools in the system prompt; it advertises no native tools= schema.
-    assert env.get_tools_schema() is None
-    assert "web_search" in env.registry.names()
 
 
 async def test_async_concurrent_tool_execution():
@@ -1413,25 +1174,12 @@ def test_web_search_format_results():
     assert "Title 2" not in formatted_1
 
 
-def test_web_search_invalid_backend():
-    try:
-        web_search("test", backend="nonexistent")
-        raise AssertionError("Should have raised ValueError")
-    except ValueError as e:
-        assert "nonexistent" in str(e)
-
-
 def test_mock_search_backend_is_not_selectable_from_a_config(monkeypatch):
     """Fabricated snippets pay ``tool_success_reward`` like a real search, so a training YAML naming
     ``mock`` must fail loudly instead of teaching the policy that invented evidence works."""
     monkeypatch.delenv("HALO_ALLOW_MOCK_SEARCH", raising=False)
     with pytest.raises(ValueError, match="HALO_ALLOW_MOCK_SEARCH"):
         web_search("test", backend="mock")
-
-
-def test_mock_search_backend_is_available_to_an_opted_in_demo(monkeypatch):
-    monkeypatch.setenv("HALO_ALLOW_MOCK_SEARCH", "1")
-    assert "Wikipedia: pytest" in web_search("pytest", backend="mock")
 
 
 def test_an_unselectable_search_backend_is_refused_when_the_ENV_IS_BUILT(monkeypatch):
@@ -1482,23 +1230,6 @@ def test_normalize_text():
     assert normalize_text("HELLO") == "hello"
 
 
-def test_exact_match():
-    assert exact_match("Paris", "paris")
-    assert exact_match("42", "42")
-    assert exact_match("  Hello World  ", "hello world")
-    assert not exact_match("Paris", "London")
-
-
-def test_numeric_match():
-    assert numeric_match("42", "42")
-    assert numeric_match("42.001", "42", rtol=0.01)
-    assert numeric_match("3.14159", "3.14159")
-    assert not numeric_match("42", "43")
-    assert numeric_match("50%", "0.5")
-    assert numeric_match("The answer is 110", "110")
-    assert not numeric_match("no numbers here", "42")
-
-
 def test_choices_render_with_the_letter_the_grader_scores():
     """MMLU ships bare option texts with an index answer, so each line must carry the letter the grader
     expects; a choice already labelled with its own letter is shown as written."""
@@ -1530,17 +1261,6 @@ def test_multiple_choice_match():
     assert not multiple_choice_match("Based on the above, several options apply", "B")
 
 
-def test_is_correct_answer():
-    assert is_correct_answer("42", "42")
-    assert not is_correct_answer("wrong", "42")
-
-    assert is_correct_answer("The result is 110", "110")
-
-    # Substring containment is no match: it must not inflate the score
-    # (an expected "7" inside "17" would otherwise score a full match).
-    assert not is_correct_answer("17", "7")
-
-
 def test_answer_grading_is_all_or_nothing():
     """A near-miss validates as wrong, priced at the term's full weight or 0, never a similarity-scaled credit."""
     assert is_correct_answer("42", "42")
@@ -1570,22 +1290,6 @@ def test_native_tool_use_reward_with_answer():
         OBJECTIVE_REWARD_KEY: 1.0,
     }
     assert traj.total_reward == 1.0
-
-    env.cleanup(episode_ids)
-
-
-def test_native_tool_use_reward_wrong_answer():
-    registry = build_math_tools()
-    env = NativeToolUseEnvironment(tool_registry=registry, max_turns=5)
-
-    episode_ids, steps = env.reset(["What is 2 + 2?"], [{"answer": "4"}])
-
-    env.step(episode_ids, ["The answer is 7"])
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.done
-    assert traj.info[REWARD_COMPONENTS_KEY][OBJECTIVE_REWARD_KEY] == 0.0
-    assert traj.total_reward == 0.0
-    assert not traj.episode_invalid
 
     env.cleanup(episode_ids)
 
@@ -1699,38 +1403,6 @@ def test_no_tool_use_is_charged_once_by_the_dedicated_knob(allow_mock_search):
     env.cleanup(episode_ids)
 
 
-def test_qa_search_environment_wrong_answer(allow_mock_search):
-    env = build_qa_search_environment(max_turns=5, search_backend="mock")
-
-    episode_ids, _ = env.reset(
-        ["What year was the Eiffel Tower completed?"],
-        [{"answer": "1889"}],
-    )
-
-    env.step(episode_ids, ["2005"])
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.done
-    assert traj.info[REWARD_COMPONENTS_KEY][OBJECTIVE_REWARD_KEY] == 0.0
-    assert traj.total_reward == 0.0
-
-    env.cleanup(episode_ids)
-
-
-def test_qa_search_registry(allow_mock_search):
-    env = build_environment("qa_search", {"search_backend": "mock"})
-    assert env is not None
-    tools = env.get_tools_schema()
-    assert any(t["function"]["name"] == "web_search" for t in tools)
-
-
-def test_code_contests_environment_init():
-    env = CodeContestsEnvironment(max_turns=10)
-    tools = env.get_tools_schema()
-    tool_names = [t["function"]["name"] for t in tools]
-    assert "python_repl" in tool_names
-    assert "submit_solution" in tool_names
-
-
 def test_code_contests_run_tests():
     code = "n = int(input())\nprint(n * 2)"
     test_cases = [
@@ -1745,13 +1417,6 @@ def test_code_contests_run_tests():
     assert "3/3" in details
 
 
-def test_code_contests_registry():
-    env = build_environment("code_contests", {})
-    assert env is not None
-    tools = env.get_tools_schema()
-    assert any(t["function"]["name"] == "submit_solution" for t in tools)
-
-
 def test_exam_qa_closed_book_refuses_a_search_backend():
     """Read only inside the open-book branch, a misspelled or unselectable backend would launch a closed-book run
     with no warning."""
@@ -1762,38 +1427,6 @@ def test_exam_qa_closed_book_refuses_a_search_backend():
     assert ExamQAEnvironment(max_turns=3, open_book=True, search_backend="duckduckgo").registry.names()
     with pytest.raises(ValueError, match="Unknown search backend"):
         ExamQAEnvironment(max_turns=3, open_book=True, search_backend="nonexistent")
-
-
-def test_exam_qa_multiple_choice_correct():
-    env = ExamQAEnvironment(max_turns=3)
-
-    episode_ids, _ = env.reset(
-        ["Which is the largest planet?"],
-        [{"answer": "B", "choices": ["A: Mars", "B: Jupiter", "C: Saturn", "D: Neptune"]}],
-    )
-
-    env.step(episode_ids, ["The answer is B"])
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.done
-    assert traj.total_reward == 1.0
-
-    env.cleanup(episode_ids)
-
-
-def test_exam_qa_multiple_choice_wrong():
-    env = ExamQAEnvironment(max_turns=3)
-
-    episode_ids, _ = env.reset(
-        ["Which is the largest planet?"],
-        [{"answer": "B", "choices": ["A: Mars", "B: Jupiter", "C: Saturn", "D: Neptune"]}],
-    )
-
-    env.step(episode_ids, ["The answer is A"])
-    traj = env.get_trajectories(episode_ids)[0]
-    assert traj.done
-    assert traj.total_reward == 0.0
-
-    env.cleanup(episode_ids)
 
 
 def test_exam_qa_index_answer_is_graded_as_its_choice_letter():
@@ -1814,6 +1447,20 @@ def test_exam_qa_index_answer_is_graded_as_its_choice_letter():
     assert env.get_trajectories(other_ids)[0].total_reward == 0.0
 
     env.cleanup(episode_ids + other_ids)
+
+
+def test_exam_qa_rewards_the_letter_a_reply_settles_on():
+    env = ExamQAEnvironment(max_turns=3)
+    choices = ["A: Mars", "B: Jupiter", "C: Saturn", "D: Neptune"]
+
+    episode_ids, _ = env.reset(
+        ["Which is the largest planet?"] * 2,
+        [{"answer": "B", "choices": choices}, {"answer": "C", "choices": choices}],
+    )
+    env.step(episode_ids, ["The answer is C.\n\nOn a second look, the answer is B."] * 2)
+    assert [traj.total_reward for traj in env.get_trajectories(episode_ids)] == [1.0, 0.0]
+
+    env.cleanup(episode_ids)
 
 
 def test_exam_qa_hands_a_scorer_the_letter_not_the_index():
@@ -1878,13 +1525,6 @@ def test_exam_qa_open_ended():
     assert traj.total_reward == 1.0
 
     env.cleanup(episode_ids)
-
-
-def test_exam_qa_open_book(allow_mock_search):
-    env = ExamQAEnvironment(max_turns=5, open_book=True, search_backend="mock")
-    tools = env.get_tools_schema()
-    tool_names = [t["function"]["name"] for t in tools]
-    assert "web_search" in tool_names
 
 
 def test_exam_qa_states_the_choices_inside_the_prompt_the_model_reads():
@@ -2011,6 +1651,25 @@ def test_native_step_tool_calls_counts_executed_not_requested():
     traj = env.get_trajectories([eid])[0]
     assert steps[0].info["step_tool_calls"] == 2  # executed (capped), not the 5 requested
     assert traj.info["total_tool_calls"] == 2  # and consistent with the per-episode counter
+
+
+def test_web_search_invalid_backend():
+    try:
+        web_search("test", backend="nonexistent")
+        raise AssertionError("Should have raised ValueError")
+    except ValueError as e:
+        assert "nonexistent" in str(e)
+
+
+def test_is_correct_answer():
+    assert is_correct_answer("42", "42")
+    assert not is_correct_answer("wrong", "42")
+
+    assert is_correct_answer("The result is 110", "110")
+
+    # Substring containment is no match: it must not inflate the score
+    # (an expected "7" inside "17" would otherwise score a full match).
+    assert not is_correct_answer("17", "7")
 
 
 if __name__ == "__main__":

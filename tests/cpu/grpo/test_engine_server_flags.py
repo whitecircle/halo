@@ -509,6 +509,60 @@ def test_routing_replay_under_torch_compile_is_refused():
         server.close()
 
 
+@pytest.mark.parametrize("pushes_base", [True, False], ids=["weight-push", "adapter-sync"])
+@pytest.mark.parametrize("a2a_backend", ["nixl", "mooncake", "mori", "flashinfer", "pplx"])
+def test_routing_replay_under_attention_dp_is_refused_on_an_a2a_backend_that_misreads_the_routes(
+    a2a_backend, pushes_base
+):
+    """SGLang 0.5.22 reads a rank's captured routes at its offset in the gathered batch, which such a backend's
+    rank-local capture does not fill: every rank above 0 returns other tokens' routes, whether or not the run pushes
+    the base. The refusal names the flag."""
+    server = FakeSGLangServer()
+    try:
+        server.captures_routing, server.attn_dp_size, server.moe_a2a_backend = True, 2, a2a_backend
+        with pytest.raises(ValueError, match="routing_replay: rollout with attention data parallelism") as refused:
+            _verify(server, SGLangWeightSyncClient, is_moe=True, captures_routing=True, pushes_base=pushes_base)
+        message = str(refused.value)
+        assert f"--moe-a2a-backend {a2a_backend}:" in message, message
+        assert "Serve with --moe-a2a-backend none, the default, or --attn-dp-size 1" in message, message
+        _verify(server, SGLangWeightSyncClient, is_moe=True)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(
+    ("attn_dp_size", "a2a_backend"),
+    [(2, "none"), (2, "deepep"), (2, "deepep_v2"), (1, "nixl")],
+    ids=["gathered", "deepep", "deepep-v2", "no-attention-dp"],
+)
+def test_routing_replay_passes_where_the_routes_read_back_from_the_rows_captured(attn_dp_size, a2a_backend):
+    server = FakeSGLangServer()
+    try:
+        server.captures_routing, server.attn_dp_size, server.moe_a2a_backend = True, attn_dp_size, a2a_backend
+        _verify(server, SGLangWeightSyncClient, is_moe=True, captures_routing=True)
+    finally:
+        server.close()
+
+
+def test_an_sglang_reply_without_the_a2a_backend_passes_routing_replay_unread(monkeypatch):
+    """A field the reply does not carry reads as unread, as every launch flag the preflight reads does."""
+    server = FakeSGLangServer()
+    try:
+        server.captures_routing, server.attn_dp_size, server.moe_a2a_backend = True, 2, "nixl"
+        original = server.answer
+
+        def without_a2a_backend(method, path, body):
+            answered = original(method, path, body)
+            if path == "/server_info":
+                answered[1].pop("moe_a2a_backend")
+            return answered
+
+        monkeypatch.setattr(server, "answer", without_a2a_backend)
+        _verify(server, SGLangWeightSyncClient, is_moe=True, captures_routing=True)
+    finally:
+        server.close()
+
+
 def test_a_queue_cap_or_disaggregation_on_sglang_is_refused():
     """A weight push pauses SGLang by re-queuing every running request, which a full --max-queued-requests queue
     aborts; a disaggregated prefill server keeps its chunked request through the pause and fails the cache flush."""
@@ -557,6 +611,7 @@ def test_a_reply_missing_a_flag_passes_with_it_unread(engine, monkeypatch):
         server,
         client_cls,
         is_moe=True,
+        captures_routing=True,
         reasoning_consumers=("reasoning_floor",),
         sends_tools=True,
         llama_4_scale_start=_SCALE_START,
@@ -600,7 +655,9 @@ _LAUNCH_FACTS = {
     FakeSGLangServer: {
         "tp_size": 1,
         "dp_size": 1,
+        "attn_dp_size": 1,
         "pp_size": 1,
+        "moe_a2a_backend": "none",
         "max_running_requests": 256,
         "attention_backend": "flashinfer",
     },

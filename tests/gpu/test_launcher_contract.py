@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -204,6 +205,57 @@ def test_zero_visible_gpus_is_an_error_not_a_green_tier(monkeypatch):
     with pytest.raises(pytest.UsageError, match="no GPU is visible"):
         launcher.pytest_collection_modifyitems(None, items)
     assert items[0].markers == [], "nodes must not be silently skipped when no GPU is visible"
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_port_budget_counts_retries_but_not_skips_or_python_rows(monkeypatch, mixed):
+    monkeypatch.setattr(launcher, "_gpu_count", lambda: 2)
+    monkeypatch.setattr(launcher, "_server_is_up", lambda url: False)
+    monkeypatch.delenv(launcher._REQUIRE_SERVER_VAR, raising=False)
+    budget = mock.Mock()
+    monkeypatch.setattr(launcher, "_ensure_port_budget", budget)
+    specs = [
+        TestSpec(2),
+        TestSpec(2, flaky=True),
+        TestSpec(2, launcher="python"),
+        TestSpec(4),
+        TestSpec(2, markers=("vllm_server",)),
+    ]
+    cases = [launcher.GPUCase("fake/test_x.py", spec, "") for spec in specs]
+    items = [mock.Mock(callspec=SimpleNamespace(params={"gpu_case": case}), keywords={"gpu"}) for case in cases]
+    if mixed:
+        items.append(SimpleNamespace(keywords={"cpu"}))
+    config = SimpleNamespace(option=SimpleNamespace(collectonly=False))
+    launcher.pytest_collection_modifyitems(config, items)
+    budget.assert_called_once_with(4, mixed=mixed)
+
+
+@pytest.fixture
+def file_limits(monkeypatch):
+    limits = mock.Mock(RLIM_INFINITY=launcher.resource.RLIM_INFINITY)
+    monkeypatch.setattr(launcher, "os", SimpleNamespace(listdir=lambda path: range(23)))
+    monkeypatch.setattr(launcher, "resource", limits)
+    return limits
+
+
+def test_port_budget_raises_only_the_soft_limit(file_limits):
+    file_limits.getrlimit.return_value = (1024, 4096)
+    launcher._ensure_port_budget(1800)
+    needed = 1800 + 23 + launcher._LAUNCH_FD_MARGIN
+
+    file_limits.getrlimit.return_value = (4096, 4096)
+    launcher._ensure_port_budget(1800)
+    file_limits.getrlimit.return_value = (1024, 1024)
+    with pytest.raises(pytest.UsageError, match="--ulimit nofile="):
+        launcher._ensure_port_budget(1800)
+    file_limits.setrlimit.assert_called_once_with(file_limits.RLIMIT_NOFILE, (needed, 4096))
+
+
+@pytest.mark.parametrize(("hard", "expected"), [(4096, 2800), (2048, 2048), (launcher.resource.RLIM_INFINITY, 2800)])
+def test_mixed_session_preserves_room_for_cpu_ports(file_limits, hard, expected):
+    file_limits.getrlimit.return_value = (1024, hard)
+    launcher._ensure_port_budget(1776, mixed=True)
+    file_limits.setrlimit.assert_called_once_with(file_limits.RLIMIT_NOFILE, (expected, hard))
 
 
 def test_server_tier_skips_when_its_engine_is_absent_and_names_how_to_start_it():

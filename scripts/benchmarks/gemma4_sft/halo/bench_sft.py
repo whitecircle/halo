@@ -77,7 +77,6 @@ def _verify_micro_batch(ids: torch.Tensor, labels: torch.Tensor | None) -> None:
 class ProtocolBenchCallback(TrainerCallback):
     def __init__(self):
         self.t_prev = None
-        self.t_begin = None
         self.step_times, self.losses, self.grad_norms, self.step_tokens = [], [], [], []
         self._tok_at_prev = 0
 

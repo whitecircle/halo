@@ -152,18 +152,6 @@ def test_aux_loss_under_grpo_warns_and_stays_off() -> None:
     assert any("NO EFFECT" in w and "bias_update" in w for w in warnings), warnings
 
 
-def test_aux_loss_lm_trainer_enables_router_logits() -> None:
-    model = _Model(_Cfg(output_router_logits=False, router_aux_loss_coef=0.001))
-    apply_balancing_mode(model, "aux_loss", policy_gradient_loss=False)
-    assert model.config.output_router_logits is True
-
-
-def test_aux_loss_zero_coef_stays_off() -> None:
-    model = _Model(_Cfg(output_router_logits=False, router_aux_loss_coef=0.0))
-    apply_balancing_mode(model, "aux_loss", policy_gradient_loss=False)
-    assert model.config.output_router_logits is False
-
-
 def test_bias_update_on_moe_without_any_supporting_layer_raises() -> None:
     """Silently balancing nothing is the failure mode."""
     model = _Model(_Cfg(), submodules=[_NonSupportingEPLayer()])

@@ -52,7 +52,8 @@ class ParallelismArguments(ValidatedConfig):
         default=ParallelismConfig.ep_fp32_router,
         metadata={
             "help": "Keep EP router weights as FP32 masters with an FP32 routing matmul, except where FSDP2 wraps an "
-            "ep_group_size == 1 router under fsdp_shard_ep1_experts and its BF16 param policy owns the compute dtype. "
+            "ep_group_size == 1 router under fsdp_shard_ep1_experts and its BF16 param policy owns the compute dtype, "
+            "unless the family upcasts at use. "
             "fp32_non_ep_params implies it; Gemma 4 ignores it with a warning, and a run building no EP layers refuses "
             "it. "
             "See agent-docs/parallelism/expert-parallelism.md#precision-control."

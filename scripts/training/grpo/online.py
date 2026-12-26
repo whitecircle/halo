@@ -2,6 +2,8 @@
 """RLVR online GRPO against a vLLM server, scored by the config's ``rewards`` terms. Modes: EP, TP, ETP (no CP); the
 rollout server takes its own GPUs, so size the launch to the remaining ones."""
 
+import json
+
 from datasets import DatasetDict, Features, Value
 from trl import GRPOConfig
 
@@ -18,7 +20,7 @@ from halo.data.conversation import (
     resolve_conversation_feature,
     template_column_kwargs,
 )
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
+from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import blank_conversation
 from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
 from halo.data.sources.paths import TRAIN_TEST_SPLITS
@@ -40,8 +42,8 @@ from halo.entrypoints.script import (
     verify_backend_on_rank0,
     with_distributed_teardown,
 )
-from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
-from halo.environments.rollout_config import VLLM_BACKEND
+from halo.environments.episodes.reasoning_effort import stable_reasoning_effort
+from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, VLLM_BACKEND
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
@@ -82,9 +84,11 @@ def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
         )
 
         template_kwargs = chat_template_kwargs(row, interleaved_thinking=False, **template_column_kwargs(args))
-        # The run-wide steer, refused beside a per-row level; "random" samples a level per prompt, shared by its
-        # generations like env GRPO's per-group draw.
-        effort = resolve_reasoning_effort(args.reasoning_effort)
+        # The run-wide steer, refused beside a per-row level. "random" draws from the prompt itself: without a shared
+        # filesystem every node maps the rows, and one prompt's generations may span nodes.
+        effort = args.reasoning_effort
+        if effort == RANDOM_REASONING_EFFORT:
+            effort = stable_reasoning_effort(json.dumps(messages))
         if effort is not None:
             template_kwargs["reasoning_effort"] = effort
 
@@ -130,6 +134,7 @@ def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
             DatasetDict({name: split}),
             process_for_rlvr,
             filter_field="prompt",
+            num_proc=resolve_map_num_proc(args.dataset_num_proc),
             remove_columns=[column for column in split.column_names if column not in features],
             desc="Processing dataset for RLVR Online GRPO",
             cache_key_extras={

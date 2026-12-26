@@ -156,7 +156,6 @@ def _run_one_process(ctx) -> dict:
             ctx,
             backend="vllm",
             server_url=servers[0],
-            group_port=free_port(),
             layout=PolicyLayout(),
             peft=MODES[ARGS.mode].adapter,
             model_name=DENSE_MODEL,

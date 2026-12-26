@@ -39,22 +39,6 @@ def test_advantages_are_clipped_to_ten_either_way():
     )
 
 
-@pytest.mark.parametrize(
-    ("rewards", "method"),
-    [
-        pytest.param([1, 1, 1], "minmax", id="rewards0-minmax"),
-        pytest.param([1, 1, 1], "robust", id="rewards0-robust"),
-        pytest.param([1, 1, 1], "quantile_norm", id="rewards0-quantile_norm"),
-        pytest.param([1, 1, 1], "quantile_uniform", id="rewards0-quantile_uniform"),
-        pytest.param([1, 0, 0, 0], "z_norm", id="rewards3-z_norm"),
-    ],
-)
-def test_integer_rewards_with_best_completion_emphasis(method, rewards):
-    advantages = compute_group_advantages(rewards, method, best_completion_emphasis=1.5)
-    assert len(advantages) == len(rewards)
-    assert all(isinstance(a, float) for a in advantages)
-
-
 @pytest.mark.parametrize("method", METHODS)
 def test_integer_and_float_rewards_agree(method):
     as_int = compute_group_advantages([0, 1, 1, 0], method, best_completion_emphasis=1.5)
@@ -62,11 +46,9 @@ def test_integer_and_float_rewards_agree(method):
     assert as_int == pytest.approx(as_float)
 
 
-def test_degenerate_integer_group_emphasis_is_inert():
-    for method in ("minmax", "robust"):
-        assert compute_group_advantages([1, 1, 1], method, best_completion_emphasis=3.0) == pytest.approx(
-            [0.0, 0.0, 0.0]
-        )
+@pytest.mark.parametrize("method", METHODS)
+def test_degenerate_integer_group_emphasis_is_inert(method):
+    assert compute_group_advantages([1, 1, 1], method, best_completion_emphasis=3.0) == pytest.approx([0.0, 0.0, 0.0])
 
 
 def test_emphasis_still_scales_the_best_completion():

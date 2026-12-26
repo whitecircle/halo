@@ -1,12 +1,11 @@
 """The packed-row varlen sweep: a family's forward fed the collator's varlen set vs one left to derive it, and a GC
 training step. Kernels are CPU stand-ins and production patches are applied, so it rebinds process-global state: a
-fresh interpreter per family (:func:`main`, :func:`report`), reporting through one ``FINDINGS:`` line."""
+fresh interpreter per family (:func:`report`), reporting through one ``FINDINGS:`` line."""
 
 import functools
 import os
 import sys
 from collections.abc import Callable, Mapping
-from unittest.mock import MagicMock
 
 import torch
 from torch.overrides import TorchFunctionMode
@@ -19,6 +18,7 @@ from halo.data.collators.factory import select_data_collator
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import segment_markers_for
+from tests.common.padding_tokenizer import padding_tokenizer
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -67,25 +67,6 @@ PACKED_ATTN_IMPLEMENTATIONS = {"dense:gemma2": "flash_attention_2", "dense:gemma
 GC_MODES = {"off": None, "non_reentrant": False, "reentrant": True}
 # The model forward passes attention no extra kwargs, so the handed set never reaches it (Ling 2.0's remote forward).
 SET_DROPPING_FAMILIES = frozenset({"bailing_moe"})
-
-
-def padding_tokenizer() -> MagicMock:
-    tok = MagicMock()
-    tok.pad_token_id = PAD_ID
-    tok.eos_token_id = EOS_ID
-    tok.padding_side = "right"
-
-    def _pad(features, **kwargs):
-        width = max(len(f["input_ids"]) for f in features)
-        out = {"input_ids": [], "attention_mask": []}
-        for f in features:
-            ids = list(f["input_ids"])
-            out["input_ids"].append(ids + [PAD_ID] * (width - len(ids)))
-            out["attention_mask"].append([1] * len(ids) + [0] * (width - len(ids)))
-        return {key: torch.tensor(value) for key, value in out.items()}
-
-    tok.pad.side_effect = _pad
-    return tok
 
 
 def _attend(q, k, v, *, softmax_scale, causal, window_size, softcap):
@@ -495,7 +476,3 @@ def mask_probe_findings(name: str) -> list[str]:
 
 def report(findings: list[str]) -> None:
     print(FINDINGS_MARKER + "|".join(findings))
-
-
-def main(name: str) -> None:
-    report(family_findings(name))

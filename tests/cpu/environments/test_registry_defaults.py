@@ -48,6 +48,20 @@ _REQUIRES_ANSWER = {"code_contests", "codeforces", "exam_qa", "qa_search", "reac
 # The environments that register ``web_search``, with the options that make them register it.
 _SEARCH_ENV_KWARGS = {"exam_qa": {"open_book": True}, "native_combined": {}, "qa_search": {}, "react_search": {}}
 
+# The tools each environment registers. MCP's come from its server.
+_TOOLS = {
+    "code_contests": {"python_repl", "submit_solution"},
+    "codeforces": {"python_repl", "submit_solution"},
+    "exam_qa": {"web_search"},
+    "native_coding": {"python_repl"},
+    "native_combined": {"calculate", "list_files", "python", "read_file", "web_search", "write_file"},
+    "native_math": {"calculate", "python"},
+    "qa_search": {"web_search"},
+    "react_math": {"calculate", "python"},
+    "react_search": {"web_search"},
+    "swe": {"list_files", "read_file", "run_bash_command", "run_code", "write_file"},
+}
+
 # A boolean a registry factory reads before any constructor, so no class signature declares it.
 _FACTORY_BOOL_KNOBS = {"qa_search": {"include_python_tools"}}
 
@@ -233,11 +247,6 @@ def test_an_environment_takes_a_knob_at_its_bound(env_type, knob, good, read):
     assert attrgetter(read)(build_environment(env_type, {**_ENV_KWARGS[env_type], knob: good})) == good
 
 
-def test_explicit_max_turns_still_overrides():
-    env = build_environment("swe", {"sandbox_backend": "local", "max_turns": 7})
-    assert env.max_turns == 7
-
-
 @pytest.mark.parametrize("env_type", ["code_contests", "react_math"])
 def test_unknown_environment_kwarg_is_rejected(env_type):
     """A misspelled key or one meant for another ``env_type`` would otherwise parse cleanly and change nothing."""
@@ -327,6 +336,17 @@ def test_non_positive_max_turns_is_rejected(max_turns):
         build_environment("react_math", {"max_turns": max_turns})
 
 
+@pytest.mark.parametrize("env_type", sorted(_ENV_KWARGS.keys() - {"mcp"}))
+def test_every_environment_registers_its_tools_and_advertises_them_the_way_its_protocol_reads_calls(env_type):
+    env = build_environment(env_type, {**_ENV_KWARGS[env_type], **_SEARCH_ENV_KWARGS.get(env_type, {})})
+    assert set(env.registry.names()) == _TOOLS[env_type]
+    schema = env.get_tools_schema()
+    if env_type.startswith("react_"):
+        assert schema is None and all(name in env.system_prompt for name in _TOOLS[env_type])
+    else:
+        assert {tool["function"]["name"] for tool in schema} == _TOOLS[env_type]
+
+
 def test_the_reward_defaults_to_the_environment_term_alone():
     """An env config naming no ``reward_terms`` prices the environment's grade at weight 1, exponent 1, and a
     per-env reward knob is refused as an unknown option."""
@@ -343,14 +363,6 @@ def test_environment_config_yaml_path_defers_to_class_default():
     assert "max_turns" not in cfg.to_env_config()
     env = build_environment(cfg.environment_type, cfg.to_env_config())
     assert env.max_turns == 15
-
-
-def test_environment_config_explicit_max_turns_overrides():
-    cfg = EnvironmentConfig(
-        environment_type="code_contests", max_turns=12, environment_kwargs={"sandbox_backend": "local"}
-    )
-    env = build_environment(cfg.environment_type, cfg.to_env_config())
-    assert env.max_turns == 12
 
 
 if __name__ == "__main__":

@@ -27,6 +27,8 @@ MAPPING_ONLY = (
     "glm/glm4.7-reasoning-effort.jinja",
     "glm/glm5.3-reasoning-effort.jinja",
     "gemma4/gemma4-reasoning-effort.jinja",
+    "muse-glimmer/muse-glimmer-reasoning-effort.jinja",
+    "muse-spark/muse-spark-fixed-date.jinja",
 )
 # Templates that write wire-form text as it is stored.
 TEXT_WRITING = ("qwen3/qwen3-native.jinja", "gpt-oss/gpt-oss-harmony.jinja")
@@ -58,7 +60,12 @@ TEXT_WRITING_TEMPLATE = (
 
 ARGUMENTS = {"pattern": "a|b", "ignore_case": True, "context_lines": 2}
 WIRE_ARGUMENTS = json.dumps(ARGUMENTS, separators=(",", ":"))
-TOOLS = [{"type": "function", "function": {"name": "grep", "parameters": {"type": "object", "properties": {}}}}]
+TOOLS = [
+    {
+        "type": "function",
+        "function": {"name": "grep", "description": "Search.", "parameters": {"type": "object", "properties": {}}},
+    }
+]
 FOUND, LOST = {"role": "assistant", "content": "found"}, {"role": "assistant", "content": "lost"}
 
 
