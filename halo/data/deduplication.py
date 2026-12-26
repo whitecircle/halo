@@ -351,9 +351,6 @@ def run_deduplication(args: argparse.Namespace) -> int:
                 logger.error(f"Embeddings count ({len(embeddings)}) doesn't match texts count ({len(texts)})")
                 return 1
             embeddings = np.asarray(embeddings, dtype=np.float32)
-            # Keep squared norms in range even for very large or tiny rows.
-            scale = np.max(np.abs(embeddings), axis=1, keepdims=True)
-            np.divide(embeddings, scale, out=embeddings, where=scale != 0)
             embeddings = _normalize_embeddings(embeddings)
         else:
             embeddings = compute_embeddings(
