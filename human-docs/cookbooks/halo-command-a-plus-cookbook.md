@@ -15,8 +15,8 @@ lists the supported modes. The scripts refuse online RL
 - **GPUs:** eight B300s at EP8, 16 experts per GPU, 1,024 tokens.
 - **Disk:** 438 GB for the download, and around the same for each full save.
 - **What ran:** EP8 on the full checkpoint, on Halo 1.0.0 or earlier. At 1,024 tokens it peaked at about 255
-  GiB of the B300's 267.7 GiB, with FA2 attention. The FA4 shape that the recipe uses now has not been run on
-  the release, and its speed is unmeasured. All other modes, including LoRA, have only passed GPU tests on a
+  GiB of the B300's 267.7 GiB, with FA2 attention. The FA4 shape that the recipe uses has not been run on the
+  release, and its speed is unmeasured. All other modes, including LoRA, have only passed GPU tests on a
   tiny model, so you should try a short run first.
 
 ## Recipes

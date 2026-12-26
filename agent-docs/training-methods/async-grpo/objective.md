@@ -35,7 +35,7 @@ A boundary is either a prefix render that is verified to be an exact prefix, or 
 
 Boundaries are not carried over from one turn to the next, since BPE merges the role header with the first token of each turn differently.
 
-`train_on_sampled_tokens: false` forces the single-row path and disables the importance-sampling correction, so batches are trained uncorrected, with a warning. This is refused wherever [forced reasoning closes](#forced-reasoning-closes) require the correction, and also under an environment whose view rewrites earlier turns. Both are checked at construction, and by the script before the model loads.
+`train_on_sampled_tokens: false` forces the single-row path and disables the importance-sampling correction, so batches are trained uncorrected, with a warning. This is refused at construction wherever [forced reasoning closes](#forced-reasoning-closes) require the correction. It is also refused under an environment whose view rewrites earlier turns, at construction and by the script before the model loads.
 
 ## Importance sampling correction
 

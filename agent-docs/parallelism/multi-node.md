@@ -234,7 +234,8 @@ does the same on EFA), so set them in the launcher.
 Every Halo image, including the vLLM and SGLang servers, ships one pinned GIN-capable `aws-ofi-nccl`
 build ([Docker → RDMA](../infrastructure/docker.md#rdma-networking-infiniband-and-efa)) under NCCL's
 default plugin name. NCCL tries it on every host. When libfabric finds no provider, NCCL falls back
-to the built-in transports (IB, sockets). The images also set `NCCL_IB_HCA=mlx5`.
+to the built-in transports (IB, sockets). The training images also set
+`NCCL_IB_HCA=mlx5`.
 
 The NGC base image's `/etc/shinit_v2` sets `NCCL_NET_PLUGIN=ofi` when it detects EFA hardware. It
 only does this for a shell that sources the file. An EFA job therefore sets the variable itself. It
@@ -462,8 +463,8 @@ live multi-rank job runs `verify_mnnvl_prerequisites`, which raises a `ValueErro
 rank that fails if any rank has no IMEX channels, reports an NVLink fabric registration other than
 `COMPLETED` ("Fabric State" in `nvidia-smi`), or sees no fabric clique.
 
-If you do not have these, you get a failure deep inside the first collective, because you have
-declared cross-OS-node NVLink P2P, and it does not work. At or below the threshold, you only get the
+Halo checks this at startup, because without these the declared cross-OS-node NVLink P2P would fail deep
+inside the first collective. At or below the threshold, you only get the
 warning about `NVLINK_DOMAIN_SIZE` being unset. Outside of a live job, the same check only logs.
 
 > [!WARNING]

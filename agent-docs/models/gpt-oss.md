@@ -101,7 +101,7 @@ The SFT recipes use the releases as OpenAI publishes them, `openai/gpt-oss-20b` 
 
 Every save of the full model is a plain bf16 model, because the loaded config drops `quantization_config`. You can use stock `from_pretrained` to load it back, but only once it is whole. A gathered save is whole as is. A sharded save is whole once you run `merge_ep_shards.py` on it. A pipeline-parallel save on per-node storage is whole once you merge the directories of all nodes with `merge_pp_stages.py`. If you save an adapter, the output only contains the adapter weights.
 
-On a GPU host where `kernels` imports, as is the case in the Halo images, transformers would keep the experts in MXFP4. So for any checkpoint that declares MXFP4, `from_pretrained_verified` passes `Mxfp4Config(dequantize=True)` to `from_pretrained`. That applies to all whole-model loads, so anywhere you use tensor or context parallelism without an EP group, ep1, or EP with `ep_lazy_loading: false`.
+On a GPU host where `kernels` imports, as is the case in the Halo images, transformers would keep the experts in MXFP4. So for any checkpoint that declares MXFP4, `from_pretrained_verified` passes `Mxfp4Config(dequantize=True)` to `from_pretrained`. That applies to all whole-model loads: ep1, EP with `ep_lazy_loading: false`, and tensor or context parallelism without an EP group.
 
 Every rank then has to stage the whole decoded model. Loading gpt-oss-20b at EP8 on 8× H200 takes about 855 s this way, and 5 s with lazy loading. The worst rank uses 50.5 GB of host memory at the peak, and 6.44 GB with lazy loading. These are two runs each, with a warm page cache.
 

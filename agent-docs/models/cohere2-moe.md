@@ -119,8 +119,8 @@ text pipeline, which supports packing, but image datasets use the VLM processor 
   `weight_sync_refusal`, because no end-to-end sync has been validated on either pinned engine
   ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 - Liger is used for the fused SwiGLU (`Cohere2MoeMLP`, the dense and shared-expert path), cross-entropy,
-  and the norm if the checkpoint sets `rms_norm_eps`. If the checkpoint is a text-only `cohere2_moe`,
-  the fused loss is used as well ([Liger Kernels](../optimization/liger-kernels.md#supported-models)).
+  and the norm if the checkpoint sets `rms_norm_eps`. On a text-only `cohere2_moe` checkpoint the fused loss is
+  available too, and is off by default ([Liger Kernels](../optimization/liger-kernels.md#supported-models)).
 
 ## Configs
 

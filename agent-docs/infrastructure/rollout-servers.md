@@ -1129,7 +1129,7 @@ does not change anything else. You do not need it for a same-host stack (see
 training images (upstream's wheel trails `uv.lock`'s pin), installs the EFA userspace and applies the loader
 patches an online update needs ([above](#which-families-each-engine-serves)).
 
-Another patch is in the prefill result loop. When a request is retracted while its prefill runs, the loop now
+Another patch is in the prefill result loop. When a request is retracted while its prefill runs, the patched loop
 steps its log-prob offset over it. Upstream leaves the offset behind, so each later request in the batch reads
 another request's log-probs and the `isr_engine_reference` re-score is silently wrong.
 

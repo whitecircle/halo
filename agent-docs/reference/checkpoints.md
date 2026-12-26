@@ -958,10 +958,10 @@ includes the case where its own shard is empty, as with an expert-only LoRA peer
 hold. An optimizer that has never taken a step is saved as zero-initialized, rather than empty. A run in which
 all EP-layer parameters are frozen does not read a writer's shard.
 
-If you resume a run and a peer's node does not have the shard it would read from the writer, it raises an
-error. A stateless optimizer (plain SGD) does not write any state on any rank, so all of its peers also read
-from the writer's shard. If that shard is missing, you can set `allow_optimizer_warm_restart: true` and lose
-nothing.
+If you resume a run and a peer's node does not have the shard it would read from the writer, it raises an error. A
+stateless optimizer (plain SGD) does not write any state on any rank, so all of its peers also read from the
+writer's shard. For that optimizer alone, `allow_optimizer_warm_restart: true` loses nothing when the shard is
+missing. Any other optimizer would lose its state.
 
 The dedup only works if the output filesystem is shared. If it is per-node, every rank writes its own copy and
 the save warns once. `expert_replica_size` in the fingerprint is the number of shards that were collapsed into

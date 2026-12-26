@@ -186,7 +186,7 @@ It requires `use_chunked_grpo_logprobs: true` and is refused with SDPG. See [Pac
 
 TRL generates through `TrlVLLMClient` (`halo/trainers/grpo/rollout/trl_vllm_client.py`), which sends one batched `/v1/completions` request per round, bounded by `HALO_VLLM_GENERATION_TIMEOUT_SECONDS`. The completion ids are the ids that the server sampled (`return_token_ids`). If a server doesn't return them, the client raises an error, because it does not re-tokenize the text.
 
-TRL's `vllm_structured_outputs_regex` is passed to vLLM as `structured_outputs.regex`. This route only supports text, so passing a prompt with an image in it raises an error.
+TRL's `vllm_structured_outputs_regex` is passed to vLLM as `structured_outputs.regex`. The `/v1/completions` route only supports text, so passing a prompt with an image in it raises an error.
 
 Before the trainer is constructed, every rank raises if `max_prompt_length + max_completion_length` is more than the served `max_model_len`.
 

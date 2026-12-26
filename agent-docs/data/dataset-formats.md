@@ -643,8 +643,8 @@ model_supports_system_role: false   # merge system message into first user messa
 The bundled templates are in `jinja-templates/<family>/`. The training templates are stripped down:
 `*-instruct.jinja` for single turn, and `*-multiturn.jinja` or `*-chat.jinja` for multi-turn. The
 `*-native.jinja` templates for Qwen3, Qwen3.5/3.6, GLM and Ling are the upstream ones, verbatim, and include
-system messages, tools and thinking. Pin one of these whenever the training render must match serving
-byte-for-byte.
+system messages, tools and thinking. Each one is only for its own family. Whenever the training render must
+match serving byte-for-byte, pin the template that your model is served with.
 
 There are two templates for GPT-OSS. `gpt-oss-harmony.jinja` is the upstream template with
 [two deviations](../models/gpt-oss.md#chat-template), and `gpt-oss-multiturn.jinja` is the SFT form, which

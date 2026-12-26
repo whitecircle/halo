@@ -100,7 +100,7 @@ You can use `--tokenizer_backend gigatoken` to encode text to ids using the [gig
 
 When you pass `--train_on_completions_only`, the script bakes the completion-only `labels` into the saved dataset. These labels follow the span policy that the artifact's own runtime collator applies, in `mask_batch_to_completion_spans`, which trains on the marker tokens and, when searching for a turn's terminator, stops at the start of the next marker or the next turn of a different role. After a block that the template writes into the model's own turn, like Gemma 4's tool reply ([Collators](collators.md#eos-pad-and-the-response-template)), the span restarts.
 
-The policy depends on `--pack_sequences`. Without it, the collator uses `PADDED_SPAN_POLICY`, which has no end-of-sequence fallback. With it, the collator uses `PACKED_SPAN_POLICY`, which ends a turn that has no terminator anywhere, and no turn of another role after it, at the end of the sequence.
+The policy depends on `--pack_sequences`. Without it, the script uses `PADDED_SPAN_POLICY`, which has no end-of-sequence fallback. With it, the script uses `PACKED_SPAN_POLICY`, which ends a turn that has no terminator anywhere, and no turn of another role after it, at the end of the sequence.
 
 So when you preprocess and then train, you have the same loss masks in training as you would get if you had not preprocessed. The same is true of image tokens, which are masked after the span refill in both training paths.
 

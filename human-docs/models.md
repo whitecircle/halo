@@ -55,8 +55,8 @@ Flash, Nemotron 3.5 Super VL, Qwen3.5/3.6, Qwen3.8-Flash-Next and Qwen3-VL are n
 Halo loads the full model, vision and text together, and uses the data path that matches your
 dataset, not the checkpoint:
 
-- If a row contains images, then it trains with the VLM pipeline, which uses standard padding. You
-  can't pack images.
+- If your dataset has images, the whole run trains with the VLM pipeline, which uses standard padding.
+  You can't pack it.
 - If your dataset is text-only, then it trains on the same checkpoint with the text pipeline, and
   you can pack.
 
