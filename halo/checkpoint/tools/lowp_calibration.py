@@ -168,12 +168,6 @@ def expert_site_position(module: str, sites: dict, loaded: str) -> tuple[str | N
     return site, int(match["index"]), position
 
 
-def _expert_site(module: str, sites: dict, loaded: str) -> tuple[str | None, int]:
-    """``(site, expert index)`` an expert's projection reads its input scale from (:func:`expert_site_position`)."""
-    site, index, _position = expert_site_position(module, sites, loaded)
-    return site, index
-
-
 @dataclass(frozen=True)
 class SiteRead:
     """Where a module reads what a pass wrote for it: the ``site``, the expert ``index`` there (0 for a dense site), its

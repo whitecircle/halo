@@ -43,8 +43,8 @@ from halo.checkpoint.tools.lowp_calibration import (
     DENSE_SITE,
     EXPERTS_SITE,
     CalibrationSite,
-    _expert_site,
     calibrated_input_scales,
+    expert_site_position,
     write_calibration,
 )
 from halo.checkpoint.tools.lowp_export import quantize_checkpoint
@@ -801,9 +801,11 @@ def test_every_expert_container_spelling_reads_its_layers_site(container):
     loads into where its stored path differs."""
     sites = {"m.layers.1.mlp.gate_up_proj": {}, "m.layers.1.mlp.down_proj": {}}
     loaded = f"m.layers.1.mlp.{container}.gate_up_proj"
-    assert _expert_site(f"m.layers.1.mlp.{container}.3.up_proj", sites, loaded) == ("m.layers.1.mlp.gate_up_proj", 3)
+    up = expert_site_position(f"m.layers.1.mlp.{container}.3.up_proj", sites, loaded)
+    assert up == ("m.layers.1.mlp.gate_up_proj", 3, 1)
     loaded = f"m.layers.1.mlp.{container}.down_proj"
-    assert _expert_site(f"m.layers.1.ffn.{container}.2.down_proj", sites, loaded) == ("m.layers.1.mlp.down_proj", 2)
+    down = expert_site_position(f"m.layers.1.ffn.{container}.2.down_proj", sites, loaded)
+    assert down == ("m.layers.1.mlp.down_proj", 2, 2)
 
 
 def test_a_module_the_flags_keep_in_high_precision_exports_without_a_scale(tmp_path):

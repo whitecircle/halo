@@ -15,7 +15,6 @@ from halo.kernels.lowp.quantization import (
     E2M1_MAX,
     E4M3_MAX,
     FORMAT_BLOCK_SIZE,
-    BlockScaledTensor,
     e2m1_codes,
     e2m1_round,
     e8m0_scale,
@@ -83,23 +82,6 @@ class GptqCodes:
     scales: torch.Tensor
     global_scale: torch.Tensor | None
     clips: int
-
-    def partition(self, entry: int, rows: slice) -> BlockScaledTensor:
-        """Rows ``rows`` of batch entry ``entry`` as the :class:`BlockScaledTensor` the format's quantizer returns for a
-        ``[rows, C]`` weight blocked along its last axis: codes packed two per byte, low nibble first."""
-        code = self.codes[entry, rows]
-        packed = (code[..., 0::2] | (code[..., 1::2] << 4)).to(torch.uint8)
-        global_scale = None if self.global_scale is None else self.global_scale[entry].reshape(()).clone()
-        fmt = "mxfp4" if global_scale is None else "nvfp4"
-        return BlockScaledTensor(
-            packed.contiguous(),
-            self.scales[entry, rows].contiguous(),
-            FORMAT_BLOCK_SIZE[fmt],
-            axis=1,
-            packed=True,
-            pow2_scale=fmt == "mxfp4",
-            global_scale=global_scale,
-        )
 
 
 def _code_values(codes: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:

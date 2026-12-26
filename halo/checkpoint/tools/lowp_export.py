@@ -996,7 +996,7 @@ def _reject_uncalibratable_export(fmt: str, export_format: ExportFormat, dequant
         )
 
 
-def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None, export_format: ExportFormat) -> None:
+def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None) -> None:
     """Refuse a ``--rounding`` the export cannot honor. Ahead of any read."""
     if rounding not in ROUNDINGS:
         raise ValueError(f"unknown rounding {rounding!r} (expected one of {list(ROUNDINGS)})")
@@ -1152,7 +1152,7 @@ def quantize_checkpoint(
         raise ValueError(f"unknown export_format {export_format!r} (expected one of {list(get_args(ExportFormat))})")
     if calibration_dir is not None:
         _reject_uncalibratable_export(fmt, export_format, dequantized)
-    _reject_unroundable_export(fmt, rounding, gptq_dir, export_format)
+    _reject_unroundable_export(fmt, rounding, gptq_dir)
     if compute_dtype is None:
         compute_dtype = _recorded_compute_dtype(input_dir, trust_remote_code=trust_remote_code)
     if compute_dtype == torch.float16:

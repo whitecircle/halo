@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from halo.checkpoint.tools.lowp_export import _share_global_scale
-from halo.kernels.lowp.gptq import GPTQ_FORMATS, HessianAccumulator, gptq_round
+from halo.kernels.lowp.gptq import GPTQ_FORMATS, GptqCodes, HessianAccumulator, gptq_round
 from halo.kernels.lowp.quantization import (
     E2M1_LEVELS,
     E2M1_MAX,
@@ -63,6 +63,22 @@ def _spans(partitions):
         start += rows
 
 
+def _partition(result: GptqCodes, entry: int, rows: slice) -> BlockScaledTensor:
+    """Rows ``rows`` of batch entry ``entry`` as the format's quantizer returns a ``[rows, C]`` weight blocked along its
+    last axis: codes packed two per byte, low nibble first."""
+    code = result.codes[entry, rows]
+    fmt = "mxfp4" if result.global_scale is None else "nvfp4"
+    return BlockScaledTensor(
+        (code[..., 0::2] | (code[..., 1::2] << 4)).to(torch.uint8),
+        result.scales[entry, rows],
+        FORMAT_BLOCK_SIZE[fmt],
+        axis=1,
+        packed=True,
+        pow2_scale=fmt == "mxfp4",
+        global_scale=None if result.global_scale is None else result.global_scale[entry],
+    )
+
+
 def _same(a: BlockScaledTensor, b: BlockScaledTensor) -> bool:
     global_same = (a.global_scale is None) == (b.global_scale is None) and (
         a.global_scale is None or torch.equal(a.global_scale.float(), b.global_scale.float())
@@ -84,7 +100,7 @@ def test_a_diagonal_hessian_rounds_to_nearest_bit_for_bit(fmt):
     nearest = _round_to_nearest(fmt, weight, partitions)
     for entry in range(EXPERTS):
         for part, (start, rows) in enumerate(_spans(partitions)):
-            assert _same(result.partition(entry, slice(start, start + rows)), nearest[entry][part]), (entry, part)
+            assert _same(_partition(result, entry, slice(start, start + rows)), nearest[entry][part]), (entry, part)
 
 
 @pytest.mark.parametrize("fmt", GPTQ_FORMATS)
@@ -113,7 +129,9 @@ def test_a_correlated_hessian_lowers_the_layer_output_error(fmt):
     result = gptq_round(weight, hessian, fmt, partitions)
     nearest = _round_to_nearest(fmt, weight, partitions)
     for entry in range(EXPERTS):
-        gptq = torch.cat([dequantize(result.partition(entry, slice(s, s + n))) for s, n in _spans(partitions)]).float()
+        gptq = torch.cat(
+            [dequantize(_partition(result, entry, slice(s, s + n))) for s, n in _spans(partitions)]
+        ).float()
         rtn = torch.cat([dequantize(part) for part in nearest[entry]]).float()
         reference = inputs[entry] @ weight[entry].T
         gptq_error = (inputs[entry] @ gptq.T - reference).square().sum()
