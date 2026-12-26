@@ -204,8 +204,9 @@ training state, because it would be public with the weights:
   with a bias);
 - `reference_logps.pt` (DPO/KTO `precompute_ref_log_probs`, or offline GRPO full
   fine-tuning at `kl_beta > 0`);
-- `prefetch_pending-*.pt` (async GRPO, on every rank): with prefetch on, the
-  drawn but untrained prompts, answers included;
+- `prefetch_pending-*.pt` (async GRPO, on every rank): a mid-round save includes the scored prompts
+  and completions even with prefetch off. With prefetch on, the file also holds pending prompts and
+  their answers;
 - `resume_adapter/` and `resume_adapter.json` (`merge_expert_lora_on_save` or
   embedding LoRA).
 
