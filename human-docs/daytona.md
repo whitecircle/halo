@@ -1,23 +1,23 @@
 # Running Halo on Daytona
 
-`--halo-rollout-backend daytona` runs the code that environmental GRPO's policy
-writes in [Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes/) instead of
-on your training host. A Daytona GPU sandbox can also run training itself from Halo's
-prebuilt image; the recipe below uses one machine of up to 8 GPUs.
+With `--halo-rollout-backend daytona`, the code that environmental GRPO's policy writes runs in
+[Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes/) instead of on your training host. You
+can also run training itself in a Daytona GPU sandbox using Halo's prebuilt image. The training
+recipe below uses one machine of up to 8 GPUs.
 
 ## Environmental GRPO with Daytona sandboxes
 
-The trainer and the rollout servers stay on your 8-GPU host. Each test run
-and each submission grade gets its own Daytona sandbox, with its network
-blocked, deleted when the call ends. The policy's programs can't read your
-host's files or `.env` secrets, which the default `local` sandbox exposes.
+The trainer and rollout servers stay on your 8-GPU host, but each test run and each submission grade
+gets its own Daytona sandbox, which has its network blocked and is deleted when the call ends. The
+policy's programs can't read your host's files or `.env` secrets, which the default `local` sandbox
+exposes.
 
 This example trains Qwen3.6-35B-A3B on code contests with LoRA at EP4. Read
-[Before a GRPO run](cookbooks/README.md#before-a-grpo-run) first: the recipe's
-`dataset` is a placeholder, and its judge reward needs `OPENROUTER_API_KEY`.
+[Before a GRPO run](cookbooks/README.md#before-a-grpo-run) first, because the recipe's `dataset` is
+a placeholder and its judge reward needs `OPENROUTER_API_KEY`.
 
-1. Add the keys to the repo-root `.env`, which the training container reads
-   through `--env-file .env`. The recipe logs to W&B:
+1. Add the keys to the `.env` file in the repo root, which the training container reads with
+   `--env-file .env`. The recipe logs to W&B:
 
    ```bash
    DAYTONA_API_KEY=dtn_...
@@ -40,22 +40,33 @@ This example trains Qwen3.6-35B-A3B on code contests with LoRA at EP4. Read
      docker compose -p qwen36-rollout-1 -f docker-compose.vllm.yml up -d vllm-server
    ```
 
-3. In the training container, copy the recipe, set its `dataset`, and launch
-   the trainer on GPUs 0–3:
+3. In the training container, copy the recipe:
 
    ```bash
    cp examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-code-contests-lora-ep4.yaml qwen3.6-grpo.yaml
+   ```
+
+   Set its `dataset`, then launch the trainer on GPUs 0–3:
+
+   ```bash
    CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
      halo launch grpo/environmental qwen3.6-grpo.yaml -n 4 \
      --halo-rollout-backend daytona \
      --output_dir=/data/checkpoints/qwen3.6-35b-a3b-grpo-daytona
    ```
 
-Size the run to your Daytona quota. The recipe runs up to 50 episodes at once
-(`max_concurrent_rollouts`). Each sandbox has the default `daytona-medium`
-size of 2 vCPUs and 4 GiB, so 50 sandboxes need 100 vCPUs and 200 GiB. Past the
-quota, a create fails and its episode is voided. Lower `max_concurrent_rollouts`
-or raise the quota.
+Size the run to your Daytona quota. `max_concurrent_rollouts: 50` caps the number of episodes in
+flight for a round on each of the recipe's four ranks, so an eval round runs 200 episodes at once.
+Prefetch rolls out the next training round alongside it, 24 episodes per rank
+(`gradient_accumulation_steps: 24`), so up to 296 episodes run at once, each using at most one
+sandbox at a time. Each sandbox is the default `daytona-medium`, 2 vCPUs and 4 GiB, so 296 sandboxes
+need 592 vCPUs and 1,184 GiB. If you exceed your quota, a create fails and its episode is voided.
+
+If your quota is smaller, either raise it or lower `max_concurrent_rollouts` and
+`eval_rollout_batch_size` together, since the trainer refuses an eval round larger than the cap. If
+the cap is below a rank's Ray actor count, it is raised to that count. The recipe's
+`rollout_actor_budget: 128` gives each of the four ranks 32 actors, so lower the budget too if you
+want a cap under 32.
 
 To change the snapshot or the timeouts, set `sandbox_backend: daytona` and
 `sandbox_options` under `environment_kwargs`
@@ -63,10 +74,10 @@ To change the snapshot or the timeouts, set `sandbox_backend: daytona` and
 
 ## Training in a GPU sandbox
 
-Halo's images cover Daytona's `B300`, `B200`, `H200` and `H100` GPU types. The
-driver below creates the sandbox with `auto_delete_interval=0`, which Daytona
-asks of a GPU sandbox, so stopping it deletes it and its disk: write checkpoints
-to a Daytona volume or push them to the Hub.
+Halo's images work with Daytona's `B300`, `B200`, `H200` and `H100` GPU types. The driver below
+creates the sandbox with `auto_delete_interval=0`, which Daytona requires for GPU sandboxes, so
+stopping the sandbox deletes it and its disk. Write checkpoints to a Daytona volume or push them to
+the Hub.
 
 Use `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` for B300 and B200 and
 `public.ecr.aws/whitecircle/halo:hopper-1.3.1` for H200 and H100.
@@ -77,9 +88,9 @@ This recipe fine-tunes Qwen3-4B on UltraChat on one 8× B300 sandbox and pushes
 the model to the Hub. You need `DAYTONA_API_KEY` and an `HF_TOKEN` with write
 access.
 
-1. Save the training config as `qwen3-4b-daytona.yaml`. It is the shipped
-   `examples/sft/qwen3/qwen3-4b-ultrachat.yaml` with its output on the volume,
-   a push to the Hub and no W&B logging:
+1. Save the training config as `qwen3-4b-daytona.yaml`. This is the shipped
+   `examples/sft/qwen3/qwen3-4b-ultrachat.yaml` with its output on the volume, a push to the Hub and
+   no W&B logging:
 
    ```yaml
    model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
@@ -219,24 +230,24 @@ access.
 The config pushes the model to the Hub under `hub_model_id`, and the run writes
 its checkpoints and `logs/qwen3-4b-daytona.log` to the `halo-runs` volume.
 
-- For H100 or H200, use the `hopper-1.3.1` image and that `GpuType`. For fewer
-  GPUs, lower `GPUS`. The snapshot name carries the size, so each size gets its
-  own snapshot.
-- The Hub cache and `TMPDIR` go on the sandbox disk. The volume is a FUSE mount
-  over object storage and is too slow for them.
-- Daytona sizes `/dev/shm`, and you can't pass `--shm-size`. The first `exec`
-  prints its size: NCCL between 8 GPUs fails on 64 MB.
+- Use the `hopper-1.3.1` image and the matching `GpuType` on H100 or H200. Lower `GPUS` for fewer
+  GPUs. The snapshot name contains the size, so each size gets its own snapshot.
+- The Hub cache and `TMPDIR` are placed on the sandbox disk, as the volume is a FUSE mount over
+  object storage and too slow for them.
+- Daytona sets the size of `/dev/shm`, and you can't pass `--shm-size`. The first `exec` prints the
+  size, because NCCL between 8 GPUs fails with 64 MB.
 - To read a checkpoint from the volume, mount it in a small CPU sandbox and call
   `sandbox.fs.download_file(...)`.
 
 ### Limits
 
-- **One machine.** The recipe runs in one sandbox. For more than 8 GPUs, use
-  [Clusters and multi-node](clusters.md) or [Modal](modal.md#multi-node-training).
-- **No GRPO trainer in a sandbox.** Online and environmental GRPO need a rollout
-  server in its own container next to the trainer, and a sandbox runs only
-  one container. Run the trainer on your own GPUs as in
-  [Environmental GRPO with Daytona sandboxes](#environmental-grpo-with-daytona-sandboxes).
+- **One machine.** The recipe runs in a single sandbox, so use
+  [Clusters and multi-node](clusters.md) or [Modal](modal.md#multi-node-training) for more than 8
+  GPUs.
+- **No GRPO trainer in a sandbox.** Online and environmental GRPO need a rollout server running in
+  its own container, next to the trainer, and a sandbox only runs one container. Follow
+  [Environmental GRPO with Daytona sandboxes](#environmental-grpo-with-daytona-sandboxes) to run the
+  trainer on your own GPUs.
 
 See also [Installation](installation.md), [Rollout servers](rollout-servers.md)
 and [Checkpoints](checkpoints.md).

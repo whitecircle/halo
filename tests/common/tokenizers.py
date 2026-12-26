@@ -12,6 +12,7 @@ from huggingface_hub import try_to_load_from_cache
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer, GenerationConfig
 from transformers.utils.chat_template_utils import _compile_jinja_template
 
+import halo.models.upstream.qwen4_processor  # noqa: F401  registers Qwen4's processor before AutoProcessor resolves
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.env import env_flag
 from tests.common.hub_seed import GATED_REPOS, is_hub_repo, seed_repos

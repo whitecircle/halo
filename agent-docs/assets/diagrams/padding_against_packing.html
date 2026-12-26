@@ -315,7 +315,8 @@
   drawRows(document.getElementById("rows"), {
     columns: [
       { id: "positions", name: "Positions in the step", of: "Tokens every GEMM runs on" },
-      { id: "time", name: "Step time", of: "Milliseconds" },
+      // The phases in bar order, so a segment's place in its bar names it.
+      { id: "time", name: "Step time", of: `${PHASES.map((phase, i) => (i === 0 ? phase.name : phase.name.toLowerCase())).join(", ")}, in ms` },
       { id: "rate", name: "Real tokens per second", of: "Of the whole step" },
     ],
     groups: [{

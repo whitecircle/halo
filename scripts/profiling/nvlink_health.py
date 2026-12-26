@@ -84,7 +84,7 @@ def link_counters(gpu: int) -> dict[int, dict[str, int]]:
 
 
 def link_speeds(gpu: int) -> dict[int, str]:
-    """``{link_index: "53.125 GB/s"}`` for the links that are up."""
+    """Speed or inactive marker for each link listed by ``nvlink -s``."""
     speeds = {}
     for line in _nvidia_smi("nvlink", "-s", "-i", str(gpu)).splitlines():
         match = re.search(r"Link (\d+):\s*(.+)", line)
@@ -128,10 +128,30 @@ def collect() -> dict[int, dict[int, dict]]:
     report: dict[int, dict[int, dict]] = {}
     for gpu in range(gpu_count()):
         speeds = link_speeds(gpu)
+        counters = link_counters(gpu)
         report[gpu] = {}
-        for link, counters in link_counters(gpu).items():
+        for link in sorted(speeds.keys() | counters.keys()):
             speed = speeds.get(link, "down")
-            report[gpu][link] = {**assess_link(counters), "speed": speed, "active": is_active_speed(speed)}
+            active = is_active_speed(speed)
+            if link in counters:
+                try:
+                    assessment = assess_link(counters[link])
+                except RuntimeError as exc:
+                    raise RuntimeError(f"GPU {gpu} link {link}: {exc}") from exc
+            elif active:
+                raise RuntimeError(
+                    f"GPU {gpu} link {link} is active but has no readable counters. Check nvidia-smi nvlink -e -i {gpu}."
+                )
+            else:
+                assessment = {
+                    "hard_errors": {},
+                    "deep_fec_bins": {},
+                    "correction_rate": None,
+                    "corrected_codewords": None,
+                    "unhealthy": False,
+                    "marginal": False,
+                }
+            report[gpu][link] = {**assessment, "speed": speed, "active": active}
     return report
 
 
@@ -177,10 +197,10 @@ def main() -> int:
                     status = "DOWN"
                 else:
                     status = "marginal" if result["marginal"] else "ok"
-                print(
-                    f"GPU {gpu} link {link:>2}: {status:<9} {result['speed']:>12}  "
-                    f"corrected={result['corrected_codewords']:>12,} rate={result['correction_rate']:.2e}"
-                )
+                metrics = "counters unavailable"
+                if result["corrected_codewords"] is not None:
+                    metrics = f"corrected={result['corrected_codewords']:>12,} rate={result['correction_rate']:.2e}"
+                print(f"GPU {gpu} link {link:>2}: {status:<9} {result['speed']:>12}  {metrics}")
                 if result["hard_errors"]:
                     print(f"    hard errors: {result['hard_errors']}")
                 if result["deep_fec_bins"]:

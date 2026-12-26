@@ -6,11 +6,10 @@ The image ships a `halo` command with two verbs:
 - `halo run` starts any other tool: checkpoint post-processing, data prep,
   inference, diagnostics.
 
-Each one maps a name to a script under `scripts/` and runs it with the right
-launcher. You can also run the scripts directly with `python` or `torchrun`.
-To launch the same commands from the host without writing `docker run` flags
-by hand (or from Python with zero `torch` dependency), see
-[`whitehalo`](whitehalo.md).
+Each maps a name to a script under `scripts/` and runs it with the right launcher, but you can also
+run the scripts directly with `python` or `torchrun`. To launch the same commands from the host
+without writing `docker run` flags by hand, or from Python, see [`whitehalo`](whitehalo.md), which
+does not depend on `torch`.
 
 ## `halo launch`
 
@@ -35,8 +34,8 @@ The CLI picks the launcher:
 - `--nproc` above 1: `torchrun` (required for EP, CP, TP, ETP and PP)
 - `--accelerate`: `accelerate launch`
 
-Other flags after the config go to the trainer as is, so config overrides ride
-along:
+Any other flags after the config are passed to the trainer as is, so you can add config overrides
+there:
 
 ```bash
 halo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
@@ -45,11 +44,11 @@ halo launch sft examples/sft/gptoss/gptoss-20b-multinode-ep.yaml -n 8 \
     --expert_parallel_size=8 --use_grouped_gemm=true --learning_rate=1e-5
 ```
 
-A method name is the script's path under `scripts/training/`, with hyphens for
-underscores, grouped as `examples/` is: `sft`, `classification`, `preference/smpo`,
+A method name is the script's path under `scripts/training/`, with hyphens for underscores,
+following the same grouping as `examples/`: `sft`, `classification`, `preference/smpo`,
 `grpo/offline`, `grpo/online`, `grpo/environmental` (async GRPO with environments),
-`reward/reward-model`, `distillation/self-distill`. A file stem unique across the
-methods works alone (`smpo`, `dpo`, `reward-model`).
+`reward/reward-model`, `distillation/self-distill`. If the file stem is unique across the methods,
+you can use that alone (`smpo`, `dpo`, `reward-model`).
 
 The config path can be absolute, or relative to the repo root or your current
 directory. The run executes from the repo root, so relative paths inside the
@@ -64,14 +63,14 @@ job, run one `torchrun` per node ([Clusters and multi-node](clusters.md)).
 halo run <tool> [launcher flags] [tool flags]
 ```
 
-`halo run` takes `--list`, `--dry_run`, `--root` and `--halo-rollout-backend`, and runs the tool as one
-process from your current directory: every tool is single-process, except
-`calibrate_lowp.py`, which takes more than one rank under `torchrun` directly. Everything
-else goes to the tool, a Gradio app's own `--port` included.
+`halo run` runs the tool as a single process from your current directory. It takes `--list`,
+`--dry_run`, `--root` and `--halo-rollout-backend`, and passes every other flag through to the tool,
+including a Gradio app's own `--port`. All tools are single-process except `calibrate_lowp.py` and
+`score_teacher_targets.py`, which take multiple ranks under `torchrun` directly.
 
-When a tool flag has the same name as a launcher flag (`--help`, `--dry_run`,
-`--root`, `--list`, `--halo-rollout-backend`), put `--` before it: `halo run <tool> -- --help` prints the
-tool's help, not the launcher's.
+If a tool flag has the same name as a launcher flag (`--help`, `--dry_run`, `--root`, `--list`,
+`--halo-rollout-backend`), put `--` before the tool flag. `halo run <tool> -- --help` prints the tool's
+help, not the launcher's.
 
 `halo run --list` prints the catalog:
 
@@ -80,6 +79,8 @@ tool's help, not the launcher's.
 | `merge-ep-shards` / `merge-pp-stages` | merge a per-rank EP save or the per-node directories of a pipeline-parallel save into one loadable checkpoint; see [Checkpoints](checkpoints.md) |
 | `merge-peft-adapters` / `merge-models` | fold an adapter into its base, or merge several checkpoints in weight space |
 | `convert-to-bf16` / `quantize-to-lowp` / `unfuse-moe-experts` / `reset-sinks` / `reattach-vision-tower` | checkpoint post-processing: bf16 export, low-precision export, per-expert layout, GPT-OSS sink reset, the vision tower back on a text-only export |
+| `calibrate-lowp` | run fixed rows of an SFT config's dataset through a checkpoint and record the loss, and under `lowp_precision: fp4` the static input scales an engine serving nvfp4 with 4-bit activations loads (`quantize-to-lowp --calibration` writes them into a compressed-tensors nvfp4 export); see [Calibrating nvfp4 input scales](../agent-docs/optimization/low-precision-moe-kernels.md#calibrating-nvfp4-input-scales) ↗ |
+| `score-teacher-targets` | score a teacher-distillation config's text rows with its teacher once and write the sampled targets the run then trains from; see [Cached teacher targets](../agent-docs/training-methods/distillation/teacher-distillation.md#cached-teacher-targets) ↗ |
 | `patch-vocab` | add tokens to a model's vocabulary before training |
 | `export-block-fp8` | write the block-FP8 checkpoint a rollout server boots from under `rollout_weight_precision: fp8_block`; see [Rollout Servers](rollout-servers.md) |
 | `export-engine-adapter` | write a saved LoRA adapter as the directory a rollout server loads by path; see [Checkpoints](checkpoints.md) |
@@ -104,8 +105,8 @@ halo run quantize-to-lowp --input_dir <bf16-model-dir> --output_dir <nvfp4-out-d
 halo run quantize-to-lowp --input_dir <bf16-model-dir> --output_dir <vllm-out-dir> --format mxfp4 --export_format compressed-tensors
 ```
 
-`--export_format compressed-tensors` writes the layout vLLM loads instead of
-Halo's own `block_scaled` manifest, which stays the default.
+By default, `quantize-to-lowp` writes Halo's own `block_scaled` manifest. Use
+`--export_format compressed-tensors` to write the layout vLLM loads.
 
-[Writing a config](configuration.md) covers the config file. Every script and
-flag is in the [Scripts reference](../agent-docs/reference/scripts-reference.md) ↗.
+See [Writing a config](configuration.md) for the config file, and the
+[Scripts reference](../agent-docs/reference/scripts-reference.md) ↗ for every script and flag.

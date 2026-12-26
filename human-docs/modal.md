@@ -1,9 +1,8 @@
 # Running Halo on Modal
 
-You can run Halo on Modal's `B200`, `H200` and `H100` GPUs, from one GPU up to
-a multi-node RDMA cluster. The jobs use Halo's prebuilt images from Amazon ECR
-Public and keep their files on Modal Volumes v2, so you need no local GPU and
-no image build.
+You can run Halo on Modal's `B200`, `H200` and `H100` GPUs, from a single GPU up to a multi-node
+RDMA cluster. The jobs use Halo's prebuilt images from Amazon ECR Public and keep their files on
+Modal Volumes v2, so you don't need a local GPU or an image build.
 
 ## Prerequisites
 
@@ -24,9 +23,8 @@ no image build.
 
 ## Modal GPUs and Halo images
 
-Pin a release tag such as `1.3.1` so Modal caches the 45 GB image once and
-later runs start in seconds. The tags Halo publishes are listed in
-[Installation](installation.md#2-get-the-image).
+Pin a release tag, such as `1.3.1`, so Modal caches the image once and later runs start in seconds.
+[Installation](installation.md#2-get-the-image) lists the tags Halo publishes.
 
 | Modal `gpu=` | Architecture and memory | Halo image |
 | --- | --- | --- |
@@ -34,19 +32,17 @@ later runs start in seconds. The tags Halo publishes are listed in
 | `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
 | `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
 
-Use Modal Image Builder `2025.06` or newer, or set
-`MODAL_IMAGE_BUILDER_VERSION=2025.06`, so Modal keeps its runtime apart from
-Halo's Python packages. On the legacy Image Builder, add
-`.run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12'")`
-to restore the versions Halo needs.
+Use Modal Image Builder `2025.06` or newer, or set `MODAL_IMAGE_BUILDER_VERSION=2025.06`, so that
+Modal's runtime is isolated from Halo's Python package versions. If you use the legacy Image
+Builder, add `.run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12'")` to
+restore the versions Halo expects.
 
 ## SFT on one B200 with whitehalo
 
-Inside a Halo image, `whitehalo` runs Halo directly instead of through Docker,
-so you can launch a shipped example or an `InlineConfig` from Python. How it
-tells it is inside a Halo container is on [whitehalo](whitehalo.md); if it
-tries to reach a Docker daemon, add `"HALO_IN_CONTAINER": "1"` to the
-image's `env`.
+Inside a Halo image, `whitehalo` runs Halo directly, without Docker, so you can launch a shipped
+example or an `InlineConfig` from Python. See [whitehalo](whitehalo.md) for how it detects a Halo
+container. If it tries to reach a Docker daemon, add `"HALO_IN_CONTAINER": "1"` to the image's
+`env`.
 
 Save `train_halo_modal.py`:
 
@@ -128,10 +124,9 @@ Run it from your machine:
 modal run train_halo_modal.py --hub-model-id <YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
-This job, like every job on this page, runs the Halo 1.3.1 that the image
-holds at `/workspace`, not your checkout, so changes you made to Halo do not
-reach it. `halo launch` and `whitehalo launch` run that copy even when you
-start them from another directory.
+Like every job on this page, this one runs the Halo 1.3.1 that the image has at `/workspace`, not
+your checkout, so your changes to Halo don't reach it. `halo launch` and `whitehalo launch` run that
+copy too, even if you run them from a different directory.
 
 ## Your own dataset with InlineConfig
 
@@ -193,9 +188,9 @@ a Modal function.
 
 ## Eight GPUs on one node
 
-Request eight GPUs and pass `nproc=8`, and `whitehalo` starts
-`torchrun --nproc_per_node=8`. To log to Weights & Biases, attach
-`modal.Secret.from_name("wandb-secret")` and drop the `report_to` override:
+Request eight GPUs and pass `nproc=8` to `whitehalo`, which starts `torchrun --nproc_per_node=8`. To
+log to Weights & Biases, attach `modal.Secret.from_name("wandb-secret")` and drop the `report_to`
+override:
 
 ```python
 @app.function(
@@ -233,15 +228,14 @@ modal run train_halo_modal.py::train_8gpu
 
 ## Multi-node training
 
-For two or more nodes, such as two nodes of eight GPUs over RDMA, use Modal's
-clustered functions and start one `torchrun` per node. `halo launch` and
-`whitehalo launch` are single-node and refuse `--nnodes` and `--master_addr`.
+For two or more nodes, e.g. two nodes of eight GPUs over RDMA, use Modal's clustered functions and
+start one `torchrun` per node. `halo launch` and `whitehalo launch` are single-node, so they refuse
+`--nnodes` and `--master_addr`.
 
-A Modal container sees another container's writes to a Volume only after a
-commit and a reload, so the Volume is not a live shared filesystem. Set
-`DIST_SHARED_FILESYSTEM=0`, keep `HF_HOME` and `TMPDIR` on the node's local
-disk, and give each node its own output directory on the Volume
-([Clusters and multi-node](clusters.md#storage)):
+A Modal container does not see another container's writes to a Volume until they are committed and
+it reloads the Volume, so the Volume is not a live shared filesystem. Set
+`DIST_SHARED_FILESYSTEM=0`, keep `HF_HOME` and `TMPDIR` on the node's local disk, and give each node
+its own output directory on the Volume ([Clusters and multi-node](clusters.md#storage)):
 
 ```python
 import subprocess
@@ -300,10 +294,9 @@ modal run train_halo_modal.py::train_multinode
 
 ## Online and environmental GRPO
 
-These methods need a rollout server beside the trainer, in its own container
-from the vLLM or SGLang image, and this page has no Modal recipe for one. Run
-them on your own machine. Hugging Face Jobs has a recipe for online GRPO that
-starts the server and the trainer as two jobs
+These methods need a rollout server running alongside the trainer, in its own container from the
+vLLM or SGLang image. This page has no Modal recipe for that, so run them on your own machine. For
+online GRPO, Hugging Face Jobs has a recipe that starts the server and the trainer as two jobs
 ([Online GRPO in a network group](huggingface-jobs.md#online-grpo-in-a-network-group)).
 
 ## Checkpoints on the Volume
@@ -332,40 +325,37 @@ vllm_image = (
 )
 ```
 
-Keep the image's `PYTHONPATH`. It puts Halo's `sitecustomize` first, which loads
-the vLLM patches and then runs Modal's own, which puts Modal's dependencies on
-the path. With Modal's path first or alone, Modal starts, but none of Halo's
-vLLM patches load
+Keep the image's `PYTHONPATH`. It puts Halo's `sitecustomize` first, which loads the vLLM patches
+and then runs Modal's own, and that puts Modal's dependencies on the path. If Modal's path comes
+first or alone, Modal starts but none of Halo's vLLM patches load
 ([vLLM server patches](../agent-docs/infrastructure/rollout-servers.md#vllm-server-patches) ↗).
 
-The vLLM images before 1.3.1 never run Modal's `sitecustomize`, so on Image
-Builder `2025.06` a function on them fails in Modal's own startup with
-`No module named 'grpclib'`, before your code runs. On those images, add
-`.run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")`
-to the image. For Modal 1.7.0 it adds Modal and eight packages it needs, and
-changes no version already in the image.
+The vLLM images before 1.3.1 never run Modal's `sitecustomize`, so on Image Builder `2025.06` a
+function on one of those images fails in Modal's own startup with `No module named 'grpclib'`,
+before your code runs. To fix this, add
+`.run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")` to the image.
+For Modal 1.7.0 this installs Modal and eight packages it needs, and changes no version already in
+the image.
 
-The image turns on vLLM's development routes, which RL weight sync drives. They
-let any caller sleep or pause the engine, load weights into it and call methods
-on its workers, so turn them off with `VLLM_SERVER_DEV_MODE=0` on a server that
-only answers requests
+The image ships with vLLM's development routes enabled, as RL weight sync uses them. They let any
+caller sleep or pause the engine, load weights into it and call methods on its workers. Disable them
+with `VLLM_SERVER_DEV_MODE=0` on a server that only answers requests
 ([the routes](../agent-docs/infrastructure/rollout-servers.md#vllm) ↗).
 
-In the function, start `vllm serve` with the flags in
-[A LoRA adapter on vLLM](checkpoints.md#a-lora-adapter-on-vllm) and your
-adapter's path on the Volume. Until the model has loaded, the port refuses
-connections, so poll `http://localhost:8000/health` until it answers 200
-before you send the first request. For clients outside Modal, expose the port
-as a web endpoint. Modal's
-[vLLM example](https://modal.com/docs/examples/vllm_inference) shows how.
+In the function, start `vllm serve` with the flags from
+[A LoRA adapter on vLLM](checkpoints.md#a-lora-adapter-on-vllm) and the path to your adapter on the
+Volume. The port refuses connections until the model is loaded, so poll
+`http://localhost:8000/health` until it returns 200 before you send your first request. If you want
+to use the model from outside Modal, expose the port as a web endpoint, as in Modal's
+[vLLM example](https://modal.com/docs/examples/vllm_inference).
 
 ## Volume and image settings
 
 - Create the Volume with `version=2`. Halo checkpoints and Hub caches hold
   many files and large `.safetensors` shards, and Volumes v2 avoid v1's
   file-count limits and commit faster.
-- Call `volume.commit()` before the function returns. Other containers see
-  writes to `/mnt/halo` only after the commit.
+- Call `volume.commit()` before the function returns. Other containers only see writes to
+  `/mnt/halo` after the commit.
 - `.entrypoint([])` clears the image's NGC entrypoint script,
   `/opt/nvidia/nvidia_entrypoint.sh`, which Modal does not need.
 

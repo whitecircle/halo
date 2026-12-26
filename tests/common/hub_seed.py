@@ -1,8 +1,9 @@
 """The Hub files the CPU tier reads: configs, tokenizers, chat templates and remote code, never weights.
 
 The repos are derived, not listed: every Hub id a shipped example trains (``model_name_or_path``
-under ``examples/``), every checkpoint constant in :mod:`tests.common.models` (where a test names what
-it loads), and the snapshots its ``PINNED_REVISIONS`` pins. A test that reads a repo outside that set
+under ``examples/``), every one a cookbook's command names, every checkpoint constant in
+:mod:`tests.common.models` (where a test names what it loads), the snapshots its ``PINNED_REVISIONS``
+pins, and those the reference benchmark rows pin. A test that reads a repo outside that set
 skips, and fails under ``HALO_TEST_REQUIRE_HUB_CACHE`` (:mod:`tests.common.tokenizers`).
 
     python -m tests.common.hub_seed          # download the seed into HF_HOME
@@ -17,6 +18,7 @@ from pathlib import Path
 import yaml
 from huggingface_hub import snapshot_download
 
+from scripts.benchmarks.reference.rows import load_rows
 from tests.common import models
 from tests.common.repo import REPO_ROOT
 
@@ -59,6 +61,11 @@ def example_repos() -> set[str]:
     return {ref for ref in references if isinstance(ref, str) and is_hub_repo(ref)}
 
 
+def cookbook_repos() -> set[str]:
+    pages = "\n".join(path.read_text(encoding="utf-8") for path in (REPO_ROOT / "human-docs/cookbooks").glob("*.md"))
+    return {ref for ref in re.findall(r"--(?:model_name_or_path=|model_id )(\S+)", pages) if is_hub_repo(ref)}
+
+
 def roster_repos() -> set[str]:
     return {
         value
@@ -67,10 +74,15 @@ def roster_repos() -> set[str]:
     }
 
 
+def reference_row_pins() -> set[tuple[str, str]]:
+    models_of_rows = [row["model"] for row in load_rows().values()]
+    return {(model["id"], model["revision"]) for model in models_of_rows if model["revision"] is not None}
+
+
 def seed_repos() -> list[tuple[str, str | None]]:
     """Every ``(repo, revision)`` to fetch; None is the repo's main."""
-    latest = sorted((example_repos() | roster_repos()) - GATED_REPOS)
-    return [(repo, None) for repo in latest] + sorted(models.PINNED_REVISIONS.items())
+    latest = sorted((example_repos() | cookbook_repos() | roster_repos()) - GATED_REPOS)
+    return [(repo, None) for repo in latest] + sorted(set(models.PINNED_REVISIONS.items()) | reference_row_pins())
 
 
 def download() -> None:

@@ -20,7 +20,7 @@ from halo.data.conversation import (
     resolve_row_reasoning_effort,
     template_column_kwargs,
 )
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
+from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, share_from_load_rank
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.turn_markers import reject_missing_response_marker
@@ -37,6 +37,7 @@ from halo.data.vlm_render import (
 )
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
 from halo.runtime.consensus import agree_probe_across_ranks, store_join_recorded_failure
+from halo.runtime.filesystem import is_fs_load_rank
 
 # A row's history to the longest conversation its collator renders from it, for the over-length filter.
 _MeasuredHistory = Callable[[list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]]
@@ -166,6 +167,19 @@ def _audio_path_digest(split: datasets.Dataset) -> str | None:
     return digest.hexdigest() if seen else None
 
 
+def _audio_path_digests(ds: datasets.DatasetDict, *, dataset_presharded: bool) -> dict[str, str | None]:
+    """COLLECTIVE: each split's :func:`_audio_path_digest`, taken by the load rank for its input scope, whose ranks hold
+    the same rows, or by every rank for its own rows of a presharded load. A failure raises on every rank."""
+    digests, failure = {}, None
+    if dataset_presharded or is_fs_load_rank():
+        try:
+            digests = {name: _audio_path_digest(split) for name, split in ds.items()}
+        except BaseException as error:
+            failure = error
+    store_join_recorded_failure("vlm_audio_paths", failure, "Hashing path-backed WAV clips")
+    return digests if dataset_presharded else share_from_load_rank(digests, "the WAV clip digests")
+
+
 def build_vlm_row_processor(
     conversation_field: str,
     system_prompt: str | None = None,
@@ -285,10 +299,12 @@ def prepare_vlm_dataset(
     keep: tuple[str, ...] = (),
     desc: str = "Processing VLM dataset",
     measured_history: _MeasuredHistory | None = None,
+    dataset_presharded: bool = False,
 ):
     """Map every split, dropping columns outside the collator signature but ``keep``, then over-length rows, measured
     as the collator closes them against ``eos_token_ids``, the model's terminators. ``measured_history`` must be a
-    module-level function or a partial of one, for the filter's cache key."""
+    module-level function or a partial of one, for the filter's cache key. ``dataset_presharded`` says each
+    data-parallel rank holds other rows."""
     # Before the map: the collator is built after it, so a missing marker would cost the whole tokenization.
     reject_missing_response_marker(args.assistant_message_template, args.train_on_completions_only, "VLM training")
     if args.interleaved_thinking:
@@ -313,12 +329,7 @@ def prepare_vlm_dataset(
     }
     process_row = build_vlm_row_processor(**cache_key_extras)
     ds = cast_audio_to_storage(ds)
-    audio_digests, failure = {}, None
-    try:
-        audio_digests = {name: _audio_path_digest(split) for name, split in ds.items()}
-    except BaseException as error:
-        failure = error
-    store_join_recorded_failure("vlm_audio_paths", failure, "Hashing path-backed WAV clips")
+    audio_digests = _audio_path_digests(ds, dataset_presharded=dataset_presharded)
 
     mapped = {}
     for name, split in ds.items():

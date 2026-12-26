@@ -1,15 +1,22 @@
 #!/usr/bin/env python
-"""Trainer-side ``dataset.map`` passes resolve an unset ``dataset_num_proc`` to ``DATASET_NUM_PROC``, not one worker.
-A bound method would ship the model and EP process groups to workers, so ``reject_self_capturing_fn`` refuses it."""
+"""Trainer-side and GRPO-script ``dataset.map`` passes resolve an unset ``dataset_num_proc`` to ``DATASET_NUM_PROC``,
+not one worker. A bound method would ship the model and EP process groups to workers, so ``reject_self_capturing_fn``
+refuses it."""
 
 import inspect
 import types
 from functools import partial
 
 import pytest
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
+from trl import GRPOConfig
 
 import halo.trainers.preference.smpo as smpo_module
+import scripts.training.grpo.environmental as environmental_script
+import scripts.training.grpo.online as online_script
+from halo.configs.grpo_environmental import EnvironmentalGRPOScriptArguments
+from halo.configs.grpo_online import OnlineGRPOScriptArguments
+from halo.configs.parser import HaloArgumentParser
 from halo.data.pipeline.coordinated_map import (
     DATASET_NUM_PROC,
     coordinated_filter,
@@ -198,6 +205,79 @@ def test_offline_grpo_tokenize_rows_runs_in_worker_processes():
     assert parallel.to_dict() == serial.to_dict(), "multi-worker tokenize diverged from serial"
     assert len(parallel) == 2 * len(ds)  # one row per completion
     assert parallel[0]["advantage"] > 0 > parallel[1]["advantage"]
+
+
+_GRPO_SCRIPTS = [
+    pytest.param(online_script, OnlineGRPOScriptArguments, id="online"),
+    pytest.param(environmental_script, EnvironmentalGRPOScriptArguments, id="environmental"),
+]
+
+
+def _grpo_dataset_splits() -> DatasetDict:
+    turns = [{"role": "user", "content": "q"}]
+    return DatasetDict(
+        {
+            "train": Dataset.from_dict({"prompt": [turns], "answer": ["1"]}),
+            "test": Dataset.from_dict({"prompt": [turns], "answer": ["2"]}),
+        }
+    )
+
+
+def _capture_grpo_map_num_procs(script_module, args, monkeypatch) -> dict[str, int]:
+    captured: dict[str, int] = {}
+
+    def _fake_map_and_filter(dataset_dict, _fn, **kwargs):
+        split_name = next(iter(dataset_dict.keys()))
+        captured[split_name] = kwargs["num_proc"]
+        return dataset_dict
+
+    monkeypatch.setattr(script_module, "coordinated_map_and_filter", _fake_map_and_filter)
+    script_module.process_dataset(args, None, _grpo_dataset_splits())
+    return captured
+
+
+@pytest.mark.parametrize(("script_module", "args_cls"), _GRPO_SCRIPTS)
+def test_grpo_script_map_uses_toolkit_default_when_unset(script_module, args_cls, monkeypatch):
+    captured = _capture_grpo_map_num_procs(script_module, args_cls(), monkeypatch)
+    assert captured == {"train": DATASET_NUM_PROC, "test": DATASET_NUM_PROC}
+
+
+@pytest.mark.parametrize(("script_module", "args_cls"), _GRPO_SCRIPTS)
+@pytest.mark.parametrize("num_proc", [1, 3])
+def test_grpo_script_map_honours_explicit_value(script_module, args_cls, num_proc, monkeypatch):
+    captured = _capture_grpo_map_num_procs(script_module, args_cls(dataset_num_proc=num_proc), monkeypatch)
+    assert captured == {"train": num_proc, "test": num_proc}
+
+
+_GRPO_ARGS = [
+    pytest.param(OnlineGRPOScriptArguments, id="online"),
+    pytest.param(EnvironmentalGRPOScriptArguments, id="environmental"),
+]
+
+
+@pytest.mark.parametrize("args_cls", _GRPO_ARGS)
+@pytest.mark.parametrize("bad", [0, -1, True, 2.5])
+def test_grpo_script_dataset_num_proc_rejects_invalid_values(args_cls, bad):
+    with pytest.raises(ValueError, match="dataset_num_proc"):
+        args_cls(dataset_num_proc=bad)
+
+
+@pytest.mark.parametrize("args_cls", _GRPO_ARGS)
+def test_grpo_script_dataset_num_proc_parses_yaml_and_cli_override(args_cls, tmp_path):
+    config_path = tmp_path / "grpo.yaml"
+    config_path.write_text(
+        f"output_dir: {tmp_path / 'out'}\nbf16: false\nuse_cpu: true\ndataset_num_proc: 2\n",
+        encoding="utf-8",
+    )
+    parser = HaloArgumentParser((args_cls, GRPOConfig))
+    parsed_yaml, _ = parser.parse_dict(parser.load_values([str(config_path)]))
+    assert parsed_yaml.dataset_num_proc == 2
+
+    parsed_cli, _ = parser.parse_dict(parser.load_values([str(config_path), "--dataset_num_proc=1"]))
+    assert parsed_cli.dataset_num_proc == 1
+
+    with pytest.raises(ValueError, match="dataset_num_proc"):
+        parser.parse_dict(parser.load_values([str(config_path), "--dataset_num_proc=0"]))
 
 
 if __name__ == "__main__":

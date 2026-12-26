@@ -13,6 +13,7 @@ import pytest
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 from halo.data.chat_render import resolve_template_conversation
+from tests.common.effort_templates import LEVEL_LINES, render_template
 from tests.common.models import (
     BAILING_MOE_LING_MINI,
     GEMMA4_26B_A4B,
@@ -179,6 +180,42 @@ def test_under_thinking_off_qwen3_8_renders_preserve_thinking_false_as_its_hub(h
     mine = _render(tokenizer, template, history, **ours, **off)
     hub = _render(tokenizer, tokenizer.chat_template, history, **hubs, **off)
     assert mine[mine.index(PROBLEM) :] == hub[hub.index(PROBLEM) :]
+
+
+# Qwen3.8 and Step-3.7 state the level in their hub's own words.
+@pytest.mark.parametrize("path", sorted(TEMPLATES.keys() - {QWEN3_8_FILE, "step3p7/step3.7-reasoning-effort.jinja"}))
+def test_the_level_is_stated_without_a_token_count_whatever_the_caller_passes(path):
+    """A stale budget variable a caller still passes changes nothing in the render."""
+    template = (REPO_ROOT / "jinja-templates" / path).read_text()
+    for level, line in LEVEL_LINES.items():
+        variables = {"bos_token": "", "add_generation_prompt": True, "reasoning_effort": level}
+        text = render_template(template, CONVERSATION[:2], **variables)
+        assert "tokens" not in text
+        # Nothing follows the line, a bare number included, before the text or token after it.
+        assert text.partition(line)[2][:1] in ("<", "\n"), text
+        assert (
+            render_template(
+                template, CONVERSATION[:2], **variables, reasoning_budget=16384, reasoning_budget_soft=True
+            )
+            == text
+        )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "glm/glm4.7-reasoning-effort.jinja",
+        "qwen3/qwen3.5-reasoning-effort.jinja",
+        "qwen3/qwen3.6-reasoning-effort.jinja",
+    ],
+)
+def test_the_closed_prompt_is_a_token_prefix_of_the_assistant_turn(path):
+    tokenizer = _tokenizer(TEMPLATES[path][0])
+    template = (REPO_ROOT / "jinja-templates" / path).read_text()
+    off = render_template(template, CONVERSATION[:2], add_generation_prompt=True, enable_thinking=False)
+    row = render_template(template, [*CONVERSATION[:2], {"role": "assistant", "content": "1"}])
+    prompt_ids = tokenizer(off, add_special_tokens=False)["input_ids"]
+    assert tokenizer(row, add_special_tokens=False)["input_ids"][: len(prompt_ids)] == prompt_ids
 
 
 if __name__ == "__main__":

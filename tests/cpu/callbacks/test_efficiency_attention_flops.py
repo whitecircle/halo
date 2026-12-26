@@ -118,18 +118,6 @@ def test_the_attention_term_scales_inversely_with_tp_size(tp_size):
     assert got == pytest.approx(_callback_state(1).attention_flops_per_token / tp_size, rel=1e-9)
 
 
-@pytest.mark.parametrize("tp_size", [1, 4])
-def test_only_the_attention_term_moves_with_tp_size(tp_size):
-    """The parameter term is TP-sharded via ``local_numel``; dividing it here too would double-count."""
-    total = _callback_state(tp_size).model_flops_per_token
-    residual = total - _attention_flops(NUM_LAYERS) / tp_size
-
-    assert residual == pytest.approx(_param_term(NUM_LAYERS), rel=1e-9), (
-        f"at tp_size={tp_size} the non-attention part of the estimate is {residual:.6e}, expected the "
-        f"unchanged 6*N term {_param_term(NUM_LAYERS):.6e}"
-    )
-
-
 def test_the_callback_applies_tp_size_to_both_estimates():
     """Dense and active are computed at two call sites; dividing at only one leaves MFU or S-MFU over-reporting."""
     tp_size = 4

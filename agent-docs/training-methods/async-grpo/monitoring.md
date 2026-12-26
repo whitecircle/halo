@@ -1,6 +1,6 @@
 # Monitoring
 
-Async GRPO metrics are namespaced by the question they answer. The rollout, `sampling/*`, `reward/*` and `routing/*` metrics and the prefetch counters fold every rank's episodes or counts; timings are the main process's, except the phase times, which fold every rank's ([Phase times](#phase-times)).
+Async GRPO metrics are namespaced by the question they answer. The rollout, `sampling/*`, `reward/*` and `routing/*` metrics and the prefetch counters aggregate every rank's episodes or counts. The timing metrics come from the main process, except the phase times, which are aggregated across ranks ([Phase times](#phase-times)).
 
 ## Logged metrics
 
@@ -41,8 +41,8 @@ Environments add task-specific `outcome/*` and `reward/*` keys through their `ro
 | Metric | Meaning |
 |---|---|
 | `outcome/all_pass_group_frac` / `all_fail_group_frac` | Groups every / no valid member solved, by the environment's solve verdict (absent without one). High values: the task is too easy / too hard |
-| `outcome/reasoning_terms_waived_frac` | Training episodes whose group earned no objective, so neither reasoning term was charged ([Failed groups](reasoning.md#failed-groups)). It counts episodes by the settled objective, which a veto zeroes, so it can exceed `all_fail_group_frac`. The train `reward/reasoning_*` means average in the waived zeros |
-| `sampling/zero_gradient_round` | 1 in a train round in which no token anywhere carries a policy gradient. Tied rewards with no tool calls usually mean the server's parser leaves them as text; tied rewards with calls mean the environment scores every attempt alike. A run that has not trained yet raises at [`zero_gradient_round_limit`](../../reference/configuration-reference.md#asyncrolloutconfig) of them in a row; past its first trained round a streak that long only warns, and a resume keeps both the streak and that verdict |
+| `outcome/reasoning_terms_waived_frac` | Training episodes whose group earned no objective, so neither reasoning term was charged ([Failed groups](reasoning.md#failed-groups)). This counts episodes by the settled objective, which a veto zeroes, so it can exceed `all_fail_group_frac`. The train `reward/reasoning_*` means average in the waived zeros |
+| `sampling/zero_gradient_round` | 1 in a train round in which no token anywhere carries a policy gradient. Tied rewards with no tool calls usually mean the server's parser leaves them as text, while tied rewards with calls mean the environment scores every attempt alike. A run that has not trained yet raises at [`zero_gradient_round_limit`](../../reference/configuration-reference.md#asyncrolloutconfig) of them in a row. After its first trained round, a streak that long only warns, and a resume keeps both the streak and that verdict |
 | `sampling/degenerate_group_frac` | Groups whose valid members' settled environment rewards are all equal, or with fewer than two valid members; logged in train rounds under `drop_degenerate_groups` |
 | `sampling/maxrl_zero_mean_group_frac` | Groups whose valid members' mean reward is not positive, which [MaxRL](objective.md#advantages) gives advantage 0 and so no gradient; logged in train rounds under `use_maxrl`. High values: most prompts are never solved, so the run learns from few groups |
 | `logps/advantage_cov` | Covariance of each loss token's pre-update log-prob with its advantage. It pools contexts, so its sign need not match the `entropy` trend, which [`advantage/net_token_mass`](objective.md#token-mass-balance) predicts |
@@ -71,17 +71,17 @@ Environments add task-specific `outcome/*` and `reward/*` keys through their `ro
 
 ### Slices
 
-Each episode's resolved effort level slices the metrics as `effort/<level>/*`, and any string an environment stamps under `trajectory.info["slices"]` as `<slice>/<value>/*` (code contests, where the run offers a choice of languages: `language/cpp/*`). Each slice carries `count`, `reward`, `generation_tokens`, `reasoning_tokens`, `turns`, `truncation_rate` and `solve_rate`, plus the environment's own `episode/*` keys without that prefix (`effort/high/test_calls`).
+Metrics are sliced by each episode's resolved effort level, as `effort/<level>/*`, and by any string an environment stamps under `trajectory.info["slices"]`, as `<slice>/<value>/*`. Code contests stamps the language (`language/cpp/*`) where the run offers a choice of languages. Each slice carries `count`, `reward`, `generation_tokens`, `reasoning_tokens`, `turns`, `truncation_rate` and `solve_rate`, plus the environment's own `episode/*` keys without that prefix (`effort/high/test_calls`).
 
 ### Step timings
 
 `profiling/Time taken: <Trainer>.<name>` (main process) includes `rollout_acquire` (the generation wait, near zero on a prefetch hit), `build_training_tensors` and `weight_sync`.
 
-TRL's unnamespaced `step_time` times only its own `training_step` body, so it leaves out the clip and the optimizer step and, on the environmental trainer, the weight push, which runs before that body. The whole step is `step_time_seconds` (`enable_efficiency_metrics: true`) or the sum of the [phase times](#phase-times).
+TRL's unnamespaced `step_time` only times the body of its own `training_step`, so it leaves out the clip and the optimizer step, and on the environmental trainer it also leaves out the weight push, which runs before that body. For the whole step, use `step_time_seconds` (`enable_efficiency_metrics: true`) or the sum of the [phase times](#phase-times).
 
 ### Phase times
 
-`log_phase_times: true` on the online and environmental trainers logs where each optimizer step's wall time goes, in seconds per step averaged since the last log. `phase_time/<phase>_s` is the mean over the ranks and `phase_time/<phase>_max_s` the slowest rank. Each phase is its own time, less the phases nested in it, so the `_s` keys add up to the ranks' mean step wall time. The `_max_s` keys can each come from a different rank, so their sum can exceed any rank's step time. The slowest-rank key shows skew the mean hides: an EP rank waiting on a hot peer, or one rank's slow rollout.
+Set `log_phase_times: true` on the online and environmental trainers to log where each optimizer step's wall time goes, in seconds per step averaged since the last log. `phase_time/<phase>_s` is the mean over the ranks and `phase_time/<phase>_max_s` is the slowest rank. Each phase counts its own time without the phases nested in it, so the `_s` keys add up to the ranks' mean step wall time. The `_max_s` keys can each come from a different rank, so their sum can exceed any rank's step time. The slowest-rank key shows skew that the mean hides, such as an EP rank waiting on a hot peer or a slow rollout on one rank.
 
 | Phase | Time between |
 |---|---|
@@ -97,15 +97,16 @@ TRL's unnamespaced `step_time` times only its own `training_step` body, so it le
 | `log_emit` | the `log` call, completions record included |
 | `unaccounted` | the step's wall time no phase holds (an untimed phase, an eval round, a checkpoint save); negative where spans overlap that should nest |
 
-Phases run on CUDA events recorded on the current stream, so timing does not drain the queue; the report costs one all-reduce per log.
+Phases are timed with CUDA events recorded on the current stream, so timing does not drain the queue. The report costs one all-reduce per log.
 
 ## Reading the metrics
 
-- **`reward_std` is not the learning signal.** Between-problem difficulty dominates it. The signal is the spread inside each group, `reward/within_group_std` (the mean per-group std): near zero means degenerate groups and no gradient ([Advantages](objective.md#advantages)).
-- **`episode/natural_termination_rate` is not a solve rate.** It is the share of episodes that reached `done` untruncated; `outcome/solve_rate` comes from environments with a solve verdict (code contests).
-- **Turn health is logged apart:** `episode/length_cutoff_turns` (turns cut at their token cap) and `episode/empty_turns` (neither a tool call nor visible content), both [unproductive turns](episodes.md#unproductive-turns), and `episode/reasoning_cjk_rate` (reasoning drifted into CJK script).
-- **A rising `reward` is task progress only when `reward/objective` moves**; shaping and external terms move it too.
-- **The headline `reward`, `reward_std` and `reward/within_group_std` cover valid episodes only**; `sampling/invalid_episode_frac` reports the rest in train rounds. The `reward/*` components, the reasoning charges and slice rewards also average invalid episodes ([Batch construction](objective.md#batch-construction)).
+- `reward_std` is not the learning signal, since between-problem difficulty dominates it. The signal is the spread within each group, `reward/within_group_std` (the mean per-group std). If it is near zero, the groups are degenerate and there is no gradient ([Advantages](objective.md#advantages)).
+- `episode/natural_termination_rate` is the share of episodes that reached `done` untruncated, not a solve rate. `outcome/solve_rate` comes from environments with a solve verdict (code contests).
+- `episode/length_cutoff_turns` counts turns cut at their token cap, and `episode/empty_turns` counts turns with neither a tool call nor visible content. Both are [unproductive turns](episodes.md#unproductive-turns). `episode/reasoning_cjk_rate` tracks reasoning that drifted into CJK script.
+- A rising `reward` only means task progress when `reward/objective` moves too, since shaping and external terms also
+  move `reward`.
+- The headline `reward`, `reward_std` and `reward/within_group_std` cover valid episodes only. `sampling/invalid_episode_frac` reports the rest in train rounds. The `reward/*` components, the reasoning charges and slice rewards also average invalid episodes ([Batch construction](objective.md#batch-construction)).
 
 ### Reward decomposition
 
@@ -123,12 +124,12 @@ The environment's components (all but the trainer's charges) sum exactly to its 
 
 ### External terms
 
-- `episode/reward_scored` below 1 means a judge, reward-model or White Circle call reached no verdict; `<source>/<name>/scored` names the term. The term scores 0, and its `on_error` decides whether the episode stays in the baseline ([Outages](../grpo/rewards/README.md#outages)).
+- `episode/reward_scored` below 1 means a judge, reward-model or White Circle call did not reach a verdict. The term is named by `<source>/<name>/scored`. It scores 0, and its `on_error` decides whether the episode stays in the baseline ([Outages](../grpo/rewards/README.md#outages)).
 - `judge/<name>/veto` is the share of judged episodes a veto check fired on ([Veto judge](../grpo/rewards/judge.md#veto-judge)).
 
 ## Saved trajectories
 
-`save_completions` (default on) writes the rollouts since the previous log as one part per rank, `<output_dir>/completions/completions_<step>/rank<NN>.parquet` (the rank zero-padded to the world's width), each holding that rank's own episodes. A step's directory is its record and reads back whole with `pd.read_parquet("completions/completions_00010")`. Eval rounds write `completions_<step>_eval/`, whose parts together hold the whole eval set. Under TP or ETP each group's leader writes the group's episodes, once. A `completions` table is logged when wandb is in `report_to`.
+`save_completions` (on by default) writes the rollouts since the last log as one part per rank, at `<output_dir>/completions/completions_<step>/rank<NN>.parquet` (the rank zero-padded to the world's width). Each part holds that rank's own episodes. A step's directory is its record, and you can read it back whole with `pd.read_parquet("completions/completions_00010")`. Eval rounds write `completions_<step>_eval/`, whose parts together hold the whole eval set. Under TP or ETP, the leader of each group writes that group's episodes, once. A `completions` table is also logged when wandb is in `report_to`.
 
 | Column | Holds |
 |---|---|
@@ -138,24 +139,25 @@ The environment's components (all but the trainer's charges) sum exactly to its 
 | `reward_components` | The settled `reward/*` components, as JSON |
 | `reward_details` | Each scored term's rationale by term name, such as a veto judge's fired checks and quotes |
 
-Both JSON columns are `{}` when empty. TRL's `log_completions` controls only the console table, which prints `num_completions_to_print` rows. The console and wandb tables read a sample gathered to global rank 0, `ceil(num_completions_to_print / world size)` rows from each rank with the text cut to 8,000 characters a cell. Leaving `num_completions_to_print` unset sends every row, so set it on a large run. The parquet parts keep every row and the full text.
+Both JSON columns are `{}` when empty. TRL's `log_completions` only controls the console table, which prints `num_completions_to_print` rows. The console and wandb tables come from a sample gathered to global rank 0, `ceil(num_completions_to_print / world size)` rows from each rank, with the text cut to 8,000 characters a cell. If you leave `num_completions_to_print` unset, every row is sent, so set it on a large run. The parquet parts keep every row and the full text.
 
 ### Cut tool calls
 
-A turn the engine cut mid-tool-call shows the partial call after its text, tagged `cut by the engine before the turn closed; never run`. It never runs, and later turns never see it. The call shows what the tool parser salvaged, except on vLLM with the turn's sampled ids captured, where the call being written carries the text the policy wrote, decoded from those ids, less the turn's visible message:
+A turn the engine cut off mid-tool-call shows the partial call after its text, tagged `cut by the engine before the turn closed; never run`. It never runs, and later turns never see it. The call shows what the tool parser salvaged. On vLLM, when the turn's sampled ids are captured, the call being written instead shows the text the policy wrote, decoded from those ids, less the turn's visible message:
 
 - with thinking on, the text past the reasoning close, on a run with a [reasoning cap](reasoning.md#reasoning-cap) whose `rollout_reasoning_end_token` encodes to a single token;
-- under [thinking off](reasoning.md#thinking-off), the whole turn, no budget needed.
+- under [thinking off](reasoning.md#thinking-off), the whole turn, with no budget needed.
 
-That text still holds any call written before it in the turn.
+In both cases, the text also holds any call written before the cut one in the turn.
 
 ### Writer rank
 
-Every rank but a TP or ETP follower writes its own part into its node's `output_dir`, so no rank gathers another's trajectories, and on per-node storage a node's directory holds its own ranks' parts. Only the tables' sample reaches global rank 0. A failed write (a full disk, a wandb outage) fails the step on every rank.
+Every rank that is not a TP or ETP follower writes its own part to its node's `output_dir`, so no rank gathers another's trajectories. On per-node storage, a node's directory holds the parts of its own ranks. Only the tables' sample reaches global rank 0. If a write fails (a full disk, a wandb outage), the step fails on every rank.
 
 ## Halts
 
-Four rules end a run whose rounds train on nothing or on a biased sample, each raising on every rank:
+Four rules end a run, each raising on every rank, when its rounds train on nothing or on a biased
+sample:
 
 | Rule | Halts when |
 |---|---|
@@ -164,16 +166,16 @@ Four rules end a run whose rounds train on nothing or on a biased sample, each r
 | `episode_error_rate_limit` | the world-wide `episode/error_rate` of a train round stays over it (0.5) for `episode_error_round_limit` rounds (3) in a row |
 | `tool_parser_watch_rounds` | that many rounds hold the template's tool-call opening in an assistant turn's text while the run has parsed no call ([Tool calls](episodes.md#tool-calls)) |
 
-An episode that errored or outran `request_timeout` trains as a masked row and stays out of the baseline, so a run whose slow episodes time out learns from the fast ones alone, toward short answers. Half the episodes failing three rounds running is far past a grader blip. The error rate is logged as `episode/error_rate` every round. The startup preflight times a short generation per server: it refuses a server that would need over twice `request_timeout` for a full `rollout_max_tokens` turn, and warns over half of it ([Startup preflight](../../infrastructure/rollout-servers.md#startup-preflight)).
+An episode that errors or exceeds `request_timeout` trains as a masked row and stays out of the baseline. A run whose slow episodes time out will therefore only learn from the fast ones, which pushes it toward short answers. A brief grader fault does not stop the run, since it does not fail half the episodes three rounds in a row. The error rate is logged as `episode/error_rate` every round. The startup preflight times a short generation on each server. It refuses a server that would need more than twice `request_timeout` for a full `rollout_max_tokens` turn, and warns over half of it ([Startup preflight](../../infrastructure/rollout-servers.md#startup-preflight)).
 
-The counters of the first three, and the early-stop streaks below, are written beside the pending prefetch rounds in each checkpoint and read back on a resume, so a restart continues the patience budget instead of granting a full one. The tool-parser watch keeps no checkpoint state: a resumed run re-arms it and counts its rounds afresh.
+The counters for the first three rules, and the early-stop streaks below, are written next to the pending prefetch rounds in each checkpoint and read back on a resume, so a restart continues the patience budget instead of granting a full one. The tool-parser watch does not keep checkpoint state, so a resumed run re-arms it and starts its count over.
 
 ## Early stop
 
-Off unless a condition is set. A KL-free run drifts in either direction, toward entropy collapse or explosion, and both start slowly enough to stop on. Each condition counts its consecutive breaching readings; when one reaches `early_stop_patience` (default 3), training ends on a verdict taken across ranks.
+Early stop is off unless you set a condition. A run with no KL term can drift toward entropy collapse or explosion, and both start slowly enough to stop on. Each condition counts consecutive readings that breach it, and when one reaches `early_stop_patience` (default 3), training ends on a verdict taken across ranks.
 
-- **A reading** is one training log line (the window mean under `logging_steps` > 1). The gap and the [breaker](objective.md#breaker) (table below) come once per generation round, so a step reusing its round leaves their count unchanged.
-- **The stop** skips that step's save and eval (an epoch save included), logs its reason, and exits non-zero on every rank. Resume from a checkpoint taken before the drift began.
+- **A reading** is one training log line (the window mean under `logging_steps` > 1). The gap and the [breaker](objective.md#breaker) (table below) are counted once per generation round, so a step that reuses its round does not change their count.
+- **The stop** skips that step's save and eval, including an epoch save, logs its reason, and exits non-zero on every rank. Resume from a checkpoint taken before the drift started.
 
 | Knob | Stops when | Reads |
 |---|---|---|
@@ -181,9 +183,9 @@ Off unless a condition is set. A KL-free run drifts in either direction, toward 
 | `early_stop_logratio_gap` | the trainer-vs-sampler gap stays above it | the magnitude of `sampling/logratio_mean`; needs the IS correction |
 | `early_stop_on_skipped_updates` | the breaker skipped every update, leaving the policy frozen where the rollouts disagree with it | `sampling/update_skipped`; needs `skip_update_masked_frac` |
 
-TRL's `entropy` counts a micro-batch whose loss tokens were all dropped (degenerate groups, invalid episodes, padding rows) as 0, so under drops it reads low and moves with the dropped share.
+TRL's `entropy` counts a micro-batch whose loss tokens were all dropped (degenerate groups, invalid episodes, padding rows) as 0, so it reads low when there are drops and moves with the fraction dropped.
 
-Read the band and the gap off a healthy run; both are model-specific. The gap grows with entropy, and faster than it once the policy flattens, so it shows a drift before entropy does.
+The band and the gap are both model-specific, so read them off a healthy run. The gap grows with entropy, and faster than entropy once the policy flattens, so it shows a drift before entropy does.
 
-- The Qwen3.6 vLLM code-contests recipes with thinking on, the notes harness aside, stop on a band of `[0.12, 0.40]` and a gap of `0.005`.
+- The Qwen3.6 vLLM code-contests recipes with thinking on, except under the notes harness, stop on a band of `[0.12, 0.40]` and a gap of `0.005`.
 - Every code-contests recipe stops on skipped updates.

@@ -251,6 +251,7 @@ def main():
             student_model.config,
             student_model.generation_config,
             desc="Processing VLM distillation dataset",
+            dataset_presharded=dataset_presharded,
         )
     else:
         train_dataset, eval_dataset = prepare_chat_text_split(

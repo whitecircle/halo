@@ -36,7 +36,7 @@ warmup_steps: 32
 
 # --- Sequence Length & Packing ---
 max_length: 4096
-# Off until a flash isolation row shows packed documents stay apart on ministral3 (issue #225).
+# The run was measured unpacked. Packed documents stay apart on ministral3, so a text run can turn it on.
 packing: false
 
 # --- Output ---

@@ -5,25 +5,28 @@ import logging
 import math
 
 import torch
+import torch.distributed as dist
 from transformers import PreTrainedModel
 from transformers.trainer_utils import sort_checkpoints
 
 from halo.checkpoint.parallel.context import CheckpointContext
+from halo.checkpoint.parallel.optimizer import expert_replica_writer
 from halo.checkpoint.parallel.save import saves_adapters_only
 from halo.distributed.expert_parallel.moe_layer.expert_lora import expert_lora_checkpoint_shapes, expert_lora_layers
 from halo.hardware import free_disk_bytes
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, config_only_parameter_bytes
-from halo.models.introspection.unwrapping import base_transformers_model
-from halo.runtime.consensus import reject_across_ranks
-from halo.runtime.dtensor import local_numel
+from halo.models.introspection.unwrapping import base_transformers_model, unwrap_toolkit_wrappers
+from halo.runtime.collectives import collective_device
+from halo.runtime.consensus import barrier_on_exit
+from halo.runtime.dtensor import to_local
 from halo.runtime.filesystem import is_output_shared_filesystem
-from halo.runtime.ranks import get_num_nodes
+from halo.runtime.ranks import get_global_rank, get_node_rank, get_num_nodes, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
 # Free space under this multiple of the estimate warns; under 1.0 it refuses.
 _WARN_MARGIN = 1.1
-# Optimizer state per trainable parameter, in parameter-sized elements (two moments).
+# Optimizer state per trainable parameter, in parameter-sized elements: the two moments AdamW keeps.
 _OPTIMIZER_STATE_ELEMENTS = 2
 
 
@@ -49,29 +52,72 @@ def _adapter_bytes(model: torch.nn.Module, itemsize: int) -> int:
     return (gathered + others) * itemsize
 
 
-def estimate_checkpoint_bytes(
-    ctx: CheckpointContext, dtype: torch.dtype, *, save_optimizer: bool, writes_optimizer_shards: bool
-) -> int:
-    """Bytes one training checkpoint puts on this rank's output filesystem: the weights (the adapters alone where the
+def estimate_weight_bytes(ctx: CheckpointContext, dtype: torch.dtype) -> int:
+    """Bytes of weights one training checkpoint puts on this rank's output filesystem: the adapters alone where the
     save writes only those; a ``merge_expert_lora_on_save`` checkpoint's merged model plus the unmerged adapters it
-    resumes from), plus two moments per trainable parameter when the optimizer is saved. Per-rank optimizer shards
-    divide over the nodes of a node-local filesystem. An upper bound for a sharded EP save there, which also splits
-    the weights."""
+    resumes from. An upper bound for the sharded EP and the PP saves to a node-local filesystem, which split the model
+    over the nodes; an under-count for fp32 masters in a bf16 run, which are written at fp32."""
     itemsize = torch.empty((), dtype=dtype).element_size()
     if saves_adapters_only(ctx):
-        weights = trainable = _adapter_bytes(ctx.model, itemsize)
-    else:
-        weights = estimate_model_bytes(ctx.model, dtype)
-        params = list(ctx.model.parameters())
-        live_total = sum(local_numel(p) for p in params)
-        live_trainable = sum(local_numel(p) for p in params if p.requires_grad)
-        trainable = weights * live_trainable // max(live_total, 1)
-        if ctx.merges_expert_lora:
-            weights += _adapter_bytes(ctx.model, itemsize)
-    optimizer = _OPTIMIZER_STATE_ELEMENTS * trainable if save_optimizer else 0
-    if writes_optimizer_shards and not is_output_shared_filesystem():
-        optimizer //= get_num_nodes()
-    return weights + optimizer
+        return _adapter_bytes(ctx.model, itemsize)
+    weights = estimate_model_bytes(ctx.model, dtype)
+    if ctx.merges_expert_lora:
+        weights += _adapter_bytes(ctx.model, itemsize)
+    return weights
+
+
+def optimizer_bytes_across_ranks(ctx: CheckpointContext, *, writes_optimizer_shards: bool) -> int:
+    """COLLECTIVE. Bytes of AdamW moments one checkpoint puts on this rank's output filesystem: every rank counts the
+    moments it writes, its shard's or the save rank's whole state, and each filesystem sums its writers', so a layout
+    whose ranks hold copies of a parameter is billed for each copy."""
+    shared = is_output_shared_filesystem()
+    model = unwrap_toolkit_wrappers(ctx.model)
+    writer_rank, replicated = expert_replica_writer(model)
+    left_to_writer = replicated if shared and writer_rank != get_global_rank() else frozenset()
+    written = 0
+    if writes_optimizer_shards or ctx.is_save_rank:
+        # The moments take their parameter's dtype, so fp32 masters are billed at fp32 in a bf16 run.
+        written = _OPTIMIZER_STATE_ELEMENTS * sum(
+            to_local(param).nbytes
+            for name, param in model.named_parameters()
+            if param.requires_grad and name not in left_to_writer
+        )
+    filesystem, filesystems = (0, 1) if shared else (get_node_rank(), get_num_nodes())
+    totals = torch.zeros(filesystems, dtype=torch.int64, device=collective_device())
+    totals[filesystem] = written
+    if is_multi_rank_run():
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    return int(totals[filesystem])
+
+
+def _verify_free_space(
+    output_dir: str, weights: int, moments: int, save_total_limit: int | None, *, optimizer_is_adamw: bool
+) -> None:
+    copies = 1 if save_total_limit is None else max(1, save_total_limit + 1 - len(sort_checkpoints(output_dir)))
+    per_checkpoint = weights + moments
+    needed, free = copies * per_checkpoint, free_disk_bytes(output_dir)
+    summary = (
+        f"{copies} more checkpoint(s) of ~{per_checkpoint / 1e9:.0f} GB need ~{needed / 1e9:.0f} GB at "
+        f"the rotation peak, and the volume of {output_dir} has ~{free / 1e9:.0f} GB free"
+    )
+    if free < copies * weights:
+        raise ValueError(
+            f"{summary}, too little for the weights alone (~{weights / 1e9:.0f} GB each): the save would fail with "
+            f"ENOSPC. Lower save_total_limit or write to a larger volume."
+        )
+    if free < needed and optimizer_is_adamw:
+        raise ValueError(
+            f"{summary}: the save would fail with ENOSPC. Lower save_total_limit, set save_only_model: "
+            f"true to drop the optimizer state, or write to a larger volume."
+        )
+    if free < needed:
+        logger.warning(
+            f"{summary}. ~{moments / 1e9:.0f} GB of each checkpoint is an estimate of the optimizer state: the two "
+            f"moments per trainable parameter that AdamW keeps, which this run's optimizer may not. The weights alone "
+            f"fit; if the optimizer keeps that much, the save will fail with ENOSPC."
+        )
+    elif free < _WARN_MARGIN * needed:
+        logger.warning(f"{summary}, under a {_WARN_MARGIN - 1:.0%} margin.")
 
 
 def verify_checkpoint_disk_space(
@@ -82,36 +128,25 @@ def verify_checkpoint_disk_space(
     save_total_limit: int | None,
     save_optimizer: bool,
     writes_optimizer_shards: bool,
+    optimizer_is_adamw: bool,
 ) -> None:
     """COLLECTIVE. Refuse, on every rank, a run whose output volume cannot hold its checkpoints; warn when it holds
     them with under 10% to spare. Each filesystem's save rank judges its own volume. Rotation deletes the oldest only
     after the new save completes, so ``save_total_limit`` + 1 checkpoints coexist at the peak; the ``checkpoint-N``
     directories already in ``output_dir`` (a resume) hold their share of that peak, so at least the next save is
-    still billed. With no limit nothing is deleted and only the next save is checked."""
-    reason = None
-    if ctx.is_save_rank:
-        try:
-            per_checkpoint = estimate_checkpoint_bytes(
-                ctx, dtype, save_optimizer=save_optimizer, writes_optimizer_shards=writes_optimizer_shards
-            )
-        except MetaShellBuildError as exc:  # an estimate must not take down a run whose model it cannot size
-            logger.warning(f"Could not size a checkpoint to check the free disk space of {output_dir}: {exc!r}")
-            per_checkpoint = None
-        if per_checkpoint is not None:
-            if save_total_limit is None:
-                copies = 1
+    still billed. With no limit nothing is deleted and only the next save is checked. The optimizer state is billed as
+    AdamW's, so a run on another optimizer is refused only where its weights alone do not fit, and otherwise warned."""
+    # Ahead of the save rank's own work, whose failure would keep that rank out of the reduce its peers wait in.
+    moments = (
+        optimizer_bytes_across_ranks(ctx, writes_optimizer_shards=writes_optimizer_shards) if save_optimizer else 0
+    )
+    with barrier_on_exit("Checking the free disk space for checkpoints"):
+        if ctx.is_save_rank:
+            try:
+                weights = estimate_weight_bytes(ctx, dtype)
+            except MetaShellBuildError as exc:  # an estimate must not take down a run whose model it cannot size
+                logger.warning(f"Could not size a checkpoint to check the free disk space of {output_dir}: {exc!r}")
             else:
-                copies = max(1, save_total_limit + 1 - len(sort_checkpoints(output_dir)))
-            needed, free = copies * per_checkpoint, free_disk_bytes(output_dir)
-            summary = (
-                f"{copies} more checkpoint(s) of ~{per_checkpoint / 1e9:.0f} GB need ~{needed / 1e9:.0f} GB at "
-                f"the rotation peak, and the volume of {output_dir} has ~{free / 1e9:.0f} GB free"
-            )
-            if free < needed:
-                reason = (
-                    f"{summary}: the save would fail with ENOSPC. Lower save_total_limit, set save_only_model: "
-                    f"true to drop the optimizer state, or write to a larger volume."
+                _verify_free_space(
+                    output_dir, weights, moments, save_total_limit, optimizer_is_adamw=optimizer_is_adamw
                 )
-            elif free < _WARN_MARGIN * needed:
-                logger.warning(f"{summary}, under a {_WARN_MARGIN - 1:.0%} margin.")
-    reject_across_ranks(reason, "Checking the free disk space for checkpoints", exc_type=ValueError)

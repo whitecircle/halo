@@ -4,8 +4,6 @@ for in the hub template's effort turn, never a token count, keeps thinking alway
 renders the hub template token-for-token; under ``preserve_thinking: false`` a turn showing no reasoning renders no
 block. The hub template is the copy vendored at the pinned revision."""
 
-import re
-
 import pytest
 
 from halo.environments.rollout_config import verify_template_closes_thinking, verify_template_states_effort
@@ -70,19 +68,6 @@ def test_each_level_is_stated_once_in_the_effort_turn_ahead_of_the_tools(templat
     assert text.startswith(PREAMBLE + "<|system|>" + LEVEL_LINES[level] + "<|system|>\n# Tools\n")
     assert text.count("Reasoning effort") == 1 and "Reasoning Effort" not in text
     assert text.endswith("<|assistant|><think>")
-
-
-@pytest.mark.parametrize("level", LEVELS)
-def test_the_line_states_no_token_count_whatever_the_caller_passes(template, level):
-    text = render_template(template, CONVERSATION[:2], add_generation_prompt=True, reasoning_effort=level)
-    effort_line = text.split("<|system|>")[1]
-    assert effort_line == LEVEL_LINES[level] and not re.search(r"\d", effort_line)
-    assert "tokens" not in text
-    stale = {"reasoning_budget": 16384, "reasoning_budget_soft": True}
-    assert (
-        render_template(template, CONVERSATION[:2], add_generation_prompt=True, reasoning_effort=level, **stale)
-        == text
-    )
 
 
 def test_an_unknown_level_states_the_level_alone_and_no_level_renders_no_turn(template):

@@ -4,7 +4,6 @@ admits every masked layer: local heads on ``colwise``, full heads on ``colwise_g
 
 from __future__ import annotations
 
-import json
 from unittest.mock import patch
 
 import pytest
@@ -22,7 +21,7 @@ from halo.model_loading.parallel import tp as tp_loading
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR, AttentionCall, attention_call
 from halo.models.attention.sdpa_flex_sliding import flex_attention_calls
-from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo import gloo_rank_results
 from tests.common.tiny_models import (
     TINY_MOE_FAMILIES,
     TINY_SLIDING_DENSE_FAMILIES,
@@ -90,7 +89,7 @@ def _load_case(case: str, checkpoint: str | None, mesh) -> nn.Module:
     return model
 
 
-def _worker(rank: int, case: str, checkpoint: str | None, dp: int, broken: str | None, out_path: str) -> None:
+def _worker(rank: int, case: str, checkpoint: str | None, dp: int, broken: str | None) -> dict:
     mesh = build_dp_tp_mesh(TP, dp, device_type="cpu")
     model = _load_case(case, checkpoint, mesh)
     _apply_break(model, broken)
@@ -134,23 +133,7 @@ def _worker(rank: int, case: str, checkpoint: str | None, dp: int, broken: str |
     with torch.no_grad(), patch.dict(ALL_ATTENTION_FUNCTIONS._global_mapping, {"sdpa": spy}):
         model(input_ids=ids, position_ids=position_ids, use_cache=False)
 
-    with open(f"{out_path}.{rank}", "w") as fh:
-        json.dump(
-            {
-                "layers": text_config.num_hidden_layers,
-                "resharded_calls": resharded_calls,
-                "calls": calls,
-            },
-            fh,
-        )
-
-
-def _results(out_path: str, world: int) -> list[dict]:
-    results = []
-    for rank in range(world):
-        with open(f"{out_path}.{rank}") as fh:
-            results.append(json.load(fh))
-    return results
+    return {"layers": text_config.num_hidden_layers, "resharded_calls": resharded_calls, "calls": calls}
 
 
 @pytest.fixture(scope="module")
@@ -181,17 +164,15 @@ def _assert_admitted(results: list[dict], case: str) -> None:
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_tp_attention_calls_match_runtime_and_flex_admits_them(case, hf_checkpoints, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_worker, TP, case, hf_checkpoints(case), 1, None, out)
-    _assert_admitted(_results(out, TP), case)
+def test_tp_attention_calls_match_runtime_and_flex_admits_them(case, hf_checkpoints):
+    results = gloo_rank_results(_worker, TP, case, hf_checkpoints(case), 1, None)
+    _assert_admitted(results, case)
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_fsdp2_tp_attention_calls_match_runtime_and_flex_admits_them(case, hf_checkpoints, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_worker, DP * TP, case, hf_checkpoints(case), DP, None, out)
-    _assert_admitted(_results(out, DP * TP), case)
+def test_fsdp2_tp_attention_calls_match_runtime_and_flex_admits_them(case, hf_checkpoints):
+    results = gloo_rank_results(_worker, DP * TP, case, hf_checkpoints(case), DP, None)
+    _assert_admitted(results, case)
 
 
 @pytest.mark.parametrize(
@@ -202,10 +183,9 @@ def test_fsdp2_tp_attention_calls_match_runtime_and_flex_admits_them(case, hf_ch
         ("mistral", "stamp_one_on_colwise"),
     ],
 )
-def test_negative_control_wrong_tp_stamp_is_rejected(case, broken, hf_checkpoints, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_worker, TP, case, hf_checkpoints(case), 1, broken, out)
-    for rank, result in enumerate(_results(out, TP)):
+def test_negative_control_wrong_tp_stamp_is_rejected(case, broken, hf_checkpoints):
+    results = gloo_rank_results(_worker, TP, case, hf_checkpoints(case), 1, broken)
+    for rank, result in enumerate(results):
         assert len(result["calls"]) == result["layers"], f"rank {rank}: {result}"
         for record in result["calls"]:
             assert record["declared"] != record["received"], f"rank {rank} ({broken}): {record}"

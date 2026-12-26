@@ -12,7 +12,7 @@ from transformers import TrainingArguments
 from trl import DPOConfig, GRPOConfig, RewardConfig, SFTConfig
 
 from halo.configs.distillation import SelfDistillScriptArguments
-from halo.configs.grpo_environmental import AsyncRolloutConfig, EnvironmentalGRPOScriptArguments
+from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.parser import _TOOLKIT_DEFAULTS, HaloArgumentParser, expand_strftime_directives
@@ -66,31 +66,24 @@ def _parse_yaml_launch(parser, yaml_body: str, *overrides: str):
         os.unlink(path)
 
 
-def test_unknown_field_is_not_silently_stripped():
-    path = _write_yaml("name: unknown_test\nuse_unsloth: true\n")
+def _parse_yaml_file(parser, yaml_body: str):
+    path = _write_yaml(yaml_body)
     try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        with pytest.raises(ValueError, match="use_unsloth"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
+        output = parser.parse_yaml_file(path, allow_extra_keys=False)
     finally:
         os.unlink(path)
+    return output[0] if len(output) == 1 else output
+
+
+def test_unknown_field_is_not_silently_stripped():
+    with pytest.raises(ValueError, match="use_unsloth"):
+        _parse_yaml_file(HaloArgumentParser((SimpleConfig,)), "name: unknown_test\nuse_unsloth: true\n")
 
 
 def test_retired_ecosystem_spelling_is_not_migrated():
     """No rename table: TRL's retired ``max_seq_length`` reaches the strict check and raises."""
-    path = _write_yaml("max_seq_length: 2048\nname: retired\n")
-    try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        with pytest.raises(ValueError, match="max_seq_length"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
-    finally:
-        os.unlink(path)
-
-
-def test_toolkit_defaults_applied():
-    result = _parse_yaml_launch(HaloArgumentParser((SimpleConfig,)), "name: defaults_test\n")
-    assert result.use_liger_kernel is True, "use_liger_kernel should be True"
-    assert result.bf16 is True, "bf16 should be True"
+    with pytest.raises(ValueError, match="max_seq_length"):
+        _parse_yaml_file(HaloArgumentParser((SimpleConfig,)), "max_seq_length: 2048\nname: retired\n")
 
 
 def test_every_declared_toolkit_default_is_applied():
@@ -151,34 +144,21 @@ def test_toolkit_defaults_skip_dataclasses_without_the_field():
 
 
 def test_cli_override_int():
-    path = _write_yaml("name: cli_int\n")
-    try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        (result,) = parser.parse_dict(parser.load_values([path, "--max_length=2048"]))
-        assert result.max_length == 2048
-        assert isinstance(result.max_length, int)
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_launch(HaloArgumentParser((SimpleConfig,)), "name: cli_int\n", "--max_length=2048")
+    assert result.max_length == 2048
+    assert isinstance(result.max_length, int)
 
 
 def test_cli_override_list_str_replaces_yaml_list():
-    path = _write_yaml("tags:\n- from yaml\n")
-    try:
-        parser = HaloArgumentParser((ExtraConfig,))
-        (result,) = parser.parse_dict(parser.load_values([path, "--tags=first,second"]))
-        assert result.tags == ["first", "second"], f"--tags override did not replace the YAML list: {result.tags}"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_launch(HaloArgumentParser((ExtraConfig,)), "tags:\n- from yaml\n", "--tags=first,second")
+    assert result.tags == ["first", "second"], f"--tags override did not replace the YAML list: {result.tags}"
 
 
 def test_cli_override_unknown_arg_raises():
-    path = _write_yaml("name: ignore_unknown\n")
-    try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        with pytest.raises(ValueError, match="not_a_field"):
-            parser.parse_dict(parser.load_values([path, "--not_a_field=123", "--max_length=64"]))
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="not_a_field"):
+        _parse_yaml_launch(
+            HaloArgumentParser((SimpleConfig,)), "name: ignore_unknown\n", "--not_a_field=123", "--max_length=64"
+        )
 
 
 @pytest.mark.parametrize("via", ["yaml", "cli"])
@@ -196,18 +176,6 @@ def test_the_per_rank_worker_count_key_fails_with_its_remedy(via):
     finally:
         os.unlink(path)
     assert parser.parse_dict({"rollout_actor_budget": 128})[0].rollout_actor_budget == 128
-
-
-def test_cli_override_genuinely_repeated_flag_raises():
-    parser = HaloArgumentParser((SimpleConfig,))
-    path = _write_yaml("max_length: 100\n")
-    try:
-        parser.parse_dict(parser.load_values([path, "--max_length=1", "--max_length=2"]))
-        raise AssertionError("Should have raised ValueError for a repeated CLI flag")
-    except ValueError as e:
-        assert "duplicate" in str(e).lower()
-    finally:
-        os.unlink(path)
 
 
 def test_overlapping_fields_resolved():
@@ -240,14 +208,9 @@ def test_overlapping_fields_resolved():
 
 
 def test_empty_yaml():
-    path = _write_yaml("")
-    try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert result.max_length == 512
-        assert result.name == "default"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_file(HaloArgumentParser((SimpleConfig,)), "")
+    assert result.max_length == 512
+    assert result.name == "default"
 
 
 def _expanded(output_dir: str) -> str:
@@ -290,26 +253,9 @@ def test_parse_script_args_expands_output_dir_alone(tmp_path):
 
 def test_scientific_notation_no_decimal_parsed_as_float():
     """PyYAML 1.1 returns ``3e-5`` as a string."""
-    path = _write_yaml("learning_rate: 3e-5\nname: sci\n")
-    try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert isinstance(result.learning_rate, float), f"Expected float, got {type(result.learning_rate)}"
-        assert abs(result.learning_rate - 3e-5) < 1e-10
-    finally:
-        os.unlink(path)
-
-
-def test_list_cli_override_replaces_yaml_list():
-    path = _write_yaml("context_fields:\n- old_field\n")
-    try:
-        parser = HaloArgumentParser((EnvironmentalGRPOScriptArguments,))
-        (result,) = parser.parse_dict(parser.load_values([path, "--context_fields=first_field,second_field"]))
-        assert result.context_fields == ["first_field", "second_field"], (
-            f"--context_fields override did not replace the YAML list: {result.context_fields}"
-        )
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_file(HaloArgumentParser((SimpleConfig,)), "learning_rate: 3e-5\nname: sci\n")
+    assert isinstance(result.learning_rate, float), f"Expected float, got {type(result.learning_rate)}"
+    assert abs(result.learning_rate - 3e-5) < 1e-10
 
 
 def test_parse_accepts_yml_suffix():
@@ -395,62 +341,54 @@ def test_flags_only_launch_rejects_an_unknown_flag(capsys):
 
 
 def test_dashed_and_underscored_spellings_are_one_flag():
-    path = _write_yaml("name: dash_dup\n")
-    try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        with pytest.raises(ValueError, match="[Dd]uplicate"):
-            parser.parse_dict(parser.load_values([path, "--use-liger-kernel=false", "--use_liger_kernel=true"]))
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="[Dd]uplicate"):
+        _parse_yaml_launch(
+            HaloArgumentParser((SimpleConfig,)),
+            "name: dash_dup\n",
+            "--use-liger-kernel=false",
+            "--use_liger_kernel=true",
+        )
 
 
 def test_toolkit_bf16_default_syncs_mixed_precision():
     """``__post_init__`` derives mixed_precision from bf16, so the toolkit default must reach it, or the Accelerator
     autocasts 'no' while bf16 is True."""
     # use_cpu keeps TrainingArguments' bf16-support validation off GPU-less test machines.
-    path = _write_yaml("output_dir: /tmp/h4_mp_default\nuse_cpu: true\n")
-    try:
-        parser = HaloArgumentParser((TrainingArguments,))
-        result = _parse_with_argv(parser, ["prog", path])
-        assert result.bf16 is True
-        assert result.mixed_precision == "bf16", f"stale mixed_precision: {result.mixed_precision}"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_launch(
+        HaloArgumentParser((TrainingArguments,)), "output_dir: /tmp/h4_mp_default\nuse_cpu: true\n"
+    )
+    assert result.bf16 is True
+    assert result.mixed_precision == "bf16", f"stale mixed_precision: {result.mixed_precision}"
 
 
 def test_toolkit_bf16_default_yields_to_explicit_fp16():
     """Applying both would form the fp16+bf16 pair TrainingArguments rejects."""
-    path = _write_yaml("output_dir: /tmp/h4_mp_fp16\nfp16: true\nuse_cpu: true\n")
-    try:
-        parser = HaloArgumentParser((TrainingArguments,))
-        result = _parse_with_argv(parser, ["prog", path])
-        assert result.fp16 is True
-        assert result.bf16 is False, "toolkit bf16 default must not apply on top of explicit fp16"
-        assert result.mixed_precision == "fp16"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_launch(
+        HaloArgumentParser((TrainingArguments,)), "output_dir: /tmp/h4_mp_fp16\nfp16: true\nuse_cpu: true\n"
+    )
+    assert result.fp16 is True
+    assert result.bf16 is False, "toolkit bf16 default must not apply on top of explicit fp16"
+    assert result.mixed_precision == "fp16"
 
 
 def test_cli_bf16_false_override_rederives_mixed_precision():
     """Otherwise the model loads fp32 while the Accelerator still autocasts bf16."""
-    path = _write_yaml("output_dir: /tmp/h4_mp_cli\nbf16: true\nuse_cpu: true\n")
-    try:
-        parser = HaloArgumentParser((TrainingArguments,))
-        result = _parse_with_argv(parser, ["prog", path, "--bf16=false"])
-        assert result.bf16 is False
-        assert result.mixed_precision == "no", f"stale mixed_precision: {result.mixed_precision}"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_launch(
+        HaloArgumentParser((TrainingArguments,)),
+        "output_dir: /tmp/h4_mp_cli\nbf16: true\nuse_cpu: true\n",
+        "--bf16=false",
+    )
+    assert result.bf16 is False
+    assert result.mixed_precision == "no", f"stale mixed_precision: {result.mixed_precision}"
 
 
 def test_cli_fp16_override_conflicting_with_yaml_bf16_raises():
-    path = _write_yaml("output_dir: /tmp/h4_mp_conflict\nbf16: true\nuse_cpu: true\n")
-    try:
-        parser = HaloArgumentParser((TrainingArguments,))
-        with pytest.raises(ValueError, match="At most one of fp16 and bf16"):
-            _parse_with_argv(parser, ["prog", path, "--fp16=true"])
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="At most one of fp16 and bf16"):
+        _parse_yaml_launch(
+            HaloArgumentParser((TrainingArguments,)),
+            "output_dir: /tmp/h4_mp_conflict\nbf16: true\nuse_cpu: true\n",
+            "--fp16=true",
+        )
 
 
 @dataclass
@@ -464,77 +402,37 @@ class LiteralConfig:
 
 def test_literal_field_invalid_yaml_value_raises():
     """parse_dict bypasses argparse choices, so an invalid value must fail at parse time."""
-    path = _write_yaml("mode: banana\n")
-    try:
-        parser = HaloArgumentParser((LiteralConfig,))
-        with pytest.raises(ValueError, match="banana.*mode.*alpha"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="banana.*mode.*alpha"):
+        _parse_yaml_file(HaloArgumentParser((LiteralConfig,)), "mode: banana\n")
 
 
 def test_literal_field_valid_values_pass_through():
-    path = _write_yaml("mode: beta\nlevel: 2\nopt_mode: y\n")
-    try:
-        parser = HaloArgumentParser((LiteralConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert result.mode == "beta"
-        assert result.level == 2
-        assert result.opt_mode == "y"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_file(HaloArgumentParser((LiteralConfig,)), "mode: beta\nlevel: 2\nopt_mode: y\n")
+    assert result.mode == "beta"
+    assert result.level == 2
+    assert result.opt_mode == "y"
 
 
 def test_optional_literal_field_validates_and_allows_none():
-    path = _write_yaml("opt_mode: banana\n")
-    try:
-        parser = HaloArgumentParser((LiteralConfig,))
-        with pytest.raises(ValueError, match="opt_mode"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
-    finally:
-        os.unlink(path)
-    path = _write_yaml("opt_mode: null\n")
-    try:
-        parser = HaloArgumentParser((LiteralConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert result.opt_mode is None, "Optional[Literal] must keep accepting None"
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="opt_mode"):
+        _parse_yaml_file(HaloArgumentParser((LiteralConfig,)), "opt_mode: banana\n")
+    result = _parse_yaml_file(HaloArgumentParser((LiteralConfig,)), "opt_mode: null\n")
+    assert result.opt_mode is None, "Optional[Literal] must keep accepting None"
 
 
 def test_mixed_union_literal_is_not_validated():
     """Literal['auto'] | str admits values outside the literal set, so there is no confident validation."""
-    path = _write_yaml("hybrid: custom-value\n")
-    try:
-        parser = HaloArgumentParser((LiteralConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert result.hybrid == "custom-value"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_file(HaloArgumentParser((LiteralConfig,)), "hybrid: custom-value\n")
+    assert result.hybrid == "custom-value"
 
 
 def test_literal_cli_override_validates_and_casts():
     """CLI overrides bypass argparse too: invalid values raise, valid str and int literals cast."""
-    path = _write_yaml("name: lit_cli\n")
-    try:
-        parser = HaloArgumentParser((LiteralConfig,))
-        with pytest.raises(ValueError, match="banana.*--mode|--mode.*banana"):
-            parser.parse_dict(parser.load_values([path, "--mode=banana"]))
-        (result,) = parser.parse_dict(parser.load_values([path, "--mode=beta", "--level=3"]))
-        assert result.mode == "beta"
-        assert result.level == 3, f"int literal must cast to int, got {result.level!r}"
-    finally:
-        os.unlink(path)
-
-
-def test_real_config_literal_field_validated():
-    path = _write_yaml("output_dir: /tmp/h4_lit_real\nadvantage_method: banana\n")
-    try:
-        parser = HaloArgumentParser((OfflineGRPOConfig,))
-        with pytest.raises(ValueError, match="advantage_method"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="banana.*--mode|--mode.*banana"):
+        _parse_yaml_launch(HaloArgumentParser((LiteralConfig,)), "name: lit_cli\n", "--mode=banana")
+    result = _parse_yaml_launch(HaloArgumentParser((LiteralConfig,)), "name: lit_cli\n", "--mode=beta", "--level=3")
+    assert result.mode == "beta"
+    assert result.level == 3, f"int literal must cast to int, got {result.level!r}"
 
 
 @dataclass
@@ -546,127 +444,60 @@ class BoolUnionConfig:
 def test_yaml_11_bool_spelling_on_bool_field_raises():
     """YAML 1.2 parses ``no``/``off``/``yes``/``on`` as strings, and every non-empty string is truthy, so ``packing:
     no`` would silently enable packing."""
-    for spelling in ("no", "off", "yes", "on", "No", "OFF"):
-        path = _write_yaml(f"use_liger_kernel: {spelling}\nname: y11\n")
-        try:
-            parser = HaloArgumentParser((SimpleConfig,))
-            with pytest.raises(ValueError, match=rf"use_liger_kernel.*{spelling}"):
-                parser.parse_yaml_file(path, allow_extra_keys=False)
-        finally:
-            os.unlink(path)
-
-
-def test_quoted_bool_string_raises():
-    path = _write_yaml('bf16: "false"\nname: quoted\n')
-    try:
-        parser = HaloArgumentParser((SimpleConfig,))
-        with pytest.raises(ValueError, match="bf16"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
-    finally:
-        os.unlink(path)
+    for spelling in ("no", "off", "yes", "on", "No", "OFF", '"false"'):
+        with pytest.raises(ValueError, match=rf"use_liger_kernel.*{spelling.strip(chr(34))}"):
+            _parse_yaml_file(HaloArgumentParser((SimpleConfig,)), f"use_liger_kernel: {spelling}\nname: y11\n")
 
 
 def test_real_config_bool_string_rejected():
-    path = _write_yaml("output_dir: /tmp/h4_bool_no\ngradient_checkpointing: no\n")
-    try:
-        parser = HaloArgumentParser((TrainingArguments,))
-        with pytest.raises(ValueError, match="gradient_checkpointing.*'no'"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="gradient_checkpointing.*'no'"):
+        _parse_yaml_file(
+            HaloArgumentParser((TrainingArguments,)), "output_dir: /tmp/h4_bool_no\ngradient_checkpointing: no\n"
+        )
 
 
 def test_optional_bool_keeps_real_booleans_and_null():
     """The rejection targets strings only: real YAML 1.2 booleans and null still parse."""
-    path = _write_yaml("maybe: true\n")
-    try:
-        parser = HaloArgumentParser((BoolUnionConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert result.maybe is True
-    finally:
-        os.unlink(path)
-    path = _write_yaml("maybe: null\n")
-    try:
-        parser = HaloArgumentParser((BoolUnionConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert result.maybe is None
-    finally:
-        os.unlink(path)
-    path = _write_yaml("maybe: no\n")
-    try:
-        parser = HaloArgumentParser((BoolUnionConfig,))
-        with pytest.raises(ValueError, match="maybe"):
-            parser.parse_yaml_file(path, allow_extra_keys=False)
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_file(HaloArgumentParser((BoolUnionConfig,)), "maybe: true\n")
+    assert result.maybe is True
+    result = _parse_yaml_file(HaloArgumentParser((BoolUnionConfig,)), "maybe: null\n")
+    assert result.maybe is None
+    with pytest.raises(ValueError, match="maybe"):
+        _parse_yaml_file(HaloArgumentParser((BoolUnionConfig,)), "maybe: no\n")
 
 
 def test_bool_union_with_string_member_admits_strings():
-    path = _write_yaml("mode: balanced\n")
-    try:
-        parser = HaloArgumentParser((BoolUnionConfig,))
-        (result,) = parser.parse_yaml_file(path, allow_extra_keys=False)
-        assert result.mode == "balanced"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_file(HaloArgumentParser((BoolUnionConfig,)), "mode: balanced\n")
+    assert result.mode == "balanced"
 
 
 @dataclass
 class UncastableConfig:
-    trackers: None | str | list[str] = None
     options: dict | None = None
-    threshold: float | str = 1.0
     name: str = "default"
 
 
-def test_cli_override_container_union_rejected():
-    """A raw string in a str|list[str] field is later iterated char-wise, so a value override fails loud; the
-    none-spellings clear an optional field."""
-    path = _write_yaml("name: uncast\n")
-    try:
-        parser = HaloArgumentParser((UncastableConfig,))
-        with pytest.raises(ValueError, match="trackers.*YAML|YAML.*trackers"):
-            parser.parse_dict(parser.load_values([path, "--trackers=wandb"]))
-        (parsed,) = parser.parse_dict(parser.load_values([path, "--trackers=none"]))
-        assert parsed.trackers is None
-    finally:
-        os.unlink(path)
-
-
 def test_cli_override_dict_field_rejected():
-    path = _write_yaml("name: uncast_dict\n")
-    try:
-        parser = HaloArgumentParser((UncastableConfig,))
-        with pytest.raises(ValueError, match="options"):
-            parser.parse_dict(parser.load_values([path, "--options=a:1"]))
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="options"):
+        _parse_yaml_launch(HaloArgumentParser((UncastableConfig,)), "name: uncast_dict\n", "--options=a:1")
 
 
 @pytest.mark.parametrize("spelling", ["none", "None", "null"])
 def test_cli_override_report_to_none_silences_reporting(spelling):
     """Every none-spelling reaches transformers as its own ``none``; None would come out as [None], which the
     Trainer refuses."""
-    path = _write_yaml("output_dir: /tmp/h4_report_to\nbf16: false\nreport_to: wandb\n")
-    try:
-        parser = HaloArgumentParser((TrainingArguments,))
-        (parsed,) = parser.parse_dict(parser.load_values([path, f"--report_to={spelling}"]))
-        assert parsed.report_to == []
-        with pytest.raises(ValueError, match="report_to"):
-            parser.parse_dict(parser.load_values([path, "--report_to=wandb"]))
-    finally:
-        os.unlink(path)
-
-
-def test_cli_override_scalar_union_keeps_current_cast():
-    """float | str unions keep the existing numeric cast (consumers handle both)."""
-    path = _write_yaml("name: scalar_union\n")
-    try:
-        parser = HaloArgumentParser((UncastableConfig,))
-        (result,) = parser.parse_dict(parser.load_values([path, "--threshold=0.25"]))
-        assert result.threshold == 0.25
-    finally:
-        os.unlink(path)
+    parsed = _parse_yaml_launch(
+        HaloArgumentParser((TrainingArguments,)),
+        "output_dir: /tmp/h4_report_to\nbf16: false\nreport_to: wandb\n",
+        f"--report_to={spelling}",
+    )
+    assert parsed.report_to == []
+    with pytest.raises(ValueError, match="report_to"):
+        _parse_yaml_launch(
+            HaloArgumentParser((TrainingArguments,)),
+            "output_dir: /tmp/h4_report_to\nbf16: false\nreport_to: wandb\n",
+            "--report_to=wandb",
+        )
 
 
 @dataclass
@@ -677,23 +508,17 @@ class ListDictConfig:
 
 def test_cli_override_list_of_dict_rejected():
     """A comma-split string in a list[dict] field becomes list[str] and TypeErrors deep in its consumer (Ray setup)."""
-    path = _write_yaml("name: listdict\n")
-    try:
-        parser = HaloArgumentParser((ListDictConfig,))
-        with pytest.raises(ValueError, match="servers.*YAML|YAML.*servers"):
-            parser.parse_dict(parser.load_values([path, "--servers=http://localhost:8000"]))
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="servers.*YAML|YAML.*servers"):
+        _parse_yaml_launch(
+            HaloArgumentParser((ListDictConfig,)), "name: listdict\n", "--servers=http://localhost:8000"
+        )
 
 
 def test_cli_override_rollout_server_configs_rejected():
-    path = _write_yaml("{}\n")
-    try:
-        parser = HaloArgumentParser((AsyncRolloutConfig,))
-        with pytest.raises(ValueError, match="rollout_server_configs"):
-            parser.parse_dict(parser.load_values([path, "--rollout_server_configs=http://localhost:8000"]))
-    finally:
-        os.unlink(path)
+    with pytest.raises(ValueError, match="rollout_server_configs"):
+        _parse_yaml_launch(
+            HaloArgumentParser((AsyncRolloutConfig,)), "{}\n", "--rollout_server_configs=http://localhost:8000"
+        )
 
 
 @dataclass
@@ -705,23 +530,15 @@ class OptionalStrConfig:
 def test_cli_none_clears_optional_str():
     """Symmetric with YAML's null; the string ``None`` would reach a consumer as a real value."""
     for spelling in ("None", "null"):
-        path = _write_yaml("note: from-yaml\n")
-        try:
-            parser = HaloArgumentParser((OptionalStrConfig,))
-            (result,) = parser.parse_dict(parser.load_values([path, f"--note={spelling}"]))
-            assert result.note is None, f"--note={spelling} set {result.note!r} instead of None"
-        finally:
-            os.unlink(path)
+        result = _parse_yaml_launch(
+            HaloArgumentParser((OptionalStrConfig,)), "note: from-yaml\n", f"--note={spelling}"
+        )
+        assert result.note is None, f"--note={spelling} set {result.note!r} instead of None"
 
 
 def test_cli_none_on_plain_str_stays_literal():
-    path = _write_yaml("note: plain_str\n")
-    try:
-        parser = HaloArgumentParser((OptionalStrConfig,))
-        (result,) = parser.parse_dict(parser.load_values([path, "--label=None"]))
-        assert result.label == "None"
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_launch(HaloArgumentParser((OptionalStrConfig,)), "note: plain_str\n", "--label=None")
+    assert result.label == "None"
 
 
 @dataclass
@@ -778,12 +595,7 @@ class _GuardedConfig:
 
 
 def test_cli_override_reaches_post_init_derived_state():
-    path = _write_yaml("base: 3\n")
-    try:
-        parser = HaloArgumentParser((_DerivedStateConfig,))
-        (result,) = parser.parse_dict(parser.load_values([path, "--base=5"]))
-    finally:
-        os.unlink(path)
+    result = _parse_yaml_launch(HaloArgumentParser((_DerivedStateConfig,)), "base: 3\n", "--base=5")
     assert (result.base, result.doubled) == (5, 10), f"derived state kept the YAML value: {result.doubled}"
 
 

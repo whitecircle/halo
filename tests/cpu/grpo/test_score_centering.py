@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Score centering (arXiv:2609.20807, App. A): the per-token estimator against a full-vocabulary oracle, its drift
-cancellation, its degenerate inputs, and its composition with TRL's loss through the scorer's surrogate."""
+cancellation, its degenerate inputs, its composition with TRL's loss through the scorer's surrogate, and the expected
+update of whole turns under the loss's normalizer and keep rules."""
 
 import math
 from collections import defaultdict
@@ -11,9 +12,10 @@ import torch
 from trl import GRPOTrainer
 
 from halo.configs.grpo import ScoreCenteringConfig
+from halo.configs.grpo_environmental import ISRMaskConfig
 from halo.trainers.grpo.environmental.loss.centered_scoring import ScoreCenteringMixin
-from halo.trainers.grpo.objective.logratio import compute_token_is_ratio
-from halo.trainers.grpo.objective.loss_inputs import IS_SAMPLING_LOGPS_KEY
+from halo.trainers.grpo.objective.logratio import apply_is_masks, apply_opsm, compute_token_is_ratio
+from halo.trainers.grpo.objective.loss_inputs import IS_SAMPLING_LOGPS_KEY, narrow_loss_masks
 from halo.trainers.grpo.objective.score_centering import TOPK_IDS_KEY, TOPK_LOGPS_KEY, centered_logps
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -408,6 +410,150 @@ def test_the_metrics_cover_only_the_centered_loss_tokens():
     host._centering_metrics.flush(logged)
     assert logged["score_centering/active_frac"] == [1.0]
     assert 0 < logged["score_centering/head_mass_mean"][0] <= 1
+
+
+# --- the expected update of whole turns under the loss's normalizer and keep rules -------------------------------------
+
+# A vocabulary whose last token ends a turn, cut at three tokens: 13 turns that end and 27 the cap cuts.
+TURN_VOCAB, TURN_END, TURN_CAP = 4, 3, 3
+
+
+class _Turns:
+    """Every turn of an autoregressive policy whose logits depend on the position and the previous token, with the
+    probability a sampler whose logits are the trainer's moved by ``sigma`` draws it."""
+
+    def __init__(self, sigma: float = 0.3, seed: int = 0):
+        turns = []
+
+        def extend(prefix: list[int]) -> None:
+            for token in range(TURN_VOCAB):
+                turn = [*prefix, token]
+                if token == TURN_END or len(turn) == TURN_CAP:
+                    turns.append(turn)
+                else:
+                    extend(turn)
+
+        extend([])
+        self.rows = len(turns)
+        self.ids = torch.full((self.rows, TURN_CAP), TURN_END, dtype=torch.long)
+        self.mask = torch.zeros(self.rows, TURN_CAP, dtype=torch.bool)
+        for row, turn in enumerate(turns):
+            self.ids[row, : len(turn)] = torch.tensor(turn)
+            self.mask[row, : len(turn)] = True
+        self.truncated = self.ids[:, -1] != TURN_END
+        self.empty = self.ids[:, 0] == TURN_END
+        generator = torch.Generator().manual_seed(seed)
+        shape = (TURN_CAP, TURN_VOCAB + 1, TURN_VOCAB)
+        logits = torch.randn(shape, generator=generator, dtype=torch.float64) * 1.2
+        noise = torch.randn(shape, generator=generator, dtype=torch.float64)
+        self.theta = logits.clone().requires_grad_()
+        previous = torch.cat([torch.full((self.rows, 1), TURN_VOCAB), self.ids[:, :-1]], dim=1)
+        self._at = (torch.arange(TURN_CAP).expand(self.rows, TURN_CAP), previous)
+        self.q = torch.log_softmax((logits + sigma * noise)[self._at], -1)
+        self.q_y = self.q.gather(-1, self.ids.unsqueeze(-1)).squeeze(-1)
+        self.q_turn = torch.exp((self.q_y * self.mask).sum(1))
+
+    def logits(self) -> torch.Tensor:
+        """The trainer's ``[rows, cap, vocab]`` logits at every turn position, carrying the gradient to ``theta``."""
+        return self.theta[self._at]
+
+    def lp_y(self) -> torch.Tensor:
+        return torch.log_softmax(self.logits(), -1).gather(-1, self.ids.unsqueeze(-1)).squeeze(-1)
+
+    def centered(self) -> torch.Tensor:
+        """``X`` of every token, centered over the whole vocabulary under ``tis``."""
+        lp = torch.log_softmax(self.logits(), -1).reshape(-1, TURN_VOCAB)
+        x, _ = centered_logps(
+            self.lp_y().reshape(-1), lp, self.q_y.reshape(-1), self.q.reshape(-1, TURN_VOCAB),
+            torch.ones_like(lp, dtype=torch.bool), self.mask.reshape(-1),
+            weights="tis", tis_clip=CLIP, mis_low=LOW, mis_high=HIGH,
+        )  # fmt: skip
+        return x.reshape(self.rows, TURN_CAP)
+
+    def expected_update(self, terms: torch.Tensor, keep: torch.Tensor, advantage: float = 1.0) -> torch.Tensor:
+        """The update on ``theta`` of every turn at one ``advantage``, weighed by the sampler's probability of it."""
+        (grad,) = torch.autograd.grad(advantage * (self.q_turn.unsqueeze(1) * keep * terms).sum(), self.theta)
+        return grad
+
+
+def _keep(turns: _Turns, rule: str, advantage: float) -> torch.Tensor:
+    """The loss mask ``rule`` leaves at ``advantage``, drawn by the trainer's own stage functions over the per-token
+    log-ratio to the sampler; ``position`` drops every turn's second token, reading no sampled token."""
+    if rule == "none":
+        return turns.mask
+    if rule == "position":
+        return turns.mask & (torch.arange(TURN_CAP) != 1)
+    if rule == "mask_truncated_completions":
+        return narrow_loss_masks(turns.truncated, turns.mask)[0]
+    if rule == "untrainable":
+        # An empty turn is tagged untrainable and stays only under a negative advantage.
+        return narrow_loss_masks(turns.empty & (advantage >= 0), turns.mask)[0]
+    log_ratio = (turns.lp_y().detach() - turns.q_y) * turns.mask
+    ones, trajectories = torch.ones_like(log_ratio), torch.arange(turns.rows)
+    if rule == "opsm":
+        advantages = torch.full((turns.rows,), advantage, dtype=torch.float64)
+        ratio, _ = apply_opsm(ones, log_ratio, turns.mask, trajectories, advantages, 0.05)
+    else:
+        stage = {
+            "geometric band": ISRMaskConfig(geo_band_min=0.95, geo_band_max=1.05),
+            "veto": ISRMaskConfig(veto_min=0.8),
+        }[rule]
+        ratio, _ = apply_is_masks(ones, log_ratio, turns.mask, trajectories, stage)
+    return turns.mask & (ratio > 0)
+
+
+@pytest.mark.parametrize("rule", ["none", "position"])
+def test_a_keep_rule_that_reads_no_sampled_token_leaves_the_expected_update_zero(rule):
+    turns = _Turns()
+    assert abs(float(turns.q_turn.sum()) - 1.0) < 1e-12, "the turns are not every turn the sampler can draw"
+    assert turns.expected_update(turns.lp_y(), turns.mask).norm() > 1e-2, "the sampler draws no drift to cancel"
+    assert turns.expected_update(turns.centered(), _keep(turns, rule, 1.0)).abs().max() < 1e-12
+
+
+@pytest.mark.parametrize(
+    ("rule", "advantage"),
+    [
+        ("geometric band", 1.0),
+        ("veto", 1.0),
+        ("opsm", -1.0),
+        ("mask_truncated_completions", 1.0),
+        ("untrainable", 1.0),
+    ],
+)
+def test_a_keep_rule_that_reads_the_sampled_tokens_leaves_an_update_centering_does_not_cancel(rule, advantage):
+    turns = _Turns()
+    keep = _keep(turns, rule, advantage)
+    sampled = turns.q_turn.unsqueeze(1) * turns.mask
+    kept = float((sampled * keep).sum() / sampled.sum())
+    assert 0 < kept < 1, f"{rule} keeps {kept:.3f} of the sampled tokens, so it selects nothing here"
+    drift = turns.expected_update(turns.lp_y(), turns.mask)
+    assert turns.expected_update(turns.centered(), keep, advantage).norm() > 0.01 * drift.norm()
+
+
+@pytest.mark.parametrize(("loss_type", "zero"), [("dr_grpo", True), ("luspo", True), ("grpo", False)])
+def test_the_zero_needs_one_normalizer_for_every_loss_token(loss_type, zero):
+    """Through TRL's loss. Each row's advantage carries its turn's probability and undoes the loss's constant divisor,
+    the row count (and ``dr_grpo``'s cap); ``grpo`` also divides each row by its own length, where the turn stopped."""
+    turns = _Turns()
+    host = _CenteredHost(turns.logits(), loss_type, ScoreCenteringConfig(top_k=TURN_VOCAB, weights="tis"))
+    scale = turns.rows * (TURN_CAP if loss_type == "dr_grpo" else 1)
+    batch = {
+        "prompt_ids": torch.zeros(turns.rows, 1, dtype=torch.long),
+        "prompt_mask": torch.ones(turns.rows, 1, dtype=torch.long),
+        "completion_ids": turns.ids,
+        "completion_mask": turns.mask.long(),
+        "advantages": turns.q_turn * scale,
+        "num_items_in_batch": torch.tensor(1.0),
+        TOPK_IDS_KEY: torch.arange(TURN_VOCAB, dtype=torch.int32).expand(turns.rows, TURN_CAP, TURN_VOCAB),
+        TOPK_LOGPS_KEY: turns.q,
+        IS_SAMPLING_LOGPS_KEY: turns.q_y,
+    }
+    (grad,) = torch.autograd.grad(host._loss(batch), turns.theta)
+    drift = turns.expected_update(turns.lp_y(), turns.mask)
+    if zero:
+        assert grad.abs().max() < 1e-12
+    else:
+        assert grad.norm() > 0.01 * drift.norm()
 
 
 if __name__ == "__main__":

@@ -15,7 +15,6 @@ CORRECTNESS_GATES: dict[frozenset[str], tuple[str, ...]] = {
     ),
     frozenset({"ep"}): (
         "parallelism/ep/test_ep_modes_vs_reference.py",
-        "parallelism/ep/test_ep_vs_no_ep.py",
         "parallelism/ep/test_ep_family_vs_reference.py",
         "parallelism/combined/test_combined_ref_correctness.py",
     ),

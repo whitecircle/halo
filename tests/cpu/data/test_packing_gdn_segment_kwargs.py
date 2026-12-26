@@ -3,8 +3,6 @@
 ``cu_seq_lens_q`` from forward kwargs, and nothing derives them model-side. A multi-document run is refused when
 ``causal_conv1d`` or ``fla`` is absent, since transformers' torch fallbacks read neither marker."""
 
-from unittest.mock import MagicMock
-
 import pytest
 import torch
 from transformers import Mistral4Config
@@ -13,26 +11,7 @@ from transformers.models.qwen3_next import Qwen3NextConfig
 from halo.data.collators.factory import select_data_collator
 from halo.models import segment_markers
 from halo.models.segment_markers import GDN_SEGMENT_AWARE_BACKENDS
-
-
-def make_tokenizer() -> MagicMock:
-    tok = MagicMock()
-    tok.pad_token_id = 0
-    tok.eos_token_id = 1
-    tok.padding_side = "right"
-
-    def _pad(features, **kwargs):
-        max_len = max(len(f["input_ids"]) for f in features)
-        out = {"input_ids": [], "attention_mask": []}
-        for f in features:
-            ids = list(f["input_ids"])
-            pad = max_len - len(ids)
-            out["input_ids"].append(ids + [tok.pad_token_id] * pad)
-            out["attention_mask"].append([1] * len(ids) + [0] * pad)
-        return {key: torch.tensor(value) for key, value in out.items()}
-
-    tok.pad.side_effect = _pad
-    return tok
+from tests.common.padding_tokenizer import padding_tokenizer
 
 
 def _backends(monkeypatch, missing: tuple[str, ...] = ()) -> None:
@@ -47,7 +26,7 @@ def test_factory_emits_segment_kwargs_for_gdn_families(monkeypatch):
     config = Qwen3NextConfig(num_hidden_layers=1)
     config._attn_implementation = "flash_attention_2"
     collator = select_data_collator(
-        make_tokenizer(), train_on_completions_only=False, packing=True, model_config=config
+        padding_tokenizer(), train_on_completions_only=False, packing=True, model_config=config
     )
 
     rows = [{"input_ids": [5, 6, 7, 8, 9], "attention_mask": [1] * 5, "seq_lengths": [3, 2]}]
@@ -72,7 +51,7 @@ def test_pp_keeps_rows_and_leaves_the_markers_to_its_stages(monkeypatch):
     config = Qwen3NextConfig(num_hidden_layers=1)
     config._attn_implementation = "flash_attention_2"
     collator = select_data_collator(
-        make_tokenizer(), train_on_completions_only=False, packing=True, model_config=config, keeps_packed_rows=True
+        padding_tokenizer(), train_on_completions_only=False, packing=True, model_config=config, keeps_packed_rows=True
     )
     collator.flatten_to_single_row = False  # what the PP trainer sets on the collator it keeps
     batch = collator.torch_call([{"input_ids": [5, 6, 7, 8, 9], "attention_mask": [1] * 5, "seq_lengths": [2, 3]}])
@@ -86,7 +65,7 @@ def test_other_families_get_no_segment_kwargs():
     config = Mistral4Config(num_hidden_layers=1)
     config._attn_implementation = "sdpa"
     collator = select_data_collator(
-        make_tokenizer(), train_on_completions_only=False, packing=True, model_config=config
+        padding_tokenizer(), train_on_completions_only=False, packing=True, model_config=config
     )
     batch = collator.torch_call([{"input_ids": [5, 6, 7], "attention_mask": [1, 1, 1], "seq_lengths": [2, 1]}])
     assert "cu_seq_lens_q" not in batch and "seq_idx" not in batch
@@ -100,7 +79,7 @@ def test_packing_refused_when_a_segment_aware_wheel_is_missing(monkeypatch, miss
     config = Qwen3NextConfig(num_hidden_layers=1)
     config._attn_implementation = "flash_attention_2"
     with pytest.raises(ValueError) as excinfo:
-        select_data_collator(make_tokenizer(), train_on_completions_only=False, packing=True, model_config=config)
+        select_data_collator(padding_tokenizer(), train_on_completions_only=False, packing=True, model_config=config)
     message = str(excinfo.value)
     assert missing in message, message
     assert "qwen3_next" in message, message
@@ -113,7 +92,9 @@ def test_padding_free_refused_when_a_wheel_is_missing(monkeypatch):
     config = Qwen3NextConfig(num_hidden_layers=1)
     config._attn_implementation = "flash_attention_2"
     with pytest.raises(ValueError, match="padding_free"):
-        select_data_collator(make_tokenizer(), train_on_completions_only=False, padding_free=True, model_config=config)
+        select_data_collator(
+            padding_tokenizer(), train_on_completions_only=False, padding_free=True, model_config=config
+        )
 
 
 def test_other_families_are_not_gated_on_the_gdn_wheels(monkeypatch):
@@ -122,7 +103,7 @@ def test_other_families_are_not_gated_on_the_gdn_wheels(monkeypatch):
     config = Mistral4Config(num_hidden_layers=1)
     config._attn_implementation = "flash_attention_2"
     assert (
-        select_data_collator(make_tokenizer(), train_on_completions_only=False, packing=True, model_config=config)
+        select_data_collator(padding_tokenizer(), train_on_completions_only=False, packing=True, model_config=config)
         is not None
     )
 
@@ -133,7 +114,7 @@ def test_unpacked_gdn_run_is_not_gated(monkeypatch):
     config = Qwen3NextConfig(num_hidden_layers=1)
     config._attn_implementation = "flash_attention_2"
     assert (
-        select_data_collator(make_tokenizer(), train_on_completions_only=False, packing=False, model_config=config)
+        select_data_collator(padding_tokenizer(), train_on_completions_only=False, packing=False, model_config=config)
         is None
     )
 

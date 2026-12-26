@@ -8,13 +8,12 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoModelForCausalLM
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.distributed.context_parallel.config import CPConfig
-from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.models.introspection.unwrapping import CP_ATTENTION_INNER_ATTR, strip_cp_attention_level
+from tests.common.cp_model import one_rank_cp, tiny_cp_qwen3
 
 _CP_MOD = "halo.distributed.context_parallel.config"
 
@@ -40,24 +39,8 @@ class _RecordingLogitsOnly(torch.nn.Module):
 
 
 def _cp_wrapped_model():
-    config = AutoConfig.for_model(
-        "qwen3",
-        vocab_size=VOCAB,
-        hidden_size=32,
-        intermediate_size=48,
-        num_hidden_layers=NUM_LAYERS,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        max_position_embeddings=32,
-        tie_word_embeddings=False,
-        attn_implementation="eager",
-    )
-    torch.manual_seed(0)
-    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
-    # The validator requires a flash label, which transformers refuses to instantiate on CPU; no attention kernel is
-    # ever called.
-    model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-    return UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1)), config
+    model = tiny_cp_qwen3(num_hidden_layers=NUM_LAYERS)
+    return one_rank_cp(model), model.config
 
 
 def _split_two_ways(wrapper):

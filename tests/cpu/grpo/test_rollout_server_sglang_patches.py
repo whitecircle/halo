@@ -117,6 +117,50 @@ PREFILL_LOOP = """                if (
                     req.time_stats.set_prefill_finished_time()
 """
 
+# sglang 0.5.22 srt/managers/scheduler_components/batch_result_processor.py, the head of
+# _handle_finish_state_updated_req (its lookahead assertion cut to the condition).
+DECODE_CHECKPOINT = """        lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
+        known_mamba_boundary = None
+        completed_mamba_boundary = None
+        lookahead = 0
+        if batch.mamba_track_mask_cpu is not None:
+            completed_mamba_boundary = bool(batch.mamba_track_mask_cpu[i])
+            lookahead = req.decode_batch_idx - batch.mamba_decode_batch_idx_cpu[i]
+            assert lookahead in (0, 1)
+            if lookahead == 0:
+                known_mamba_boundary = bool(batch.mamba_track_mask_cpu[i])
+            else:
+                known_mamba_boundary = bool(batch.mamba_track_mask_next_cpu[i])
+
+            if completed_mamba_boundary and not lazy:
+                req.kv.mamba_last_track_idx = batch.mamba_track_buffer_indices[i]
+                # The slot that stops being the latest still holds its
+                # checkpoint; name it so a short key can fall back to it.
+                req.kv.mamba_prev_track_seqlen = req.kv.mamba_last_track_seqlen
+                req.kv.mamba_last_track_seqlen = req.kv.kv_committed_len - lookahead
+            elif (
+                req.finished()
+                and lazy
+                and lookahead == 1
+                and known_mamba_boundary
+                and req.kv.mamba_next_track_idx == req.kv.mamba_last_track_idx
+            ):
+                req.mamba_lazy_checkpoint = False
+
+        # Called here (after update_finish_state) so req.finished() is valid
+        # for mamba_lazy_post_decode_at_boundary inside.
+        should_update = completed_mamba_boundary if lazy else known_mamba_boundary
+        if should_update is None or should_update:
+            self._mamba_prefix_cache_update(
+                req,
+                batch,
+                result,
+                i,
+                known_boundary=not lazy and known_mamba_boundary is True,
+            )
+"""
+BATCH_RESULT = PREFILL_LOOP + DECODE_CHECKPOINT
+
 # sglang 0.5.22 srt/function_call/function_call_parser.py, the tail of FunctionCallParser.__init__.
 FUNCTION_CALL_PARSER_INIT = """            detector = detector_class(**kwargs)
         else:
@@ -316,13 +360,68 @@ def test_gemma4_scale_loader_releases_the_fold_latch():
 
 
 def test_the_prefill_skip_steps_over_the_skipped_requests_log_probs():
-    patched = _patched(PREFILL_LOOP, patches._PREFILL_RESULT_FILE)
+    patched = _patched(BATCH_RESULT, patches._BATCH_RESULT_FILE)
     skip_branch = patched.split("or req.is_retracted:")[1].split("continue")[0]
     assert "if batch.return_logprob:" in skip_branch
     assert "logprob_pt += (" in skip_branch
     assert "calculate_num_input_logprobs(" in skip_branch
     assert "extend_input_len_per_req[i]" in skip_branch and "extend_logprob_start_len_per_req[i]" in skip_branch
-    _verify(patched, patches._PREFILL_RESULT_FILE)
+    _verify(patched, patches._BATCH_RESULT_FILE)
+
+
+def _slot_rotations(source: str, *, wrote: bool | None, next_writes: bool, lookahead: int, lazy: bool) -> int:
+    """How often one decode result rotates its request's checkpoint slot, run over the pinned lines with stand-ins:
+    ``wrote`` is whether the launch wrote a boundary state (None under speculative decoding, which masks nothing)."""
+    rotations = []
+    kv = types.SimpleNamespace(
+        mamba_last_track_idx=1, mamba_next_track_idx=0, mamba_last_track_seqlen=None, kv_committed_len=512
+    )
+    batch = types.SimpleNamespace(
+        mamba_track_mask_cpu=None if wrote is None else [wrote],
+        mamba_track_mask_next_cpu=[next_writes],
+        mamba_decode_batch_idx_cpu=[7],
+        mamba_track_buffer_indices=[0],
+    )
+    names = {
+        "get_exec": lambda: types.SimpleNamespace(mamba=types.SimpleNamespace(enable_mamba_extra_buffer_lazy=lazy))
+    }
+    body = "def run(self, req, batch, result, i):\n" + source
+    exec(compile(body, patches._BATCH_RESULT_FILE, "exec"), names)  # noqa: S102 - the pinned lines over stand-ins
+    names["run"](
+        types.SimpleNamespace(_mamba_prefix_cache_update=lambda *args, **kwargs: rotations.append(args)),
+        types.SimpleNamespace(kv=kv, decode_batch_idx=7 + lookahead, finished=lambda: False),
+        batch,
+        None,
+        0,
+    )
+    return len(rotations)
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["extra_buffer", "extra_buffer_lazy"])
+def test_a_checkpoint_slot_rotates_on_the_result_of_the_launch_that_wrote_it(lazy):
+    """A boundary launch and the one before it are each read with the next decode in flight or, after a prefill,
+    without it. Upstream's guess rotates the slot twice or never across the pair; the patch rotates it at the write."""
+    patched = _patched(BATCH_RESULT, patches._BATCH_RESULT_FILE).split(PREFILL_LOOP.splitlines()[-1] + "\n")[1]
+
+    def across_the_pair(source, before, boundary):
+        return (
+            _slot_rotations(source, wrote=False, next_writes=True, lookahead=before, lazy=lazy),
+            _slot_rotations(source, wrote=True, next_writes=False, lookahead=boundary, lazy=lazy),
+        )
+
+    orders = [(1, 1), (1, 0), (0, 1), (0, 0)]
+    assert [across_the_pair(patched, *order) for order in orders] == [(0, 1)] * 4
+    if not lazy:
+        upstream = [across_the_pair(DECODE_CHECKPOINT, *order) for order in orders]
+        assert upstream == [(1, 0), (1, 1), (0, 0), (0, 1)], "premise"
+    assert _slot_rotations(patched, wrote=None, next_writes=False, lookahead=0, lazy=lazy) == 1, "speculative decoding"
+
+
+def test_the_checkpoint_edits_refuse_the_unpatched_file():
+    half = next(e for e in patches.EDITS if e.what == "decode checkpoint publication").apply(BATCH_RESULT)
+    prefill_only = next(e for e in patches.EDITS if e.what == "prefill result skip").apply(half)
+    with pytest.raises(SystemExit, match="decode checkpoint rotation: the post-image is not in place"):
+        _verify(prefill_only, patches._BATCH_RESULT_FILE)
 
 
 def test_the_glm47_parser_builds_no_full_assistant_grammar():
@@ -575,7 +674,7 @@ def test_verify_refuses_the_unpatched_files():
     with pytest.raises(SystemExit, match="Gemma4 router scale: the post-image is not in place"):
         _verify(GEMMA4_ROUTER, patches._GEMMA4_ROUTER_FILE)
     with pytest.raises(SystemExit, match="prefill result skip: the post-image is not in place"):
-        _verify(PREFILL_LOOP, patches._PREFILL_RESULT_FILE)
+        _verify(BATCH_RESULT, patches._BATCH_RESULT_FILE)
     with pytest.raises(SystemExit, match="glm47 full-assistant grammar: the post-image is not in place"):
         _verify(FUNCTION_CALL_PARSER_INIT, patches._FUNCTION_CALL_PARSER_FILE)
 

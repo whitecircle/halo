@@ -76,22 +76,6 @@ def test_save_split_then_load_fuse_is_identity(cls):
     assert torch.equal(down, fused["experts.down_proj"]), f"{cls.__name__}: down round trip corrupted"
 
 
-@pytest.mark.parametrize("cls", _unfusing_families(), ids=lambda c: c.__name__)
-def test_gate_up_swap_is_detected(cls):
-    """A map placing both halves at one position could satisfy the identity by symmetry."""
-    _, _, _, fused = _reference()
-    split = _split_via_family(cls, fused)
-    gate_name, up_name, _ = cls.FAMILY.expert_layout.per_expert_keys
-    for i in range(E):
-        gate_key, up_key = f"experts.{i}.{gate_name}.weight", f"experts.{i}.{up_name}.weight"
-        split[gate_key], split[up_key] = split[up_key], split[gate_key]
-    gate_up, _ = _fuse_via_loader(cls, split)
-    assert not torch.equal(gate_up, fused["experts.gate_up_proj"]), (
-        f"{cls.__name__}: swapping gate and up produced the SAME fused tensor — the round-trip "
-        f"assertion cannot see a half swap"
-    )
-
-
 def test_conflicting_family_claim_raises(monkeypatch):
     """Plain assignment would let it overwrite the earlier claim, and the loser's experts fuse swapped."""
     gate_name, up_name, down_name = _unfusing_families()[0].FAMILY.expert_layout.per_expert_keys

@@ -43,7 +43,6 @@ from halo.distributed.expert_parallel.families.laguna import EPLagunaMoELayer
 from halo.distributed.expert_parallel.families.lfm2 import EPLfm2MoELayer
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
-from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.qwen3_5 import EPQwen3_5MoELayer
 from halo.distributed.expert_parallel.families.qwen3_next import EPQwen3NextMoELayer
 from halo.distributed.expert_parallel.families.zaya import EPZayaMoELayer
@@ -65,8 +64,6 @@ def _merge_transform(layer_cls):
 
 
 _transform_gptoss = _merge_transform(EPGptOssMoELayer)
-_transform_qwen3 = _merge_transform(EPQwen3MoELayer)
-_transform_individual = _merge_transform(EPBailingMoELayer)
 _transform_fused_glu_experts = _merge_transform(EPQwen3_5MoELayer)
 
 E, H, M = 8, 64, 32  # num_experts, hidden_size, intermediate_size
@@ -93,19 +90,6 @@ def test_shared_expert_params_are_not_grouped_as_routed_experts():
     groups, rest = group_expert_weights({**routed, **shared})
     assert set(groups) == {PREFIX_MLP}
     assert set(rest) == set(shared)
-
-
-def test_transform_gptoss_no_gmm():
-    gate_up = torch.randn(E, H, 2 * M)
-    down = torch.randn(E, M, H)
-    result = _transform_gptoss(PREFIX_MLP, {"gate_up_proj": gate_up, "down_proj": down})
-
-    assert set(result) == {
-        f"{PREFIX}.mlp.experts.gate_up_proj",
-        f"{PREFIX}.mlp.experts.down_proj",
-    }
-    assert torch.equal(result[f"{PREFIX}.mlp.experts.gate_up_proj"], gate_up)
-    assert torch.equal(result[f"{PREFIX}.mlp.experts.down_proj"], down)
 
 
 def test_transform_gptoss_gmm_interleaves_gate_up():
@@ -160,24 +144,6 @@ def test_transform_gptoss_no_gmm_with_bias():
     assert torch.equal(result[f"{PREFIX}.mlp.experts.down_proj_bias"], down_bias)
 
 
-def test_transform_qwen3_unfuses_to_individual_experts():
-    """A wrong transpose direction loads but produces garbage logits."""
-    gate = torch.randn(E, H, M)
-    up = torch.randn(E, H, M)
-    down = torch.randn(E, M, H)
-    result = _transform_qwen3(PREFIX_MLP, {"gate_proj": gate, "up_proj": up, "down_proj": down})
-
-    assert len(result) == 3 * E
-    for i in range(E):
-        g = result[f"{PREFIX}.mlp.experts.{i}.gate_proj.weight"]
-        u = result[f"{PREFIX}.mlp.experts.{i}.up_proj.weight"]
-        d = result[f"{PREFIX}.mlp.experts.{i}.down_proj.weight"]
-        assert g.shape == (M, H) and u.shape == (M, H) and d.shape == (H, M)
-        assert torch.equal(g, gate[i].transpose(0, 1))
-        assert torch.equal(u, up[i].transpose(0, 1))
-        assert torch.equal(d, down[i].transpose(0, 1))
-
-
 def test_transform_fused_glu_experts():
     gate_up = torch.randn(E, H, 2 * M)
     down = torch.randn(E, M, H)
@@ -189,20 +155,6 @@ def test_transform_fused_glu_experts():
     assert down_out.shape == (E, H, M)
     assert torch.equal(gate_up_out, gate_up.transpose(1, 2))
     assert torch.equal(down_out, down.transpose(1, 2))
-
-
-def test_transform_fused_glu_feed_forward_container():
-    """The transform re-emits the experts under exactly the prefix's MoE container."""
-    gate_up = torch.randn(E, H, 2 * M)
-    down = torch.randn(E, M, H)
-    result = _transform_fused_glu_experts(PREFIX_FF, {"gate_up_proj": gate_up, "down_proj": down})
-
-    assert set(result) == {
-        f"{PREFIX}.feed_forward.experts.gate_up_proj",
-        f"{PREFIX}.feed_forward.experts.down_proj",
-    }
-    assert torch.equal(result[f"{PREFIX}.feed_forward.experts.gate_up_proj"], gate_up.transpose(1, 2))
-    assert torch.equal(result[f"{PREFIX}.feed_forward.experts.down_proj"], down.transpose(1, 2))
 
 
 def test_transform_fused_glu_biases_pass_through():
@@ -219,23 +171,6 @@ def test_transform_fused_glu_biases_pass_through():
     )
     assert torch.equal(result[f"{PREFIX}.mlp.experts.gate_up_proj_bias"], gate_up_bias)
     assert torch.equal(result[f"{PREFIX}.mlp.experts.down_proj_bias"], down_bias)
-
-
-def test_transform_individual():
-    gate = torch.randn(E, H, M)
-    up = torch.randn(E, H, M)
-    down = torch.randn(E, M, H)
-    result = _transform_individual(PREFIX_MLP, {"gate_proj": gate, "up_proj": up, "down_proj": down})
-
-    assert len(result) == 3 * E
-    for i in range(E):
-        g = result[f"{PREFIX}.mlp.experts.{i}.gate_proj.weight"]
-        u = result[f"{PREFIX}.mlp.experts.{i}.up_proj.weight"]
-        d = result[f"{PREFIX}.mlp.experts.{i}.down_proj.weight"]
-        assert g.shape == (M, H) and u.shape == (M, H) and d.shape == (H, M)
-        assert torch.equal(g, gate[i].transpose(0, 1))
-        assert torch.equal(u, up[i].transpose(0, 1))
-        assert torch.equal(d, down[i].transpose(0, 1))
 
 
 def test_group_expert_weights():
@@ -279,36 +214,6 @@ def test_group_expert_weights_feed_forward_container():
     assert set(expert_groups) == {PREFIX_FF}
     assert set(expert_groups[PREFIX_FF].keys()) == {"gate_up_proj", "down_proj"}
     assert f"{PREFIX}.feed_forward.gate.weight" in non_expert
-
-
-def test_post_process_qwen3():
-    weights = {
-        f"{PREFIX}.mlp.gate_proj": torch.randn(E, H, M),
-        f"{PREFIX}.mlp.up_proj": torch.randn(E, H, M),
-        f"{PREFIX}.mlp.down_proj": torch.randn(E, M, H),
-        f"{PREFIX}.mlp.gate.weight": torch.randn(E, H),
-    }
-    result = _merge_via_tool(weights, "qwen3_moe")
-
-    expert_keys = [k for k in result if ".experts." in k]
-    assert len(expert_keys) == 3 * E
-    assert result[f"{PREFIX}.mlp.experts.0.gate_proj.weight"].shape == (M, H)
-    assert result[f"{PREFIX}.mlp.experts.0.down_proj.weight"].shape == (H, M)
-    assert f"{PREFIX}.mlp.gate.weight" in result
-
-
-def test_post_process_gptoss_gmm():
-    weights = {
-        f"{PREFIX}.mlp.gate_proj_gmm": torch.randn(E, H, M),
-        f"{PREFIX}.mlp.up_proj_gmm": torch.randn(E, H, M),
-        f"{PREFIX}.mlp.down_proj": torch.randn(E, M, H),
-        f"{PREFIX}.mlp.router.weight": torch.randn(E, H),
-    }
-    result = _merge_via_tool(weights, "gpt_oss")
-
-    assert result[f"{PREFIX}.mlp.experts.gate_up_proj"].shape == (E, H, 2 * M)
-    assert result[f"{PREFIX}.mlp.experts.down_proj"].shape == (E, M, H)
-    assert f"{PREFIX}.mlp.router.weight" in result
 
 
 def test_post_process_glm4():
@@ -393,19 +298,6 @@ def test_post_process_deepseek_v4():
     assert f"{PREFIX}.mlp.gate_up_proj" not in result
 
 
-def test_post_process_bailing():
-    weights = {
-        f"{PREFIX}.mlp.gate_proj": torch.randn(E, H, M),
-        f"{PREFIX}.mlp.up_proj": torch.randn(E, H, M),
-        f"{PREFIX}.mlp.down_proj": torch.randn(E, M, H),
-    }
-    result = _merge_via_tool(weights, "bailing_moe")
-
-    assert len([k for k in result if "experts." in k]) == 3 * E
-    assert result[f"{PREFIX}.mlp.experts.0.gate_proj.weight"].shape == (M, H)
-    assert result[f"{PREFIX}.mlp.experts.0.down_proj.weight"].shape == (H, M)
-
-
 def test_post_process_no_expert_weights_is_noop():
     weights = {
         f"{PREFIX}.self_attn.q_proj.weight": torch.randn(H, H),
@@ -431,7 +323,12 @@ def test_model_type_resolves_to_its_family_layout():
     assert find_moe_family_spec("glm4_moe_lite") is EPGlm4MoELayer.FAMILY
     assert find_moe_family_spec("laguna") is EPLagunaMoELayer.FAMILY
     assert EPLagunaMoELayer.FAMILY.expert_layout == EPGlm4MoELayer.FAMILY.expert_layout
-    assert find_moe_family_spec("bailing_moe_linear") is find_moe_family_spec("bailing_moe")
+    for model_type in ("bailing_moe", "bailing_moe_linear"):
+        assert find_moe_family_spec(model_type) is EPBailingMoELayer.FAMILY
+    # Qwen3.6 resolves through the 3.5 types it ships under.
+    for model_type in ("qwen3_5_moe", "qwen3_5_moe_text"):
+        assert find_moe_family_spec(model_type) is EPQwen3_5MoELayer.FAMILY
+    assert find_moe_family_spec("zaya") is EPZayaMoELayer.FAMILY
     # No spelling heuristic: an unclaimed model_type is rejected, never guessed onto a layout.
     assert find_moe_family_spec("my_glm4_moe_variant") is None
 
@@ -474,7 +371,8 @@ def _merge_via_tool(weights: dict, model_type: str, ep_size: int = 2) -> dict:
         return _load_merged(output_dir)
 
 
-def test_full_merge_qwen3_round_trip_values():
+@pytest.mark.parametrize("model_type", ["qwen3_moe", "bailing_moe"])
+def test_full_merge_of_a_separate_glu_family_round_trips_values(model_type):
     """The per-expert output equals the transposed original slice (the load-time contract)."""
     ep_size = 2
     per = E // ep_size
@@ -496,17 +394,17 @@ def test_full_merge_qwen3_round_trip_values():
     }
 
     with tempfile.TemporaryDirectory() as input_dir, tempfile.TemporaryDirectory() as output_dir:
-        _write_ep_checkpoint(input_dir, "qwen3_moe", [shard0, shard1], ep_size)
+        _write_ep_checkpoint(input_dir, model_type, [shard0, shard1], ep_size)
         merge_ep_shards(input_dir, output_dir, verbose=False)
         merged = _load_merged(output_dir)
 
+        names = ("gate_proj", "up_proj", "down_proj")
+        experts = {f"{PREFIX}.mlp.experts.{i}.{name}.weight" for i in range(E) for name in names}
+        assert set(merged) == {f"{PREFIX}.mlp.gate.weight"} | experts
         assert torch.equal(merged[f"{PREFIX}.mlp.gate.weight"], router)
         for i in range(E):
-            g = merged[f"{PREFIX}.mlp.experts.{i}.gate_proj.weight"]
-            assert g.shape == (M, H)
-            assert torch.equal(g, full_gate[i].transpose(0, 1))
-        assert not any(".shard_" in k for k in merged)
-        assert f"{PREFIX}.mlp.gate_proj" not in merged
+            for name, full in (("gate_proj", full_gate), ("up_proj", full_up), ("down_proj", full_down)):
+                assert torch.equal(merged[f"{PREFIX}.mlp.experts.{i}.{name}.weight"], full[i].transpose(0, 1))
 
 
 def test_full_merge_gptoss_round_trip_values():
@@ -530,6 +428,9 @@ def test_full_merge_gptoss_round_trip_values():
         merge_ep_shards(input_dir, output_dir, verbose=False)
         merged = _load_merged(output_dir)
 
+        assert set(merged) == {
+            f"{PREFIX_MLP}.{key}" for key in ("router.weight", "experts.gate_up_proj", "experts.down_proj")
+        }
         gu = merged[f"{PREFIX}.mlp.experts.gate_up_proj"]
         assert gu.shape == (E, H, 2 * M)
         assert torch.equal(gu, full_gate_up)

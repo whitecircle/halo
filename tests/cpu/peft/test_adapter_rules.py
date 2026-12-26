@@ -202,6 +202,7 @@ class _ConstructionHost(DistributedTrainerMixin):
     _accelerate_manages_fsdp = False
     label_smoother = None
     compute_loss_func = None
+    optimizer = None
 
     def __init__(self, model, *, zero3: bool):
         self.model = model

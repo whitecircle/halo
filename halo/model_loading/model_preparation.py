@@ -16,6 +16,11 @@ from transformers.models.auto.modeling_auto import (
     MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
     MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
 )
+from transformers.models.bailing_hybrid.modeling_bailing_hybrid import BailingHybridTopkRouter
+from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteTopkRouter
+from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextTopkRouter
+from transformers.models.muse_spark.modeling_muse_spark import MuseSparkTopkRouter
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHTopkRouter
 
 import halo.models.upstream.qwen4_processor  # noqa: F401  registers Qwen4's processor before AutoProcessor resolves
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
@@ -41,19 +46,33 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.families.deepseek_v4 import apply_deepseek_v4_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.lfm2 import apply_lfm2_patches
+from halo.models.families.mistral4 import apply_mistral4_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.qwen4_exp.releases import find_flash_next_classes
+from halo.models.families.step3p7 import apply_step3p7_patches
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.moe.family_specs import find_moe_family_spec
+from halo.models.router_precision import install_autocast_off
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+# transformers' routers that upcast their own matmul and leave autocast on, by the ``model_type`` prefix they load under.
+_UPCASTING_ROUTERS = {
+    "bailing_hybrid": BailingHybridTopkRouter,
+    "glm4_moe_lite": Glm4MoeLiteTopkRouter,
+    "glm5_next": Glm5NextTextTopkRouter,
+    "muse_spark": MuseSparkTopkRouter,
+    "nemotron_h": NemotronHTopkRouter,
+}
 
 
 def _auto_map_class_name(auto_map: dict, key: str) -> str | None:
@@ -193,12 +212,29 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
         apply_zaya_patches()
+    # Else its routers compute bf16 logits, which pick other experts than the fp32 ones the release and vLLM route on, and
+    # weigh a hash layer's experts otherwise.
+    if model_type_matches(model_config, "deepseek_v4"):
+        apply_deepseek_v4_patches()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
+    # Else either router scores its bf16 logits in bf16, where scores tie and the top-k picks other experts than the EP
+    # layer and the engines, which score them in fp32.
+    if model_type_matches(model_config, "lfm2_moe"):
+        apply_lfm2_patches()
+    if model_type_matches(model_config, "mistral4"):
+        apply_mistral4_patches()
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
+    # Else it routes on bf16 logits, which pick other experts than the fp32 ones the release and vLLM route on.
+    if model_type_matches(model_config, "step3p7", "step3p5"):
+        apply_step3p7_patches()
+    # Else bf16 autocast, which a QLoRA forward runs under, takes these routers' fp32 matmul and scores to bf16.
+    for model_type, router in _UPCASTING_ROUTERS.items():
+        if model_type_matches(model_config, model_type):
+            install_autocast_off(router)
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):

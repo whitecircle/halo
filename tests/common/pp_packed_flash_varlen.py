@@ -31,10 +31,10 @@ from tests.common.packed_flash_varlen import (
     AttentionHostReads,
     install_loaded_flash,
     install_reference_flash,
-    padding_tokenizer,
     report,
     use_flash,
 )
+from tests.common.padding_tokenizer import padding_tokenizer
 from tests.common.pp_equivalence import build_runner_stage, gather_stage_grads
 from tests.common.tiny_models import TINY_PP_SPLIT_OVERRIDES, tiny_family_model
 

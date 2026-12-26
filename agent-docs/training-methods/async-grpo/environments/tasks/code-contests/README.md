@@ -1,15 +1,15 @@
 # Code Contests Environment
 
-`CodeContestsEnvironment` (`halo/environments/tasks/coding/code_contests.py`) trains competitive
+`CodeContestsEnvironment` (`halo/environments/tasks/coding/code_contests.py`) trains a model on competitive
 programming. The model tries a solution in a scratchpad tool and submits it with `submit_solution`, which runs it
-against the hidden tests in a [sandbox](../../sandbox.md). The reward's `environment` term scores 1 when the
-submission passes every hidden test, else 0.
+against the hidden tests in a [sandbox](../../sandbox.md). The reward's `environment` term is 1 if the submission
+passes every hidden test and 0 otherwise.
 
 Two registry names share the class: `code_contests` (`output_comparison: exact`) and `codeforces` (token
-comparison). The environment speaks native tool calls, so the server needs a
+comparison). The environment uses native tool calls, so the server needs a
 [tool-call parser](../../../episodes.md#tool-calls) for the model family.
 
-Recipes ship under `examples/grpo/environmental/<family>/<backend>/`. The canonical one is
+Recipes are in `examples/grpo/environmental/<family>/<backend>/`, and the canonical one is
 `examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml`.
 
 ## Configuration
@@ -44,15 +44,15 @@ rewards:
 | [`max_grading_seconds`](grading.md#grading-budget) | `None` | Wall-clock budget for one grade |
 | `max_output_size` | 1,000,000 | Stdout characters, at least 1. Over-cap stdout is OUTPUT LIMIT EXCEEDED, not truncated. A test's cap rises to 4× its expected output |
 | `stop_on_first_failure` | `false` | Stop at the first failing test. The grade is unchanged; `outcome/test_pass_frac` becomes a lower bound |
-| `max_submissions` / `max_test_calls` | 2 / 5 | Per-episode tool budgets, overridable per effort level, and set here rather than in `tool_budgets`, which raises. The tuning lever; `max_turns` (15) is a backstop |
+| `max_submissions` / `max_test_calls` | 2 / 5 | Per-episode tool budgets, set here (not in `tool_budgets`, which raises) and overridable per effort level. These are the values to tune, with `max_turns` (15) as a backstop |
 | [`eval_protocol`](evaluation.md#evaluation-protocols) | `harness` | `leaderboard` pins both tool budgets |
 | [`notes`](tools.md#notes) | `false` | `true` adds the notes harness, with the reasoning step on or off |
 
-`timeout_per_test`, `max_time_limit` and `compiled_time_limit_scale` must be finite and > 0; a non-positive
-`max_grading_seconds` raises too, at construction.
+`timeout_per_test`, `max_time_limit` and `compiled_time_limit_scale` must be finite and above 0, or construction
+raises. A non-positive `max_grading_seconds` raises there too.
 
-`sandbox_backend` / `sandbox_url` pick the [sandbox](../../sandbox.md#choosing-a-backend) both tools and the
-grader run on. A backend that does not confine the program, `local` included, warns.
+`sandbox_backend` and `sandbox_url` select the [sandbox](../../sandbox.md#choosing-a-backend) that both tools
+and the grader run on. A backend that does not confine the program, including `local`, warns.
 
 ## Reasoning effort
 
@@ -60,17 +60,18 @@ grader run on. A backend that does not confine the program, `local` included, wa
 and `reasoning_price` are the [reasoning length terms](../../../reasoning.md#reasoning-length-reward), and the chat
 template states the level alone ([Effort templates](../../../reasoning.md#effort-templates)).
 
-Two profile keys give a higher level more iteration as well as more reasoning: `max_submissions` (int ≥ 1, graded
-`submit_solution` calls) and `max_test_calls` (int ≥ 0, scratchpad runs).
+Two profile keys allow more iteration at a higher level, as well as more reasoning. `max_submissions` (int ≥ 1) caps
+the number of graded `submit_solution` calls, and `max_test_calls` (int ≥ 0) caps the number of scratchpad runs.
 
-- Both are bound at reset and enforced per call; where the level is undetermined at reset, the constructor's
-  budgets stand. A value below its minimum raises at construction.
+- Both are bound at reset and enforced on each call. If the level is undetermined at reset, the
+  constructor's budgets are kept. A value below its minimum raises at construction.
 - Neither is stated to the model. A call past its budget is [refused](tools.md#refused-calls).
 
 ## Shipped recipes
 
-The thinking recipes share one economy; the no-thinking curriculum below departs from it where it says. A CPU test
-pins both ([Economy invariants](reward.md#economy-invariants)). The table's curriculum recipes are the three thinking
+The thinking recipes share one economy, the prices and limits in the table below. The no-thinking curriculum
+described after it uses the same economy except where it says otherwise. A CPU test pins both
+([Economy invariants](reward.md#economy-invariants)). The curriculum recipes in the table are the three thinking
 Qwen3.6 vLLM stages, `qwen3.6-35b-a3b-code-contests-full-ep1-stage{1-codeforces,2-hard,3-extra-hard}.yaml`.
 
 | Setting | Value |
@@ -89,44 +90,43 @@ Qwen3.6 vLLM stages, `qwen3.6-35b-a3b-code-contests-full-ep1-stage{1-codeforces,
 
 The no-thinking curriculum,
 `qwen3.6-35b-a3b-code-contests-notes-no-thinking-full-ep1-stage{1-codeforces,2-hard,3-extra-hard}.yaml`, runs the same
-stages with [`rollout_thinking: false`](../../../reasoning.md#thinking-off) and the [notes harness](tools.md#notes), from
-a [notes SFT checkpoint](#notes-sft-checkpoint). It has no length terms: the profiles keep only `max_submissions` /
-`max_test_calls`, and there is no floor, price cap or answer room. `rollout_max_tokens` is 16384 and
-`rollout_max_episode_tokens` 98304, all of it visible output; the [audit judge](reward.md#audit-judge) reads
-`notes-no-thinking.txt` as its context. Shaping and check prices are the thinking curriculum's, except
-`resubmission_penalty` 0.1 and the judge's −0.9 over 9 units, `unexplained_program` adding 2. A failure there has no
-free stop, so using every submission left must cost less than running out
-([Economy invariants](reward.md#economy-invariants)).
+stages with [`rollout_thinking: false`](../../../reasoning.md#thinking-off) and the [notes harness](tools.md#notes),
+from a [notes SFT checkpoint](#notes-sft-checkpoint). The profiles keep only `max_submissions` and `max_test_calls`,
+with no length terms: no floor, price cap or answer room. `rollout_max_tokens` is 16384 and `rollout_max_episode_tokens`
+is 98304, all of it visible output. The [audit judge](reward.md#audit-judge) reads `notes-no-thinking.txt` as its
+context. Shaping and check prices are the thinking curriculum's, except `resubmission_penalty` 0.1 and the judge's −0.9
+over 9 units, to which `unexplained_program` adds 2. A failure there has no free stop, so using every submission left
+must cost less than running out ([Economy invariants](reward.md#economy-invariants)).
 
 `qwen3.6-35b-a3b-code-contests-notes-full-ep1-codeforces.yaml` runs the stage-1 pool with the notes harness and the
-reasoning step on, from the base. It keeps the thinking curriculum's caps and length terms, with the notes recipes'
-`resubmission_penalty` 0.1, so its `reasoning_floor` (0.15) and `reasoning_price_cap` (0.18) stay under one more failed
-submission at 0.2, and its per-level prices (0.005, 0.004, 0.003 per 1,000 tokens) fall with the cap. No turn sees an
-earlier turn's reasoning (`carry_reasoning` stays off): the notes carry what later turns need, past turns render without
-the empty think block (`preserve_thinking: false`, [RL chat template](../../../../../models/qwen3_5.md#rl-chat-template)),
-and the judge reads `notes-thinking.txt` as its context.
+reasoning step on, starting from the base. It keeps the thinking curriculum's caps and length terms, with the notes
+recipes' `resubmission_penalty` of 0.1, so one more failed submission costs 0.2, and `reasoning_floor` (0.15) and
+`reasoning_price_cap` (0.18) stay under that. The per-level prices fall with the cap, to 0.005, 0.004 and 0.003 per
+1,000 tokens. `carry_reasoning` stays off, so no turn sees an earlier turn's reasoning and the notes carry what later
+turns need. Past turns are rendered without the empty think block (`preserve_thinking: false`,
+[RL chat template](../../../../../models/qwen3_5.md#rl-chat-template)). The judge reads `notes-thinking.txt` as its
+context.
 
-Every notes recipe grades with `stop_on_first_failure: true`, since grading a wrong program to the end would use the
-[grading budget](grading.md#grading-budget) on tests already decided. The budget is `max_grading_seconds: 300`, which a
-slow but correct Python program on a large pool needs. Stages 2 and 3 of the no-thinking curriculum give medium and high
-effort 10 and 12 test runs (stage 1 gives both 8) and raise `max_turns` to 22.
+`qwen3.8-27b-code-contests-notes-full-ep1-codeforces.yaml` keeps the 35B recipe's economy on the dense Qwen3.8-27B,
+with its own [effort template](../../../reasoning.md#effort-templates), and sizes the run separately. It sets
+`max_concurrent_rollouts: 16`, so a rank's 48 train rows run 16 at a time (the 35B recipe's 96 runs them at once),
+and its eval round is 16 rows a rank. Its packing bins hold 32,768 tokens and its `request_timeout` is 2000. Its
+`episode_timeout` and the watchdog it needs are in [Shipped recipes](../../../setup.md#shipped-recipes).
 
-Every stage of the no-thinking curriculum samples at `rollout_temperature: 0.7`: a notes-SFT policy sampled at 1.0
-derails programs mid-line, and so does a policy trained at 0.7. Every stage, and the thinking notes recipe, runs 288
-episodes a step with `prefetch_depth: 2` on 96 Ray actors. Each actor is a process with its own sandbox gate, so the
-launch sets `HALO_SANDBOX_MAX_CONCURRENCY=1` and the host runs at most 96 jails
+Every notes recipe sets `stop_on_first_failure: true`, since grading a wrong program all the way through would use up
+the [grading budget](grading.md#grading-budget) on tests already decided. The budget is `max_grading_seconds: 300`,
+which a slow but correct Python program on a large pool needs. In stages 2 and 3 of the no-thinking curriculum, medium
+and high effort get 10 and 12 test runs (stage 1 gives both 8) and `max_turns` is raised to 22.
+
+Every stage of the no-thinking curriculum samples at `rollout_temperature: 0.7`. At 1.0, a notes-SFT policy derails
+programs mid-line, and so does a policy that was trained at 0.7. Every stage, and both thinking notes recipes, run
+288 episodes per step with `prefetch_depth: 2` on 96 Ray actors. Each actor is its own process with its own sandbox
+gate, so the launch sets `HALO_SANDBOX_MAX_CONCURRENCY=1` and the host runs at most 96 jails
 ([Concurrency and sizing](../../sandbox.md#concurrency-and-sizing)).
 
 ### Notes SFT checkpoint
 
-The no-thinking curriculum starts from a model fine-tuned on teacher episodes of the notes harness, rendered with the
-recipe's chat template, one row per assistant turn. The episodes must come from the current harness, status-line
-messages and notes read from the model's own calls included. A model trained under another reply rule writes its working
-in the visible message, which `reasoning_in_actions` vetoes, so its stage 1 starts with most episodes vetoed. The SFT
-run's last checkpoint, a `text_only_model` export, goes through
-`scripts/after_training/reattach_vision_tower.py` ([Post-training scripts](../../../../../reference/scripts-reference.md#post-training-scripts)),
-which restores the composite layout and MTP head the servers load, since the weight sync forwards parameter names
-verbatim. Stage 1's `model_name_or_path` is a placeholder for it.
+Start the no-thinking curriculum from a model fine-tuned on teacher episodes of the notes harness, rendered with the recipe's chat template, one row per assistant turn. The episodes must come from the current harness, with its status-line messages and its notes read from the model's own calls. A model trained under a different reply rule writes its working in the visible message, which `reasoning_in_actions` vetoes, so its stage 1 starts with most episodes vetoed. The last checkpoint of the SFT run is a `text_only_model` export, so you need to run `scripts/after_training/reattach_vision_tower.py` ([Post-training scripts](../../../../../reference/scripts-reference.md#post-training-scripts)) on it to restore the composite layout and MTP head that the servers load, since the weight sync forwards parameter names verbatim. The `model_name_or_path` of stage 1 is a placeholder for the restored checkpoint.
 
 ## Pages
 

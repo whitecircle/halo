@@ -1,7 +1,7 @@
 """CPU-tier setup: each test process copies remote code into a dynamic-module cache of its own, since
 ``$HF_HOME/modules`` is shared across xdist workers and unwritable on a read-only mount. transformers reads it at
 import, so it is set here; ``SCRATCH_DIR_TAG`` lets the root conftest reclaim it. A gloo group a test destroys is
-freed by the process that made it."""
+freed by the process that made it, and a test that ends with Ray up when it began with Ray down fails."""
 
 import gc
 import os
@@ -19,6 +19,31 @@ from tests.common.scratch import SCRATCH_DIR_TAG
 _MODULES_CACHE = None if "transformers" in sys.modules else tempfile.mkdtemp(prefix=f"{SCRATCH_DIR_TAG}hf_modules_")
 if _MODULES_CACHE is not None:
     os.environ["HF_MODULES_CACHE"] = _MODULES_CACHE
+
+
+def _ray_is_initialized() -> bool:
+    """Whether this process is connected to Ray, read without importing it."""
+    ray = sys.modules.get("ray")
+    return ray is not None and ray.is_initialized()
+
+
+@pytest.fixture(autouse=True)
+def _no_ray_left_running():
+    """Fail a test that ends with Ray up when it began with Ray down, after shutting that Ray down. A fixture, since the
+    protocol wrapper resumes once every report of the test is logged: a raise there ends the session instead of failing
+    the test."""
+    found_running = _ray_is_initialized()
+    yield
+    if found_running or not _ray_is_initialized():
+        return
+    sys.modules["ray"].shutdown()
+    pytest.fail(
+        "The test ended with Ray running, and Ray was down when it began. Every later test in this worker would find "
+        "ray.is_initialized() true, and code that starts Ray only when it is down would join this instance. A stub "
+        "of Ray must replace the function the code under test calls to start it (ensure_ray_initialized on the "
+        "module that calls it); a test that starts Ray itself shuts it down in a finally.",
+        pytrace=False,
+    )
 
 
 @pytest.hookimpl(wrapper=True)

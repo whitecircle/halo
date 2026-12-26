@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""``convert_deepseek_v4_bf16.py`` dequantizes block-fp8 exactly and exports the layout training reads, past 5.20's
-``update_tp_plan`` rewrite and the quantizer-rewritten revert."""
+"""``convert_deepseek_v4_bf16.py`` dequantizes block-fp8 exactly, keeps the router's fp32 selection bias and exports the
+layout training reads, past 5.20's ``update_tp_plan`` rewrite and the quantizer-rewritten revert."""
 
 from __future__ import annotations
 
@@ -11,17 +11,17 @@ import sys
 
 import pytest
 import torch
-from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
 from halo.model_loading.quantization_routes import reject_uneven_fp8_blocks
 from scripts.before_training.convert_deepseek_v4_bf16 import main
 from tests.common.models import TINY_DSV4_CONFIG
-from tests.common.tiny_models import randomize_tid2eid, word_level_tokenizer
+from tests.common.tiny_models import fill_release_scale_bias, randomize_tid2eid, word_level_tokenizer
 
 _BLOCK = (128, 128)
 _FP8_MAX = 448.0
+_BIAS_SUFFIX = ".ffn.gate.bias"
 _HUB_QUANT_CONFIG = {
     "activation_scheme": "dynamic",
     "fmt": "e4m3",
@@ -64,6 +64,8 @@ def _write_fp8_checkpoint(path) -> tuple[str, dict[str, torch.Tensor], dict]:
     torch.manual_seed(0)
     model = DeepseekV4ForCausalLM(DeepseekV4Config(**TINY_DSV4_CONFIG)).to(torch.bfloat16)
     randomize_tid2eid(model)
+    # The release's router bias is fp32, apart from its bf16 weights.
+    fill_release_scale_bias(model)
     model.save_pretrained(path)
     word_level_tokenizer(("hello",)).save_pretrained(path)
     with open(os.path.join(path, "config.json")) as f:
@@ -99,19 +101,10 @@ def converted(tmp_path_factory):
     return output, oracle, pristine
 
 
-def _stored(output: str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    tensors, dtypes = {}, {}
-    with safe_open(os.path.join(output, "model.safetensors"), framework="pt") as reader:
-        for key in reader.keys():  # noqa: SIM118 - safe_open has .keys() but is not a mapping
-            tensors[key] = reader.get_tensor(key)
-            dtypes[key] = reader.get_slice(key).get_dtype()
-    return tensors, dtypes
-
-
 def test_quantized_weights_match_the_blockwise_oracle(converted):
     """Must reproduce the reference product bit for bit."""
     output, oracle, _ = converted
-    tensors, _ = _stored(output)
+    tensors = load_file(os.path.join(output, "model.safetensors"))
     missing = sorted(set(oracle) - set(tensors))
     assert not missing, f"quantized weights absent from the export: {missing[:5]}"
     for key, want in oracle.items():
@@ -119,12 +112,24 @@ def test_quantized_weights_match_the_blockwise_oracle(converted):
         assert torch.equal(tensors[key], want), f"{key} diverges from the block-wise oracle"
 
 
-def test_the_export_is_bf16_with_no_scale_sidecars(converted):
+def test_the_export_is_bf16_but_the_selection_bias_with_no_scale_sidecars(converted):
     output, _, _ = converted
-    tensors, dtypes = _stored(output)
+    tensors = load_file(os.path.join(output, "model.safetensors"))
     assert not any(key.endswith("_scale_inv") for key in tensors), sorted(tensors)[:5]
-    floats = {key: dtype for key, dtype in dtypes.items() if dtype.startswith(("F", "BF"))}
-    assert floats and set(floats.values()) == {"BF16"}, set(floats.values())
+    floats = {key: tensor.dtype for key, tensor in tensors.items() if tensor.is_floating_point()}
+    assert {dtype for key, dtype in floats.items() if not key.endswith(_BIAS_SUFFIX)} == {torch.bfloat16}
+
+
+def test_the_selection_bias_survives_bit_for_bit(converted):
+    """Rounded to bf16 it merges experts the release tells apart, and the router selects others."""
+    output, _, _ = converted
+    source = load_file(os.path.join(os.path.dirname(output), "src", "model.safetensors"))
+    tensors = load_file(os.path.join(output, "model.safetensors"))
+    biases = {key: tensor for key, tensor in source.items() if key.endswith(_BIAS_SUFFIX)}
+    assert biases, "premise: the source stores the routers' bias"
+    for key, want in biases.items():
+        assert tensors[key].dtype == want.dtype == torch.float32, key
+        assert torch.equal(tensors[key], want), key
 
 
 def test_config_loses_the_quantization_scheme_and_nothing_else_leaks(converted):

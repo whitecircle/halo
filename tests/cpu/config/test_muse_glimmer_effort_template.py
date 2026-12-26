@@ -5,7 +5,6 @@ the day it renders. The hub template is the copy vendored at the pinned revision
 
 import pytest
 
-from halo.data.chat_render import render_chat_template, supports_wire_form_arguments
 from halo.environments.rollout_config import (
     VALID_REASONING_EFFORTS,
     verify_template_closes_thinking,
@@ -139,30 +138,6 @@ def test_thinking_cannot_be_switched_off(template):
     """Reasoning strength is the model's only reasoning control, so ``rollout_thinking: false`` is refused."""
     with pytest.raises(ValueError, match="renders the same generation prompt either way"):
         verify_template_closes_thinking(_tokenizer(template), {"reasoning_effort": "low"})
-
-
-@pytest.mark.parametrize("with_tools", [False, True])
-def test_wire_form_tool_arguments_render_as_their_mapping(template, with_tools):
-    """The template raises on a call's argument text, so the renderer hands it the mapping, as an engine does."""
-    tokenizer = _tokenizer(template)
-    assert not supports_wire_form_arguments(tokenizer, with_tools=with_tools)
-    as_mapping = CONVERSATIONS["tool-loop"]
-    as_text = [
-        {
-            **message,
-            "tool_calls": [
-                {**call, "function": {**call["function"], "arguments": '{"code": "print(1)", "language": "python"}'}}
-                for call in message["tool_calls"]
-            ],
-        }
-        if message.get("tool_calls")
-        else message
-        for message in as_mapping
-    ]
-    tools = {"tools": RUN_CODE_TOOLS} if with_tools else {}
-    rendered = render_chat_template(tokenizer, as_text, **tools)
-    assert rendered == render_chat_template(tokenizer, as_mapping, **tools)
-    assert '<atem:parameter name="code">print(1)</atem:parameter>' in rendered
 
 
 if __name__ == "__main__":

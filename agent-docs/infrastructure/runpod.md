@@ -1,6 +1,7 @@
 # Multi-Node EP Training on RunPod InfiniBand Clusters
 
-A manual runbook for multi-node EP on RunPod pods with InfiniBand; the repo ships no RunPod tooling.
+This is a manual runbook for multi-node EP on RunPod pods with InfiniBand, since the repo does not ship
+RunPod tooling.
 
 | Topology | `--ep_scope` | Inter-node traffic | Use |
 |----------|--------------|--------------------|-----|
@@ -8,16 +9,16 @@ A manual runbook for multi-node EP on RunPod pods with InfiniBand; the repo ship
 | Cross-node EP | `global` | Expert all-to-all (RDMA) + FSDP2 weight all-gathers and gradient reduce-scatters | Maximum expert distribution for large MoE; higher communication overhead |
 
 With only EP active, `data_parallel_size = world_size`, because EP does not divide the data-parallel width
-([Stacking the dimensions](../parallelism/README.md#stacking-the-dimensions)). Theory:
+([Stacking the dimensions](../parallelism/README.md#stacking-the-dimensions)). For the theory, see
 [Multi-Node Parallelism](../parallelism/multi-node.md).
 
 ## Prerequisites
 
 - 2+ RunPod pods with InfiniBand, same data center / IB fabric, 8 GPUs each (H100/H200 SXM).
 - A persistent volume mounted at `/workspace` (500 GB+) for weights, HF cache, checkpoints.
-- The training image. Set the pod's Container Image to `public.ecr.aws/whitecircle/halo:hopper`
-  (anonymous, no registry credentials), or push your own build to your own registry
-  ([Docker Guide](docker.md), [AWS Auth](aws-auth.md)).
+- The training image: set the pod's Container Image to `public.ecr.aws/whitecircle/halo:hopper`,
+  which pulls anonymously and needs no registry credentials, or push your own build to your own
+  registry ([Docker Guide](docker.md), [AWS Auth](aws-auth.md)).
 - HuggingFace token for gated models, optionally a WandB key.
 
 The `halo:hopper` image ships everything the run needs, including the Mellanox NCCL defaults
@@ -39,7 +40,7 @@ ib_write_bw -d mlx5_0 <NODE0_IP>      # client on Node 1 — expect close to the
 
 Install the diagnostics if they are missing with `apt-get install -y infiniband-diags perftest libibverbs-dev rdmacm-utils`:
 `ibstat` and `perfquery` come from `infiniband-diags`, `ib_write_bw` from `perftest`. The training image
-installs none of them; it ships the NCCL fabric transports, not the fabric diagnostics.
+ships the NCCL fabric transports and installs none of these diagnostics.
 
 Set only the environment-specific variables; the image covers the rest:
 
@@ -50,8 +51,7 @@ Set only the environment-specific variables; the image covers the rest:
 | `DIST_SHARED_FILESYSTEM` | `0` | RunPod pods have independent storage |
 | `HF_HOME` | `/workspace/hf_cache` | HuggingFace cache on the volume |
 
-`DIST_NCCL_TIMEOUT_MINUTES` is the one watchdog setting ([Launch Recipes → Environment variables](../parallelism/launch-recipes.md#environment-variables) lists the groups it covers and the DeepEP barrier it does not).
-A bare `NCCL_TIMEOUT` does nothing, because PyTorch does not read it.
+`DIST_NCCL_TIMEOUT_MINUTES` is the one watchdog setting. [Launch Recipes → Environment variables](../parallelism/launch-recipes.md#environment-variables) lists the groups it covers and the DeepEP barrier it does not. Setting `NCCL_TIMEOUT` does nothing, because PyTorch does not read it.
 
 ## Per-pod setup
 
@@ -82,13 +82,15 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('ope
 | Cross-node EP | 16 | 1 | 1 | `global` | 16 | `--expert_parallel_size=16 --ep_scope=global` |
 | EP+TP (max memory efficiency) | 16 | 1 | 8 | `global` | 2 | `+ --tensor_parallel_size=8` |
 
-- **Node-local EP**: each node runs its own EP group over NVLink; only gradient AllReduce crosses nodes.
-  Simplest to debug.
-- **Cross-node EP**: one EP group spans all 16 GPUs; the expert all-to-all uses the NCCL Gin backend over IB
-  RDMA. Each GPU holds fewer experts, which leaves more memory for activations.
-- **EP+TP**: a single global EP group across nodes; the rules: [Topology rules](../parallelism/README.md#topology-rules).
+- **Node-local EP**: each node runs its own EP group over NVLink, and only gradient AllReduce crosses
+  nodes. This setup is the simplest to debug.
+- **Cross-node EP**: one EP group spans all 16 GPUs, and the expert all-to-all runs over IB RDMA with the
+  NCCL Gin backend. Each GPU holds fewer experts, which leaves more memory for activations.
+- **EP+TP**: a single global EP group spans the nodes, under the
+  [Topology rules](../parallelism/README.md#topology-rules).
 
-The flags and their defaults: [Configuration reference → ParallelismConfig](../reference/configuration-reference.md#parallelismconfig).
+[Configuration reference → ParallelismConfig](../reference/configuration-reference.md#parallelismconfig) lists
+the flags and their defaults.
 
 ## Launch
 
@@ -116,28 +118,30 @@ torchrun \
     --output_dir=/workspace/checkpoints/run-001
 ```
 
-Run `bash launch.sh 0 <master_ip>` on Node 0 and `bash launch.sh 1 <master_ip>` on Node 1. Swap the
-parallelism flags from the topology table; add `--resume_from_checkpoint=true` to resume.
+Launch on Node 0 with `bash launch.sh 0 <master_ip>` and on Node 1 with
+`bash launch.sh 1 <master_ip>`. Swap in the parallelism flags from the topology table, and add
+`--resume_from_checkpoint=true` to resume.
 
-The YAML sets `save_only_model: true` (warm restart, smaller checkpoints).
+The YAML sets `save_only_model: true`, so checkpoints are smaller and a resume is a warm restart.
 
 ## Checkpoints and resume
 
-Formats, save modes, and resume mechanics are owned by
-[Checkpoints & Resume](../reference/checkpoints.md). The RunPod-specific parts:
+See [Checkpoints & Resume](../reference/checkpoints.md) for formats, save modes and resume mechanics. The
+notes below are specific to RunPod:
 
 - The gathered save, the default, all-gathers expert weights and writes sharded safetensors that
   `from_pretrained()` loads, and every pod's save rank writes its own copy.
-- `--save_sharded_ep` raises at trainer construction on a multi-node job over a non-shared filesystem:
+- `--save_sharded_ep` raises at trainer construction on a multi-node job over a non-shared filesystem, because
   the per-rank shards would scatter across the pods' local disks, and `merge_ep_shards.py` needs them in one
   directory ([Checkpoints → Expert parallelism](../reference/checkpoints.md#expert-parallelism-ep-eptp-epcp)).
-- Resume needs no rsync. With `DIST_SHARED_FILESYSTEM=0` Halo forces `save_on_each_node=True`, so each
-  pod's local rank 0 writes a complete checkpoint to its own disk; re-run `torchrun` on every pod with
-  `--resume_from_checkpoint=true`.
+- You don't need to rsync anything to resume. When `DIST_SHARED_FILESYSTEM=0`, Halo forces
+  `save_on_each_node=True`, so each pod's local rank 0 writes a complete checkpoint to its own disk.
+  Re-run `torchrun` on every pod with `--resume_from_checkpoint=true`.
 
-    Trained EP/CP weights reload with no manual step: the training scripts load the policy from the
-    resumed checkpoint, so leave `model_name_or_path` at the base, which reference and teacher models
-    still resolve ([why](../reference/checkpoints.md#resume-by-parallelism-mode)).
+    No manual step is needed to load trained EP/CP weights, because the training scripts load the
+    policy from the resumed checkpoint. Leave `model_name_or_path` at the base model, which the
+    reference and teacher models still resolve
+    ([why](../reference/checkpoints.md#resume-by-parallelism-mode)).
 
 - The automatic `WANDB_RUN_ID` changes with every launch, so export the same `WANDB_RUN_ID` on every pod
   to resume into one WandB run ([Checkpoints → Multi-node](../reference/checkpoints.md#multi-node)).
@@ -149,7 +153,8 @@ nvidia-smi --query-gpu=utilization.gpu,power.draw,clocks.current.sm,memory.used,
 watch -n 2 "perfquery -x | grep -E 'XmtData|RcvData'"   # IB throughput counters
 ```
 
-Utilization alone reads 100% on a rank hung in a collective; read it with board power and the SM clock
+Utilization alone reads 100% on a rank that is hung in a collective, so read it alongside board power and
+the SM clock
 ([GPU Training Theory → Power and utilization](../reference/gpu-training-theory.md#power-and-utilization)).
 
 Only rank 0 prints training output. For communication issues set `NCCL_DEBUG=INFO` and `NCCL_DEBUG_SUBSYS=ALL`, then
@@ -157,9 +162,9 @@ look for `NCCL INFO NET/IB` (connection up) and `NCCL WARN` (fallbacks/timeouts)
 
 ## Troubleshooting
 
-Pods that never rendezvous, InfiniBand down, a resume that finds no checkpoint on one pod, and the
-rest: [Troubleshooting](../reference/troubleshooting.md). Any cross-node dispatch is capped at 8,192 tokens
-per rank by default, and a slow cross-node EP run is a case for node-local EP
+See [Troubleshooting](../reference/troubleshooting.md) for pods that never rendezvous, InfiniBand being
+down, a resume that finds no checkpoint on one pod, and more. Any cross-node dispatch is capped at 8,192
+tokens per rank by default. If a cross-node EP run is slow, use node-local EP
 ([DeepEP](deepep.md#expert-parallelism-over-aws-efa)).
 
 ## Related pages

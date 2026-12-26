@@ -32,6 +32,7 @@ from halo.checkpoint.tools.offline_export import (
     resolve_adapter_base_revision,
     save_full_checkpoint,
 )
+from halo.checkpoint.writing import adapter_save_dtype_caster
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.tokenizer_setup import load_processing_class, resolve_tokenizer
 
@@ -205,9 +206,9 @@ def run_test_inference(model_path, task, is_peft=False, trust_remote_code=False)
 
 
 def _convert_adapter_to_bf16(adapter_dir, output_path) -> None:
-    """Rewrite every float tensor of the adapter's weights file as bf16, with no base load, carrying its other files as
-    they are. No norm keeps fp32, as an adapter has no module tree to single one out;
-    ``merge_peft_adapters.py --fp32_norms`` writes that layout."""
+    """Rewrite every float tensor of the adapter's weights file as bf16, except the balancing bias of a
+    ``modules_to_save`` router, with no base load, carrying its other files as they are. No norm keeps fp32, as an
+    adapter has no module tree to single one out; ``merge_peft_adapters.py --fp32_norms`` writes that layout."""
     adapter_input_gates(adapter_dir, output_path)
     weights = os.path.join(adapter_dir, ADAPTER_SAFETENSORS_FILE)
     if not os.path.isfile(weights):
@@ -215,11 +216,9 @@ def _convert_adapter_to_bf16(adapter_dir, output_path) -> None:
             f"{adapter_dir} holds no {ADAPTER_SAFETENSORS_FILE}; the conversion streams that file. Re-save the "
             f"adapter with safe_serialization (PEFT's default) and convert again."
         )
-    tensors = {}
+    cast = adapter_save_dtype_caster()
     with safe_open(weights, framework="pt") as reader:
-        for key in reader.keys():  # noqa: SIM118 - not a mapping
-            tensor = reader.get_tensor(key)
-            tensors[key] = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
+        tensors = {key: cast(key, reader.get_tensor(key)) for key in reader.keys()}  # noqa: SIM118 - not a mapping
     logger.info(f"Adapter converted to BF16. Saving to {output_path}...")
     os.makedirs(output_path, exist_ok=True)
     copy_checkpoint_aux_files(adapter_dir, output_path, include_resume_sidecars=False)
