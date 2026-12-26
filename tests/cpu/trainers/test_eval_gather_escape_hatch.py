@@ -31,8 +31,6 @@ class _Accelerator:
 
 
 class _InnerTrainer:
-    """Records what the two seams did at the moment of the call: after the hatch, before the restore."""
-
     def evaluate(self, *args, **kwargs):
         self.observed.append(
             (

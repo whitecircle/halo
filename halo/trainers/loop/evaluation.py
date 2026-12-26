@@ -132,7 +132,7 @@ class EvaluationMixin:
             self.gather_function = lambda x: x
             # evaluation_loop also pads logits/labels outside gather_function; identity is safe (own shard only).
             self.accelerator.pad_across_processes = lambda tensor, *pad_args, **pad_kwargs: tensor
-            # Keep num_items_in_batch local: HF's gather deadlocks under even_batches=False and inflates streaming loss.
+            # HF gathers token counts separately from metrics.
             self.args.average_tokens_across_devices = False
             try:
                 # Holds the identity across evaluation_loop, which otherwise re-arms the DP-scoped gather.

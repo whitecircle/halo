@@ -72,14 +72,13 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 
 
 def _is_in_library_shifted_opt_out(model, *, loss_shifts_labels: bool) -> bool:
-    """Whether ``model`` is an in-library ``transformers`` class that sets ``accepts_loss_kwargs = False`` on a shifted
-    causal-LM loss; newer ``*ForConditionalGeneration`` classes copy that flag even though they forward
-    ``num_items_in_batch`` to ``self.loss_function``."""
+    """Identify built-in Transformers classes that opt out of loss kwargs but use a shifted loss.
+    Some VLMs still forward ``num_items_in_batch`` to the loss despite that flag."""
     if not loss_shifts_labels or model is None:
         return False
     base = base_transformers_model(model)
     model_cls = transformers_model_class(base)
-    # The namespace check also excludes remote code, which lives under ``transformers_modules``.
+    # Remote models live under transformers_modules.
     if model_cls is None or not model_cls.__module__.startswith("transformers."):
         return False
     if "accepts_loss_kwargs" in vars(base):
@@ -172,9 +171,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
     def _restore_trl_overrides(self) -> None:
-        """CP keeps its own mean; ``super()`` runs last so ``LOSS_IS_OWN_MEAN`` always wins."""
+        """Restore token averaging before the base trainer applies ``LOSS_IS_OWN_MEAN``."""
         if self.parallelism_config.is_cp_mode:
-            # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
+            # CP ranks share one sequence, so HF's scaling would multiply the loss by cp_size.
             self.model_accepts_loss_kwargs = False
         elif _is_in_library_shifted_opt_out(
             self.model,

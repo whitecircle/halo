@@ -1,7 +1,5 @@
 #!/usr/bin/env python
-"""SFT's token-averaged loss on multimodal ``*ForConditionalGeneration`` classes, router aux loss, MTP, CP, opt-outs,
-and the unequal-batch eval escape hatch (issue #559). Compares gradients against the exact token mean, because the
-logged loss barely moves on tiny random models."""
+"""Check that splitting a batch preserves SFT gradients and that uneven eval reports rank 0's local loss."""
 
 import datetime
 from functools import partial
@@ -44,7 +42,7 @@ from tests.common.tiny_models import (
     tiny_family_model,
 )
 
-# All ids sit in [6, 37]: safely below Gemma 4's vocab_size=128 and away from special/image tokens.
+# Avoid special tokens and stay within the tiny Gemma 4 model's vocabulary.
 _SEQ_LEN = 32
 _BASE_IDS = list(range(6, 6 + _SEQ_LEN))
 _TARGET_COUNTS = (1, 2, 5, 20)
@@ -74,7 +72,7 @@ _MTP_WEIGHT = 0.5
 
 
 def _rows(target_counts: tuple[int, ...] = _TARGET_COUNTS) -> list[dict]:
-    """Fixed-length rows whose leading positions are masked (position 0 included, so unshifted losses match too)."""
+    """Right-align the targets so shifting labels preserves the target count."""
     return [
         {
             "input_ids": list(_BASE_IDS),
@@ -270,7 +268,7 @@ def test_composite_moe_router_aux_loss_stays_weighted_once_per_step(tmp_path, pr
         monkeypatch.setattr(Accelerator, "num_processes", property(lambda self: processes))
         return _step_grads(trainer, [_batch([row]) for row in rows])
 
-    # Standalone raw mean aux loss gradient across the two micro-batches.
+    # Use the bare model so the trainer's scaling cannot affect the reference.
     aux_model = _build_family("qwen3_5_moe", overrides=overrides)
     aux_model.train()
     aux_model.zero_grad(set_to_none=True)
@@ -355,8 +353,7 @@ class _StandInConfig(PretrainedConfig):
 
 
 class _StandInModel(PreTrainedModel):
-    """A shifted causal-LM class with no ``accepts_loss_kwargs`` flag and no ``**kwargs``; subclasses vary what the
-    real families don't."""
+    """Let tests vary the class flag and label shift independently."""
 
     config_class = _StandInConfig
     stand_in_loss_type = "ForCausalLM"
@@ -389,7 +386,7 @@ def test_only_a_flagged_shifted_loss_class_is_switched_on(model_cls, shifts_labe
 
 
 class _RemoteOptOutModel(_StandInModel):
-    """Stands in for a remote-code model whose forward accepts ``**kwargs`` yet ignores ``num_items_in_batch``."""
+    """Accept loss kwargs but always return the local mean."""
 
     __module__ = "transformers_modules.vendor.modeling_custom"
     accepts_loss_kwargs = False
@@ -428,14 +425,13 @@ def test_instance_level_opt_out_is_respected(tmp_path):
 
 
 def _local_eval_loss(model, rows: list[dict]) -> float:
-    """Mean of per-row scalar losses, matching HF's evaluation_loop at batch size 1 without token averaging."""
+    """With one row per batch, HF averages the per-row losses."""
     model.eval()
     with torch.no_grad():
         return sum(float(model(**_batch([row])).loss) for row in rows) / len(rows)
 
 
 def _check_uneven_eval(rank: int, output_dir: str, eval_dataset, rank0_rows: list[dict], accelerator_config) -> None:
-    """Evaluate a split whose ranks hold different batch counts; rank 0 must log its own loss."""
     with patch.object(fsdp, "build_dp_mesh", partial(mesh.build_dp_mesh, device_type="cpu")):
         trainer = _trainer(
             _build_family("qwen3_5"),
@@ -456,7 +452,7 @@ def _check_uneven_eval(rank: int, output_dir: str, eval_dataset, rank0_rows: lis
 
 def _eval_even_batches_false_worker(rank: int, output_dir: str) -> None:
     rows = _rows((1, 5, 20))
-    # accelerate hands even_batches=False rows in round-robin order: rank 0 receives rows 0 and 2.
+    # Accelerate assigns rows round-robin when even_batches is false.
     _check_uneven_eval(rank, output_dir, Dataset.from_list(rows), [rows[0], rows[2]], {"even_batches": False})
 
 
