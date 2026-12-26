@@ -17,7 +17,13 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers import PreTrainedModel
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    LOGIT_CHUNK_ELEMENTS,
+    chunked_token_sum,
+    cross_entropy_sum,
+    logit_chunk_rows,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -161,6 +167,33 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _chunk_logit_dtype(hidden: torch.Tensor, bias: torch.Tensor | None = None) -> torch.dtype:
+    """Effective dtype of Liger's chunk logits tensor under active CUDA autocast and optional bias promotion."""
+    dtype = (
+        torch.get_autocast_dtype("cuda")
+        if hidden.is_cuda
+        and hidden.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and torch.is_autocast_enabled("cuda")
+        else hidden.dtype
+    )
+    return dtype if bias is None else torch.promote_types(dtype, bias.dtype)
+
+
+def resolve_flce_chunk_mem_const(tokens: int, hidden_size: int, vocab_size: int, dtype: torch.dtype) -> int:
+    """``chunk_mem_const >= 1`` sizing Liger's post-rounding logits chunk to Halo's 512 MiB budget
+    (``LOGIT_CHUNK_ELEMENTS`` fp32 elements, measured in ``dtype`` bytes): the single-chunk ceiling ``ceil(V / H)``
+    when ``tokens`` fits in one chunk, else the largest integer within the budget, or ``1`` when
+    ``chunk_mem_const = 1`` already exceeds it."""
+    max_rows = (LOGIT_CHUNK_ELEMENTS * torch.float32.itemsize) // (vocab_size * dtype.itemsize)
+    if max_rows <= 0:
+        return 1
+    if tokens <= max_rows:
+        return (vocab_size + hidden_size - 1) // hidden_size
+    target = 1 << (max_rows.bit_length() - 1)
+    req_inc = (tokens + target - 1) // target
+    return max(1, ((vocab_size - 1) // (req_inc - 1)) // hidden_size)
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -178,14 +211,26 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
+    vocab_size, hidden_size = model.lm_head.weight.shape
+    loss_kwargs = kwargs
+    if kwargs.get("chunk_mem_const") is None:
+        loss_kwargs = {
+            **kwargs,
+            "chunk_mem_const": resolve_flce_chunk_mem_const(
+                fused_hidden_states.numel() // hidden_size,
+                hidden_size,
+                vocab_size,
+                _chunk_logit_dtype(fused_hidden_states),
+            ),
+        }
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
         labels=labels,
         shift_labels=shift_labels,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
-        **kwargs,
+        hidden_size=hidden_size,
+        **loss_kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
@@ -213,6 +258,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
+        chunk_mem_const = kwargs.pop("chunk_mem_const", None)
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
@@ -238,8 +284,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         logits = loss = token_accuracy = None
         if skip_logits:
+            fused_kwargs = kwargs if chunk_mem_const is None else {**kwargs, "chunk_mem_const": chunk_mem_const}
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, fused_kwargs
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
@@ -276,18 +323,27 @@ def fused_head_ce_sum(
     targets: torch.Tensor,
     *,
     frozen_head: bool = False,
+    chunk_mem_const: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The fp32 cross-entropy summed over the rows of ``hidden`` under ``transform.project(head, hidden)``, and each
     supervised row's argmax (``-1`` when ignored), through Liger's fused linear cross-entropy: a loop over row chunks,
     each a head GEMM and a Triton cross-entropy kernel that writes the gradients in the forward, so no ``[N, V]`` logits
     plane exists. A logit scale needs a bias-free head; the softcap runs in the cross-entropy kernel. ``frozen_head``
-    leaves the head out of the graph, as Liger keys the weight gradient on the weight's ``requires_grad``."""
+    leaves the head out of the graph, as Liger keys the weight gradient on the weight's ``requires_grad``. When
+    ``chunk_mem_const`` is omitted, it is sized to Halo's 512 MiB logits chunk budget."""
     weight, bias = transform.kept_rows(head.weight, head.bias)
     if frozen_head:
         weight, bias = weight.detach(), None if bias is None else bias.detach()
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    if chunk_mem_const is None:
+        chunk_mem_const = resolve_flce_chunk_mem_const(
+            fused_hidden.shape[0],
+            weight.shape[1],
+            weight.shape[0],
+            _chunk_logit_dtype(fused_hidden, bias),
+        )
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
@@ -298,6 +354,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=chunk_mem_const,
     )
     return result.loss, result.predicted_tokens
 
