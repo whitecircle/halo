@@ -434,7 +434,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_images.add_argument("--arch", choices=[a.value for a in GpuArch], default=GpuArch.AUTO.value)
     p_images.add_argument("--version", default=None)
     p_images.add_argument("--moving", action="store_true")
-    p_images.add_argument("--check-remote", action="store_true", help="Check that the images exist on ECR Public.")
+    p_images.add_argument(
+        "--check-remote", action="store_true", help="Check that the images exist on the remote registry."
+    )
     _add_request_json_arg(p_images)
     _add_format_arg(p_images)
 

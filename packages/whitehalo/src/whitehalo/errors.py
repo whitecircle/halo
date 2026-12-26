@@ -180,7 +180,7 @@ class ImagePullError(WhitehaloError):
             ErrorCode.IMAGE_PULL_FAILED,
             ExitCode.RUNTIME_FAILED,
             message,
-            hint="Verify network access to `public.ecr.aws/whitecircle/halo` and free Docker disk space.",
+            hint="Verify network access to `cr.hf.co/whitecircle/halo` or `public.ecr.aws/whitecircle/halo` and free Docker disk space.",
             retryable=True,
         )
 
