@@ -123,11 +123,16 @@ served gain ([MTP heads](../../agent-docs/optimization/mtp-heads.md) ↗).
 
 ### Images
 
-Super VL trains on images when it loads whole. Copy the full fine-tune recipe, point `dataset` at conversations with
-images ([SFT](../training-methods/sft.md#data)), and launch without packing, which image runs refuse:
+Super VL trains on images when it loads whole. Copy the full fine-tune recipe:
 
 ```bash
 cp examples/sft/nemotron_h/nemotron-3.5-super-vl-ep8-full.yaml nemotron-images.yaml
+```
+
+Point `dataset` at conversations with images ([SFT](../training-methods/sft.md#data)), then launch without packing,
+which image runs refuse:
+
+```bash
 halo launch sft nemotron-images.yaml -n 8 --text_only_model=false --packing=false \
   --output_dir=/data/checkpoints/nemotron-super-images
 ```
@@ -154,14 +159,22 @@ would hold a whole frozen reference model. See [Preference](../training-methods/
 
 Nemotron 3.5 can't train with online or async GRPO ([Limits](#limits)), so use
 [Offline GRPO](../training-methods/offline-grpo.md) instead, which trains on pre-generated, scored
-completions and doesn't need a server. Both recipes name a placeholder dataset. Copy one, point `dataset` at your
-scored completions, and launch:
+completions and doesn't need a server. Copy the recipe for your model:
 
 ```bash
 cp examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml nemotron-super-grpo.yaml
-halo launch grpo/offline nemotron-super-grpo.yaml -n 8 --output_dir=/data/checkpoints/nemotron-super-grpo
-
 cp examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-lightning-gsm8k-ep8.yaml nemotron-lightning-grpo.yaml
+```
+
+Both name a placeholder dataset. Point `dataset` at your scored completions, then launch Super VL:
+
+```bash
+halo launch grpo/offline nemotron-super-grpo.yaml -n 8 --output_dir=/data/checkpoints/nemotron-super-grpo
+```
+
+Or launch Lightning:
+
+```bash
 halo launch grpo/offline nemotron-lightning-grpo.yaml -n 8 --output_dir=/data/checkpoints/nemotron-lightning-grpo
 ```
 

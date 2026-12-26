@@ -69,11 +69,15 @@ default targets for this model. The same pattern works under CP2.
 
 ### Images
 
-The LoRA recipe trains image rows with only its dataset changed. Copy it, point `dataset` at conversations
-whose messages hold image parts, and launch:
+The LoRA recipe trains image rows with only its dataset changed. Copy it:
 
 ```bash
 cp examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml muse-glimmer-images.yaml
+```
+
+Point `dataset` at conversations whose messages hold image parts, then launch:
+
+```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   halo launch sft muse-glimmer-images.yaml --output_dir=/data/checkpoints/muse-glimmer-30b-images
 ```
@@ -83,7 +87,7 @@ recipe trains the tower too, unless you add `--freeze_vision_tower=true`. Video 
 
 ### Other methods
 
-The offline GRPO `dataset` is a placeholder, so point your copy at your scored completions before you launch it.
+The preference, reward and classification recipes launch as shipped:
 
 ```bash
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -97,9 +101,6 @@ halo launch reward/reward-model examples/reward/muse_glimmer/rm-muse-glimmer-30b
   --output_dir=/data/checkpoints/muse-glimmer-30b-reward
 halo launch classification examples/classification/muse_glimmer/clf-muse-glimmer-30b-mage.yaml -n 8 \
   --output_dir=/data/checkpoints/muse-glimmer-30b-clf
-cp examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-gsm8k.yaml muse-glimmer-offline-grpo.yaml
-halo launch grpo/offline muse-glimmer-offline-grpo.yaml -n 8 \
-  --output_dir=/data/checkpoints/muse-glimmer-30b-offline-grpo
 ```
 
 DPO and KTO hold a frozen copy of the model on every GPU. DPO peaked at 197.0 GiB on each of four B300s.
@@ -107,6 +108,20 @@ DPO and KTO hold a frozen copy of the model on every GPU. DPO peaked at 197.0 Gi
 The reward run collapsed, and the cause is not known. After one update the loss fell to 2e-6 and the accuracy
 reached 1.0, while the mean reward drifted from 6.6 to -63.7 over the run. A second run collapsed the same way.
 Do not use the model this recipe trains as a reward until you have found out why.
+
+For offline GRPO, copy the recipe:
+
+```bash
+cp examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-gsm8k.yaml muse-glimmer-offline-grpo.yaml
+```
+
+Its `dataset` is a placeholder. Point it at your scored completions, then launch:
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  halo launch grpo/offline muse-glimmer-offline-grpo.yaml -n 8 \
+  --output_dir=/data/checkpoints/muse-glimmer-30b-offline-grpo
+```
 
 ### GRPO
 

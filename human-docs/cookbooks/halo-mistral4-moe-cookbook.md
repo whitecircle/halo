@@ -99,13 +99,17 @@ that flag can't be exported.
 
 ### Images
 
-SFT takes image rows on this checkpoint, but no run has trained them on this family. Copy the recipe and point
-`dataset` at conversations with images ([SFT](../training-methods/sft.md#data)). Delete its `chat_template` and
-`force_chat_template` lines, because that template renders text content only. Then launch without packing, which
-image runs refuse:
+SFT takes image rows on this checkpoint, but no run has trained them on this family. Copy the recipe:
 
 ```bash
 cp examples/sft/mistral4/mistral-small-4-119b-ultrachat-ep.yaml mistral-images.yaml
+```
+
+Point `dataset` at conversations with images ([SFT](../training-methods/sft.md#data)). Delete the `chat_template`
+and `force_chat_template` lines, because that template renders text content only. Then launch without packing,
+which image runs refuse:
+
+```bash
 HALO_EP_SHARED_OVERLAP=1 halo launch sft mistral-images.yaml -n 8 --packing=false \
   --model_name_or_path=/data/models/mistral-small-4-119b \
   --output_dir=/data/checkpoints/mistral-small-4-images

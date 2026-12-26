@@ -106,11 +106,16 @@ Ordinary packing would let both attention types read across the documents in a r
 Tree packing keeps documents apart, and it stores a prefix that several rows share once. Use it when many rows
 start with the same long text, such as one document followed by different questions.
 
-Copy the recipe and set its `dataset`. In `--tree_share_markers`, name the text that ends the shared part, here
-`Questions:`. It must appear once in a row for that row to share its prefix:
+Copy the recipe:
 
 ```bash
 cp examples/sft/glm5_next/glm-5.3-flash-ultrachat-ep-lora.yaml glm-5.3-tree.yaml
+```
+
+Set its `dataset`, then launch. In `--tree_share_markers`, name the text that ends the shared part, here
+`Questions:`. It must appear once in a row for that row to share its prefix:
+
+```bash
 halo launch sft glm-5.3-tree.yaml -n 8 \
   --model_name_or_path=/data/models/GLM-5.3-Flash-BF16 \
   --packing=true --tree_packing=true "--tree_share_markers=Questions:" \

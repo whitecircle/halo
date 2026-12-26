@@ -53,11 +53,16 @@ tower too.
 
 ### Images
 
-Copy the SFT recipe and point its `dataset` at rows with images. The images sit in the message content or
-in a column that `images_field` names. Images can't be packed, so turn packing off:
+Copy the SFT recipe:
 
 ```bash
 cp examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml gemma4-images.yaml
+```
+
+Point its `dataset` at rows with images. The images sit in the message content or in a column that
+`images_field` names. Then launch with packing off, because images can't be packed:
+
+```bash
 halo launch sft gemma4-images.yaml -n 8 --packing=false \
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-images
 ```
@@ -82,16 +87,25 @@ halo launch embedding examples/embedding/gemma4/embedding-gemma4-26b-a4b-gooaq-e
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-embedding
 halo launch self-distill examples/distillation/gemma4/self-distill-gemma4-26b-a4b.yaml -n 8 \
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-self-distill
-cp examples/grpo/offline/gemma4/offline-grpo-gemma4-26b-a4b-gsm8k.yaml gemma4-offline-grpo.yaml
-halo launch grpo/offline gemma4-offline-grpo.yaml -n 8 \
-  --output_dir=/data/checkpoints/gemma-4-26b-a4b-offline-grpo
 ```
 
 - **Reward.** The recipe trains without gradient checkpointing and reserves 96 GiB per GPU. On 80 GB GPUs
   add `--gradient_checkpointing=true`.
 - **Embedding.** The recipe shows the EP path. A dense embedding model is the practical default.
 - **Self-distillation.** The run stops on a row longer than `max_length`, 16,384 tokens in the recipe.
-- **Offline GRPO.** `dataset` holds a placeholder. Set it to your scored completions before you launch.
+
+Offline GRPO also runs at EP8. Copy the recipe:
+
+```bash
+cp examples/grpo/offline/gemma4/offline-grpo-gemma4-26b-a4b-gsm8k.yaml gemma4-offline-grpo.yaml
+```
+
+Its `dataset` holds a placeholder. Set it to your scored completions, then launch:
+
+```bash
+halo launch grpo/offline gemma4-offline-grpo.yaml -n 8 \
+  --output_dir=/data/checkpoints/gemma-4-26b-a4b-offline-grpo
+```
 
 Method pages: [Preference](../training-methods/preference.md),
 [Reward and classification](../training-methods/reward-and-classification.md),
@@ -134,10 +148,15 @@ VLLM_CUDA_DEVICES=6,7 VLLM_TP=2 VLLM_PORT=8001 \
   docker compose -p gemma4-rollout-1 -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the recipe, set its `dataset`, and launch on GPUs 0–3:
+In the training container, copy the recipe:
 
 ```bash
 cp examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-code-contests-full-ep4.yaml gemma4-grpo.yaml
+```
+
+Set its `dataset`, then launch on GPUs 0–3:
+
+```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
   halo launch grpo/environmental gemma4-grpo.yaml -n 4 \
   --model_name_or_path=/data/checkpoints/gemma-4-26b-a4b-sft/checkpoint-<step> \

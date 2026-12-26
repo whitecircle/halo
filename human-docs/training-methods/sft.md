@@ -13,10 +13,10 @@ One record is one conversation, under the column named by `conversation_field` (
 {"prompt": [{"role": "user", "content": "Explain gravity."}, {"role": "assistant", "content": "Gravity is ..."}]}
 ```
 
-Rows longer than `max_length` are **dropped, not truncated**. An image row that passes the limit only
-once its images expand into tokens stops the run instead. Images can be passed in message content or
-in an `images_field` column. If you pass image data to a multimodal checkpoint, the run is
-vision-language. See [Datasets](../data.md) for the sources and how to mix them.
+Rows longer than `max_length` are **dropped, not truncated**. Unless the dataset was pre-processed, an
+image row that passes the limit only once its images expand into tokens stops the run instead. Images can
+be passed in message content or in an `images_field` column. If you pass image data to a multimodal
+checkpoint, the run is vision-language. See [Datasets](../data.md) for the sources and how to mix them.
 
 ## Run
 

@@ -85,7 +85,7 @@ neutralized sinks (the SFT default) merges with them neutralized.
 
 ### Other methods
 
-Each of these trains the 20B's BF16 mirror at EP8 on public data, except offline GRPO:
+Each of these trains the 20B's BF16 mirror at EP8 on public data:
 
 ```bash
 halo launch dpo examples/preference/gptoss/dpo-gptoss-20b-tulu3-prefmix-ep.yaml -n 8 \
@@ -100,15 +100,24 @@ halo launch embedding examples/embedding/gptoss/embedding-gptoss-20b-gooaq-ep.ya
   --output_dir=/data/checkpoints/gpt-oss-20b-embedding
 halo launch self-distill examples/distillation/gptoss/self-distill-gptoss-20b.yaml -n 8 \
   --output_dir=/data/checkpoints/gpt-oss-20b-self-distill
+```
+
+DPO trains LoRA on attention, so the base model with the adapter off is its reference. A full fine-tune under EP
+needs `--use_peft=false --precompute_ref_log_probs=true`, or every GPU holds a second whole model.
+
+Offline GRPO trains the same mirror at EP8. Copy the recipe:
+
+```bash
 cp examples/grpo/offline/gptoss/offline-grpo-gptoss-20b-gsm8k.yaml gpt-oss-offline-grpo.yaml
+```
+
+Its `dataset` is a placeholder. Set it to your scored completions, which
+[Offline GRPO](../training-methods/offline-grpo.md#data) shows how to build, then launch:
+
+```bash
 halo launch grpo/offline gpt-oss-offline-grpo.yaml -n 8 \
   --output_dir=/data/checkpoints/gpt-oss-20b-offline-grpo
 ```
-
-- DPO trains LoRA on attention, so the base model with the adapter off is its reference. A full fine-tune under EP
-  needs `--use_peft=false --precompute_ref_log_probs=true`, or every GPU holds a second whole model.
-- Set `dataset` in the offline GRPO copy to your scored completions before you launch. The shipped path is a
-  placeholder, and [Offline GRPO](../training-methods/offline-grpo.md#data) shows how to build the file.
 
 Method pages: [Preference](../training-methods/preference.md),
 [Reward and classification](../training-methods/reward-and-classification.md),
@@ -148,10 +157,15 @@ VLLM_CUDA_DEVICES=2,3 VLLM_TP=2 VLLM_PORT=8001 \
   docker compose -p gptoss-rollout-1 -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the recipe, set its `dataset`, and launch on GPUs 4–7:
+In the training container, copy the recipe:
 
 ```bash
 cp examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-full-ep4.yaml gpt-oss-grpo.yaml
+```
+
+Set its `dataset`, then launch on GPUs 4–7:
+
+```bash
 CUDA_VISIBLE_DEVICES=4,5,6,7 DIST_NCCL_TIMEOUT_MINUTES=60 \
   halo launch grpo/environmental gpt-oss-grpo.yaml -n 4 \
   --model_name_or_path=/data/checkpoints/gpt-oss-20b-sft/checkpoint-<step> \
@@ -189,7 +203,8 @@ time: on eight H200s it ran at 0.99× the speed of bf16
 - **Router balancing.** The released configs set `router_aux_loss_coef: 0.9`, which swamps the loss. The
   `multinode-ep` and DPO recipes set it to `0.001` in `model_init_kwargs`, and you should do the same for any
   other run that balances with `aux_loss`, which is what `auto` selects for GPT-OSS.
-  `--moe_balancing=bias_update` trains the release's own router bias instead, and both engines serve it.
+  `--moe_balancing=bias_update` trains the release's own router bias instead, and both engines serve it from the
+  checkpoint. Online and environment GRPO turn balancing off, because a weight push carries no bias that moves.
 - **RL rollouts.** The environment GRPO recipes set `rollout_stop_tokens: ["<|call|>"]`. Without that stop, a
   turn can run past its tool call and the model writes the result itself.
 

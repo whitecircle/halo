@@ -102,7 +102,7 @@ A resume writes the bytes of a run that never stopped. It reads the checkpoint's
 
 ## Serving
 
-vLLM reads the head from `VLLM_SPECULATIVE_CONFIG`, with prefix caching off, and SGLang from `--speculative-draft-model-path`. The rollout weight sync does not carry it, since the knobs live on the SFT script alone, every trainer that syncs refuses a head at construction, and a load through the stock class does not hold one. The server therefore drafts with the head of the checkpoint it was launched from ([Rollout servers](../infrastructure/rollout-servers.md)).
+vLLM reads the head under `--speculative-config` (`VLLM_SPECULATIVE_CONFIG` in the compose file), with prefix caching off, and SGLang from `--speculative-draft-model-path`. The rollout weight sync does not carry it, since the knobs live on the SFT script alone, every trainer that syncs refuses a head at construction, and a load through the stock class does not hold one. The server therefore drafts with the head of the checkpoint it was launched from ([Rollout servers](../infrastructure/rollout-servers.md)).
 
 A head can be trained on top of a policy from another trainer, by running a `head_only` fit with `mtp_head_source` over that trainer's export. This was checked on tiny rows from SMPO and offline GRPO exports on Qwen3.5 MoE, GLM-4 Lite and Nemotron-H, which keep the trunk's bytes and move the head. A stock reload loads the result, though it reports GLM-4 Lite's head keys as unexpected, because its class builds no layer past `num_hidden_layers`.
 

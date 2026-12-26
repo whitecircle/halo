@@ -71,25 +71,36 @@ so this adapter trains both kinds of layer.
 
 ### Other methods
 
-These recipes train the dense models. The first two distill LFM2.5-1.2B from Qwen3-4B, on general chat and on
-tool calls. The third teaches LFM2.5-VL-1.6B from itself, with the answer shown only to the teacher pass:
+These recipes train the dense models. Two of them distill LFM2.5-1.2B from Qwen3-4B, on general chat and on
+tool calls:
 
 ```bash
 halo launch teacher-distill examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-uld.yaml -n 8 \
   --output_dir=/data/checkpoints/lfm2.5-1.2b-uld
 halo launch teacher-distill examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-tools-uld-hybrid.yaml -n 8 \
   --output_dir=/data/checkpoints/lfm2.5-1.2b-tools-uld
+```
+
+The two models have different tokenizers, so the recipes use the `uld` and `uld_hybrid` losses, which compare
+them on aligned text. Both train LoRA adapters and keep the teacher on every GPU. A row over 4,096 tokens on
+either tokenizer is dropped. Image rows are refused.
+
+The self-distillation recipe teaches LFM2.5-VL-1.6B from itself, with the answer shown only to the teacher pass.
+Copy it:
+
+```bash
 cp examples/distillation/lfm2/self-distill-lfm2.5-vl-1.6b.yaml lfm2-vl-self-distill.yaml
+```
+
+Its `dataset` holds a placeholder. Set it to conversations in a `prompt` column with the reference answer in an
+`answer` column, then launch:
+
+```bash
 halo launch self-distill lfm2-vl-self-distill.yaml -n 8 \
   --output_dir=/data/checkpoints/lfm2.5-vl-1.6b-self-distill
 ```
 
-- **Teacher distillation.** The two models have different tokenizers, so the recipes use the `uld` and
-  `uld_hybrid` losses, which compare them on aligned text. Both train LoRA adapters and keep the teacher on
-  every GPU. A row over 4,096 tokens on either tokenizer is dropped. Image rows are refused.
-- **Self-distillation.** `dataset` holds a placeholder. Set it to conversations in a `prompt` column with the
-  reference answer in an `answer` column. If your conversations are in another column, add
-  `--conversation_field=<column>`. Rows may carry images.
+If your conversations are in another column, add `--conversation_field=<column>`. Rows may carry images.
 
 Method page: [Distillation](../training-methods/distillation.md).
 
@@ -104,11 +115,15 @@ VLLM_TOOL_PARSER=lfm2 \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the template, set `dataset`, `environment_type` and `rewards`, then
-launch:
+In the training container, copy the template:
 
 ```bash
 cp examples/grpo/environmental/environmental-grpo-template.yaml lfm2-grpo.yaml
+```
+
+Set `dataset`, `environment_type` and `rewards`, then launch:
+
+```bash
 CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental lfm2-grpo.yaml -n 2 \
   --model_name_or_path=/data/checkpoints/lfm2.5-8b-a1b-sft/checkpoint-<step> \
   --expert_parallel_size=2 --beta=0.0 \
@@ -129,7 +144,8 @@ CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental lfm2-grpo.yaml -n 2 \
   `moe_balancing: bias_update`, which `auto` also selects under EP. The updates go into the router's
   own `expert_bias`, which is saved in every checkpoint and used for routing in the served model. LFM-2
   has no router auxiliary loss. Without EP or grouped GEMM, nothing carries the bias, so freeze the
-  router instead with `freeze_layers_patterns: ["*.feed_forward.gate.weight"]`.
+  router instead with `freeze_layers_patterns: ["*.feed_forward.gate.weight"]`. Online and environment
+  GRPO turn balancing off, because a weight push carries no bias that moves.
 - **Gradient checkpointing.** The SFT recipe runs 16,384-token packed rows without gradient checkpointing. A row
   holds about 43 GB of activations on the 8B and 70 GB on the 24B, by computation. That fits a B200 or B300. Use
   `--gradient_checkpointing=true` on 80 GB GPUs.

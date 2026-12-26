@@ -705,12 +705,14 @@ def test_example_training_options_are_accepted(subtests):
             check_training_options(script_for(config), parsed, parallelism)
 
 
-def check_model_shape(parallelism, model_config) -> None:
-    """The refusals a load raises for ``model_config`` under ``parallelism``."""
+def check_model_shape(parsed: tuple, parallelism, model_config) -> None:
+    """The refusals a load raises for ``model_config`` under ``parallelism`` and the sink flags of ``parsed``."""
     reject_unsupported_model(
         parallelism,
         model_config,
-        sinks_policy=SinksPolicy.NEUTRALIZED,
+        sinks_policy=SinksPolicy.from_flags(
+            reset_sinks=parsed_field(parsed, "reset_sinks"), train_sinks=parsed_field(parsed, "train_sinks")
+        ),
         wraps_experts=wraps_experts(model_config, ep_layers_requested=parallelism.needs_ep_layers),
     )
 
@@ -721,7 +723,7 @@ def test_example_parallelism_fits_the_model_shape(subtests):
     for config in _EXAMPLES:
         with subtests.test(example_id(config)):
             parsed, parallelism = build_parallelism_config(config)
-            check_model_shape(parallelism, model_config_for(config, parsed))
+            check_model_shape(parsed, parallelism, model_config_for(config, parsed))
 
 
 # Knobs the VLM data path refuses outright (sft_rules.reject_unsupported_vlm_sft_options, prepare_vlm_dataset).

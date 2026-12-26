@@ -53,11 +53,15 @@ The recipe picks its targets with a pattern that starts at `language_model`. Kee
 
 ### Images
 
-Copy the full recipe, point `dataset` at conversations whose messages hold image parts, and launch it with room
-for the image tokens:
+Copy the full recipe:
 
 ```bash
 cp examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml ministral3-images.yaml
+```
+
+Point `dataset` at conversations whose messages hold image parts, then launch with room for the image tokens:
+
+```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   halo launch sft ministral3-images.yaml -n 8 \
   --max_length=16384 --per_device_train_batch_size=1 --gradient_accumulation_steps=8 \
@@ -71,8 +75,7 @@ image tokens push it past `max_length` stops the run, so filter such rows first.
 
 ### Other methods
 
-The preference recipes read the Tulu-3 mixture as published. The offline GRPO `dataset` is a placeholder, so
-copy that recipe and point it at your scored completions.
+The preference recipes read the Tulu-3 mixture as published:
 
 ```bash
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -80,14 +83,26 @@ halo launch smpo examples/preference/ministral3/smpo-ministral3-8b-tulu3-prefmix
   --output_dir=/data/checkpoints/ministral-3-8b-smpo
 halo launch dpo examples/preference/ministral3/dpo-ministral3-8b-tulu3-prefmix.yaml -n 8 \
   --output_dir=/data/checkpoints/ministral-3-8b-dpo
+```
+
+DPO holds a frozen copy of the model on every GPU; SMPO holds none and needs about a third less memory.
+
+For offline GRPO, copy the recipe:
+
+```bash
 cp examples/grpo/offline/ministral3/offline-grpo-ministral3-8b-gsm8k.yaml ministral3-offline-grpo.yaml
-halo launch grpo/offline ministral3-offline-grpo.yaml -n 8 \
+```
+
+Its `dataset` is a placeholder. Point it at your scored completions, then launch:
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  halo launch grpo/offline ministral3-offline-grpo.yaml -n 8 \
   --output_dir=/data/checkpoints/ministral-3-8b-offline-grpo
 ```
 
-DPO holds a frozen copy of the model on every GPU; SMPO holds none and needs about a third less memory. For
-offline GRPO, pick prompts the model sometimes fails. On 1,400 GSM8K prompts with four completions each, 1,304
-groups scored a tie, and a tied group trains nothing.
+Pick prompts the model sometimes fails. On 1,400 GSM8K prompts with four completions each, 1,304 groups scored a
+tie, and a tied group trains nothing.
 
 Method pages: [Preference](../training-methods/preference.md), [Offline GRPO](../training-methods/offline-grpo.md).
 
@@ -102,11 +117,15 @@ VLLM_TOOL_CALLING_FLAGS= VLLM_EXTRA_ARGS="--max-model-len 16384" \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the template, set `dataset`, `environment_type` and `rewards`, and launch on
-GPUs 0–3:
+In the training container, copy the template:
 
 ```bash
 cp examples/grpo/environmental/environmental-grpo-template.yaml ministral3-grpo.yaml
+```
+
+Set `dataset`, `environment_type` and `rewards`, then launch on GPUs 0–3:
+
+```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 \
   halo launch grpo/environmental ministral3-grpo.yaml -n 4 \
   --model_name_or_path=/data/checkpoints/ministral-3-8b-sft/checkpoint-<step> \

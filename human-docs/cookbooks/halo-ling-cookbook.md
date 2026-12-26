@@ -71,10 +71,15 @@ VLLM_CHAT_TEMPLATE=/jinja-templates/ling/ling-reasoning-effort.jinja \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the template, set `dataset`, `environment_type` and `rewards`, then launch:
+In the training container, copy the template:
 
 ```bash
 cp examples/grpo/environmental/environmental-grpo-template.yaml ling-grpo.yaml
+```
+
+Set `dataset`, `environment_type` and `rewards`, then launch:
+
+```bash
 CUDA_VISIBLE_DEVICES=1,2 halo launch grpo/environmental ling-grpo.yaml -n 2 \
   --model_name_or_path=/data/checkpoints/ling-mini-2-sft/checkpoint-<step> --trust_remote_code=true \
   --expert_parallel_size=2 --attn_implementation=sdpa \

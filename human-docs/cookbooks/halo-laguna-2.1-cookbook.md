@@ -97,11 +97,16 @@ VLLM_TOOL_PARSER=poolside_v1 VLLM_REASONING_PARSER=poolside_v1 \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the template. Set `dataset`, `environment_type` and `rewards`, and add
-`reasoning_effort: random` under `environment_kwargs`. Then launch:
+In the training container, copy the template:
 
 ```bash
 cp examples/grpo/environmental/environmental-grpo-template.yaml laguna-grpo.yaml
+```
+
+Set `dataset`, `environment_type` and `rewards`, and add `reasoning_effort: random` under `environment_kwargs`.
+Then launch:
+
+```bash
 CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental laguna-grpo.yaml -n 2 \
   --model_name_or_path=/data/checkpoints/laguna-xs-2.1-sft/checkpoint-<step> \
   --trust_remote_code=true --attn_implementation=sdpa \

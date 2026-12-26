@@ -65,12 +65,16 @@ multimodal base.
 
 ### Images
 
-No image recipe ships, so start from the one-GPU LoRA. Copy it, set `dataset` to rows that hold images, and add
-`images_field` if the images sit in a column of their own
-([SFT](../../agent-docs/training-methods/sft.md#vision-language-models) ↗). Then launch it on the whole model:
+No image recipe ships, so start from the one-GPU LoRA. Copy it:
 
 ```bash
 cp examples/sft/qwen4/qwen4-35b-a3b-1gpu-lora.yaml qwen4-images.yaml
+```
+
+Set `dataset` to rows that hold images, and add `images_field` if the images sit in a column of their own
+([SFT](../../agent-docs/training-methods/sft.md#vision-language-models) ↗). Then launch it on the whole model:
+
+```bash
 CUDA_VISIBLE_DEVICES=0 halo launch sft qwen4-images.yaml \
   --text_only_model=false --packing=false --max_pixels=1003520 \
   --output_dir=/data/checkpoints/qwen4-35b-a3b-images
