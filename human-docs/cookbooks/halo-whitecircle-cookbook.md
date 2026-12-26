@@ -181,12 +181,16 @@ unscored ([Failures](../../agent-docs/training-methods/grpo/rewards/whitecircle.
 ### A first run on GSM8K
 
 `qwen3-4b-gsm8k-whitecircle.yaml` adds one White Circle term to a math run whose main reward is a correct answer, and
-needs no prompt file. Copy it, set `environment_id`, and list the policies to score under `policies:`. With the file
-from step 2, list only the repetition policy, because its "No code" policy would flag a math reply. Then launch
-against the same Qwen3-4B server:
+needs no prompt file. Copy it:
 
 ```bash
 cp examples/grpo/online/whitecircle/qwen3-4b-gsm8k-whitecircle.yaml gsm8k-whitecircle.yaml
+```
+
+Set `environment_id`, and list the policies to score under `policies:`. With the file from step 2, list only the
+repetition policy, because its "No code" policy would flag a math reply. Then launch against the same Qwen3-4B server:
+
+```bash
 WHITECIRCLE_API_KEY=wc-... CUDA_VISIBLE_DEVICES=1 halo launch grpo/online gsm8k-whitecircle.yaml \
   --output_dir=/data/checkpoints/qwen3-4b-gsm8k-whitecircle
 ```

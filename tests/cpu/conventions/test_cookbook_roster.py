@@ -18,6 +18,8 @@ FAMILY_PAGES = sorted(
 )
 RECIPES = sorted(path.relative_to(REPO_ROOT) for path in (REPO_ROOT / "examples").rglob("*.yaml"))
 OUTLINE = ["Support", "Recipes", "Settings that matter", "Limits", "Export and serve", "Reference"]
+# A task cookbook, on policy rewards: its sections are the steps of that task, not one model family's outline.
+TASK_COOKBOOKS = {"halo-whitecircle-cookbook.md"}
 _SECTION = re.compile(r"^## (.+)$", re.MULTILINE)
 _FAMILY_LINK = re.compile(r"agent-docs/models/([\w-]+\.md)")
 
@@ -48,11 +50,10 @@ def test_every_recipe_is_in_a_cookbook():
 
 
 def test_the_model_cookbooks_keep_one_outline(subtests):
-    model_cookbooks = {name: text for name, text in COOKBOOKS.items() if _family_pages_of(text)}
-    assert model_cookbooks
-    for name, text in model_cookbooks.items():
+    assert set(COOKBOOKS) > TASK_COOKBOOKS
+    for name in sorted(set(COOKBOOKS) - TASK_COOKBOOKS):
         with subtests.test(name):
-            assert _SECTION.findall(text) == OUTLINE
+            assert _SECTION.findall(COOKBOOKS[name]) == OUTLINE
 
 
 def test_the_index_lists_every_cookbook():

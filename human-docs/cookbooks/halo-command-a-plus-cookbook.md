@@ -63,11 +63,15 @@ To adapt the experts too, add `gate_proj,up_proj,down_proj` to the targets. The 
 
 ### Images
 
-A dataset with images takes the vision path, which has not trained on this family yet. Copy the recipe, point
-`dataset` at conversations with images ([SFT](../training-methods/sft.md#data)) and launch:
+A dataset with images takes the vision path, which has not trained on this family yet. Copy the recipe:
 
 ```bash
 cp examples/sft/cohere2_moe/command-a-plus-ultrachat-ep.yaml command-a-images.yaml
+```
+
+Point `dataset` at conversations with images ([SFT](../training-methods/sft.md#data)), then launch:
+
+```bash
 halo launch sft command-a-images.yaml -n 8 --freeze_vision_tower=true \
   --output_dir=/data/checkpoints/command-a-plus-images
 ```

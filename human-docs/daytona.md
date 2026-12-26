@@ -40,11 +40,15 @@ a placeholder and its judge reward needs `OPENROUTER_API_KEY`.
      docker compose -p qwen36-rollout-1 -f docker-compose.vllm.yml up -d vllm-server
    ```
 
-3. In the training container, copy the recipe, set its `dataset`, and launch
-   the trainer on GPUs 0–3:
+3. In the training container, copy the recipe:
 
    ```bash
    cp examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-code-contests-lora-ep4.yaml qwen3.6-grpo.yaml
+   ```
+
+   Set its `dataset`, then launch the trainer on GPUs 0–3:
+
+   ```bash
    CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
      halo launch grpo/environmental qwen3.6-grpo.yaml -n 4 \
      --halo-rollout-backend daytona \

@@ -321,7 +321,7 @@ leak on dense backends, and GPT-Neo and Moshi on flash too.
     the token it closes a turn with. A template that ends a turn at the next role marker (GLM's) passes
     through the model config's terminator set.
 
-    Because the self-distillation policy runs a terminator-less span to the end of the row unless another role's turn begins first, it only refuses a setup where every span meets such a turn. An example is a marker written from the turn before (`<|im_end|>\n<|im_start|>assistant\n`) on a base checkpoint whose only terminator is `<|endoftext|>`, where each reply's own `<|im_end|>` opens the next turn. The packed and padding-free routes still accept a terminator-less template, since their policy trains the final turn. The offline bake and tree packing do not go through this probe either, so a terminator-less template is refused only on padded rows.
+    Because the self-distillation policy runs a terminator-less span to the end of the row unless another role's turn begins first, it only refuses a setup where every span meets such a turn. An example is a marker written from the turn before (`<|im_end|>\n<|im_start|>assistant\n`) on a base checkpoint whose only terminator is `<|endoftext|>`, where each reply's own `<|im_end|>` opens the next turn. The packed and padding-free routes accept a terminator-less template too, since their policy runs the final turn to the end of the row, but they also refuse the marker above, because the reply's own `<|im_end|>` cuts the final turn. Padded rows refuse every terminator-less template. The offline bake and tree packing do not run this probe.
 
 ## EOS, pad, and the response template
 

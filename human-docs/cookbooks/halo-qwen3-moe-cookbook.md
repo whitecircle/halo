@@ -135,11 +135,15 @@ VLLM_MODEL=/data/checkpoints/qwen3-30b-a3b-sft/checkpoint-<step> VLLM_CUDA_DEVIC
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container, copy the template, set `dataset`, `environment_type` and `rewards`, then launch on
-GPUs 2–3:
+In the training container, copy the template:
 
 ```bash
 cp examples/grpo/environmental/environmental-grpo-template.yaml qwen3-moe-grpo.yaml
+```
+
+Set `dataset`, `environment_type` and `rewards`, then launch on GPUs 2–3:
+
+```bash
 CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental qwen3-moe-grpo.yaml -n 2 \
   --model_name_or_path=/data/checkpoints/qwen3-30b-a3b-sft/checkpoint-<step> \
   --expert_parallel_size=2 --moe_balancing=none --routing_replay=rollout --beta=0.0 \

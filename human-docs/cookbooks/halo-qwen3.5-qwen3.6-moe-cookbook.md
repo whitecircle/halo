@@ -99,16 +99,25 @@ language model only ([SFT on images](../../agent-docs/training-methods/sft.md#vi
 
 ### Other methods
 
+For [offline GRPO](../training-methods/offline-grpo.md), copy the recipe:
+
 ```bash
 cp examples/grpo/offline/qwen3_5/offline-grpo-qwen3.6-35b-a3b-gsm8k.yaml qwen3.6-offline-grpo.yaml
+```
+
+Set its `dataset` to your scored completions, then launch:
+
+```bash
 halo launch grpo/offline qwen3.6-offline-grpo.yaml -n 8 --output_dir=/data/checkpoints/qwen3.6-35b-a3b-offline-grpo
+```
+
+[Distillation](../training-methods/distillation.md) teaches a dense Qwen3.5-9B from Qwen3.6-35B-A3B, and every GPU
+holds both models:
+
+```bash
 halo launch teacher-distill examples/distillation/qwen3_5/distill-qwen3.5-9b-from-qwen3.6-35b-a3b.yaml -n 8 \
   --output_dir=/data/checkpoints/qwen3.5-9b-from-qwen3.6-35b-a3b
 ```
-
-Set `dataset` in the copy to your scored completions before you launch
-[offline GRPO](../training-methods/offline-grpo.md). [Distillation](../training-methods/distillation.md) teaches a dense
-Qwen3.5-9B from Qwen3.6-35B-A3B, and every GPU holds both models.
 
 ### GRPO
 
@@ -146,8 +155,7 @@ The thinking cap closes a turn's reasoning at 6,144 tokens, which leaves 2,048 o
 `-aime-` recipe launches the same way. The `-exam-qa-` one is closed-book until you set `open_book: true`, which gives
 it a search tool. For it, replace `VLLM_TOOL_CALLING_FLAGS=` with `VLLM_TOOL_PARSER=qwen3_xml`.
 
-The code-contests recipes run on two servers. This is the EP4 full fine-tune, from your SFT checkpoint. Set `dataset`
-in the copied recipe before you launch:
+The code-contests recipes run on two servers. This is the EP4 full fine-tune, from your SFT checkpoint:
 
 ```bash
 export VLLM_MODEL=/data/checkpoints/qwen3.6-35b-a3b-sft/checkpoint-<step>
@@ -159,8 +167,15 @@ VLLM_CUDA_DEVICES=6,7 VLLM_TP=2 VLLM_PORT=8001 \
   docker compose -p qwen36-rollout-1 -f docker-compose.vllm.yml up -d vllm-server
 ```
 
+In the training container, copy the recipe:
+
 ```bash
 cp examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-code-contests-full-ep4.yaml qwen3.6-grpo.yaml
+```
+
+Set its `dataset`, then launch:
+
+```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
   halo launch grpo/environmental qwen3.6-grpo.yaml -n 4 \
   --model_name_or_path=/data/checkpoints/qwen3.6-35b-a3b-sft/checkpoint-<step> \

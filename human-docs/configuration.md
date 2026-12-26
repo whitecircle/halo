@@ -14,6 +14,11 @@ edits from what you want:
 ```bash
 ls examples/sft/                          # families with an SFT recipe
 cp examples/sft/qwen3/qwen3-4b-ultrachat.yaml my-run.yaml
+```
+
+Edit the copy, then launch it:
+
+```bash
 halo launch sft my-run.yaml -n 8
 ```
 

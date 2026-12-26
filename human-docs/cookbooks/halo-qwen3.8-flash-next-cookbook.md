@@ -70,11 +70,15 @@ VLLM_CUDA_DEVICES=0,1,2,3,4,5,6,7 VLLM_TP=8 VLLM_PORT=8000 \
   docker compose -p flash-next-rollout -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-In the training container on the other node, copy the recipe and set the `url` under `rollout_server_configs` to
-the server node's address. Then launch:
+In the training container on the other node, copy the recipe:
 
 ```bash
 cp examples/grpo/environmental/qwen4_exp/vllm/qwen3.8-flash-next-exam-qa-full-ep8.yaml flash-next-grpo.yaml
+```
+
+Set the `url` under `rollout_server_configs` to the server node's address, then launch:
+
+```bash
 DIST_NCCL_TIMEOUT_MINUTES=60 halo launch grpo/environmental flash-next-grpo.yaml -n 8 \
   --output_dir=/data/checkpoints/qwen3.8-flash-next-grpo
 ```
