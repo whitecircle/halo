@@ -538,9 +538,8 @@ count as `num_items_in_batch` instead of dividing the loss by `gradient_accumula
 
 Outside CP, `DistributedSFTTrainer._restore_trl_overrides` enables the flag for built-in Transformers
 classes that set `accepts_loss_kwargs = False` but shift labels for the loss (`_loss_shifts_labels`).
-An explicit setting on the model instance takes precedence. CP disables the flag because ranks share a
-sequence and FSDP already averages their gradients. Scaling again would multiply `loss` and `grad_norm`
-by `cp_size`.
+CP disables the flag because ranks share a sequence and FSDP already averages their gradients. Scaling
+again would multiply `loss` and `grad_norm` by `cp_size`.
 
 The base trainer applies `LOSS_IS_OWN_MEAN` last. For trainers that compute their own mean, it sets
 `model_accepts_loss_kwargs` and `loss_is_scaled_for_ga` to `False` so that HuggingFace divides by

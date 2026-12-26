@@ -416,14 +416,6 @@ def test_remote_code_opt_out_keeps_loss_kwargs_disabled_and_uninflated(tmp_path)
     torch.testing.assert_close(actual, expected, rtol=_GRAD_RTOL, atol=_GRAD_ATOL)
 
 
-def test_instance_level_opt_out_is_respected(tmp_path):
-    rows = _rows((2, 16))
-    model = _build_family("qwen3_5")
-    model.accepts_loss_kwargs = False
-    trainer = _trainer(model, str(tmp_path), Dataset.from_list(rows))
-    assert trainer.model_accepts_loss_kwargs is False
-
-
 def _local_eval_loss(model, rows: list[dict]) -> float:
     """With one row per batch, HF averages the per-row losses."""
     model.eval()

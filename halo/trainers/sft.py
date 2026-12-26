@@ -16,7 +16,7 @@ from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
-from halo.models.introspection.model_classes import transformers_model_class
+from halo.models.introspection.model_classes import remote_code_model_class
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -69,21 +69,6 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
             "projection, which skips the family's head transform and the router aux loss."
         )
     training_args.loss_type = "nll"
-
-
-def _is_in_library_shifted_opt_out(model, *, loss_shifts_labels: bool) -> bool:
-    """Identify built-in Transformers classes that opt out of loss kwargs but use a shifted loss.
-    Some VLMs still forward ``num_items_in_batch`` to the loss despite that flag."""
-    if not loss_shifts_labels or model is None:
-        return False
-    base = base_transformers_model(model)
-    model_cls = transformers_model_class(base)
-    # Remote models live under transformers_modules.
-    if model_cls is None or not model_cls.__module__.startswith("transformers."):
-        return False
-    if "accepts_loss_kwargs" in vars(base):
-        return False
-    return getattr(model_cls, "accepts_loss_kwargs", None) is False
 
 
 @torch.no_grad()
@@ -175,12 +160,20 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self.parallelism_config.is_cp_mode:
             # CP ranks share one sequence, so HF's scaling would multiply the loss by cp_size.
             self.model_accepts_loss_kwargs = False
-        elif _is_in_library_shifted_opt_out(
-            self.model,
-            loss_shifts_labels=bool(getattr(self, "_loss_shifts_labels", False)),
-        ):
+        elif self._declines_a_count_its_loss_reads():
             self.model_accepts_loss_kwargs = True
         super()._restore_trl_overrides()
+
+    def _declines_a_count_its_loss_reads(self) -> bool:
+        """transformers' composites declare ``accepts_loss_kwargs = False`` though their ``ForCausalLMLoss`` divides by
+        ``num_items_in_batch``; HF then averages per-micro-batch means. A remote-code class keeps its opt-out, since its
+        own loss may ignore the count."""
+        model = base_transformers_model(self.model)
+        return (
+            getattr(model, "accepts_loss_kwargs", True) is False
+            and remote_code_model_class(model) is None
+            and self._loss_shifts_labels
+        )
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
