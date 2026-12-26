@@ -2,6 +2,8 @@
 """Muon factory contract (halo/optimizers/muon.py): hidden 2D matrices orthogonalize, embeddings and heads stay on
 AdamW."""
 
+import copy
+
 import pytest
 import torch
 import torch.nn as nn
@@ -161,6 +163,62 @@ def test_state_dict_roundtrips_scalar_state():
     assert not any(id(p) in scalar_ids for p in opt2.state), "scalar entries must not linger in Muon's own state"
     restored = next(iter(opt2.scalar_optimizer.state.values()))
     assert "exp_avg" in restored and "step" in restored
+
+
+def test_load_state_dict_clears_stale_scalar_state():
+    """Loading a partial state dict into a used optimizer drops scalar entries absent from the checkpoint."""
+    model = _TinyMoE()
+    opt = build_muon_optimizer(model, ns_use_kernels=False)
+    scalar_params = [p for g in opt.scalar_optimizer.param_groups for p in g["params"]]
+    for p in scalar_params:
+        p.grad = torch.ones_like(p)
+    opt.scalar_optimizer.step()
+
+    # Deep-copy before stepping again, since state_dict() returns the live scalar entries.
+    partial_sd = copy.deepcopy(opt.state_dict())
+    param_index = {id(p): i for i, p in enumerate(p for g in opt.param_groups for p in g["params"])}
+    dropped = model.q_proj.bias
+    del partial_sd["state"][param_index[id(dropped)]]
+
+    for p in scalar_params:
+        p.grad = torch.ones_like(p)
+    opt.scalar_optimizer.step()
+    assert opt.scalar_optimizer.state[dropped]["step"] == 2
+
+    opt.load_state_dict(partial_sd)
+    assert dropped not in opt.scalar_optimizer.state, "stale scalar state survived load_state_dict"
+    assert len(opt.scalar_optimizer.state) == len(scalar_params) - 1
+    for p in scalar_params:
+        if p is not dropped:
+            assert opt.scalar_optimizer.state[p]["step"] == 1
+    scalar_ids = {id(p) for p in scalar_params}
+    assert not any(id(p) in scalar_ids for p in opt.state)
+
+
+def test_load_state_dict_preserves_scalar_state_when_rejected():
+    """A state dict rejected by super().load_state_dict() must leave the live scalar state intact."""
+    model = _TinyMoE()
+    opt = build_muon_optimizer(model, ns_use_kernels=False)
+    scalar_params = [p for g in opt.scalar_optimizer.param_groups for p in g["params"]]
+    for p in scalar_params:
+        p.grad = torch.ones_like(p)
+    opt.scalar_optimizer.step()
+    before = {
+        p: (st["step"], st["exp_avg"].clone(), st["exp_avg_sq"].clone())
+        for p, st in opt.scalar_optimizer.state.items()
+    }
+
+    bad_sd = copy.deepcopy(opt.state_dict())
+    bad_sd["param_groups"].pop()
+    with pytest.raises(ValueError, match="different number of parameter groups"):
+        opt.load_state_dict(bad_sd)
+
+    assert set(opt.scalar_optimizer.state) == set(before)
+    for p, (step, exp_avg, exp_avg_sq) in before.items():
+        st = opt.scalar_optimizer.state[p]
+        assert st["step"] == step
+        assert torch.equal(st["exp_avg"], exp_avg)
+        assert torch.equal(st["exp_avg_sq"], exp_avg_sq)
 
 
 if __name__ == "__main__":
