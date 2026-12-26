@@ -128,15 +128,19 @@ class EvaluationMixin:
                     f"the data-parallel ranks restores global metrics."
                 )
             original_gather = self.gather_function
+            original_average_tokens = self.args.average_tokens_across_devices
             self.gather_function = lambda x: x
             # evaluation_loop also pads logits/labels outside gather_function; identity is safe (own shard only).
             self.accelerator.pad_across_processes = lambda tensor, *pad_args, **pad_kwargs: tensor
+            # Keep num_items_in_batch local: HF's gather deadlocks under even_batches=False and inflates streaming loss.
+            self.args.average_tokens_across_devices = False
             try:
                 # Holds the identity across evaluation_loop, which otherwise re-arms the DP-scoped gather.
                 with self.suspended_dp_metric_gather():
                     result = super().evaluate(*args, **kwargs)
             finally:
                 self.gather_function = original_gather
+                self.args.average_tokens_across_devices = original_average_tokens
                 # Assigning the bound method back would pin a permanent instance attribute.
                 self.accelerator.__dict__.pop("pad_across_processes", None)
             barrier()

@@ -28,7 +28,9 @@ Index `t` uses the embedding of token `t+1` and the trunk's hidden `t` to predic
 
 With a bias balancing mode on `joint` or `detached`, the head's gate is also balanced, so `moe/*` counts one layer more, and its slot keeps the release's key. The router aux loss is still the trunk's, since the head's gate runs outside the backbone forward that records it.
 
-A run logs `ntp_ce` and `mtp_ce`, each the cross-entropy per target over the world, alongside `loss`, which is both terms weighted over one normalizer. Under `detached` with `max_grad_norm: 0`, the trunk's weights match a run with no head byte for byte, and `ntp_ce` is the same under either head loss. It is not the same as the `loss` of a run with no head, which is the mean of each rank's own average. On rows of unequal length the two differ, by up to 10% in the measured `detached` run, at equal weights.
+A run logs `ntp_ce` and `mtp_ce`, each the cross-entropy per target over the world, alongside `loss`, which is both terms weighted over one normalizer. Under `detached` with `max_grad_norm: 0`, the trunk's weights match a run with no head byte for byte, and `ntp_ce` is the same under either head loss.
+
+For one step with token averaging across devices, `ntp_ce` matches the loss of a run without a head, excluding any router aux loss. Over several steps, `ntp_ce` weights each target equally and `loss` weights each step equally, so the two can differ when target counts vary. With `average_tokens_across_devices: false`, the no-head loss averages each rank's own mean.
 
 ## Hard and soft
 

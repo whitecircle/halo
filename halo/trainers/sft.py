@@ -16,6 +16,7 @@ from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.introspection.model_classes import transformers_model_class
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -68,6 +69,22 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
             "projection, which skips the family's head transform and the router aux loss."
         )
     training_args.loss_type = "nll"
+
+
+def _is_in_library_shifted_opt_out(model, *, loss_shifts_labels: bool) -> bool:
+    """Whether ``model`` is an in-library ``transformers`` class that sets ``accepts_loss_kwargs = False`` on a shifted
+    causal-LM loss; newer ``*ForConditionalGeneration`` classes copy that flag even though they forward
+    ``num_items_in_batch`` to ``self.loss_function``."""
+    if not loss_shifts_labels or model is None:
+        return False
+    base = base_transformers_model(model)
+    model_cls = transformers_model_class(base)
+    # The namespace check also excludes remote code, which lives under ``transformers_modules``.
+    if model_cls is None or not model_cls.__module__.startswith("transformers."):
+        return False
+    if "accepts_loss_kwargs" in vars(base):
+        return False
+    return getattr(model_cls, "accepts_loss_kwargs", None) is False
 
 
 @torch.no_grad()
@@ -150,12 +167,21 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self.train_dataset = rows
         # On the model the base built, so a model id handed to the constructor is checked too.
         reject_multi_document_collator(collator, getattr(self.model, "config", None))
-        if self.parallelism_config.is_cp_mode:
-            # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
-            self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+
+    def _restore_trl_overrides(self) -> None:
+        """CP keeps its own mean; ``super()`` runs last so ``LOSS_IS_OWN_MEAN`` always wins."""
+        if self.parallelism_config.is_cp_mode:
+            # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
+            self.model_accepts_loss_kwargs = False
+        elif _is_in_library_shifted_opt_out(
+            self.model,
+            loss_shifts_labels=bool(getattr(self, "_loss_shifts_labels", False)),
+        ):
+            self.model_accepts_loss_kwargs = True
+        super()._restore_trl_overrides()
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
