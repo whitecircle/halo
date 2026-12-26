@@ -4,16 +4,21 @@ marker, a terminator must precede the next marker (else an empty ``-1`` span), a
 Self-distill: starts after the marker, runs to the first terminator through later markers, falls back to the row end
 per span. Under both, another role's turn ends a span where the bounds name the turn opener."""
 
+import warnings
+
 import pytest
 import torch
 
 from halo.data.completion_spans import (
+    PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
     SELF_DISTILL_SPAN_POLICY,
     SpanBounds,
     build_training_labels,
+    mask_batch_to_completion_spans,
     resolve_completion_spans,
 )
+from halo.data.preprocessed.tokenization import _completion_only_labels
 
 EOS = 1
 M1, M2 = 10, 11
@@ -228,6 +233,57 @@ def test_extra_ignore_ids_inside_a_span_stay_masked(span_policy):
 
     assert labels[4] == IGNORE, f"image token inside the span was restored as a target: {labels}"
     assert labels[3] == A and labels[5] == A, labels
+
+
+@pytest.mark.parametrize("span_policy", [PADDED_SPAN_POLICY, PACKED_SPAN_POLICY], ids=["padded", "packed"])
+@pytest.mark.parametrize(
+    ("row", "extra_ignore", "span_bounds"),
+    [
+        ([], (), None),
+        ([U, M1, M2, A, A, EOS, U, M1, M2, A, EOS], (), None),
+        ([U, M1, M2, A, IMG, A, EOS], (IMG,), None),
+        ([U, M1, M2, A, A], (), None),
+        ([U, U, U], (), None),
+        (FINAL_THEN_CALL, (), TURN_BOUNDS),
+    ],
+    ids=["empty", "multi_turn", "extra_ignore", "unterminated", "span_miss", "span_bounds"],
+)
+def test_offline_completion_only_labels_match_batch_masking(span_policy, row, extra_ignore, span_bounds):
+    """The list-only offline bake path must produce bitwise-identical labels and warnings to
+    ``mask_batch_to_completion_spans`` under both padded and packed policies, including with ``span_bounds`` set."""
+    tok = _MarkerTokenizer()
+    eos = frozenset({EOS})
+    with warnings.catch_warnings(record=True) as baked_warnings:
+        warnings.simplefilter("always")
+        baked = _completion_only_labels(
+            row,
+            tok,
+            "<marker>",
+            [M1, M2],
+            eos,
+            extra_ignore_token_ids=extra_ignore,
+            span_policy=span_policy,
+            span_bounds=span_bounds,
+        )
+    ids = torch.tensor(row, dtype=torch.long).unsqueeze(0)
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter("always")
+        expected = mask_batch_to_completion_spans(
+            {"input_ids": ids, "labels": ids.clone()},
+            [M1, M2],
+            eos,
+            train_on_last_assistant_only=False,
+            response_prompt_template="<marker>",
+            tokenizer=tok,
+            span_policy=span_policy,
+            extra_ignore_token_ids=extra_ignore,
+            span_bounds=span_bounds,
+        )["labels"][0].tolist()
+
+    assert baked == expected
+    assert [str(w.message) for w in baked_warnings] == [str(w.message) for w in expected_warnings]
+    if not row:
+        assert not baked_warnings, f"empty row must not warn: {[str(w.message) for w in baked_warnings]}"
 
 
 if __name__ == "__main__":
