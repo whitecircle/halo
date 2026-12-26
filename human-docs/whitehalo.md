@@ -103,17 +103,19 @@ config, since a relative path resolves against `/workspace` in the container.
 
 ## Environment values and the container host
 
-`--env NAME=VALUE` keeps the value out of the plan, the printed command and the process list.
-whitehalo passes single-line values to the CLI in a file that has no name on disk, as
+A value you pass with `--env NAME=VALUE` stays out of the plan, the printed command and the process
+list. If it is a single line, whitehalo passes it to the CLI in a file that has no name on disk, as
 `--env-file /dev/fd/N`. Even if the run is killed by a signal, nothing is left in `TMPDIR`.
 
-An env file ends a value at a newline, so a multi-line value is passed to the container as
-`-e NAME`, which reads the value from the docker or podman process's own environment. Your user and
-root can read it in `/proc/<pid>/environ` while that process is running. whitehalo refuses a
-multi-line value under a name the CLI reads itself, either one that starts with `DOCKER_`,
-`CONTAINER_`, `CONTAINERS_`, `XDG_`, `LD_` or `DYLD_`, or one the CLI's environment already holds
-with a different value. Every value is stored in the container's configuration, where
-`docker inspect` shows it to anyone who can reach the daemon.
+An env file ends a value at a newline, so whitehalo passes a multi-line value to the container as
+`-e NAME`, which reads the value from the docker or podman process's own environment. While that
+process is running, your user and root can read the value in `/proc/<pid>/environ`. whitehalo
+refuses a multi-line value if its name is one the CLI reads itself. Such a name either starts with
+`DOCKER_`, `CONTAINER_`, `CONTAINERS_`, `XDG_`, `LD_` or `DYLD_`, or is already in the CLI's
+environment with a different value.
+
+Every value is stored in the container's configuration, where `docker inspect` shows it to anyone
+who can reach the daemon.
 
 `DOCKER_HOST` accepts `unix://`, `tcp://`, `http://` and `https://`. Podman's `CONTAINER_HOST`
 accepts the same schemes except `https://`. An `ssh://` or `npipe://` host, an `https://` host under
@@ -121,14 +123,14 @@ Podman, or a `DOCKER_CERT_PATH` that is not a directory makes the first command 
 engine exit with code 2. `probe-server`, `version`, `schema` and all commands inside a Halo
 container never read these variables.
 
-With `--engine auto` (the default), whitehalo tries `DOCKER_HOST` or the active Docker context
-first, then a Docker socket that accepts a connection. It then tries Podman: `CONTAINER_HOST`, a
-Podman socket that accepts a connection or refuses your user, or the daemonless `podman` CLI on a
-host with no `docker` CLI. Only if it finds none of these does whitehalo fall back to a Docker
-socket file that nothing listens on, such as one a stopped daemon left behind, or that your user may
-not open. In that case, the error names that daemon or the missing permission. `--engine docker`
-follows the same order without the Podman step, and `WHITEHALO_ENGINE=docker` or `podman` turns
-`auto` into that engine.
+With `--engine auto` (the default), whitehalo looks for Docker first: `DOCKER_HOST` or the active
+Docker context, then a Docker socket that accepts a connection. Podman comes next, through
+`CONTAINER_HOST`, a Podman socket that accepts a connection or refuses your user, or the daemonless
+`podman` CLI on a host with no `docker` CLI. Only if it finds none of these does whitehalo fall back
+to a Docker socket file that nothing listens on, such as one a stopped daemon left behind, or that
+your user may not open. The error then names that daemon or the missing permission.
+`--engine docker` follows the same order without the Podman step, and `WHITEHALO_ENGINE=docker` or
+`podman` turns `auto` into that engine.
 
 A dry run that cannot reach the engine still prints a plan, with a warning. A
 real run asks the engine whether it needs `--runtime nvidia`, whether it is

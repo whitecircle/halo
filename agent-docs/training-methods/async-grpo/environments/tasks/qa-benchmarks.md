@@ -26,7 +26,7 @@ environment_kwargs:
 | `open_book` | `false` | `exam_qa` only: registers the search tool. Setting `search_backend` or a tool reward knob (`tool_success_reward`, `tool_error_penalty`, `tool_reward_cap`) closed-book raises |
 | `system_prompt` | class prompt | Replaces the built-in instructions |
 
-There is a sixth backend, `mock`, which returns fabricated snippets and is refused unless you set `HALO_ALLOW_MOCK_SEARCH=1`. Its results earn `tool_success_reward`, so training on it teaches the policy that invented evidence works.
+There is also a sixth backend, `mock`, which returns fabricated snippets and is refused unless you set `HALO_ALLOW_MOCK_SEARCH=1`. The results it returns earn `tool_success_reward`, so if you train on it, the policy learns that invented evidence works.
 
 ## Tools
 
@@ -37,8 +37,8 @@ There is a sixth backend, `mock`, which returns fabricated snippets and is refus
 
 Grading is all-or-nothing, 1 or 0 (`halo/rewards/graders/matching.py`), weighted by the reward's `environment` term ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
 
-1. `exact_match` compares case-insensitively, after normalization.
-2. `numeric_match` compares every number in the response against the one value the expected answer states, so `$18` and `18 dollars` both expect 18. It uses `rtol=0.01` and `atol=1e-6`. If the gold is written as an integer, the band is capped at half a unit (0.5, or 0.005 for an integer percent), so it accepts no other integer: `895` is wrong for `902`. The capped band is half-open, so a value exactly halfway rounds up and matches only one gold: `902.5` is right for `903` and wrong for `902`. A non-finite gold matches nothing. Percentages are divided by 100, and `3,500` or `10\,000` are read as one number.
+1. `exact_match` is case-insensitive and compares after normalization.
+2. `numeric_match` checks every number in the response against the one value the expected answer states, so `$18` and `18 dollars` both expect 18. It uses `rtol=0.01` and `atol=1e-6`. `3,500` and `10\,000` are each read as one number. Percentages are divided by 100. If the gold is written as an integer, the band is capped at half a unit (0.5, or 0.005 for an integer percent), so it does not accept any other integer, and `895` is wrong for `902`. The capped band is half-open. A value exactly halfway rounds up and matches only one gold, so `902.5` is right for `903` but wrong for `902`. A non-finite gold matches nothing.
 
 Below 2^53 in magnitude, a float can tell neighboring integer golds apart, and below about 7.0e15% it can do the same for integer percents. A gold that a dataset rounded to an integer is graded as exact too, so `1497` is marked wrong for `1500 J`. In the train split of WebInstruct-verified, 4,734 of the 62,688 `Float` golds that state one finite value are written as integers.
 
@@ -55,16 +55,17 @@ The response must commit to one value. These grade 0:
 - a number inside arithmetic, a power, root, constant or function (`1/2`, `10^3`, `\sqrt{2}`, `2\pi`, `log 2`), or joined to a variable (`1/x`, `n+1`);
 - a stated bound (`x < 3`).
 
-A power after a letter is a unit exponent, and a digit after a letter is part of a token, so these are not operands
-(`9.8 m/s^2`, `H2O`). A number before a letter is treated as a number plus a unit, so `2x` is not caught, nor are word
-forms like `square root of 2`. An exponent belongs to its number under either sign (`1.5e+3`, `1.5e-3`), but `2e + 3`,
-with spaces, is an expression.
+A power after a letter is a unit exponent, as in `9.8 m/s^2`, and a digit after a letter is part of a token,
+as in `H2O`, so neither is treated as an operand. A number before a letter is read as a number followed by a
+unit, so `2x` is not caught, and neither are word forms like `square root of 2`. An exponent belongs to its
+number whether its sign is positive or negative (`1.5e+3`, `1.5e-3`), but `2e + 3`, with spaces, is treated as
+an expression.
 
 ### Normalization
 
-- Normalization reads `\boxed{42}`, a lone `**42**`, and leading "The answer is" / "Therefore". Several bold spans (`**7** or **8**`) stay a hedge.
-- It takes the rightmost `\boxed{...}` and matches braces by depth, so `\boxed{\frac{1}{2}}` survives.
-- It does not split a GSM8K-style `#### N` suffix, so reduce such an `answer` column to the final value before training.
+- Normalization handles `\boxed{42}`, a lone `**42**`, and leading "The answer is" or "Therefore". Several bold spans (`**7** or **8**`) are still treated as a hedge.
+- It takes the rightmost `\boxed{...}` and matches braces by depth, so it handles `\boxed{\frac{1}{2}}`.
+- It does not split a GSM8K-style `#### N` suffix. If your `answer` column has this, reduce it to the final value before training.
 
 ### Multiple choice
 
@@ -72,9 +73,10 @@ If a row has `choices`, `exam_qa` switches to letter grading and appends the cho
 
 - The letter (A–J) is extracted from the response and compared to the expected one. The following forms are tried in order, and the first one present is used: "The answer is A" or `The answer is \boxed{A}`, "Answer: A" or "**Answer:** A" at the end of a line, `\boxed{A}`, "(A)", "A.", "Option A", and a bare "A". If several "answer is" forms name a letter, the last one is used, even if it is in a condition or on a wrong option: "The answer is A. If the answer is C, the units would not match." and "The answer is A. A common wrong answer is C." are both read as C.
 - In prose, only an uppercase letter standing alone counts, so "the answer is a tie" and "the answer is definitely C" do not name a choice. After "Answer:", only a letter that ends its line counts, so "Answer: A close look…", "Answer: I, II and III" and "Answer: H2O" do not name a choice, and "Answer: B - Jupiter" is not read. A boxed, bracketed or bare letter may be lowercase.
-- `answer` may be that letter or a 0-based int index into `choices` (MMLU ships the index).
-- A digit string raises, so convert ARC's numeric `answerKey` labels (`"1"`–`"5"`, 1-based) to letters when preparing the data.
-- Anything else, including an out-of-range index, raises at episode start.
+- `answer` can be that letter, or a 0-based int index into `choices`, which is how MMLU ships it.
+- A digit string raises. If you use ARC, which has numeric `answerKey` labels (`"1"`–`"5"`, 1-based), convert
+  them to letters when you prepare the data.
+- Anything else raises at the start of the episode, including an index that is out of range.
 
 ## Dataset
 

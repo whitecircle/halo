@@ -107,8 +107,8 @@ torchrun --nproc_per_node=8 tests/gpu/profiling/benchmark_convergence.py \
     --ep 0 --seq 2048 --batch_size 2 --steps 200
 ```
 
-The scripts use `create_benchmark_dataset` to build 64 rows of exactly `seq` uniform token ids with
-`labels = input_ids`, a shape fixture that isolates the framework comparison by holding the length fixed. They use
-`learning_rate=2e-5`, seed 42, `gradient_accumulation_steps=1`, and a constant global batch of
-`8 × per_device_train_batch_size`. TRL runs `fsdp="full_shard auto_wrap"` with
+The benchmark scripts use `create_benchmark_dataset` to create a dataset of 64 rows of exactly `seq` uniform
+token ids, with `labels = input_ids`. This shape fixture isolates the framework comparison by holding the
+length fixed. The scripts use `learning_rate=2e-5`, seed 42, `gradient_accumulation_steps=1` and a constant
+global batch of `8 × per_device_train_batch_size`. For TRL, they use `fsdp="full_shard auto_wrap"` and
 `fsdp_config={"version": 2, "reshard_after_forward": …}`, where true is ZeRO-3.

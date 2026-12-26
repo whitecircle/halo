@@ -1,10 +1,10 @@
 # Native Tool-Use Environments
 
-`NativeToolUseEnvironment` (`halo/environments/protocols/native_tool_use.py`) runs the OpenAI/vLLM function-calling protocol: the environment advertises tool schemas, the server's `--tool-call-parser` extracts the calls, and each result returns as a `tool` message.
+`NativeToolUseEnvironment` (`halo/environments/protocols/native_tool_use.py`) runs the OpenAI/vLLM function-calling protocol. The environment advertises tool schemas, the server's `--tool-call-parser` extracts the calls, and each result returns as a `tool` message.
 
-Serve the model with the parser for its family: the trainer refuses a server with no parser and raises if it is the wrong one ([Tool calls](../../episodes.md#tool-calls)).
+You must serve the model with the right parser for its family. The trainer refuses a server that has no parser, and raises if the parser is the wrong one ([Tool calls](../../episodes.md#tool-calls)).
 
-The presets are `native_math` (`calculate`, `python`), `native_coding` (`python_repl`) and `native_combined` (math, python, search and simulated files). `native_combined` takes `search_backend` like [`qa_search`](../tasks/qa-benchmarks.md#configuration). `qa_search`, `exam_qa`, `swe`, `code_contests`, `codeforces` and `mcp` use the same protocol, so this page applies to them too.
+There are three presets: `native_math` (`calculate`, `python`), `native_coding` (`python_repl`) and `native_combined` (math, python, search and simulated files). `native_combined` takes `search_backend` like [`qa_search`](../tasks/qa-benchmarks.md#configuration). `qa_search`, `exam_qa`, `swe`, `code_contests`, `codeforces` and `mcp` use the same protocol, so this page applies to them too.
 
 ## Configuration
 
@@ -83,8 +83,8 @@ A cut or empty turn gets a nudge message and a retry, within one shared cap ([Un
 
 `{"prompt": str | list[dict], "answer": Any}`.
 
-- For the native presets, `answer` is optional: without one, every completed episode grades 1. Subclasses that grade only against the answer require it ([`requires_answer`](../README.md#common-knobs)).
-- Extra columns reach the environment only when the training script's `context_fields` names them.
+- For the native presets, `answer` is optional. If there isn't one, every completed episode grades 1. Subclasses that only grade against the answer require it ([`requires_answer`](../README.md#common-knobs)).
+- Any extra columns in the dataset only reach the environment if you list them in the training script's `context_fields`.
 
 ## Evaluation
 
@@ -95,7 +95,8 @@ python scripts/environments/inference/eval_env.py \
     --base_url http://localhost:8000/v1 --model <served-model> --num_examples 20
 ```
 
-The endpoint needs tool calling enabled. [Evaluation](../../evaluation.md) covers the flags and the `--training_config` contract.
+The endpoint must have tool calling enabled. For the flags and the `--training_config` contract, see
+[Evaluation](../../evaluation.md).
 
 ## From Python
 

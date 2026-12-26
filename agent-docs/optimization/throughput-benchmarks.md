@@ -1,26 +1,26 @@
 # Throughput Benchmarks
 
-This page reports throughput in tokens/s/GPU and achieved TFLOPS on NVIDIA B300, with the GPU count given in each section. Tokens/s/GPU is the headline metric since it divides by no hardware peak and needs no sparsity correction. Achieved TFLOPS is a diagnostic. See [GPU Training Theory → MFU](../reference/gpu-training-theory.md#mfu) for what MFU measures and why MoE complicates it.
+Throughput on this page is in tokens/s/GPU and achieved TFLOPS on NVIDIA B300, and each section gives its GPU count. Tokens/s/GPU is the headline metric, because it divides by no hardware peak and does not need a sparsity correction. Achieved TFLOPS is a diagnostic. What MFU measures, and why it is complicated with MoE, is explained in [GPU Training Theory → MFU](../reference/gpu-training-theory.md#mfu).
 
 ![Twelve bench shapes on 8× B300: 1.2.0 runs each faster than 1.1.0, from 1.11× on Qwen3-8B FSDP2 to 2.07× on gpt-oss-20b ep4 × etp2, and peak memory moves at most 1.65 GiB](../assets/benchmarks/release_comparison.png)
 
 ## Setup
 
-- **GPU**: The B300 SXM6 has 288 GB of HBM3e by NVIDIA's specification. The driver reports 148 SMs, though NVIDIA's article on the chip gives 160. Halo's registry (`halo/hardware.py`) puts the peak at 2,250 TFLOP/s for bf16, 4,500 for fp8 and 9,000 for fp4. A large square bf16 GEMM measured on one B300 runs at about 1,800 TFLOP/s for its first 40 ms or so and about 1,400 sustained at the board's 1,100 W limit, which is 80% and 62% of the registry's bf16 value ([GPU Training Theory → The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)).
+- **GPU**: NVIDIA's specification gives the B300 SXM6 288 GB of HBM3e. The driver reports 148 SMs, though NVIDIA's article on the chip says 160. For the peak, Halo's registry (`halo/hardware.py`) has 2,250 TFLOP/s for bf16, 4,500 for fp8 and 9,000 for fp4. A large square bf16 GEMM, measured on one B300, reaches 80% of that bf16 value for its first 40 ms or so (about 1,800 TFLOP/s) and then sustains 62% of it (about 1,400) at the board's 1,100 W limit ([GPU Training Theory → The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)).
 
     The peak scales the MFU and S-MFU percentages only. The tok/s/GPU and achieved-TFLOPS columns below do not use it.
 
-- **Framework**: PyTorch 2.11+cu130 with DeepEP, Flash Attention and Liger. The Blackwell image ships FA2 and FA4 together. `--attn_implementation` defaults to `None` in `tests/common/benchmark_args.py`, which auto-selects `flash_attention_4`, so a table runs FA4 unless its section or row names another backend.
+- **Framework**: PyTorch 2.11+cu130 with DeepEP, Flash Attention and Liger. Both FA2 and FA4 are in the Blackwell image. Unless its section or row names another backend, a table ran on FA4, because `--attn_implementation` defaults to `None` in `tests/common/benchmark_args.py` and that auto-selects `flash_attention_4`.
 
-    FA4's end-to-end gain is small on MoE and EP and grows with sequence length on dense ([Flash Attention](flash-attention.md)).
+    End to end, FA4 gains little on MoE and EP, while on dense models the gain grows with sequence length ([Flash Attention](flash-attention.md)).
 
-    [Liger → Benchmarks](liger-kernels.md#benchmarks) measures Liger's host time per kernel launch. Its fused linear cross-entropy also reads the number of non-ignored targets in the batch to the host in every forward, a host sync in each fused-loss micro-batch (upstream). On Halo's paths, this count only feeds token accuracy.
+    [Liger → Benchmarks](liger-kernels.md#benchmarks) shows Liger's host time per kernel launch. In every forward, Liger's fused linear cross-entropy also reads the number of non-ignored targets in the batch to the host, which adds a host sync to each fused-loss micro-batch (this is upstream). On Halo's paths, that count only feeds token accuracy.
 
-- **Release**: each section names the release it was measured on. [1.2.0 against 1.1.0](#120-against-110), the [EP phase split](#where-the-ep-steps-time-goes), [recipes and real text](#recipes-and-real-text), the NUMA A/B and the [framework comparison on Halo 1.2.0 against TRL, NeMo AutoModel and Megatron Bridge](#long-context-against-trl-nemo-automodel-and-megatron-bridge) were measured on 1.2.0 code, and [GRPO against Miles](#grpo-against-miles) on 1.3.0rc1's. Every other table was measured on Halo 1.1.0 code or earlier. Those older rows predate 1.2.0's MoE route sort, local-shard TP linears, two-layer FSDP2 units and single Ulysses exchange, which make most EP, TP, ep1 and CP rows faster. They also predate its step clock, which counts the host time between steps and reads 1.4–2.1% lower tok/s than the clock these rows used. Their per-GPU rates count a shared batch once ([Metrics](#metrics)).
-- **cuBLAS pin**: the image's pinned cuBLAS ([Docker](../infrastructure/docker.md)) does not change SFT throughput on 1.3.0rc1, at 38,939 against 39,183 tok/s/GPU on one GPU over steps 3–20 and 17,279 against 17,286 at EP8 over steps 3–10, so the pin did not move the 1.2.0 SFT rates below.
-- **Optimizer**: AdamWBF16 with stochastic rounding, 6 bytes per parameter. Gradient checkpointing is on unless a row says "GC off".
-- **Config**: the benchmark runs 3 warmup and 7 measured steps (defaults `--warmup 3 --steps 10`). Throughput is the average over the warm steps from `EfficiencyCallback`, and peak memory is its `torch.cuda.max_memory_allocated`, in GiB (2³⁰ bytes), both from rank 0.
-- **Cold compiles**: on a fresh `TRITON_CACHE_DIR`, a recipe's first 20 or so steps run at about 40% of its steady rate while one-off kernels compile, once per kernel shape. For example, Qwen3.5-35B-A3B's recipe runs at about 7,100 tok/s/GPU cold against 17,225 warm, so use a warm cache to read a rate.
+- **Release**: Each section says which release its numbers were measured on. 1.2.0 code was used for [1.2.0 against 1.1.0](#120-against-110), the [EP phase split](#where-the-ep-steps-time-goes), [recipes and real text](#recipes-and-real-text), the NUMA A/B and the [framework comparison on Halo 1.2.0 against TRL, NeMo AutoModel and Megatron Bridge](#long-context-against-trl-nemo-automodel-and-megatron-bridge), and 1.3.0rc1's for [GRPO against Miles](#grpo-against-miles). Every other table comes from Halo 1.1.0 code or earlier. Most EP, TP, ep1 and CP rows are faster on 1.2.0 than in those tables, because of its MoE route sort, local-shard TP linears, two-layer FSDP2 units and single Ulysses exchange. The older tables also predate 1.2.0's step clock, which counts the host time between steps and reads 1.4–2.1% lower tok/s than the clock they were measured with. In their per-GPU rates, a shared batch counts once ([Metrics](#metrics)).
+- **cuBLAS pin**: The cuBLAS that the image pins ([Docker](../infrastructure/docker.md)) does not change SFT throughput on 1.3.0rc1. One GPU runs at 38,939 against 39,183 tok/s/GPU over steps 3–20, and EP8 at 17,279 against 17,286 over steps 3–10. So the pin did not move the 1.2.0 SFT rates below.
+- **Optimizer**: The optimizer is AdamWBF16 with stochastic rounding, at 6 bytes per parameter. Gradient checkpointing is enabled unless a row says "GC off".
+- **Config**: By default (`--warmup 3 --steps 10`), the benchmark runs 3 warmup steps and then measures 7. Throughput is the average over the warm steps, and peak memory is `torch.cuda.max_memory_allocated` in GiB (2³⁰ bytes). Both come from `EfficiencyCallback` on rank 0.
+- **Cold compiles**: Use a warm cache to read a rate. On a fresh `TRITON_CACHE_DIR`, a recipe runs its first 20 or so steps at about 40% of its steady rate while one-off kernels compile, once per kernel shape. Qwen3.5-35B-A3B's recipe, for example, runs at about 7,100 tok/s/GPU cold and 17,225 warm.
 
 ## 1.2.0 against 1.1.0
 
@@ -47,16 +47,18 @@ between steps. Peak is the highest rank's allocated peak.
 | Qwen3.5-35B-A3B ep8, s4096 | 7,893 | 8,974 | 1.14× | 43.03 → 41.63 |
 | Qwen3.5-35B-A3B ep8, s16384 | 11,618 | 14,275 | 1.23× | 74.89 → 74.96 |
 
-- No row runs slower on 1.2.0, though the comparison covers only these twelve shapes. The attention backend also
-  differs on the two Qwen3.5 rows, SDPA on 1.1.0 and FA4's head_dim-256 path on 1.2.0.
-- Peak memory falls or stays within 0.07 GiB, except Qwen3-8B FSDP2 (+0.36 GiB) and gpt-oss-20b ep1 (+1.54 GiB), the
-  cost of [two decoder layers per shard group](../parallelism/data-parallelism.md#shard-groups).
-- The gathered save takes 29.13 s on 1.1.0 and 29.08 s on 1.2.0, at 4.94 and 4.87 GiB peak host RSS.
-- The 1.2.0 arm ran a release candidate. On the release's code, medians of three on another machine put the eight shapes
-  the band covers within 2% of these rates and their allocated peaks within 0.01 GiB, so ep4 × etp2 measures 2.04×
-  against the same 1.1.0 rate. A single repeat can fall outside that range: Qwen3-8B CP2 read 8,377 once, and FSDP2
-  12,758 on a cold first row. On a logged rate the other four rows read 9,107 for ep8 × cp2 (8,749 on its first run),
-  9,699 for ep8 `legacy`, and 8,960 at s4096 and 13,951 at s16384 for Qwen3.5-35B-A3B, the last 2.3% under its row.
+- No row is slower on 1.2.0, although the comparison covers only these twelve shapes. The attention backend is
+  also different on the two Qwen3.5 rows, SDPA on 1.1.0 and FA4's head_dim-256 path on 1.2.0.
+- Peak memory falls or stays within 0.07 GiB, except for Qwen3-8B FSDP2 (+0.36 GiB) and gpt-oss-20b ep1 (+1.54
+  GiB), which are the cost of
+  [two decoder layers per shard group](../parallelism/data-parallelism.md#shard-groups).
+- The gathered save takes 29.13 s on 1.1.0 and 29.08 s on 1.2.0, and peak host RSS is 4.94 and 4.87 GiB.
+- The 1.2.0 arm used a release candidate. On the release's code, medians of three on another machine put the
+  eight shapes the band covers within 2% of these rates and their allocated peaks within 0.01 GiB. That puts
+  ep4 × etp2 at 2.04× against the same 1.1.0 rate. A single repeat can fall outside that range: Qwen3-8B CP2
+  read 8,377 once, and FSDP2 12,758 on a cold first row. On a logged rate, the other four rows read 9,107 for
+  ep8 × cp2 (8,749 on its first run), 9,699 for ep8 `legacy`, and 8,960 at s4096 and 13,951 at s16384 for
+  Qwen3.5-35B-A3B, the last 2.3% under its row.
 
 `make bench BAND=1` checks eight of these shapes and the gathered save against the five-repeat baselines in
 `tests/baselines/bench/`, measured on the same code. The same-code A/Bs of the largest changes are on their own pages:
@@ -74,7 +76,9 @@ and Nemotron-H's on [its page](../models/nemotron-h.md#memory).
 
 ### Long context against TRL, NeMo AutoModel and Megatron Bridge
 
-These are full-parameter SFT runs on 8× B300 in bf16, with gradient checkpointing except where a layout note says otherwise. The data is UltraChat 200k rendered with each model's chat template and packed from whole documents into rows of exactly 64k or 128k tokens. A row holds about 55 or 109 documents, and the longest document is 4,579 tokens, so "long" means long packed rows. Every framework reads the same rows with documents isolated, and rates count attended tokens. Cells are tok/s/GPU (peak GiB); † marks an nvidia-smi peak.
+These SFT runs train the full parameters on 8× B300 in bf16. Gradient checkpointing is on except where a layout note says otherwise. The data is UltraChat 200k, rendered with each model's chat template, and whole documents are packed into rows of exactly 64k or 128k tokens. A row holds about 55 or 109 documents. The longest document is 4,579 tokens, so "long" refers to the packed rows.
+
+All frameworks read the same rows, with the documents isolated from each other. Rates count attended tokens. A cell shows tok/s/GPU (peak GiB), and † marks an nvidia-smi peak.
 
 | Model, tokens per row | Halo 1.2.0 | Megatron Bridge | TRL 1.17.1 | NeMo AutoModel 0.7.0 |
 |---|---:|---:|---:|---:|
@@ -85,82 +89,77 @@ These are full-parameter SFT runs on 8× B300 in bf16, with gradient checkpointi
 | Qwen3.5-122B-A10B, 64k | **8,933** (188.7) | 4,781 (254.0†) | 5,936 (194.5) | 5,397 (219.3) |
 | Qwen3.5-122B-A10B, 128k | **8,943** (188.7) | does not fit | 5,951 (194.5) | 4,683 (227.1) |
 
-Halo 1.2.0 ran on its released `blackwell` image.
-TRL 1.17.1 was benchmarked on the same image with Transformers 5.20.2, Liger 0.8.2 and FA4 4.0.0b37.
-NeMo AutoModel is 0.7.0 (container 26.10.00, Transformers 5.18.0). Megatron Bridge comes from the NeMo 26.10
-container, a 0.7.0 release-candidate commit with Megatron Core 0.20.0.
+Halo 1.2.0 was run on its released `blackwell` image. TRL 1.17.1 was benchmarked with Transformers 5.20.2,
+Liger 0.8.2 and FA4 4.0.0b37 on the same image. NeMo AutoModel is version 0.7.0, in container 26.10.00,
+which has Transformers 5.18.0. Megatron Bridge is a 0.7.0 release-candidate commit with Megatron Core
+0.20.0, taken from the NeMo 26.10 container.
 
-Each framework ran the best layout found for it:
+The layout of each framework is the best one found for it:
 
-- **Halo.** The dense 9B runs on DP8 ZeRO-2, while the MoE models use EP1 with FSDP-sharded experts, with ZeRO-2 for
-  the 35B and ZeRO-3 with expandable segments for the 122B. All use FA4, fused linear cross-entropy and full
-  checkpointing, at batch 2 at 64k for the MoE models and batch 1 otherwise.
-- **Megatron.** The 9B runs on TP2 at 64k and TP4 at 128k, with sequence parallelism and no recompute. The 35B runs on
-  EP2 at 64k, with two micro-batches per step, the tokens per step of Halo's batch 2 (20,273 at one), and on EP4 at
-  128k. The 122B runs on TP8, with an fp16 master copy and bf16 moments. At 128k, it runs only with the optimizer
-  offloaded to the CPU, at 1,935 tok/s/GPU, which is a different regime, so the table omits it.
-- **TRL.** The 9B and 35B run on ZeRO-2 and the 122B on ZeRO-3, with bf16 weights and optimizer state, Liger and FA4. The 35B and 122B run
-  at batch 2 at 64k.
-- **NeMo.** The 9B runs on DP8 with TE attention and, at 64k, per-layer compile. The 35B runs on EP2, and the 122B on
-  EP4 at 64k and EP8 at 128k. All use activation checkpointing.
+- **Halo.** The dense 9B uses DP8 with ZeRO-2. The MoE models use EP1 with FSDP-sharded experts, with ZeRO-2 for the 35B and ZeRO-3 with expandable segments for the 122B. All runs use FA4, fused linear cross-entropy and full checkpointing. The batch size is 2 for the MoE models at 64k and 1 everywhere else.
+- **Megatron.** The 9B uses sequence parallelism with no recompute, TP2 at 64k and TP4 at 128k. The 35B uses EP2 at 64k and EP4 at 128k. At 64k, it uses two micro-batches per step, which gives the same number of tokens per step as Halo's batch 2 (with only one it reads 20,273). The 122B uses TP8 with an fp16 master copy and bf16 moments. At 128k it only runs with the optimizer offloaded to the CPU. This gets 1,935 tok/s/GPU, but it is a different regime, so the table omits it.
+- **TRL.** ZeRO-2 is used for the 9B and 35B and ZeRO-3 for the 122B, all with bf16 weights and optimizer state, Liger and FA4. At 64k, the 35B and 122B use batch 2.
+- **NeMo.** All of its runs use activation checkpointing. The 9B runs on DP8 with TE attention, and with
+  per-layer compile at 64k. The 35B runs on EP2, and the 122B on EP4 at 64k and EP8 at 128k.
 
-Halo leads on both MoE models, running at 1.10–1.12× Megatron, 1.47× TRL and 1.9–2.0× NeMo on the 35B, and at 1.50× TRL and 1.7–1.9× NeMo on the 122B. On the dense 9B it leads TRL by 1.17× and NeMo by 1.7–1.8×, but trails Megatron by 11.5% at 64k and is level at 128k (−1.5%). Halo's tensor parallel path forces the fused loss head off, so the full `[tokens, vocab]` logits are materialized. No Halo layout without checkpointing fits, with peaks of 258–265 GiB, and Halo's TP rows run far below DP8 ([by layout](#results-by-parallelism-layout)). Megatron's vocabulary-parallel loss lets its TP2 row skip recompute. No Halo layout that beats DP8 with full checkpointing was found. Partial checkpointing at a fixed interval, chunked loss under TP and activation offload were not tried.
+On both MoE models, Halo is ahead. It runs the 35B at 1.10–1.12× the rate of Megatron, 1.47× that of TRL and 1.9–2.0× that of NeMo, and the 122B at 1.50× TRL and 1.7–1.9× NeMo.
 
-Keep these conditions in mind when reading the table:
+On the dense 9B, Halo beats TRL by 1.17× and NeMo by 1.7–1.8×, but it trails Megatron by 11.5% at 64k and is level with it at 128k (−1.5%). Megatron's vocabulary-parallel loss lets its TP2 row skip recompute. Halo's tensor parallel path forces the fused loss head off, so there the full `[tokens, vocab]` logits are materialized. Without checkpointing no Halo layout fits, with peaks of 258–265 GiB, and Halo's TP rows run far below DP8 ([by layout](#results-by-parallelism-layout)). No Halo layout was found that beats DP8 with full checkpointing, but partial checkpointing at a fixed interval, chunked loss under TP and activation offload were not tried.
 
-- **Optimizer regimes differ.** Halo trains bf16 parameters with stochastic rounding (6 bytes per parameter). TRL's rows
-  keep bf16 parameters and Adam moments, with no stochastic rounding. Its fp32-master runs are within 3% on the 9B and
-  35B, but do not fit on the 122B. NeMo logs bf16 parameters with bf16 Adam updates and state. Megatron keeps fp32 main
-  parameters in a distributed optimizer, except for the 122B rows, which use an fp16 master and bf16 moments.
-- **Two machines.** Halo and TRL were run on one 8× B300 node, and NeMo and Megatron on another of the same type. The
-  difference between the two nodes was not measured, so do not read too much into small gaps between the two groups.
-- **Measured steps differ.** After warm-up, Halo averages 9 steps, TRL 7, and NeMo and Megatron 6. The TRL rows were
-  run with Halo 1.2.0's FLA launch options, the Blackwell `num_warps=2` restriction on the delta rule's state kernel
-  that fla itself applies from 0.5.2. Without it, fla 0.4.2, the pin in the 1.2.0 image, is not deterministic on packed
-  rows.
-- **Peak memory has different sources.** Halo, TRL and NeMo report torch's allocated peak, while Megatron's numbers come
-  from nvidia-smi, which includes allocator cache and reads 10–20% higher, so do not compare them directly. NeMo's 122B
-  64k row uses 266.1 of 267.7 GiB by nvidia-smi.
-- **Selection is asymmetric.** Each Halo row is the median of 3 runs of a chosen setup, with a spread of 0.01–0.27%. The
-  other frameworks' rows are single runs of their best layouts, up to five tried for NeMo. Halo's trainer shuffles rows.
-  In file order, as the other frameworks read them, throughput moves at most 0.2% and the first-step loss agrees with
-  the other frameworks within 0.3%.
-- **NeMo's search was limited and is not its ceiling.** Its EP1 layout is refused by an FSDP uniform-dtype assertion, and
-  the 9B tried no TP and no layout without activation checkpointing. The 122B EP4 gain over EP8 (3.9%) is confounded with
-  expandable segments and is a single run. NeMo's 35B EP2 uses 99.1 GiB against Halo's 139.1.
-- **Halo EP above 1 was not run at 128k.** The dispatch has no token ceiling within a domain
-  ([ceiling](../infrastructure/deepep.md#dispatch-token-ceiling)). EP2 trains 140k-token rows on Qwen3.5-35B-A3B in a
-  separate SFT step (one row per rank, two GPUs), and the loss matches EP1 on both transports, with legacy 1.6x slower.
-  Elastic EP8 deadlocks from about 64k tokens per rank
+Read the table with these conditions in mind:
+
+- **Optimizer regimes differ.** Halo's bf16 parameters are trained with stochastic rounding, at 6 bytes per
+  parameter. The TRL rows keep parameters and Adam moments in bf16 too, but without stochastic rounding. TRL's
+  runs with an fp32 master are within 3% on the 9B and 35B, and do not fit on the 122B. NeMo logs bf16 for the
+  parameters and for the Adam updates and state. In Megatron, a distributed optimizer keeps fp32 main
+  parameters, except in the 122B rows, where the master is fp16 and the moments are bf16.
+- **Two machines.** Halo and TRL were run on one 8× B300 node, and NeMo and Megatron were run on another node
+  of the same type. The difference between the two nodes was not measured, so do not read too much into small
+  gaps between the two groups.
+- **Measured steps differ.** Halo averages over 9 steps, TRL over 7, and NeMo and Megatron over 6, after
+  warm-up. TRL was run with Halo 1.2.0's FLA launch options, the Blackwell `num_warps=2` restriction on the
+  delta rule's state kernel. fla applies this restriction itself from 0.5.2 onwards. The 1.2.0 image pins fla
+  0.4.2, which is not deterministic on packed rows without it.
+- **Peak memory has different sources.** Halo, TRL and NeMo report torch's allocated peak, but Megatron's
+  numbers come from nvidia-smi, which includes the allocator cache and is 10–20% higher than torch's allocated
+  peak. Do not compare the two directly. NeMo's 122B 64k row uses 266.1 of 267.7 GiB by nvidia-smi.
+- **Selection is asymmetric.** Each Halo row is the median of 3 runs of a chosen setup, with a spread of
+  0.01–0.27%. The other frameworks' rows are single runs of their best layouts, out of up to five tried for
+  NeMo. Halo's trainer shuffles rows. When run in file order, which is how the other frameworks read them,
+  throughput moves by at most 0.2%, and the first-step loss agrees with the other frameworks within 0.3%.
+- **NeMo's search was limited and is not its ceiling.** An FSDP uniform-dtype assertion refuses its EP1
+  layout. For the 9B, neither TP nor a layout without activation checkpointing was tried. Its 122B gain of EP4
+  over EP8 (3.9%) is confounded with expandable segments and is a single run. Its 35B EP2 uses 99.1 GiB,
+  compared to 139.1 for Halo.
+- **Halo EP above 1 was not run at 128k.** Within a domain, the dispatch has no token ceiling
+  ([ceiling](../infrastructure/deepep.md#dispatch-token-ceiling)). In a separate SFT step on Qwen3.5-35B-A3B,
+  EP2 trains 140k-token rows (one row per rank, two GPUs). Its loss matches EP1 with either transport, and
+  legacy is 1.6x slower. Elastic EP8 deadlocks from about 64k tokens per rank
   ([Transport backend](../infrastructure/deepep.md#transport-backend)).
-- **Isolation was checked on slices, not on full rows in the training step.** Halo 35B and 122B have passed an
-  edit-one-document test with a negative control (the same forward without document boundaries moves the other
-  documents), forward only, on EP1 with FA4, on slices of about 5k tokens. The same kind of test covers Halo 9B,
-  TRL 9B, 35B and 122B, NeMo 9B and 35B (its 64k best rows compare edited and unedited runs without a control run of
-  their own) and Megatron 9B and 35B. NeMo's 122B and 128k 35B rows and Megatron's 122B rows have no such check.
+- **Isolation was checked on slices, not on full rows in the training step.** The test edits one document and
+  has a negative control, in which the same forward without document boundaries moves the other documents.
+  Halo 35B and 122B have passed it, forward only, on EP1 with FA4 and slices of about 5k tokens. Halo 9B,
+  TRL 9B, 35B and 122B, NeMo 9B and 35B and Megatron 9B and 35B were checked with the same kind of test,
+  although NeMo's 64k best rows compare edited and unedited runs without a control run of their own. There is
+  no such check for NeMo's 122B and 128k 35B rows or for Megatron's 122B rows.
 
 ### Levers on packed 64k and 128k rows
 
 These runs are on Halo 1.2.0, with the same rows and optimizer as the table.
 
-- **[Fused linear cross-entropy](liger-kernels.md#crossentropy-vs-fusedlinearcrossentropy).** On Qwen3.5-9B at 64k the
-  first-step loss is identical with and without it. Without checkpointing the 64k row still runs out of memory with it (DP8, 264–265 GiB at the failure), and under TP, where it is forced off, the checkpointed row
-  peaks at 215–217 GiB. Qwen3.5/3.6 default to plain cross-entropy, whose fp32 `[tokens, vocab]` plane over their 248k
-  vocabulary is 129.5 GiB at a 140k-token row, so rows that long need `fused_linear_cross_entropy: true`.
-- **EP1 over EP8 with checkpointing.** Qwen3.6-35B-A3B at 64k and batch 1 reads 22,301 on EP1 (115.8 GiB), 21,869 on
-  EP2 (154.5) and 19,326 on EP8 (122.1), all on FA2. EP2 with FA4 reads 22,522 against EP1's 22,937, and varying `HALO_DEEPEP_NUM_SMS`
-  changes nothing. The order can reverse without checkpointing at 16k ([by layout](#results-by-parallelism-layout)).
-- **Batch 2 at 64k** is the same as batch 1 at 128k, with the same tokens per GPU per step and the same rate and peak:
-  23,637 and 23,647 tok/s/GPU on the 35B (139.1 GiB both), 8,933 and 8,943 on the 122B (188.7 GiB both), 16,782 and
-  16,793 on the 9B (FA2, 82.1 GiB both). On the 9B, the rate falls with batch at 64k, from 17,017 to 16,782 and 16,457
-  at batches 1, 2 and 4.
-- **Gradient accumulation** does not help on the 35B at 64k: 2 micro-batches with `fsdp_defer_grad_sync` read 23,083
-  against 22,937 for batch 1 (+0.6%), at 177.9 GiB.
-- **EP4 with ETP2** is accepted and runs at half the EP1 rate on the 35B (11,228), because only 4 of 8 ranks hold data.
+- **[Fused linear cross-entropy](liger-kernels.md#crossentropy-vs-fusedlinearcrossentropy).** On Qwen3.5-9B at 64k, the first-step loss is identical with and without it. Without checkpointing, the 64k row still runs out of memory with it (DP8, 264–265 GiB at the failure). Under TP it is forced off, and the checkpointed row peaks at 215–217 GiB. Qwen3.5 and Qwen3.6 default to plain cross-entropy, which holds an fp32 `[tokens, vocab]` plane. With their 248k vocabulary that is 129.5 GiB at a 140k-token row, so rows that long need `fused_linear_cross_entropy: true`.
+- **EP1 over EP8 with checkpointing.** On Qwen3.6-35B-A3B at 64k and batch 1, EP1 reads 22,301 tok/s/GPU (115.8 GiB), EP2 reads 21,869 (154.5) and EP8 reads 19,326 (122.1), all on FA2. EP2 with FA4 reads 22,522, against 22,937 for EP1, and varying `HALO_DEEPEP_NUM_SMS` changes nothing. The order can reverse without checkpointing at 16k ([by layout](#results-by-parallelism-layout)).
+- **Batch 2 at 64k** is the same as batch 1 at 128k, with the same tokens per GPU per step and the same rate and peak: 23,637 and 23,647 tok/s/GPU on the 35B model (139.1 GiB both), 8,933 and 8,943 on the 122B (188.7 GiB both), 16,782 and 16,793 on the 9B (FA2, 82.1 GiB both). On the 9B, the rate falls with batch at 64k, from 17,017 to 16,782 and 16,457 tok/s/GPU at batches 1, 2 and 4.
+- **Gradient accumulation** does not help on the 35B at 64k. With 2 micro-batches and `fsdp_defer_grad_sync`,
+  you get 23,083, compared to 22,937 for batch 1 (+0.6%), at 177.9 GiB.
+- **EP4 with ETP2** is accepted and runs at half the EP1 rate on the 35B (11,228), because only 4 of the 8
+  ranks have data.
 
 ### Short context at 16k and 4k
 
-These are full-parameter SFT runs on 8× B300 in bf16, with 131,072 tokens per step in every row (batch 1 at 16k, batch 4 at 4k). The rows are UltraChat text concatenated to exactly 16,384 or 4,096 tokens and attended as one causal sequence, the same rows for every framework. Cells are tok/s/GPU (peak GiB); `—` marks a row left out, per the NeMo layout note.
+These are full-parameter SFT runs on 8× B300 in bf16. Each table row has 131,072 tokens per step (batch 1 at 16k, batch 4 at 4k). The rows are UltraChat text concatenated to exactly 16,384 or 4,096 tokens and attended as one causal sequence, the same rows for every framework.
+
+The cells are tok/s/GPU (peak GiB), and `—` marks a row left out, per the NeMo layout note.
 
 | Model, tokens per row | Halo 1.2.0 | TRL 1.17.1 | NeMo AutoModel 0.7.0 | Megatron Bridge |
 |---|---:|---:|---:|---:|
@@ -173,33 +172,35 @@ These are full-parameter SFT runs on 8× B300 in bf16, with 131,072 tokens per s
 | Qwen3-30B-A3B, 16k | 17,482 (202.3) | 13,726 (166.9) | 14,976 (121.4) | **18,354** (165.8) |
 | Qwen3.6-35B-A3B, 16k | **20,067** (169.3) | 12,591 (209.7)² | — | 16,015 (212.1) |
 
-¹ FA4, steady state from a 5-step check; a 10-step run with two slow steps reads 13,137. ² SDPA attention; the FA4 run was not made.
+¹ FA4, steady state from a 5-step run. A 10-step run with two slow steps reports 13,137. ² SDPA attention; the FA4 run was not done.
 
-Bold marks the best cell of a row. The layouts are:
+Bold marks the best cell of each row. The layouts are:
 
-- **Halo.** Each cell is the median of 3 runs of the 1.2.0 release with opt-in settings on. Qwen3-8B runs on DP8
-  ZeRO-2, and gpt-oss-20b and Qwen3-30B-A3B run on EP1. All three use
-  [fused linear cross-entropy](liger-kernels.md#crossentropy-vs-fusedlinearcrossentropy), and gpt-oss keeps its
-  attention sinks live. Qwen3.5-35B-A3B and Qwen3.6-35B-A3B run on EP8 with `HALO_EP_SHARED_OVERLAP=1` and
-  `--numa-binding node`.
-- **TRL.** All rows use ZeRO-2 with Liger. The router auxiliary loss is off for gpt-oss, whose default adds 0.9× it to
-  the loss. The Qwen3.5-35B-A3B row uses FA4 and the Qwen3.6-35B-A3B row uses SDPA.
-- **NeMo.** Qwen3-8B runs on the Hugging Face path with FA4 (the recipe's own attention reaches 9,503 tok/s/GPU
-  at 153.8 GiB at 16k). gpt-oss runs on EP1, and Qwen3-30B-A3B on EP1 with FA4. The NeMo rows for
-  Qwen3.5-35B-A3B and Qwen3.6-35B-A3B are omitted because those runs built the checkpoint's MTP head.
-- **Megatron.** Qwen3-8B runs on TP1 and gpt-oss on EP4. The Qwen3.5/3.6 rows use EP8 with HybridEP and CUDA graphs
-  off, after the recipe default ran out of memory, and Qwen3-30B-A3B uses EP8 with the B300 performance recipe and CUDA
-  graphs. The Qwen3-8B and gpt-oss rows use generic H100 recipes and the three Qwen MoE rows keep the router auxiliary
-  loss on (0.001). Peaks are Megatron's own allocated maximum on rank 0.
+- **Halo.** Each cell is the median of 3 runs of the 1.2.0 release, with opt-in settings enabled. Qwen3-8B is
+  run on DP8 ZeRO-2, and gpt-oss-20b and Qwen3-30B-A3B on EP1. All three use
+  [fused linear cross-entropy](liger-kernels.md#crossentropy-vs-fusedlinearcrossentropy), and gpt-oss keeps
+  its attention sinks live. Qwen3.5-35B-A3B and Qwen3.6-35B-A3B are run on EP8 with `HALO_EP_SHARED_OVERLAP=1`
+  and `--numa-binding node`.
+- **TRL.** All rows use ZeRO-2 with Liger. The router auxiliary loss is disabled for gpt-oss, which by default
+  adds 0.9× it to the loss. Qwen3.5-35B-A3B uses FA4 and Qwen3.6-35B-A3B uses SDPA.
+- **NeMo.** Qwen3-8B uses the Hugging Face path with FA4 (the recipe's own attention gets 9,503 tok/s/GPU at
+  153.8 GiB at 16k). gpt-oss uses EP1 and Qwen3-30B-A3B uses EP1 with FA4. The NeMo rows for Qwen3.5-35B-A3B
+  and Qwen3.6-35B-A3B are omitted because those runs built the MTP head of the checkpoint.
+- **Megatron.** Qwen3-8B uses TP1 and gpt-oss uses EP4. Qwen3.5/3.6 use EP8 with HybridEP and CUDA graphs
+  disabled after the recipe default ran out of memory, and Qwen3-30B-A3B uses EP8 with the B300 performance
+  recipe and CUDA graphs. Qwen3-8B and gpt-oss use generic H100 recipes, and the three Qwen MoE rows keep the
+  router auxiliary loss on (0.001). Peaks are Megatron's own allocated maximum on rank 0.
 
-The optimizer regimes and the two machines are the same as in the long-context table. NeMo reports rank 0's peak, which
-can understate a MoE rank by up to 9 GiB. Halo and TRL measure 7 steps after warm-up, NeMo and Megatron 20. Halo is 4.8%
-behind Megatron on Qwen3-30B-A3B. TRL has no expert-parallel option of its own
+The optimizer regimes and the two machines are the same as in the long-context table. NeMo reports the peak of
+rank 0, which can understate a MoE rank by up to 9 GiB. Halo and TRL measure 7 steps after warm-up, NeMo and
+Megatron 20. Halo is 4.8% behind Megatron on Qwen3-30B-A3B. TRL has no expert-parallel option of its own
 ([Halo vs stock TRL](halo-vs-stock-trl.md#trl-expert-parallelism)).
 
 ### Results by parallelism layout
 
-These tables show every layout each framework ran on these rows, in tok/s/GPU. Bold is the framework's best on the line. `OOM` means it ran out of memory, `refused` means it was rejected at startup, and `—` means it was not run. TRL's plain FSDP2 sits in the EP1 column because EP1 also keeps experts FSDP-sharded. Pipeline and context parallelism are not compared here, but Halo's PP rates are on [its page](../parallelism/pipeline-parallelism.md#measured-throughput).
+The tables below show the tok/s/GPU for every layout each framework ran on these rows. The framework's best result on a line is in bold. `OOM` means it ran out of memory, `refused` means it was rejected at startup, and `—` means it was not run.
+
+TRL's plain FSDP2 is in the EP1 column, because EP1 also keeps the experts sharded with FSDP. Pipeline and context parallelism are not compared here, but Halo's PP rates are on [its page](../parallelism/pipeline-parallelism.md#measured-throughput).
 
 **Qwen3.6-35B-A3B, packed rows, checkpointing:**
 
@@ -214,12 +215,13 @@ These tables show every layout each framework ran on these rows, in tok/s/GPU. B
 | TRL 1.17.1, 64k | 16,126 | — | — | — |
 | TRL 1.17.1, 128k | 16,112 | — | — | — |
 
-Each cell is the best row for that layout. At 64k, Halo's EP1 and TRL use batch 2 (Halo's EP1 at batch 1: 22,937), and
-Megatron's EP2 and EP8 use two micro-batches per step, the same tokens per step (one micro-batch: 20,273 and 18,143).
-Halo's EP8 uses FA2, its other cells FA4. Halo refuses EP4 alone on one NVLink domain
-([mechanism](../parallelism/expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)). Halo's EP2 and EP8 at
-128k were not run on the 35B, nor its EP8 on the 122B. Megatron's EP2 at 128k ran at the memory limit (267.7 GiB by
-nvidia-smi), so its rate reflects memory pressure, not the layout.
+Each cell shows the best row for that layout. At 64k, Halo's EP1 and TRL use batch 2 (Halo's EP1 at batch 1:
+22,937), and Megatron's EP2 and EP8 use two micro-batches per step (one micro-batch: 20,273 and 18,143), which
+gives the same tokens per step. Halo's EP8 uses FA2, and its other cells use FA4. Halo refuses EP4 alone on
+one NVLink domain
+([mechanism](../parallelism/expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)). At 128k,
+Halo's EP2 and EP8 were not run on the 35B, and its EP8 was not run on the 122B. Megatron's EP2 at 128k ran at
+the memory limit (267.7 GiB by nvidia-smi), so its rate reflects memory pressure, not the layout.
 
 **Qwen3.5-122B-A10B, packed rows, checkpointing:**
 
@@ -241,9 +243,9 @@ nvidia-smi), so its rate reflects memory pressure, not the layout.
 | Megatron Bridge, 64k, off | OOM | **19,431** | 17,145 | — |
 | Megatron Bridge, 128k, off | — | — | **17,348** | 12,346 |
 
-Halo's TP2 row only fits with expandable segments. TRL (14,735 and 14,601) and NeMo (10,360 and 9,451) ran DP8 only.
-Megatron's lead comes from dropping recompute, which TP2 makes possible. With selective recompute its TP2 reads
-16,563 at 64k. Halo's TP2 is 36% below its own DP8, with the fused loss head forced off.
+The TP2 row for Halo needs expandable segments to fit, and it is 36% below Halo's own DP8, with the fused loss
+head forced off. TRL (14,735 and 14,601) and NeMo (10,360 and 9,451) only ran DP8. Megatron's advantage is
+that TP2 lets it drop recompute. With selective recompute, Megatron's TP2 number is 16,563 at 64k.
 
 **16k, no checkpointing:**
 
@@ -359,7 +361,9 @@ The Laguna and LFM2.5 rows are from the Halo research page (whitecircle.com/rese
 
 ## GRPO against Miles
 
-Both frameworks run GRPO on Qwen3.5-35B-A3B with GSM8K prompts, Halo at 1.3.0rc1. Each step uses 32 prompts × 8 samples, generating responses up to 1,024 tokens at temperature 1.0. One node of 8 B300s trains and a second node of 8 B300s serves SGLang rollouts. Both frameworks read the same prompts in the same order, verified token for token at every step. The metric is whole-step seconds per 1k response tokens, including rollout, training, and weight sync. It is the mean of 3 runs per framework, alternated on the same nodes, over steps 3–12 on-policy and 4–14 with rollouts overlapped, since the pipeline fills in three steps. Per-token rates account for drift in response length between runs. Lower is better.
+Both frameworks run GRPO on Qwen3.5-35B-A3B with GSM8K prompts, and Halo is at 1.3.0rc1. A step has 32 prompts with 8 samples each, and responses are sampled at temperature 1.0 with up to 1,024 tokens. One node of 8 B300s is used for training, and a second node of 8 B300s serves the SGLang rollouts. The prompts and their order are the same in both frameworks, verified token for token at every step.
+
+The metric is seconds per 1k response tokens for the whole step, so it includes rollout, training and weight sync, and lower is better. As a per-token rate, it accounts for drift in response length between runs. Each number is the mean of 3 runs per framework, alternated on the same nodes. The on-policy runs are measured over steps 3–12, and the runs with overlapped rollouts over steps 4–14, since the pipeline takes three steps to fill.
 
 | Per step, mean of 3 runs | Halo, on-policy | Miles v0.1.3, on-policy | Halo, overlapped | Miles v0.1.3, overlapped |
 |---|---:|---:|---:|---:|
@@ -370,56 +374,62 @@ Both frameworks run GRPO on Qwen3.5-35B-A3B with GSM8K prompts, Halo at 1.3.0rc1
 | Weight sync, s | 6.1 | 6.0 | 3.1 | 3.3 |
 | Trainer node peak, GiB (nvidia-smi) | **63** | 109 | **63** | 117 |
 
-On-policy, Halo takes 22% less time per response token. Its training phase is 3.4× shorter per token, while rollout and
-weight sync are within 4%. With rollouts overlapped, Halo takes 8% less time. Its training phase is half the time per
-token of Miles', but it waits longer on rollouts. Overlapped, both push weights every second step, so the sync row is
-averaged over steps.
+On-policy, Halo takes 22% less time per response token. The training phase is 3.4× shorter per token than in
+Miles, and in rollout and weight sync the two are within 4%. With rollouts overlapped, Halo takes 8% less
+time. It then needs half of Miles' time per token for training, but it waits longer on rollouts. In the
+overlapped runs both frameworks push weights every second step, so the sync row is an average over steps.
 
-Each framework ran the best layout found for it on these nodes:
+Each framework was run in the best layout found for it on these nodes:
 
-- **Halo.** The trainer uses FSDP2 with EP8 and full checkpointing. It packs rows into micro-batches of up to 12,288
-  tokens (`packed_microbatch_tokens`) and takes the importance weights from the loss forward
-  (`loss_forward_importance_weights`). Rollouts are generated by eight one-GPU SGLang engines with the Triton MoE
-  backend, with per-server weight sync over EFA. The overlapped runs set `prefetch_depth: 1` and
-  `sync_weights_every_n_steps: 2`.
-- **Miles.** The trainer uses Megatron TP1 EP8 with full recompute and its fused log-prob backend. The engines use
-  FlashInfer CUTLASS MoE and TRT-LLM attention. Because its image has no EFA, weight sync is a packed broadcast over
-  sockets. On-policy, it uses a single SGLang engine on the 8 GPUs (TP8, EP8). Overlapped, it uses `train_async.py`
-  with weight updates every second step and TIS (clip 3), running eight one-GPU engines.
+- **Halo.** The trainer uses FSDP2 with EP8 and full checkpointing. Rows are packed into micro-batches of up
+  to 12,288 tokens (`packed_microbatch_tokens`), and importance weights are computed by the loss forward
+  (`loss_forward_importance_weights`). Rollouts are generated by eight one-GPU SGLang engines that use the
+  Triton MoE backend, and weights are synced per server over EFA. For the overlapped runs, `prefetch_depth: 1`
+  and `sync_weights_every_n_steps: 2` are set.
+- **Miles.** The trainer uses Megatron with TP1 EP8 and full recompute, and uses its fused log-prob backend.
+  The engines use FlashInfer CUTLASS MoE and TRT-LLM attention. There is no EFA in its image, so weights are
+  synced with a packed broadcast over sockets. For the on-policy runs, there is a single SGLang engine over
+  the 8 GPUs (TP8, EP8). For the overlapped runs, `train_async.py` is used with eight one-GPU engines, with
+  weight updates every second step and TIS (clip 3).
 
-How to read the table:
+A few things to know when you read this table:
 
-- This is a speed comparison only. The mean rewards over the window match (0.947 and 0.946 on-policy), and these
-  runs are too short to say anything about learning quality.
-- Both trainers run FA2. Miles' default attention, FA4 through Transformer Engine, fails in the first backward on
-  Qwen3.5's head_dim 256 on B300.
-- Phase times come from each framework's own timers. In Halo, training time is the step minus rollout and sync, so
-  it includes small overheads. In Miles, it is the sum of the log-prob, data and actor-training timers.
-- Prefetch shifts Halo's rounds by one step. Halo then trains each round one step after it samples that round, so its
-  overlapped runs match the prompt sequence one step late.
-- Miles' spread is a lower bound, as its repeats are seeded and so vary less than independent runs
-  would.
+- This is a speed comparison only. The mean rewards over the window match, at 0.947 and 0.946 on-policy, but
+  these runs are too short to say anything about learning quality.
+- Both trainers use FA2. Miles defaults to FA4 via Transformer Engine, but on B300 that fails in the first
+  backward pass on Qwen3.5's head_dim of 256.
+- Phase times are from each framework's own timers. In Halo, training time is the step time minus rollout and
+  sync, so it includes small overheads. In Miles, it is the sum of the log-prob, data and actor-training
+  timers.
+- Prefetch shifts Halo's rounds by one step. Halo then trains on each round one step after it samples that
+  round, so its overlapped runs have the same prompt sequence, but one step late.
+- Miles' spread is a lower bound, because its repeats are seeded and so vary less than independent runs would.
 
 ## Metrics
 
-`EfficiencyCallback` (`halo/callbacks/efficiency.py`) computes every metric below.
+All of the metrics below come from `EfficiencyCallback` (`halo/callbacks/efficiency.py`).
 
-**Achieved TFLOPS** = `(rank_tokens × (6·N_trainable + 4·N_frozen) + attention_score_flops / tp_size) / step_time`
-(PaLM/Megatron FLOP count).
+**Achieved TFLOPS** is
+`(rank_tokens × (6·N_trainable + 4·N_frozen) + attention_score_flops / tp_size) / step_time`, with the FLOP
+count of PaLM and Megatron.
 
-The linear-projection term is `6·N` for trainable parameters, 2N forward and 4N backward, and `4·N` for frozen ones
-such as a LoRA base, whose backward computes the input gradient and no weight gradient. Full fine-tuning has
-`N_frozen = 0`, which leaves the usual `6·N_local`. `N` counts the parameters physically on this GPU, DTensor-aware
-under TP.
+The linear-projection term is `6·N` for trainable parameters (2N for the forward, 4N for the backward) and
+`4·N` for frozen ones. For a frozen parameter, like one in a LoRA base, the backward pass computes the input
+gradient but no weight gradient. For full fine-tuning, `N_frozen = 0`, and you get the usual `6·N_local`.
 
-`rank_tokens`, the tokens this rank computes over, is `num_input_tokens_seen / world_size`, divided by `cp_size` again
-because each CP rank receives the full `input_ids` and the wrapper splits them inside the forward. It equals tok/s/GPU ×
-step time only when no batch is shared, because a TP, expert-TP or pipeline group runs one batch on every member. Under
-PP it counts attended tokens, padding excluded ([PP](../parallelism/pipeline-parallelism.md#measured-throughput)).
+`N` is the number of parameters physically on this GPU, and it is DTensor-aware under TP.
 
-The attention-score term costs each decoder layer at `6 × keys × heads·(d_qk + d_v)` per token (QKᵀ and Attn·V,
-forward + backward; `12·S·H` for standard heads). Full attention is costed at every key (the PaLM convention,
-not the causal half), and bounded layers at the keys their kernel visits. `keys` is set by the layer's
+`rank_tokens` is the number of tokens this rank computes over. It is `num_input_tokens_seen / world_size`, but
+also divided by `cp_size`, because each CP rank receives the full `input_ids` and the wrapper splits them
+inside the forward. It is only equal to tok/s/GPU × step time when no batch is shared, because all the ranks
+in a TP, expert-TP or pipeline group run the same batch. Under PP, it is the number of attended tokens, so
+padding is not counted ([PP](../parallelism/pipeline-parallelism.md#measured-throughput)).
+
+For each decoder layer, the attention-score term is `6 × keys × heads·(d_qk + d_v)` per token. It covers QKᵀ
+and Attn·V, forward and backward. For standard heads, it is `12·S·H`.
+
+Full attention is charged for all keys, following the PaLM convention, and not for the causal half. Bounded
+layers are charged for the keys that their kernel visits. The value of `keys` is set by the layer's
 `config.layer_types` entry (`halo/models/attention/layout.py`):
 
 | `layer_types` entry | `keys` |
@@ -431,11 +441,11 @@ not the causal half), and bounded layers at the keys their kernel visits. `keys`
 | DeepSeek-V4 compressed layers | `L / compress_rate` plus the local band |
 | linear-attention / conv | nothing |
 
-`L` is the length of each document. The trainer costs each batch's documents (`cu_seq_lens_q`, `position_ids` resets, or the padded row) and the callback uses that rank-local measurement in place of the config term at each step, so a packed 64k row of 1–40k-token documents is not costed as one 64k sequence. A trainer whose collator emits no `input_ids` keeps the config term (every token in a `max_seq_len` document): online and async GRPO, offline GRPO outside CP, KTO, SMPO and embedding.
+`L` is the length of each document. The trainer works out the attention cost of each batch from the lengths of its documents (`cu_seq_lens_q`, `position_ids` resets, or the padded row) and the callback uses that rank-local measurement instead of the config term at each step. A packed 64k row containing documents of 1–40k tokens is not treated as a single 64k-token sequence.
 
-As with the tokens, the measured term is divided by `tp_size` (heads are sharded) and by `cp_size` under
-Ulysses CP (the wrapper splits the sequence's heads inside the forward). See
-[Callbacks](../training-methods/callbacks.md#efficiencycallback) for the per-step wiring and the logged fields.
+A trainer whose collator emits no `input_ids` keeps the config term. This is the case for the online and async GRPO trainers, the offline GRPO trainer outside CP, and the KTO, SMPO and embedding trainers. The config term puts every token in a `max_seq_len` document.
+
+Like the tokens, the measured term is divided by `tp_size` (the heads are sharded across the TP group) and by `cp_size` under Ulysses CP (the wrapper splits the sequence's heads inside the forward). See [Callbacks](../training-methods/callbacks.md#efficiencycallback) for the per-step wiring and the logged fields.
 
 **S-MFU** (sparsity-aware utilization) is the share of the GPU's MFU reference peak a MoE step achieves. It scales the expert
 FLOP term by `(top_k / num_experts) × ep_size` before dividing by `step_time × peak_gpu_flops`, so it does
@@ -491,7 +501,9 @@ CP splits sequences via Ulysses attention. The rows are ep8 + CP=8 (DP=1) with G
 | 32,768 | 9,031 | 402 | 29.9 GiB | 0.45s |
 | 65,536 | 8,862 | 566 | 41.9 GiB | 0.92s |
 
-Achieved TFLOPS rises with sequence length. Going from 16k to 32k, tok/s/GPU increases 26%, and the attention-score term that the count charges per token grows with row length. Going from 32k to 64k, tok/s/GPU decreases 2%, and that term accounts for the entire rise (calculated from the table). Memory increases slowly from 16k to 64k (25–42 GiB). CP makes long context cheap in memory, at the cost of lower per-GPU throughput.
+As sequence length goes up, achieved TFLOPS goes up too. Going from 16k to 32k, tok/s/GPU increases by 26%, and the attention-score term that the count charges per token grows with the length of the row. Going from 32k to 64k, tok/s/GPU decreases by 2%, and the attention-score term accounts for the entire rise in TFLOPS (calculated from the table).
+
+Memory increases slowly from 16k to 64k, from 25 to 42 GiB. CP makes long context cheap in memory, at the cost of lower per-GPU throughput.
 
 ### EP+TP
 
@@ -505,19 +517,23 @@ On one 8-GPU node, `ep8` can be combined with `tp2`, `tp4` or `tp8`, but `ep2tp8
 | 16,384 | 1,638 | 301 | 68.5 GiB | 1.25s |
 | 32,768 | 1,780 | 345 | 118.7 GiB | 2.30s |
 
-Achieved TFLOPS rises with sequence length. Step time varies only a few percent across TP widths, so tok/s/GPU falls nearly in proportion to the width, which divides the replicas. On 1.1.0 or earlier, at 4,096 tokens `ep8tp2`, `ep8tp4` and `ep8tp8` run 4,749, 2,450 and 1,277 tok/s/GPU, and at 16,384 they run 6,306, 3,246 and 1,638. `ep8tp2` at 4,096 runs 6,013 on Halo 1.2.0. Use TP for a model whose layers do not fit, not for throughput.
+Achieved TFLOPS goes up as you increase the sequence length. Step time changes by only a few percent across TP widths, so tok/s/GPU goes down nearly in proportion to the TP width, since that is what divides the number of replicas.
+
+On Halo 1.1.0 or earlier, at 4,096 tokens, `ep8tp2`, `ep8tp4` and `ep8tp8` run at 4,749, 2,450 and 1,277 tok/s/GPU. At 16,384 tokens, they run at 6,306, 3,246 and 1,638. `ep8tp2` at 4,096 tokens runs at 6,013 tok/s/GPU on Halo 1.2.0.
+
+Use TP for a model whose layers do not fit, not for throughput.
 
 ### Why MoE utilization reads low
 
-The first cause is sparsity. gpt-oss-20b activates top-4 of 32 experts (3.61B active of 20.91B), so a sparse MoE cannot approach a dense model's plain MFU. Increasing EP also shrinks `N_local` faster than throughput. From ep2 to ep8, `N_local` decreases from 11.36B to 4.19B (63%), while tok/s/GPU at b1 decreases by 15%, so ep8 trades per-GPU utilization for memory. Part of the gap is also idle hardware: at ep8, ranks wait for the busiest one ([where the time goes](#where-the-ep-steps-time-goes)).
+The first reason is that the model is sparse, and a sparse MoE cannot come close to the plain MFU of a dense model. gpt-oss-20b activates top-4 of 32 experts, which is 3.61B active parameters out of 20.91B total.
 
-You can raise utilization by lowering EP, which keeps more parameters local, by increasing sequence
-length, which increases the EP-independent attention-score term, or by increasing batch size, which fills
-the expert GEMMs.
+The second reason is that increasing EP reduces `N_local` faster than it reduces throughput. Going from ep2 to ep8, `N_local` decreases by 63%, from 11.36B to 4.19B, while tok/s/GPU at b1 decreases by 15%. So ep8 trades per-GPU utilization for memory. Part of the gap is also caused by idle hardware. At ep8, ranks have to wait for the busiest one ([where the time goes](#where-the-ep-steps-time-goes)).
+
+You can increase utilization by decreasing EP so that more parameters are local, or increasing sequence length so that the EP-independent attention-score term increases, or increasing batch size so that the expert GEMMs fill up.
 
 ### Maximizing achieved TFLOPS
 
-Start with a low EP to keep more parameters local, then drop GC if activations fit, then add batch and sequence. The table below shows the best config for each topology on 8× B300 with FA4 and Liger:
+Start with a low EP, which keeps more parameters local. Then drop GC if there is enough memory for the activations, and after that increase batch size and sequence length. This table has the best config for each topology on 8× B300 with FA4 and Liger:
 
 | model | topology | config | tok/s/GPU | TFLOPS | peak mem |
 |-------|----------|--------|-----------|--------|----------|
@@ -528,37 +544,50 @@ Start with a low EP to keep more parameters local, then drop GC if activations f
 | qwen3.5-35b-a3b | ep2 | b4, s4096 | 16,447 | 1,908 | 137.8 GiB |
 | qwen3.5-35b-a3b | ep8 | b8, s4096 | 15,126 | 659 | 111.0 GiB |
 
-- **Local parameters set the TFLOPS figure.** ep1 keeps all 20.91B parameters local and tops the table, against about
-  11.4B at ep2, 4.2B at ep8 and 17.5B for qwen3.5-35b at ep2. It also has no dispatch group whose busiest rank it must
-  wait for. Use the lowest EP that fits. The ep1 rows count every local expert as active, so their TFLOPS are nominal
-  and over-read as a utilization fraction for sparse MoE. Both ep1 rows exceed the 2,464 TFLOP/s ceiling at the maximum
-  clock, computed in
-  [GPU Training Theory → Two more numbers called the peak](../reference/gpu-training-theory.md#two-more-numbers-called-the-peak).
-- **Longer rows raise ep8's achieved TFLOPS** but not enough to close the gap to ep1 and ep2. Use ep8 if you
+- **Local parameters set the TFLOPS figure.** ep1 tops the table with all 20.91B parameters local, compared to
+  about 11.4B at ep2, 4.2B at ep8 and 17.5B for qwen3.5-35b at ep2. It also has no dispatch group, so there is
+  no busiest rank to wait for. Use the lowest EP that fits. The TFLOPS of the ep1 rows are nominal, because
+  every local expert is counted as active, and as a utilization fraction for sparse MoE they over-read. Both
+  rows are above the 2,464 TFLOP/s ceiling at the maximum clock, which
+  [GPU Training Theory → Two more numbers called the peak](../reference/gpu-training-theory.md#two-more-numbers-called-the-peak)
+  computes.
+- **Longer rows raise ep8's achieved TFLOPS** but not enough to close the gap with ep1 and ep2. Use ep8 if you
   need the memory savings.
-- **Drop GC where activations fit.** At the same batch it is 22–32% faster on this page's gpt-oss-20b rows.
-  Compare the biggest batch that fits without GC to the biggest that fits with it, because the bigger one can
-  win
+- **Drop GC where activations fit.** On this page's gpt-oss-20b rows, that is 22–32% faster at the same batch.
+  Compare the largest batch that fits without GC with the largest that fits with it, because the larger one
+  can win
   ([GPU Training Theory → Gradient checkpointing](../reference/gpu-training-theory.md#gradient-checkpointing)).
 
-Use ep1 (sharded experts) if it fits, otherwise ep2 b4 for the highest throughput. ep8 b4 balances throughput and
-memory, ep8 b1 uses the least memory, and ep8+cp8 is for 32–64k context.
+For the highest throughput, use ep1 (sharded experts) if it fits, otherwise ep2 b4. ep8 b4 is a good balance
+of throughput and memory, ep8 b1 uses the least memory, and ep8+cp8 is for 32–64k context.
 
 ## Maximizing throughput with sequence length and batch
 
-The tokens one rank processes per step, `T`, set throughput. `T` is `per_device_train_batch_size × max_length` when every row fills `max_length`, or the sum of the samples' lengths with the padding-free collator, which concatenates the batch into one row. More tokens per step spread the fixed per-step costs (kernel launches, dispatch latency, optimizer step) until memory runs out. The figures in this section are from Halo 1.1.0 or earlier, except the EP phase split. Reach a `T` of 8k or more on B300 MoE before judging throughput, since below that it still climbs fast. On gpt-oss-20b, ep8 b1 gains 12% from 4,096 to 8,192 tokens and 1% from there to 16,384, and Qwen3.5-35B-A3B is flat from 8,192 to 16,384 (11,726 to 11,618, Halo 1.1.0, SDPA). The Gin dispatch ceiling caps cross-node EP at `T ≤ 8192` ([DeepEP → EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)), the bottom of that range.
+The throughput of a run is determined by `T`, the number of tokens that a given rank processes per step.
+
+If every row fills `max_length`, then `T` is `per_device_train_batch_size × max_length`. The padding-free collator concatenates the batch into a single row, and with it `T` is the sum of the lengths of the samples in the batch.
+
+The larger `T` is, the more the fixed costs per step (kernel launches, dispatch latency, optimizer step) are spread out, up to the point where you run out of memory.
+
+The figures in this section come from Halo 1.1.0 or earlier, except for the EP phase split.
+
+For B300 MoE, you should not judge throughput until you are at a `T` of at least 8k, because below that, throughput is still rapidly increasing. On gpt-oss-20b with ep8 b1, going from 4,096 tokens to 8,192 tokens results in a 12% throughput increase, and going from 8,192 to 16,384 tokens gives a 1% increase. On Qwen3.5-35B-A3B, throughput is flat from 8,192 to 16,384 tokens (11,726 to 11,618, Halo 1.1.0, SDPA).
+
+The Gin dispatch ceiling caps cross-node EP at `T ≤ 8192` (see [DeepEP → EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)), which is the low end of that range.
 
 1. **Push `max_length` as high as data and memory allow, and pack** with `packing: true` or the padding-free
-   collator. Both raise the tokens per expert, `T × top_k × ep_size / num_experts`. Use
-   [Context Parallelism](../parallelism/context-parallelism.md) when a sequence won't fit one GPU.
-2. **Raise `per_device_train_batch_size` until just below OOM**, with gradient checkpointing off while the batch
-   fits, which is 22–32% faster at the same batch on this page's gpt-oss-20b rows. Then run the largest batch
-   that fits with checkpointing on, and keep the faster of the two.
-3. **Grow the global batch with `gradient_accumulation_steps`**, not with more parallelism, at almost no memory cost.
-4. **Keep DP large.** EP is orthogonal to DP, so reach for TP or CP only when a model or sequence won't fit.
-5. **Measure.** Set `enable_efficiency_metrics: true` to log tokens/s/GPU per step, and
-   `report_mfu_diagnostics: true` to also log achieved TFLOPS and S-MFU. Sweep sequence length and batch size until
-   throughput plateaus.
+   collator. Both increase the number of tokens per expert, which is `T × top_k × ep_size / num_experts`. Use
+   [Context Parallelism](../parallelism/context-parallelism.md) if a sequence does not fit on one GPU.
+2. **Raise `per_device_train_batch_size` until just below OOM**. While the batch fits without gradient
+   checkpointing, leave checkpointing off, as that is 22–32% faster at the same batch on the gpt-oss-20b rows
+   on this page. Then run the largest batch that fits with gradient checkpointing on, and keep the faster of
+   the two.
+3. **Grow the global batch with `gradient_accumulation_steps`**, which costs almost no memory, and not with
+   more parallelism.
+4. **Keep DP large.** EP is orthogonal to DP, so only use TP or CP when a model or sequence does not fit.
+5. **Measure.** Set `enable_efficiency_metrics: true` to get tokens/s/GPU per step in the logs, and
+   `report_mfu_diagnostics: true` to also get achieved TFLOPS and S-MFU. Sweep sequence length and batch size
+   until throughput plateaus.
 
 ### Where the EP step's time goes
 
@@ -577,20 +606,25 @@ B300 with GC on and uniform token ids, on a 1.2.0 development build:
 
 ![Shares of dispatch, expert compute and combine in the EP spans: at ep8 combine with its wait takes 39–45% and expert compute 46–47%, and at ep2 combine takes 13–16% and expert compute 72–74%](../assets/benchmarks/ep_phase_split.png)
 
-Dispatch is the smallest phase. At ep8 it averages 0.35 ms per layer call at 4,096 tokens per rank and 0.80 ms at
-16,384, and both ep2 rows are at about 0.2 ms. A dispatch on the wire costs about twice that (calculated), since the
-recompute's call replays the cached result.
+Dispatch takes the least time of the three phases. At ep8, it averages 0.35 ms per layer call at 4,096 tokens
+per rank and 0.80 ms at 16,384. In both ep2 rows it takes about 0.2 ms. The recompute's call replays the
+cached result, so a dispatch on the wire costs about twice the average (calculated).
 
-At ep8, a rank's combine is mostly waiting for the rank with the most rows. On uniform ids that rank has about 2.4×
-the mean, and the mean rank waits 27–39% of the ep8 b4 step, depending on what scales with rows (both calculated from
-span timings). The factor is lower on real text, where CPU routing gives 1.99 on gpt-oss-20b and 1.40–1.72 on
-Qwen3-30B-A3B. A timing-only row that forces even routing at ep8 b4 ran at 1.83× the rate (24,515 against 13,399
-tok/s/GPU), but it changes the model, so it only shows how large the wait is. Halo ships `moe_balancing` to reduce
-that skew. How much it lowers the factor on real text is not measured here.
+At ep8, most of a rank's combine is spent waiting for the rank with the most rows. With uniform ids, that rank
+has about 2.4× the mean, and the mean rank waits 27–39% of the ep8 b4 step, depending on what scales with rows
+(both calculated from span timings). The factor is lower on real text. CPU routing gives 1.99 on gpt-oss-20b
+and 1.40–1.72 on Qwen3-30B-A3B.
 
-Raising batch or sequence length fills the expert GEMMs, and at ep8 dispatch grows 2.3× for 4× the tokens. Throughput
-plateaus around b4, and b8 only adds memory. At b1 on Halo 1.2.0, ep8 runs 17% slower than ep1, at 11,896 vs 14,304
-tok/s/GPU, and uses 2.3× less memory (26.5 vs 61.8 GiB).
+A timing-only row with even routing forced at ep8 b4 ran at 1.83× the rate (24,515 against 13,399 tok/s/GPU).
+It changes the model, so it only shows how large the wait is. Halo ships `moe_balancing` to reduce the skew.
+How much that lowers the factor on real text is not measured here.
+
+As you increase the batch or sequence length, the expert GEMMs fill up. At ep8, the dispatch time grows by
+2.3× when the number of tokens grows by 4×. The throughput plateaus around b4, and increasing to b8 only uses
+more memory.
+
+At b1, on Halo 1.2.0, ep8 is 17% slower than ep1 (11,896 vs 14,304 tok/s/GPU), but it uses 2.3× less memory
+(26.5 vs 61.8 GiB).
 
 **Feature A/B at the optimal point (ep8 b4 s4096):**
 
@@ -601,13 +635,11 @@ tok/s/GPU, and uses 2.3× less memory (26.5 vs 61.8 GiB).
 | grouped GEMM off (loop) | 9,869 | 0.75× | grouped wins at ep8-b4 |
 | flex attention | 1,784 | 0.13× | FA4 ~7.4× faster; flex runs the unfused math path |
 
-SDPA can only run GptOss with the sinks reset (the neutralized column contributes 0) and raises with
-live sinks, so use FA4 ([Flash Attention](flash-attention.md#model-specific-handling)).
+Use FA4 for GptOss ([Flash Attention](flash-attention.md#model-specific-handling)). SDPA raises with live sinks and can only run it with the sinks reset (the neutralized column contributes 0).
 
-The roofline ridge, about 210 FLOP/byte on one B300, puts the crossover at about 244 rows per expert for K=N=2880 ([GPU Training Theory → The arithmetic intensity of a GEMM](../reference/gpu-training-theory.md#the-arithmetic-intensity-of-a-gemm)). This point runs 16384 rows per expert, so its expert GEMM is compute-bound. Expert GEMMs at the busiest rank account for 46–48% of this step (calculated from 1.2.0 span timings).
+The ridge of the roofline is at about 210 FLOP/byte on one B300. For K=N=2880 that means a crossover of about 244 rows per expert ([GPU Training Theory → The arithmetic intensity of a GEMM](../reference/gpu-training-theory.md#the-arithmetic-intensity-of-a-gemm)). The optimal point above runs with 16384 rows per expert, so its expert GEMM is compute-bound. The expert GEMMs at the busiest rank account for 46–48% of this step (calculated from 1.2.0 span timings).
 
-`CUDA_DEVICE_MAX_CONNECTIONS=1` is baked into the image and is the setting EP is validated with. It costs no
-throughput: ep8 b1 runs +1.5% against `8` ([DeepEP](../infrastructure/deepep.md#environment-variables)).
+`CUDA_DEVICE_MAX_CONNECTIONS=1` is baked into the image, and it is the setting that EP is validated with. It does not cost throughput, as ep8 b1 runs +1.5% compared to `8` ([DeepEP](../infrastructure/deepep.md#environment-variables)).
 
 **EP throughput vs sequence length (ep8, b1, liger + FA4):**
 
@@ -620,17 +652,17 @@ throughput: ep8 b1 runs +1.5% against `8` ([DeepEP](../infrastructure/deepep.md#
 | 49,152 | 10,905 | 108 GiB | — | — |
 | 65,536 | 8,359 † | 138 GiB | — | — |
 
-† The 65,536-token GC-on row uses `ep_buffer_backend=legacy`, because elastic ep8 multi-step training deadlocks from about 64k tokens per rank ([DeepEP → Transport backend](../infrastructure/deepep.md#transport-backend)). 49,152 tokens can be trained with either transport. GC-off is not run past 32k.
+† The 65,536-token GC-on row uses `ep_buffer_backend=legacy` because elastic ep8 multi-step training deadlocks from about 64k tokens per rank ([DeepEP → Transport backend](../infrastructure/deepep.md#transport-backend)). 49,152 tokens can be trained with either transport. GC-off is not run past 32k.
 
-GC-off is 25–32% faster at 1.4–2.0× the memory. On the default elastic transport it fits up to 32k (159 GiB), and with
-`ep_buffer_backend: legacy` it runs 32k at 11,438 tok/s/GPU. Use GC-off for the highest throughput up to 32k and GC-on
-for long context. ep8 GC-on reaches 64k (138 GiB) without context parallelism, though its rate falls past 16k as the
-per-rank sequence grows. [Halo vs stock TRL](halo-vs-stock-trl.md#gradient-checkpointing-on-vs-off) has the stock TRL
-figures.
+GC-off is 25–32% faster, at the cost of 1.4–2.0× the memory. With the default elastic transport it fits up to 32k at 159 GiB, and with `ep_buffer_backend: legacy` it runs 32k at 11,438 tok/s/GPU. Use GC-off for the highest throughput up to 32k, and GC-on for long context. ep8 GC-on reaches 64k at 138 GiB without context parallelism, but its throughput falls off beyond 16k as the sequence per rank grows. [Halo vs stock TRL](halo-vs-stock-trl.md#gradient-checkpointing-on-vs-off) contains the stock TRL numbers.
 
 ## Qwen3.5-35B-A3B MoE (8× B300)
 
-**Model**: `Qwen/Qwen3.5-35B-A3B` (35B total, 256 experts, top_k=8, about 3B active). Rows use Liger, grouped GEMM, AdamWBF16 in bf16 and GC. Both tables ran on Halo 1.1.0 on 8× B300 and the Blackwell image, with SDPA, the default for this family in that release. Halo 1.2.0 trains it on FA4 ([1.2.0 against 1.1.0](#120-against-110), [Flash Attention](flash-attention.md#model-specific-handling)).
+**Model**: `Qwen/Qwen3.5-35B-A3B` (35B total, 256 experts, top_k=8, about 3B active).
+
+Both tables below were run on Halo 1.1.0 on 8× B300 and the Blackwell image. The rows use Liger, grouped GEMM, AdamWBF16 in bf16 and GC. They ran with SDPA, which is the default for this family in that release.
+
+Halo 1.2.0 trains this family on FA4 ([1.2.0 against 1.1.0](#120-against-110), [Flash Attention](flash-attention.md#model-specific-handling)).
 
 ### EP scaling (seq 4096)
 
@@ -640,13 +672,13 @@ figures.
 | 2 | 4 | **16,447** | 1,908 | 137.8 GiB | 1.00s |
 | 8 | 4 | 14,275 | 622 | 72.1 GiB | 1.15s |
 
-ep2 keeps about 17.5B parameters local and gets 1,908 TFLOPS at batch 4. That counts every local expert as active, so it is only comparable to other configurations with the same parameters per rank ([Metrics](#metrics)). ep8 trades achieved TFLOPS for memory, 72.1 GiB at batch 4 against 137.8 GiB for ep2. On 1.2.0 with FA4 at batch 1, ep8 gets 8,974 tok/s/GPU at 41.6 GiB.
+ep2 gets 1,908 TFLOPS at batch 4 with about 17.5B parameters local. This counts every local expert as active, so only compare it with configurations that have the same number of parameters per rank ([Metrics](#metrics)). ep8 uses less memory, but it does so at the cost of achieved TFLOPS. It uses 72.1 GiB at batch 4, compared to 137.8 GiB at ep2. At batch 1, ep8 gets 8,974 tok/s/GPU using 41.6 GiB on 1.2.0 with FA4.
 
-Batch size is the main lever: ep2 runs 2.5× faster at b4 than at b1. ep2 b1 has 256 rows per expert, below its experts' computed crossovers of 301 rows for the fused gate-up GEMM and 427 for the down GEMM ([GPU Training Theory → When low precision speeds training up](../reference/gpu-training-theory.md#when-low-precision-speeds-training-up)), and b4 has 1,024.
+The main lever is the batch size. At b4, with 1,024 rows per expert, ep2 is 2.5× faster than at b1, with 256 rows per expert. The number of rows at b1 is below the computed crossovers of its experts, which are 301 rows for the fused gate-up GEMM and 427 for the down GEMM ([GPU Training Theory → When low precision speeds training up](../reference/gpu-training-theory.md#when-low-precision-speeds-training-up)).
 
-At ep2 batch 4 on 1.2.0, expert compute accounts for 74.3% of the EP phases ([split](#where-the-ep-steps-time-goes)). With 8,192-token rows, b4 runs 17,446 tok/s/GPU.
+On 1.2.0, expert compute takes up 74.3% of the EP phases at ep2 batch 4 ([split](#where-the-ep-steps-time-goes)). With 8,192-token rows, b4 reaches 17,446 tok/s/GPU.
 
-These runs rely on two kernels: [grouped GEMM](grouped-gemm.md#grouped-vs-the-loop-path), with 128 local experts per rank, and [Liger](liger-kernels.md), whose RMSNorm and cross-entropy add 6.6% throughput and save 15 GiB.
+Two kernels are behind these numbers. [Grouped GEMM](grouped-gemm.md#grouped-vs-the-loop-path) runs the 128 local experts of each rank, and [Liger](liger-kernels.md) adds 6.6% throughput and saves 15 GiB with its RMSNorm and cross-entropy.
 
 ### Recipes and real text
 
@@ -683,7 +715,7 @@ Batch size is the main lever, so raise it with GC off as long as it fits. At a f
 
 ## Allocator: expandable segments
 
-This table compares `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` with PyTorch's default caching allocator on B300, on Halo 1.1.0 or earlier. The memory numbers are peak **reserved** memory (what the allocator holds, fragmentation included), not the allocated peak reported in the tables above.
+The table shows peak **reserved** memory, which is what the allocator holds, fragmentation included. The tables above report the allocated peak instead. The comparison is between `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and PyTorch's default caching allocator on B300, on Halo 1.1.0 or earlier.
 
 | Run | Peak reserved, default → expandable | Throughput |
 |---|---|---|
@@ -692,15 +724,27 @@ This table compares `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` with PyTo
 | SMPO | 41.1 → 35.8 GB | unchanged |
 | EP8 | 1–6 GB lower | ~1.5% lower |
 
-The dense runs use 13–14% less memory with this set, so the dense SFT, DPO and SMPO examples launch with it. Under EP the saving is small and costs throughput, so the EP examples do not set it, and an EP run sets it only to fit. See [Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables) for how to set it.
+You can save 13–14% of memory on the dense runs by setting this, so the dense SFT, DPO and SMPO examples launch with it.
+
+Under EP, the memory savings are small and you lose some throughput, so the EP examples do not set it. You can use it on an EP run, but only to make the run fit.
+
+See [Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables) for how to set it.
 
 ## NUMA binding
 
-On a multi-socket host, launch with `torchrun --numa-binding node` (or `halo launch <method> <config> -n 8 --numa-binding node`). torchrun then runs each local rank on the CPUs of the NUMA node that holds `cuda:<local_rank>`, which it reads from the host topology (the GPU's PCI `numa_node` in sysfs), so the flag needs no per-host mapping. torchrun intersects that set with the CPUs the process may use (a container `--cpuset-cpus`) and fails the launch when nothing is left.
+On a multi-socket host, launch with `torchrun --numa-binding node`, or `halo launch <method> <config> -n 8 --numa-binding node`.
 
-With binding, TP2 Qwen3-8B at s4096 gains 3.4% tok/s/GPU over an unbound launch, with disjoint run ranges and a narrower spread. Qwen3.5-35B-A3B EP8 at s4096 gains 1.4% (disjoint) and CP2 0.8%, inside the spread. This is from two runs per arm on 8× B300 with two NUMA nodes, on a 1.2.0 development build. Step-1 loss is bitwise equal and peak memory is unchanged. The gain shows up on overhead-bound rows such as TP and small-batch EP, while GPU-bound rows such as Qwen3.5-35B-A3B and Qwen3.6-35B-A3B EP8 at 16k stay within ±0.1%.
+With this, torchrun runs each local rank on the CPUs of the NUMA node that the GPU `cuda:<local_rank>` is on. It determines which node that is by reading the host topology, in particular the `numa_node` of the GPU's PCI device in sysfs. So you do not need a mapping per host.
 
-Only `torchrun` takes the flag. `halo launch --numa-binding <mode>` takes torchrun's modes and puts the flag on its `torchrun` line, before the script. It refuses the flag with `--accelerate` or a single process, because `accelerate launch` and `python` have no NUMA binding. `HALO_DATASET_NUM_PROC`'s default counts each rank's bound CPUs.
+torchrun intersects the CPUs of that node with the ones that the process is allowed to use (a container `--cpuset-cpus`), and fails the launch if there is no overlap.
+
+With binding, TP2 Qwen3-8B at s4096 gains 3.4% tok/s/GPU over an unbound launch, with disjoint run ranges and a narrower spread. Qwen3.5-35B-A3B EP8 at s4096 gains 1.4% (disjoint) and CP2 0.8%, within the spread.
+
+These numbers are from two runs per arm on 8× B300, with two NUMA nodes, on a 1.2.0 development build. Step-1 loss is bitwise equal, and peak memory is unchanged.
+
+The gain shows up on rows that are overhead-bound, such as TP and small-batch EP. GPU-bound rows, such as Qwen3.5-35B-A3B and Qwen3.6-35B-A3B EP8 at 16k, stay within ±0.1%.
+
+Only `torchrun` takes the flag. `halo launch --numa-binding <mode>` accepts the same modes as torchrun and puts the flag on its `torchrun` line, before the script. With `--accelerate` or a single process it refuses the flag, because neither `accelerate launch` nor `python` has NUMA binding. The default of `HALO_DATASET_NUM_PROC` counts each rank's bound CPUs.
 
 ## Using EfficiencyCallback
 

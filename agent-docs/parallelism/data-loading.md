@@ -1,6 +1,6 @@
 # Distributed Data Loading
 
-Each parallelism mode shards data differently, depending on which ranks need the same batch.
+Each parallelism mode shards the data differently, based on which ranks need to see the same batch.
 
 | Mode | Data requirement | Reason |
 |------|------------------|--------|
@@ -11,108 +11,123 @@ Each parallelism mode shards data differently, depending on which ranks need the
 | Expert TP | Ranks in an expert-TP group get the same data | Expert FFN is sharded across the group |
 | PP | The stages of one pipeline chain get the same batch | Stage 0 reads its `input_ids`, the last stage its `labels` |
 
-Each rank reads its own copy of the source, such as a per-node S3 cache, a pre-staged directory or a cached
-hub revision, so the load checks that the ranks have the same rows before any rank trains on them
-(`halo/data/sources/replica_identity.py`).
+Each rank loads its own copy of the source, such as a per-node S3 cache, a pre-staged directory or a cached
+hub revision. Without a check, a stale node would train on different rows. So before any rank trains on the
+data, Halo checks that the ranks have the same rows (`halo/data/sources/replica_identity.py`).
 
-For a replicated load, Halo compares each split's row count, schema and a digest of 16 evenly spaced rows
-across the world. Media columns are excluded, whether decoded or not and at any depth, because their stored
-paths can name a node's own cache. For a sharded load, it compares each split's `shard_index.json` across
-the world and the same row identity among the ranks sharing a DP rank (TP/CP/ETP siblings and pipeline
-chains). A disagreement raises `ValueError` on every rank. The row-identity check names the ranks and nodes
-holding each version, and the shard-index check lists each split's distinct digests and rank 0's mapping.
-Without these checks, a stale node would train on different rows.
+For a replicated load, it compares the row count, the schema and a digest of 16 evenly spaced rows for each
+split, across the world. Media columns are excluded, whether they are decoded or not and at any depth,
+because their stored paths can name a node's own cache. For a sharded load, it compares the
+`shard_index.json` of each split across the world, and also the same row identity among the ranks that
+share a DP rank (TP/CP/ETP siblings and pipeline chains).
+
+If the ranks disagree, every rank raises a `ValueError`. For the row-identity check, the message names the
+ranks and nodes that hold each version. For the shard-index check, it lists the distinct digests of each
+split and rank 0's mapping.
 
 ## Data parallel size
 
-`data_parallel_size` is the number of distinct batches, derived in
-[Stacking the dimensions](README.md#stacking-the-dimensions) and listed per mode in
+`data_parallel_size` is the number of distinct batches, as derived in
+[Stacking the dimensions](README.md#stacking-the-dimensions) and given per mode in
 [Supported combinations](README.md#supported-combinations).
 
-It is computed once in `ParallelismConfig.__post_init__` (`halo/distributed/parallelism_config.py`).
-`get_data_parallel_rank()` derives the shard index from the stage-local rank, so every stage of a
-pipeline chain gets the same one. TP/CP use `rank // group_size`, and expert-TP uses its sub-group
-membership (strided under node-local EP, contiguous under cross-node EP), so partners sharing a
-dispatch rank process the same batch.
+The value is computed once in `ParallelismConfig.__post_init__` in
+`halo/distributed/parallelism_config.py`. `get_data_parallel_rank()` then derives the shard index
+from the stage-local rank, so every stage of a pipeline chain gets the same one. For TP/CP it is
+`rank // group_size`. For expert-TP it comes from the sub-group membership, which is strided under
+node-local EP and contiguous under cross-node EP. Partners that share a dispatch rank therefore
+process the same batch.
 
 ## How the DataLoader is built
 
-`DataParallelLoaderMixin` (`halo/trainers/loop/dataloaders.py`, composed into
-`DistributedTrainerMixin`) takes the custom path when `uses_dp_sharded_loader` sees
-`non_dp_replication_factor > 1` (more than one rank sees each batch: TP, CP, ETP or PP) or a
-pre-sharded dataset. Otherwise (DDP, EP-only, HSDP) it uses the base Trainer flow.
+`DataParallelLoaderMixin` (`halo/trainers/loop/dataloaders.py`) is composed into
+`DistributedTrainerMixin`. It uses the custom path when `uses_dp_sharded_loader` sees a pre-sharded
+dataset or `non_dp_replication_factor > 1`, which means that more than one rank sees each batch (TP, CP,
+ETP or PP). Otherwise (DDP, EP-only, HSDP) it uses the base Trainer flow.
 
 On the custom path, `_prepare_dataloader()` passes the loader through Accelerate's `prepare_data_loader`,
 giving it the DP size and rank as `num_processes=data_parallel_size` and
-`process_index=data_parallel_rank`. For pre-sharded datasets it passes `num_processes=1` (device placement
-only), so Accelerate does not re-shard the already-disjoint slice. A loader that is already prepared
-(`_is_accelerate_prepared`) passes through unchanged.
+`process_index=data_parallel_rank`. For pre-sharded datasets it instead passes `num_processes=1`, so that
+Accelerate only handles device placement and does not re-shard the already disjoint slice. A loader that
+is already prepared (`_is_accelerate_prepared`) is passed through unchanged.
 
-The custom path never dispatches, because accelerate's dispatching loader (its default for an iterable dataset) slices
-rank 0's batches by global rank whatever size/rank it is handed, so siblings would draw different rows. An iterable
-dataset is sharded by DP rank instead. Online and async GRPO refuse an iterable dataset here, because their
-prompt-group sampler needs a length. An explicit `accelerator_config.dispatch_batches: true` raises, as does
-`train_sampling_strategy: batch_rebalance`, whose HF sampler shards over every process. An iterable dataset has no
-length, so a resume skips the batches of `global_step` optimizer steps from the stream's start. A run resumed after the
-stream's first pass reads the current pass again from its first row.
+The custom path never dispatches, because accelerate's dispatching loader, which is its default for iterable
+datasets, slices rank 0's batches by global rank whatever size/rank it is handed, so siblings would draw
+different rows. An iterable dataset is sharded by DP rank instead. Setting
+`accelerator_config.dispatch_batches: true` explicitly raises. So does
+`train_sampling_strategy: batch_rebalance`, because its HF sampler shards over all processes. Online and async
+GRPO refuse an iterable dataset here, because their prompt-group sampler needs a length.
 
-On the base flow (DDP, plain FSDP2 data parallel, pure EP), `train_sampling_strategy: batch_rebalance` uses HF's
-`BatchRebalanceSampler`. It draws each optimizer step's rows from its own shuffle, seeded 42 plus the epoch. HF
-passes it no seed, so `seed` and `data_seed` do not change the data order, and the steps hold different rows than
-under `random`. Within a step, it only reassigns those rows among (rank, accumulation slot), splitting them by
-length into groups of near-equal padded cost so the ranks of a micro-step finish together. A rank's row count per
-micro-step varies whenever `per_device_train_batch_size > 1`, so `per_device_train_batch_size × max_length` does
-not bound the tokens one MoE forward presents. A dispatch spanning NVLink domains past the proxy-Gin ceiling raises
-at that step.
+Since an iterable dataset has no length, a resume skips the batches of `global_step` optimizer steps from the
+start of the stream. If you resume after the stream has gone through its first pass, the run reads the current
+pass again from its first row.
 
-The sampler reads each row's length from `processing_class.model_input_names[0]`, which is an image
-or audio input for a multimodal checkpoint's processor (Command A+, Inkling, Gemma 4). A text row
-lacks that input, so on those checkpoints the sampler raises at loader build.
+With `train_sampling_strategy: batch_rebalance`, the base flow (DDP, plain FSDP2 data parallel, pure EP) uses
+HF's `BatchRebalanceSampler`. It draws the rows for each optimizer step from its own shuffle, with a seed of
+42 plus the epoch. HF doesn't pass the sampler a seed, so `seed` and `data_seed` don't affect the data order.
+The steps hold different rows from what they would under `random`.
 
-The samplers are not `DistributedSampler`. Distribution happens in `prepare_data_loader` via
+Within a step, the sampler only reassigns those rows among the (rank, accumulation slot) pairs. It splits them
+by length into groups that have nearly the same padded cost, so that the ranks of a micro-step finish at about
+the same time. A rank's number of rows therefore varies per micro-step whenever you set
+`per_device_train_batch_size > 1`, so you can't use `per_device_train_batch_size × max_length` to bound the
+tokens that one MoE forward sees. If a dispatch that crosses NVLink domains goes over the proxy-Gin ceiling,
+it raises at that step.
+
+The sampler reads the length of each row from `processing_class.model_input_names[0]`. For the processor
+of a multimodal checkpoint (Command A+, Inkling, Gemma 4), this is an image or audio input. A text row
+doesn't have this field, so on these checkpoints the sampler raises when the loader is created.
+
+The samplers are not `DistributedSampler`. Distribution is done in `prepare_data_loader` using
 Accelerate's `BatchSamplerShard`, which yields batch `idx` to a process when
-`idx % num_processes == process_index`. `data_seed` is passed through, so it sets the shuffle order as
-it does on the standard path. If it is unset, the seedable sampler falls back to the ambient torch seed.
-The custom-path train loader seeds its workers by DP rank, so TP/CP/ETP siblings and pipeline chains
-draw identical worker randomness. The eval loader does not set `worker_init_fn`. Under CP, every loader
-collates through `_loader_collate_fn` (including offline GRPO's grouped and reference-sweep loaders),
-which refuses a left-padded batch on the host before it moves to the device
+`idx % num_processes == process_index`. `data_seed` is passed through, which means it sets the shuffle
+order in the same way as on the standard path. If it is not set, the seedable sampler falls back to the
+ambient torch seed.
+
+The custom-path train loader seeds its workers by DP rank, so TP/CP/ETP siblings and pipeline chains get
+the same randomness in their workers. The eval loader does not set `worker_init_fn`.
+
+Under CP, all loaders (including offline GRPO's grouped loader and reference-sweep loaders) go through
+`_loader_collate_fn`, which refuses a left-padded batch on the host before it is moved to the device
 ([CP requirements](context-parallelism.md#requirements)).
 
-Every rank of one split must draw the same permutation. A sampler with no generator shuffles off the
-rank's own torch RNG, which EP ranks consume differently. So on every path, a train sampler without
-a generator gets one seeded with `data_seed`, falling back to `seed` (`_get_train_sampler`). This
-covers the two shuffles accelerate's seedable sampler does not reach:
-`train_sampling_strategy: group_by_length`, and a `RandomSampler` on a one-process loader
-(`data_parallel_size == 1`, or a pre-sharded dataset) under
+Every rank of one split must draw the same permutation from its sampler. If a sampler has no generator, its
+shuffle comes from the torch RNG of its own rank, and the EP ranks consume that RNG differently.
+
+So, on every path, `_get_train_sampler` gives a train sampler that has no generator one that is seeded with
+`data_seed`, or with `seed` if `data_seed` is not set. This covers the two shuffles that accelerate's
+seedable sampler does not reach. The first is `train_sampling_strategy: group_by_length`. The second is a
+`RandomSampler` on a one-process loader (`data_parallel_size == 1`, or a pre-sharded dataset), with
 `accelerator_config.use_seedable_sampler: false`.
 
-Each epoch reseeds the generator with the seed plus the epoch, so a resumed run draws the order of the
-epoch it resumes into. This holds wherever the sampler keeps the generator: under `group_by_length`,
-and for a `RandomSampler` under `use_seedable_sampler: false` at any data-parallel size. The on-policy
-GRPO trainers' `RepeatSampler` uses its own generator, seeded with `seed` and never `data_seed`, and each
-epoch reseeds it with `seed` plus the epoch. Under `shuffle_dataset: false` it has no generator and reads the
-rows in dataset order.
+The generator is reseeded for each epoch, with the seed plus the epoch, so a resumed run draws the order of
+the epoch that it resumes into. This works wherever the sampler keeps the generator, which is the case under
+`group_by_length`, and for a `RandomSampler` under `use_seedable_sampler: false` at any data-parallel size.
 
-`group_by_length` measures every row's `input_ids` in Python on each rank, at each launch and
-resume. On a Xeon Platinum 8559C, one process takes about 7 minutes per million 2,048-token rows and
-1 minute per million 256-token rows.
+The on-policy GRPO trainers use a `RepeatSampler`, which has its own generator. It is seeded with `seed`,
+never with `data_seed`, and is reseeded for each epoch with `seed` plus the epoch. Under
+`shuffle_dataset: false`, it has no generator and reads the rows in dataset order.
+
+With `group_by_length`, every rank has to measure the `input_ids` of every row in Python. This happens at
+each launch and resume. On a Xeon Platinum 8559C, a single process takes about 7 minutes per million rows
+of 2,048 tokens and 1 minute per million rows of 256 tokens.
 
 The `precompute_ref_log_probs` sweep over the dataset builds its own loader and prepares it with the
-world-keyed accelerator. If left alone, it would shard by global rank, and TP/CP/expert-TP siblings would
-forward different rows through a collective attention/expert path.
+world-keyed accelerator. If you left it as is, the loader would shard by global rank, and your
+TP/CP/expert-TP siblings would be sending different rows through a collective attention or expert path.
 
-`data_parallel_sweep()` pins both ends of such a sweep to the DP axis for its duration. It routes
-`prepare_data_loader` to `_prepare_dataloader` and deduplicates the gather to one chunk per DP rank
-in DP order. It changes nothing when `dp_size == world_size`.
+While that sweep runs, `data_parallel_sweep()` keeps both ends of it keyed to the DP axis. It does that
+by redirecting `prepare_data_loader` to `_prepare_dataloader` and by deduplicating the gather, so you get
+one chunk per DP rank, in DP rank order. If `dp_size == world_size`, it doesn't change anything.
 
-Pre-sharded datasets are rejected under `precompute_ref_log_probs`, because the sweep gathers one set of
-log-probs in dataset order and each rank would attach it to its own different shard. Offline GRPO's
-full-finetuning KL sweep has the same restriction in every mode, CP included, and requires finite,
-unsharded splits ([reference lifecycle](../training-methods/grpo/offline.md#reference-model)).
+`precompute_ref_log_probs` rejects pre-sharded datasets, because the sweep gathers one set of log-probs
+in dataset order and each rank would attach that same set to its own, different shard. The
+full-finetuning KL sweep of offline GRPO has the same restriction in every mode, including CP, and it
+requires finite, unsharded splits
+([reference lifecycle](../training-methods/grpo/offline.md#reference-model)).
 
-The standard path shards by global rank, so each rank gets a distinct batch. The custom path shards
-by DP rank, so the ranks in a TP/CP group share a batch.
+On the standard path, the dataset is sharded by global rank, so each rank gets its own batch. On the
+custom path it is sharded by DP rank, so the ranks in a TP/CP group get the same batch.
 
 ![Standard dataloader path: with no TP/CP/ETP and no pre-sharded dataset the base Trainer's loader goes through accelerator.prepare with num_processes = world_size, so BatchSamplerShard hands each of the 16 ranks its own batch](../assets/diagrams/dataloader_standard.png)
 
@@ -127,105 +142,121 @@ by DP rank, so the ranks in a TP/CP group share a batch.
 | Online GRPO | `RepeatSampler` (TRL) | No (same seed all ranks) | for TP / ETP (no CP) |
 | Offline GRPO | `MultiGroupSampler` | Yes (DP rank/size) | uses `prepare_data_loader(num_processes=1)` |
 
-**Online GRPO** uses TRL's `RepeatSampler` to give every GPU the same prompts (for reward
-normalization across generations) and reuse prompts across updates, with
+**Online GRPO** samples its prompts with TRL's `RepeatSampler`, using
 `mini_repeat_count = num_generations` and `repeat_count = num_iterations * steps_per_generation`.
+This gives every GPU the same prompts, for reward normalization across generations, and reuses
+prompts across updates.
 
-All ranks use the same seed, so they get the same prompt ordering. Each GPU generates different
-completions, and the advantage centers each completion's reward on the statistics of its prompt group
-(`advantage[i] = (reward[i] - mean(group)) / (std(group) + eps)` under TRL's default
-`scale_rewards="group"`). When TP or ETP reduces DP, `_prepare_dataloader` shards prompts across DP
-groups, and all ranks within a TP group get the same prompts.
+All ranks receive the same ordering of prompts because they use the same seed. Each GPU generates
+different completions. The advantage centers the reward of each completion on the statistics of its
+prompt group (`advantage[i] = (reward[i] - mean(group)) / (std(group) + eps)` under TRL's default
+`scale_rewards="group"`). When TP or ETP reduces DP, `_prepare_dataloader` shards the prompts across
+the DP groups, and all ranks within a TP group receive the same prompts.
 
 On that custom-dataloader path, the trainers override `_get_train_sampler` (`GenerationRoundMixin`
-in `halo/trainers/grpo/on_policy.py`) to size the sampler at the loader's real DP consumption rate,
-since TRL's world-rate geometry would re-roll part of every prompt block and silently skip the rest.
+in `halo/trainers/grpo/on_policy.py`), so that the sampler is sized for the loader's real DP
+consumption rate. With TRL's world-rate geometry, it would re-roll part of every prompt block and
+silently skip the rest. Pre-sharded datasets are consumed per DP rank, so there the rate is that of
+a single rank.
 
-The trainers raise unless the DP-rate generation batch is divisible by `num_generations`, since
-every round covers whole prompt groups. Under TP/ETP they also raise unless the per-rank rows are
-divisible by it, because TP siblings inject duplicate blocks into TRL's world-order reward gather
-and only whole per-rank groups regroup correctly. Pre-sharded datasets are consumed per DP rank, so
-the rate is one rank's.
+Every round covers whole prompt groups, so the trainers raise if the DP-rate generation batch is not
+divisible by `num_generations`. Under TP/ETP, they also raise if the per-rank rows are not divisible
+by it, because the TP siblings inject duplicate blocks into TRL's world-order reward gather, and
+only whole per-rank groups regroup correctly.
 
-A round is `steps_per_generation × num_iterations` consecutive batches, and TRL picks each micro-step's slice of it
-from a counter that no checkpoint stores. A resume skips the batches of the steps already trained,
+A round is `steps_per_generation × num_iterations` consecutive batches. TRL picks the slice of it for each
+micro-step from a counter, and no checkpoint stores that counter.
+
+A resume skips the batches of the steps that were already trained, which is
 `(global_step mod optimizer steps per epoch) × gradient_accumulation_steps` of the resumed epoch.
-`GenerationRoundMixin` starts the counter at that count, so a save inside a round resumes at the same micro-step of
-it. The round itself is not saved. Its remaining micro-steps train on the round the resume generates first, and every
-later round starts on the batch an uninterrupted run starts it on. Under `ignore_data_skip`, nothing is skipped and
-the counter starts at 0, the start of a round.
+`GenerationRoundMixin` starts the counter at that count, so if you save inside a round, you resume at the same
+micro-step of it. The round itself is not saved. Its remaining micro-steps train on the round that is
+generated first after the resume, and every later round starts on the batch that it would start on in an
+uninterrupted run. With `ignore_data_skip`, no batches are skipped and the counter starts at 0, the start of a
+round.
 
-**Offline GRPO** uses `MultiGroupSampler` (`halo/trainers/grpo/offline/group_sampler.py`). Because
-advantages are pre-computed per example at tokenization time (`compute_group_advantages` normalizes a
-group's rewards via `advantage_method`), the sampler does not pack a group into one batch. It emits each
-group's indices in group-appearance order, shards the sequence across DP ranks itself, then seed-shuffles
-each rank's slice and re-shuffles it each epoch.
+**Offline GRPO** uses `MultiGroupSampler` (`halo/trainers/grpo/offline/group_sampler.py`). A group is not
+packed into a single batch, because the advantages are pre-computed per example at tokenization time, when
+`compute_group_advantages` normalizes a group's rewards with `advantage_method`.
 
-The dataloader passes `num_processes=1` to skip Accelerate's sharding. Per-rank index counts differ (the remainder
-goes to the first ranks), so the loader all-reduces the per-rank batch count with MIN and truncates to the global
-minimum, and every rank runs the same number of optimizer steps. If the global minimum is 0, it raises.
+The sampler first emits each group's indices, in the order the groups appear, then shards that sequence across
+the DP ranks itself. It then uses the seed to shuffle the indices on each rank, and reshuffles them every
+epoch.
+
+The dataloader passes `num_processes=1` to skip Accelerate's sharding. The number of indices on each rank is
+not the same (the remainder goes to the first ranks), so the dataloader all-reduces the number of batches on
+each rank with MIN and truncates to the global minimum. That way all ranks run the same number of optimizer
+steps. It raises if that minimum is 0.
 
 ## Pre-processed (sharded) datasets
 
-A sharded dataset (a `train/shard_index.json` layout) is loaded at the shard level before the DataLoader is built. Every
-training script passes the DP rank and size to its loader (`load_script_datasets`, `halo/entrypoints/data_setup.py`), so
-CP/TP/ETP group members and a pipeline chain's stages load the same shards. SFT also detects a pre-processed (tokenized)
-dataset through `load_datasets_auto()`. Each DP rank takes a contiguous range of shards, with the remainder going to the
-first ranks: 10 shards over 3 ranks gives `[4, 3, 3]` (`ShardedDatasetLoader`, `halo/data/sources/sharded_dataset.py`).
+A sharded dataset (a `train/shard_index.json` layout) is loaded at the shard level, before the DataLoader is
+built. All training scripts pass the DP rank and size to their loader (`load_script_datasets` in
+`halo/entrypoints/data_setup.py`), so the same shards are loaded by all members of a CP/TP/ETP group and by
+all stages of a pipeline chain. SFT also detects a pre-processed (tokenized) dataset through
+`load_datasets_auto()`.
 
-**Hard requirement:** `num_shards >= data_parallel_size`. A train split with fewer shards raises at
-load time, because ranks with index `>= num_shards` would get zero examples. Any other split warns. A
-missing `train`/`test` split, or one that is empty on every rank, is rejected at load
-(`halo/data/sources/loading.py`). The sharded loader skips a split with no shard index, and this check
+Each DP rank is given a contiguous range of shards, and the first ranks get the remainder. With 10 shards over
+3 ranks, that is `[4, 3, 3]` (`ShardedDatasetLoader` in `halo/data/sources/sharded_dataset.py`).
+
+**Hard requirement:** `num_shards >= data_parallel_size`. If the train split has fewer shards, the load
+raises, because ranks with index `>= num_shards` would be given zero examples. For any other split, it warns.
+A `train` or `test` split that is missing, or empty on every rank, is also rejected at load
+(`halo/data/sources/loading.py`). The sharded loader skips a split that has no shard index, and this check
 turns that into a failure.
 
-The length-equalizer (`_equalize_presharded_length`, a collective every rank must reach) runs for the
-train, eval and test splits. If ranks have different lengths, they run different numbers of steps and
-hang at the gradient sync or metrics gather, so each split is truncated to the global minimum. When
-ranks differ, global rank 0 warns of the largest drop any rank takes. The drop is about a shard when
-`num_shards` is not a multiple of `data_parallel_size`, and up to one row per shard a rank holds when
-it is, because shard sizes differ by one row.
+The length equalizer (`_equalize_presharded_length`) runs on the train, eval and test splits. It is a
+collective, so every rank must reach it. If the ranks had different lengths, they would run different
+numbers of steps, and the run would then hang at the gradient sync or the metrics gather.
 
-A minimum of 0 raises rather than truncating every rank to empty. For eval, this means a small test
-split must still provide at least `data_parallel_size` non-empty shards (sharding skips empty
-shards), or evaluation must be disabled.
+To avoid this, the equalizer truncates each split to the global minimum length. If there is a
+difference between ranks, global rank 0 warns about the largest drop that any rank takes. The drop is
+about one shard if `num_shards` is not a multiple of `data_parallel_size`, or up to one row per shard
+that the rank holds if it is, because the shard sizes differ by one row.
 
-Downstream map/filter caches are keyed by a forced deterministic fingerprint (`load_datasets` in
-`halo/data/sources/loading.py`) that includes a content signature of the newly loaded data, so an in-place re-push
-cannot serve stale mapped rows. Every cache name also includes the transformers and TRL versions
-(`halo/data/pipeline/map_cache_key.py`), as no third-party source is hashed, so the first run on an image with a
-different transformers or TRL version tokenizes and packs its datasets again, once.
+If the minimum is 0, it raises, because otherwise every rank would be truncated to empty. For eval, this means
+that a test split must provide at least `data_parallel_size` non-empty shards even when it is small (sharding
+skips empty shards). If it can't, evaluation must be disabled.
 
-A tokenizer or processor in the map's `fn_kwargs` is keyed by content, not path: the fast backend's
-serialized state (vocabulary, merges, normalizer), else the sorted vocabulary table, plus the
-chat-template hash and the special-token ids. `name_or_path` is the fallback only when no content is
-readable. A resume that repoints the load at the run's own checkpoint therefore reuses the map cache
-instead of re-tokenizing the corpus, and an edited vocabulary, template or special-token id invalidates
-it. If a content read raises, the key falls back to the path with a one-time warning per tokenizer
-class. That key misses on every resume leg and survives an in-place edit.
+An in-place re-push cannot serve stale mapped rows, because downstream map/filter caches are keyed by a forced
+deterministic fingerprint (`load_datasets` in `halo/data/sources/loading.py`), and that fingerprint includes a
+content signature of the newly loaded data. No third-party source is hashed, so the transformers and TRL
+versions are also part of every cache name (`halo/data/pipeline/map_cache_key.py`). On an image with a
+different transformers or TRL version, the first run therefore tokenizes and packs its datasets again, once.
 
-For pre-sharded loads, the key also includes the DP rank and size, since each rank holds a disjoint slice. Without the DP identity, equal-length shards would get the same key, and non-writer ranks would load rank 0's mapped shard. Replicated loads use a shared key so single-writer caching works.
+A tokenizer or processor in a map's `fn_kwargs` is keyed by its content, not by the path it was loaded
+from. For a fast backend, that is its serialized state (vocabulary, merges, normalizer). Otherwise it
+is the sorted vocabulary table. The key also includes the chat-template hash and the special-token ids.
+It only uses `name_or_path` when no content can be read.
 
-The map/filter runs on one rank per filesystem scope, with the others reading its cache. See
-[Filesystem Handling](../data/filesystem-handling.md#coordination-primitives) for the rank ordering,
-the store joins and the never-nest rule.
+Because of this, if you resume a run and set the load to point to a checkpoint from that run, the map
+cache is reused and the corpus is not re-tokenized. If you change the vocabulary, the chat template or
+a special-token id, the cache is invalidated.
 
-The ranks agree through `is_sharded_dataset_across_ranks`, an all-reduce MAX, on whether a source is sharded. A
-per-rank S3 probe that fails on credentials errs only toward "not sharded", and ranks that disagreed would load
-different sizes and hang the first collective.
+If reading the content raises, the key falls back to the path, with a warning logged once per tokenizer
+class. This key misses on every resume leg, and it survives an in-place edit.
 
-A rank past the last shard gets an empty split with the artifact's schema, read off the split's
-first shard. Every downstream `column_names` test gates a coordinated operation, so a rank whose
-split had no columns would skip a barrier its peers enter.
+When you load a dataset that is already sharded, the DP rank and size are also part of the key. That's because each rank holds a disjoint slice of the dataset, and if you left them out, shards of the same length would get the same key. In that case, the ranks that are not the writer would load the shard that rank 0 mapped.
+
+For replicated datasets, the key is shared across ranks, so that single-writer caching works.
+
+The map and filter are run on one rank per filesystem scope, and the other ranks read its cache. See [Filesystem Handling](../data/filesystem-handling.md#coordination-primitives) for how the ranks are ordered, the store joins they wait in, and the rule against nesting.
+
+The ranks also have to agree on whether a source is sharded. If they don't, they load different sizes and the first collective hangs. They agree through `is_sharded_dataset_across_ranks`, which is an all-reduce MAX. A per-rank S3 probe can fail on credentials. In that case it can only err in one direction, toward "not sharded".
+
+A rank that lands beyond the last shard gets an empty split, with the artifact's schema read off the
+first shard of the split. The schema is needed because every downstream test of `column_names` gates
+a coordinated operation. A rank whose split had no columns would skip a barrier that its peers
+enter.
 
 ## Common pitfalls
 
-- **Double-sharding:** a sampler that already shards DP, such as `MultiGroupSampler`, must pass
-  `num_processes=1, process_index=0` to `_prepare_dataloader` rather than let it resolve DP itself.
-- **Global rank instead of DP rank:** use `parallelism_config.get_data_parallel_rank()` / `.data_parallel_size` for
-  samplers under TP/CP/ETP/PP, not `accelerator.process_index` / world_size.
-- **Treating EP like TP:** EP does not reduce DP. `dp_size = world_size` for EP-only.
-- **Expecting a dataset list to shard:** `load_datasets` deliberately does not pass DP rank/size for
-  a list path, so every entry loads whole. If it did, a sharded entry would get `1/dp` of its own
-  `1/dp` slice and silently lose data. To combine sharded corpora, do it offline with
+- **Double-sharding:** If your sampler already shards DP, such as `MultiGroupSampler`, you must pass
+  `num_processes=1, process_index=0` to `_prepare_dataloader` instead of letting it resolve DP on its own.
+- **Global rank instead of DP rank:** Use `parallelism_config.get_data_parallel_rank()` /
+  `.data_parallel_size` for samplers under TP/CP/ETP/PP, not `accelerator.process_index` / world_size.
+- **Treating EP like TP:** EP does not reduce DP. With EP-only, `dp_size = world_size`.
+- **Expecting a dataset list to shard:** You get the whole dataset for every entry of a list path, because
+  `load_datasets` deliberately does not pass DP rank/size for it. If it did, a sharded entry would get `1/dp`
+  of its own `1/dp` slice, and you would silently lose data. To combine sharded corpora, do it offline with
   `scripts/before_training/prepare_dataset.py`.

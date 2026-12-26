@@ -8,23 +8,18 @@ the text tower sits), see [Mistral4 → Model loading](mistral4.md#model-loading
 
 ## Loading
 
-The releases load whole as `Mistral3ForConditionalGeneration` and train on the generic dense path under FSDP2. `text_only_model: true` is refused for `mistral3`, so every recipe loads the vision tower as well. Text rows never reach the tower, so its parameters keep `grad is None`, and a full fine-tune saves the tower and projector as they shipped ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
+The releases load whole as `Mistral3ForConditionalGeneration` and train on the generic dense path under FSDP2. `text_only_model: true` is refused for `mistral3`, so all of the recipes load the vision tower as well. Text rows never go through the vision tower, so its parameters keep `grad is None`, and a full fine-tune saves the tower and projector as they shipped. See [Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups).
 
-Online and environmental GRPO do a full-weight sync of these releases on both engines and refuse `rollout_adapter_sync` ([Rollout Servers → Dense mistral3 towers](../infrastructure/rollout-servers.md#dense-mistral3-towers)). For how the Mistral 4 family's `mistral3` spelling resolves for a dense tower, see [Mistral4](mistral4.md).
+Online and environmental GRPO do a full weight sync of these releases on both engines, and they refuse `rollout_adapter_sync`. See [Rollout Servers → Dense mistral3 towers](../infrastructure/rollout-servers.md#dense-mistral3-towers).
+
+For how the `mistral3` spelling of the Mistral 4 family resolves for a dense tower, see [Mistral4](mistral4.md).
 
 ## Recipe settings
 
-- The LoRA recipe targets the language model through a regex. A name list such as `q_proj`, …, `down_proj` also matches Pixtral's attention and feed-forward layers, 168 more modules on both releases, and `all-linear` reaches the tower and the projector too. The recipe uses `.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))`.
-- The recipes keep `packing: false`, as they were measured. Packed documents stay apart on a `ministral3` tower (`tests/gpu/data/test_family_packing_isolation.py --family ministral3`), so a text run can turn packing on.
-- The recipes set `use_liger_kernel: false` because Liger has no applier for this class. A run with it on only
-  warns.
-- The completion marker (`assistant_message_template`) is `[/INST]`, which immediately precedes the assistant
-  content, and the span ends at `</s>`. The hub template adds its default system prompt to every conversation
-  that has none, including those from UltraChat and Tulu-3, and that prompt contains the day's date, so the
-  same row renders differently on another day. The template also refuses an empty assistant turn, but the
-  preference trainers drop a pair with an empty reply before any template is applied
-  ([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so the preference recipes
-  use the Tulu-3 mixture as published.
+- The LoRA recipe targets the language model with a regex. A list of names like `q_proj`, …, `down_proj` also matches Pixtral's attention and feed-forward layers, which is 168 more modules on both releases, and `all-linear` would also match the tower and the projector. The recipe uses `.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))`.
+- The recipes keep `packing: false`, because that is how they were measured. Packed documents are kept separate on a `ministral3` tower (see `tests/gpu/data/test_family_packing_isolation.py --family ministral3`), so you can turn packing on for a text run.
+- The recipes set `use_liger_kernel: false`, because Liger has no applier for this class. With Liger on, a run only logs a warning.
+- The completion marker (`assistant_message_template`) is `[/INST]`, which comes immediately before the assistant content. The span ends at `</s>`. The hub template adds its default system prompt to any conversation that does not have one. This includes conversations from UltraChat and Tulu-3, and that system prompt contains the day's date, so the same row is rendered differently on another day. The template also refuses to render an empty assistant turn. However, the preference trainers drop a pair with an empty reply before any template is applied (see [Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so the preference recipes use the Tulu-3 mixture as published.
 
 ## Configs
 

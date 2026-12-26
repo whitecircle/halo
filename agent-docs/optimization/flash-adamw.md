@@ -1,8 +1,8 @@
 # FlashAdamW (Quantized Optimizer States)
 
-FlashAdamW is a drop-in replacement for AdamW that cuts per-parameter optimizer memory by about 58%, with 8-bit quantized Adam moments and a 24-bit master weight. Its Triton kernels quantize and dequantize within the update, and it matches AdamW's convergence.
+FlashAdamW is a drop-in replacement for AdamW that reduces optimizer memory per parameter by about 58%. It uses 8-bit quantized Adam moments and a 24-bit master weight. It also has Triton kernels that perform the quantization and dequantization within the update. Its convergence matches AdamW's.
 
-AdamW uses 12 bytes per parameter: an fp32 `exp_avg`, an fp32 `exp_avg_sq` and an fp32 master weight. FlashAdamW uses about 5 bytes: an int8 `exp_avg`, an int8 `exp_avg_sq` and a 3-byte master made of the bf16 parameter as the high bits and an 8-bit low-bit correction. At 20B parameters, that is 240 GB against about 100 GB of optimizer state.
+AdamW uses 12 bytes per parameter (fp32 `exp_avg`, fp32 `exp_avg_sq`, and fp32 master weight). FlashAdamW uses about 5 bytes per parameter (int8 `exp_avg`, int8 `exp_avg_sq`, and 3-byte master weight, with the bf16 parameter as the high bits and an 8-bit low-bit correction). For a 20B parameter model, that is 240 GB against about 100 GB of optimizer state.
 
 ## Usage
 
@@ -18,23 +18,25 @@ torchrun --nproc_per_node=8 \
     --optim=flash_adamw --learning_rate=1e-4 --weight_decay=0.01
 ```
 
-Both images install `flashoptim` at the locked version with the rest of `uv.lock` (the image's export carries the `flash-optimizers` extra), so `optim: flash_adamw` works there without an extra install. On a bare host, install the extra, which resolves from PyPI:
+`flashoptim` is part of both images, at the version pinned in `uv.lock`, like the rest of the lockfile (the image's export carries the `flash-optimizers` extra). So you can use `optim: flash_adamw` in either image without installing anything extra. On a bare host, you need to install the extra, which is resolved from PyPI:
 
 ```bash
 uv pip install -e ".[flash-optimizers]"   # or: pip install flashoptim
 ```
 
-Without the package, `optim: flash_adamw` raises an import error stating what to install.
+If you use `optim: flash_adamw` without the package installed, it raises an import error that says what to install.
 
-The trainer path goes through `flash_adamw_optimizer_from_args` in `halo/optimizers/flash_adamw.py`, which reads `learning_rate`, `weight_decay`, `adam_beta1`, `adam_beta2` and `adam_epsilon` from `TrainingArguments`. Only `master_weight_bits` is not read from there, so over YAML it stays at its default. To override it, call `build_flash_adamw_optimizer(model, lr=..., weight_decay=..., master_weight_bits=24)` directly. The wrapper splits the parameters into two weight-decay groups: `decay_parameters` get `weight_decay` and the rest get `0.0`.
+When the trainer builds the optimizer, it calls `flash_adamw_optimizer_from_args` in `halo/optimizers/flash_adamw.py`. That function reads `learning_rate`, `weight_decay`, `adam_beta1`, `adam_beta2` and `adam_epsilon` from `TrainingArguments`. The one parameter it does not read from there is `master_weight_bits`, so over YAML that stays at its default. To override it, call `build_flash_adamw_optimizer(model, lr=..., weight_decay=..., master_weight_bits=24)` yourself. The wrapper splits the parameters into two groups with different weight decay: `decay_parameters` get `weight_decay` and the rest get `0.0`.
 
 The defaults of `build_flash_adamw_optimizer` are `lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8`, `weight_decay=0.01` and `master_weight_bits=24`. A `master_weight_bits` of 24 is bf16 plus an 8-bit correction, 32 is full fp32, and `None` keeps no master weights.
 
 ## Benchmark
 
-FlashAdamW uses 8.6% less peak memory than `torch.optim.AdamW(fused=True)` over the same bf16 parameters with bf16 states, but its optimizer step takes about 5 ms longer to quantize and dequantize the states. These numbers come from the optimizer micro-benchmark on B300, Halo 1.1.0 or earlier, with `tests/gpu/optimizers/bench_muon.py --hidden 4096 --layers 8` on a synthetic FFN. [Muon → Benchmark](muon-optimizer.md#benchmark) compares AdamW, AdamWBF16 and Muon at the same shape.
+Over the same bf16 parameters with bf16 states, FlashAdamW uses 8.6% less peak memory than `torch.optim.AdamW(fused=True)`, but its optimizer step takes about 5 ms longer, due to the time it takes to quantize and dequantize the states.
 
-One long-context run took about 50 s per step on FlashAdamW against about 34 s on the default `optim`, which `bf16: true` resolves to AdamWBF16 (GLM-4.7-Flash `ep8`, 32k-token rows, Halo 1.1.0 or earlier). What makes up the difference was not measured.
+These numbers come from the optimizer micro-benchmark on B300, with Halo 1.1.0 or earlier, using `tests/gpu/optimizers/bench_muon.py --hidden 4096 --layers 8` on a synthetic FFN. [Muon → Benchmark](muon-optimizer.md#benchmark) compares AdamW, AdamWBF16 and Muon at the same shape.
+
+In one long-context run, FlashAdamW took about 50 s per step, compared with about 34 s on the default `optim`, which `bf16: true` resolves to AdamWBF16 (GLM-4.7-Flash `ep8`, 32k-token rows, Halo 1.1.0 or earlier). What makes up this difference was not measured.
 
 A real-model benchmark lives in `tests/gpu/optimizers/bench_muon_qwen3_5.py` (Qwen3.5-2B).
 
@@ -49,15 +51,17 @@ A real-model benchmark lives in `tests/gpu/optimizers/bench_muon_qwen3_5.py` (Qw
 
 ## Compatibility
 
-Every distributed trainer accepts `optim: flash_adamw`, and it works with gradient checkpointing and FSDP2. `flashoptim` steps each parameter separately and unwraps DTensors to their local shard before running the kernel, so it can handle a weight-decay group that mixes FSDP2 or TP DTensors with the plain rank-local tensors of EP and `fp32_non_ep_params`. `examples/sft/laguna/laguna-s-2.1-ultrachat-ep.yaml` runs it at `expert_parallel_size: 8`.
+You can use `optim: flash_adamw` on any distributed trainer. It supports gradient checkpointing and FSDP2. `flashoptim` steps each parameter separately and unwraps DTensors down to their local shards before running the kernel, which means it can handle weight-decay groups that mix FSDP2 or TP DTensors with the plain rank-local tensors from EP and `fp32_non_ep_params`. See `examples/sft/laguna/laguna-s-2.1-ultrachat-ep.yaml` for a recipe that runs it with `expert_parallel_size: 8`.
 
-Pipeline parallelism refuses it at trainer construction (`reject_pp_named_optimizer`), as no PP run validates it. Setting `bf16_optimizer: true` alongside it also raises ([AdamWBF16 → Usage](bf16-optimizer.md#usage)). `tests/gpu/optimizers/test_flash_adamw.py` covers one GPU: creation, loss descent, decay filtering, memory savings and a bit-exact state-dict round-trip. `test_flash_adamw_parallel.py` runs two GPUs through the trainer: EP2 with a mixed DTensor and plain group, FSDP2, and the uneven-shard save refusal.
+Pipeline parallelism refuses this optimizer when the trainer is created (see `reject_pp_named_optimizer`), as no PP run validates it. Setting `bf16_optimizer: true` in addition also raises (see [AdamWBF16 → Usage](bf16-optimizer.md#usage)).
 
-Because `flashoptim`'s fused kernel takes no device skip flag, the [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) reads the gradient norm back before every FlashAdamW step and skips a non-finite one on the host. FlashAdamW therefore keeps the one host sync per step that AdamWBF16 and Muon avoid.
+`tests/gpu/optimizers/test_flash_adamw.py` tests a single GPU. It checks that the optimizer can be created, that the loss goes down, that the decay filtering works, that it saves memory and that the state dict round-trips bit-exactly. `test_flash_adamw_parallel.py` runs on two GPUs through the trainer and tests EP2 with a mixed DTensor and plain group, FSDP2 and the refusal to save uneven shards.
 
-`flashoptim`'s fused Triton update writes through raw pointers ATen never sees, so it leaves each parameter's version counter where it was. After every optimizer step, the low-precision weight caches advance the counters of the weights they hold ([Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path)).
+`flashoptim`'s fused kernel has no device skip flag, so the [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) reads the gradient norm back before every FlashAdamW step and skips a non-finite one on the host. FlashAdamW therefore keeps the one host sync per step that AdamWBF16 and Muon avoid.
 
-**An unevenly sharded parameter fails the first checkpoint.** `flashoptim`'s `state_dict` refuses any FSDP2 DTensor parameter whose sharded dimension is not divisible by the mesh size, so the trainer's all-or-nothing shard save raises at the first checkpoint, though training itself is unaffected. `_warn_if_uneven_shards` (`halo/optimizers/flash_adamw.py`) warns when the optimizer is built. Set `save_only_model: true` for weights-only checkpoints, or keep optimizer state by picking dimensions divisible by the shard world or another `optim`.
+The fused Triton update in `flashoptim` writes through raw pointers that ATen never sees, so it doesn't advance the version counters of the parameters. The low-precision weight caches do that for the weights they hold, after each optimizer step ([Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path)).
+
+**An unevenly sharded parameter fails the first checkpoint.** `flashoptim`'s `state_dict` refuses any FSDP2 DTensor parameter where the sharded dimension is not divisible by the mesh size, so the trainer's all-or-nothing shard save raises at the first checkpoint, even though training is unaffected. `_warn_if_uneven_shards` (`halo/optimizers/flash_adamw.py`) already warns when the optimizer is built. If you only need the weights, set `save_only_model: true`. To keep the optimizer state, either choose dimensions that are divisible by the shard world, or use a different `optim`.
 
 ## References
 

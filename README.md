@@ -202,23 +202,21 @@ torchrun --nproc_per_node=8 scripts/training/sft.py \
 
 ### Coding agents
 
-The training images ship repo-specific agent skills (discoverable by Claude Code and Codex; add
-`--build-arg INSTALL_CLAUDE_CODE=1` to bake the CLI into the image) for [launching jobs](skills/launch),
-[choosing parallelism settings](skills/parallelism), [debugging distributed runs](skills/debug), [adding models](skills/add-model), [managing checkpoints](skills/checkpoints),
-[preparing data](skills/data), [optimizing throughput](skills/optimize), [setting up RL](skills/rl-setup),
-[writing tests](skills/write-tests), [keeping docs current](skills/docs), [writing for people](skills/voice)
-and [making figures](skills/visuals).
+The training images ship agent skills that are specific to this repository, and Claude Code and Codex can discover them. To bake the Claude Code CLI into the image as well, add `--build-arg INSTALL_CLAUDE_CODE=1` to the build.
+
+The skills cover [launching jobs](skills/launch), [choosing parallelism settings](skills/parallelism), [debugging distributed runs](skills/debug), [adding models](skills/add-model), [managing checkpoints](skills/checkpoints), [preparing data](skills/data), [optimizing throughput](skills/optimize), [setting up RL](skills/rl-setup), [writing tests](skills/write-tests), [keeping docs current](skills/docs), [writing for people](skills/voice) and [making figures](skills/visuals).
 
 <br/>
 
 ## Documentation
 
-We keep two versions of the docs, depending on whether or not you're AI:
+The docs come in two versions, and which one to read depends on whether or not you're AI:
 
-- **[`human-docs/`](human-docs/README.md)**: shorter, task-oriented guides for installing, configuring,
-  and running Halo.
-- **[`agent-docs/`](agent-docs/README.md)**: the full technical reference, written for coding agents,
-  covering model integrations, parallelism, optimization internals, infrastructure, and troubleshooting.
+- **[`human-docs/`](human-docs/README.md)** has shorter, task-oriented guides for installing,
+  configuring and running Halo.
+- **[`agent-docs/`](agent-docs/README.md)** is the full technical reference. It is written for coding
+  agents and covers model integrations, parallelism, optimization internals, infrastructure and
+  troubleshooting.
 
 If you want the details, you can read the full reference too.
 
@@ -281,8 +279,9 @@ rate for its first 20 or so steps.
 
 ### Against other frameworks
 
-Full-parameter SFT on UltraChat 200k packed into rows of exactly 64k or 128k tokens with documents isolated, the same rows
-for every framework. Each cell is tok/s/GPU (peak GiB); † is an nvidia-smi peak, which reads higher than the others.
+Every framework ran full-parameter SFT on the same rows: UltraChat 200k, packed into rows of exactly 64k or
+128k tokens with documents isolated. Each cell is tok/s/GPU (peak GiB); † marks an nvidia-smi peak, which
+reads higher than the others.
 
 | Model, tokens per row | Halo 1.2.0 | Megatron Bridge | TRL 1.17.1 | NeMo AutoModel 0.7.0 |
 |---|---:|---:|---:|---:|

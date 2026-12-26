@@ -2,11 +2,13 @@
 
 ## GPU split
 
-The trainer GPUs must not overlap the server's, because NCCL needs a distinct device for every rank of the sync
-group. Nothing checks this up front, so use `CUDA_VISIBLE_DEVICES` to keep them apart. The compose files put the
-server on GPU 7 (`docker-compose.vllm.yml` puts its trainer on 0–6). If they overlap, or a server never joins, group
-formation fails in `init_communicator()` at the `HALO_WEIGHT_SYNC_FORMATION_TIMEOUT_SECONDS` deadline (120 s) on
-either engine. The INFO line logged just before that names the trainer device.
+The trainer GPUs must not be the same GPUs that the server uses, since every rank of the sync group needs a
+distinct device for NCCL to work. This is not checked up front, so use `CUDA_VISIBLE_DEVICES` to keep them
+apart. In the compose files, the server is on GPU 7 (and the trainer in `docker-compose.vllm.yml` is on 0–6).
+
+If they overlap, or a server never joins, group formation fails in `init_communicator()` on either engine, at
+the `HALO_WEIGHT_SYNC_FORMATION_TIMEOUT_SECONDS` deadline (120 s). The INFO line right before this failure
+names the trainer device.
 
 ## Rollout backend
 
@@ -81,49 +83,48 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 torchrun --nproc_per_n
 
 ## Expert parallelism group size
 
-Dense models and `ep1` configs (no expert distribution) skip this. Set `expert_parallel_size` to the trainer-GPU count
-to form one DeepEP dispatch group, as the recipes do. `ep_size: 2` also runs as several 2-rank groups, and node-local
-groups repeat across NVLink domains. Within one domain, a group larger than `ep_size: 2` but narrower than the domain is
-rejected at config time: `ep4` on 4 trainer GPUs passes, but on 8 it does not
+You can skip this if you are training a dense model or an `ep1` config (no expert distribution). Otherwise,
+set `expert_parallel_size` to the number of trainer GPUs. This forms one DeepEP dispatch group, as the recipes
+do. `ep_size: 2` also runs as several 2-rank groups, and node-local groups repeat across NVLink domains.
+Within a single domain, a group that is larger than `ep_size: 2` but narrower than the domain is rejected at
+config time. `ep4` passes on 4 trainer GPUs, but not on 8
 ([DeepEP](../../infrastructure/deepep.md#reliable-ep-group-shapes)).
 
-- `ep_size: 8` needs 9 GPUs or a second node, since the server holds one.
-- ZeRO-3 (`fsdp_reshard_after_forward: true`) is rejected wherever an expert-distribution group exists, because
-  its backward all-gather races the DeepEP combine. It only runs at `ep_size: 1` with no expert TP, and not
-  alongside attention TP with data parallelism
+- `ep_size: 8` requires 9 GPUs or a second node, because the server takes one.
+- ZeRO-3 (`fsdp_reshard_after_forward: true`) is rejected anywhere there is an expert-distribution group,
+  because its backward all-gather races the DeepEP combine. It only runs at `ep_size: 1` with no expert TP,
+  and not alongside attention TP with data parallelism
   ([ZeRO-2 vs ZeRO-3](../../parallelism/data-parallelism.md#zero-2-vs-zero-3-reshard_after_forward)).
-- With `beta > 0` and no PEFT, the script loads a frozen reference model. It loads the reference the same way as the
-  policy (run dtype, `model_revision`, attention, `reset_sinks`), from `model_name_or_path` and never from a resume
-  checkpoint, and passes it to TRL in place of TRL's fp32 copy
-  ([Online GRPO](../grpo/online.md#grpo-objective-for-verifiable-rewards)). Every rank holds an unsharded dense
-  replica, which is refused before it loads if it exceeds half the free GPU memory or 80% of the node's available
-  host RAM across its ranks ([sizing](../grpo/online.md#grpo-objective-for-verifiable-rewards)). To avoid holding a
-  reference, use `beta: 0`, or `use_peft: true` with an attention target off TP (which refuses adapters).
+- With `beta > 0` and no PEFT, the script loads a frozen reference model and passes it to TRL instead of TRL's
+  own fp32 copy ([Online GRPO](../grpo/online.md#grpo-objective-for-verifiable-rewards)). It loads the
+  reference the same way as the policy (run dtype, `model_revision`, attention, `reset_sinks`), from
+  `model_name_or_path`, never from a resume checkpoint. Every rank holds an unsharded dense copy of the
+  reference. If this copy exceeds half of the free GPU memory, or 80% of the available host RAM on the node
+  across its ranks, it is refused before it loads
+  ([sizing](../grpo/online.md#grpo-objective-for-verifiable-rewards)). To avoid holding a reference, use
+  `beta: 0`, or `use_peft: true` with an attention target off TP (which refuses adapters).
 
 ## Weight synchronization
 
-A forced sync happens at train-begin, after the resume restore and before the first rollout or `eval_on_start`.
-Prefetch also starts there, so no rollout uses pre-restore weights. Later syncs happen at the start of a step, before
-that round's generation.
+A sync is forced at train-begin, after the resume restore and before the first rollout or `eval_on_start`.
+This is also where prefetch starts, so no rollout uses pre-restore weights. After that, a sync happens at the
+start of a step, before the generation in that round.
 
-- `sync_weights_every_n_steps` (default `1`) trades freshness for pause time. On slow environments, sync every 2–4
-  steps.
-- `rollout_group_port` (default `51216`, either backend) is bound on the trainer host, one listener per server, so two servers on the same port collide even on different hosts. With several servers, it is the base: an entry with no `group_port` binds `rollout_group_port + index`, or its own kernel-assigned port if the base is `0` (under `single_group` it is the one port of the one group). TRL's `vllm_group_port` is refused here, though Online GRPO reads it.
-- An error on any rank raises on all ranks together, at startup and on every push. The exception is an engine
-  restarted between syncs, where the client reconnects and re-sends, with a warning
-  ([Streaming and quiesce](../../infrastructure/rollout-servers.md#streaming-and-quiesce)).
-- Each EP layer's expert gather assembles the full expert set on the forwarding rank alone, which also holds the
-  layer issued ahead (`HALO_WEIGHT_SYNC_GATHER_AHEAD`, 1 by default). That rank's peak therefore scales with total
-  expert count, not `ep_size` ([Streaming and quiesce](../../infrastructure/rollout-servers.md#streaming-and-quiesce)).
+- `sync_weights_every_n_steps` (default `1`) trades the freshness of the rollout weights against pause time. If your environment is slow, sync every 2–4 steps.
+- `rollout_group_port` (default `51216`, either backend) is the port the trainer binds on its host, one listener per server, so two servers on the same port collide even if they are on different hosts. If you have several servers, it is the base port: an entry with no `group_port` binds `rollout_group_port + index`, or its own kernel-assigned port if the base is `0` (under `single_group`, it is the one port of the one group). TRL's `vllm_group_port` is refused here, although Online GRPO reads it.
+- If there is an error on any rank, all ranks raise together, both at startup and on every push. The exception is an engine that is restarted between syncs, in which case the client reconnects and re-sends the weights, with a warning (see [Streaming and quiesce](../../infrastructure/rollout-servers.md#streaming-and-quiesce)).
+- Each EP layer's expert gather assembles the full expert set on the forwarding rank alone, and that rank also holds the layer that was issued ahead (`HALO_WEIGHT_SYNC_GATHER_AHEAD`, 1 by default). Its peak memory therefore scales with the total number of experts, not with `ep_size` (see [Streaming and quiesce](../../infrastructure/rollout-servers.md#streaming-and-quiesce)).
 
 ## Multiple servers and prefetch
 
-Prefetch rolls out the next rounds while the current one trains, so each round trains `prefetch_depth` rounds stale
-(one optimizer step each at the default `steps_per_generation`), and the
-[importance sampling correction](objective.md#importance-sampling-correction) covers the lag. With `enable_prefetch`
-unset, prefetch is on for two or more servers and off for a single one (`rollout_server_url`, default
-`http://localhost:8000`, or a one-entry `rollout_server_configs`), where the step stays serial with no weight lag.
-`true` prefetches on a single server too, and `false` never prefetches.
+Prefetch rolls out the next rounds while the current round is still training. Each round is therefore trained
+`prefetch_depth` rounds stale, one optimizer step per round at the default `steps_per_generation`. The
+[importance sampling correction](objective.md#importance-sampling-correction) covers this lag.
+
+With `enable_prefetch` unset, prefetch is on when you have two or more servers and off when you have a single
+one (`rollout_server_url`, default `http://localhost:8000`, or a one-entry `rollout_server_configs`). With it
+off, the step stays serial, with no weight lag. Setting it to `true` enables prefetch on a single server too,
+and `false` never prefetches.
 
 ```yaml
 rollout_server_configs:
@@ -131,19 +132,20 @@ rollout_server_configs:
   - {url: "http://localhost:8001", group_port: 51217}
 ```
 
-- `rollout_sync_topology: single_group` forms one weight-sync group over every server and broadcasts each chunk once.
-  The default, `per_server`, sends each chunk to each server over its own group. `auto` picks `single_group` when two or
-  more servers report the same model and the same weight-loading flags
-  ([One group over every server](../../infrastructure/rollout-servers.md#one-group-over-every-server)). `single_group`
-  takes one `rollout_group_port` and no per-entry `group_port`. Online GRPO talks to one server, so it has no such
-  field.
-- With `rollout_adapter_sync: true` (LoRA), only the adapter is sent and nothing is paused. A round in flight
-  finishes on the adapter version it started with, and rounds drawn later use the newest. SGLang takes one base
-  push first. vLLM serves it for Inkling 2 with `rollout_adapter_dir` and takes no push
+- The default topology, `per_server`, sends each chunk to each server over its own group.
+  `rollout_sync_topology: single_group` forms one group for weight syncing over all servers and broadcasts
+  each chunk once. `auto` picks `single_group` when there are two or more servers that report the same model
+  and the same weight-loading flags
+  ([One group over every server](../../infrastructure/rollout-servers.md#one-group-over-every-server)).
+  `single_group` takes one `rollout_group_port` and no per-entry `group_port`. Online GRPO does not have this
+  field, because it talks to one server.
+- If you set `rollout_adapter_sync: true` (LoRA), only the adapter is sent, and nothing is paused. A round in
+  flight finishes with the adapter version it started with, but rounds drawn later use the newest version.
+  SGLang takes one base push first. vLLM serves it for Inkling 2 with `rollout_adapter_dir` and takes no push
   ([Adapter sync](../../infrastructure/rollout-servers.md#adapter-sync)).
-- Every push pauses all servers at once. The rounds in flight wait for the push to finish, then resume under the new
-  weights with the tokens they hold (vLLM freezes them, SGLang requeues them), so one server can overlap a round with
-  the update the same way several can.
+- Every push pauses all servers at the same time. Rounds in flight wait for the push to complete, and then
+  resume under the new weights with the tokens they already have (vLLM freezes them, SGLang requeues them).
+  One server can therefore overlap a round with an update in the same way that several servers can.
 - Prefetch runs `prefetch_depth` rounds deep (default `1`). Each step pops the oldest submitted round, then submits
   its own prompts. The worker collects all pending rounds at once and delivers them in submission order, so a round
   is trained `prefetch_depth` rounds after it was drawn.
@@ -156,24 +158,23 @@ rollout_server_configs:
   above `1` is refused when prefetch is off, and the error names `enable_prefetch: false` or the opt-in a
   one-server run left unset.
 
-`async/prefetch_hit_rate` tells you which phase bounds the step, not whether the servers are healthy. On a short
-single-turn environment it should approach 1. If it is below about 0.8, add servers or raise `max_concurrent_rollouts`
-or `rollout_actor_budget`. On a multi-turn environment the round takes longer than the update, so it sits near 0 at
-`prefetch_depth: 1`, and a deeper pipeline raises it.
+`async/prefetch_hit_rate` is not a health signal for your servers, but it does tell you which phase bounds the
+step. On a short single-turn environment, the hit rate should approach 1. If you get something below about
+0.8, add servers or raise `max_concurrent_rollouts` or `rollout_actor_budget`. On a multi-turn environment,
+the round takes longer than the update, so you get a hit rate near 0 at `prefetch_depth: 1`. A deeper pipeline
+raises it.
 
 ### Prefetch across a resume
 
-A checkpoint stores each rank's submitted-but-untrained rounds, oldest first, as `prefetch_pending-<rank>-of-<world>.pt`, and a resume resubmits them in that order before its first round. The same file also holds the run's halting counters, so a resume at a different world size, or from a checkpoint with no file, restarts their patience at zero and logs it.
+A checkpoint stores the submitted-but-untrained rounds of each rank, oldest first, as `prefetch_pending-<rank>-of-<world>.pt`. On resume, those are resubmitted in that order before the first round.
 
-- A save on a generation boundary (every save by default, since `steps_per_generation` equals the accumulation steps) resumes onto the batches an uninterrupted run would train. A save inside a round that feeds several optimizer steps resumes at the same micro-step of it, on the round the resume collects first: without prefetch, a new rollout of the same prompts, and with prefetch, the oldest resubmitted round ([Data loading](../../parallelism/data-loading.md#per-trainer-sampling)). Under prefetch, the resume also submits the batch it starts on, whose prompts the newest resubmitted round already holds, so those prompts are trained on twice.
-- If you resume under a smaller `prefetch_depth`, the oldest rounds that fit in the new depth are resubmitted,
-  with a warning, and the newer ones are not trained. If you resume under a larger one, the run starts with cold
-  rounds until the pipeline is full.
-- If there is no file for this world size, or it was drawn under another group size, round size or DP slice,
-  the resume starts with cold rounds: those batches are skipped and the next ones train twice.
-- Under TP or ETP, only the leader of each group prefetches. A follower's file holds no rounds, and a resume gives it
-  none to resubmit, even if the checkpoint's file held some.
-- If a file is present on only some ranks (a non-shared filesystem under a different rank-to-node placement, or a torn copy), the resume raises. Resume with the same placement that saved it, or delete the `prefetch_pending-*` files for cold rounds, which also resets the halting counters the files carry.
+The same file also stores the run's halting counters, so if you resume at a different world size, or from a checkpoint that has no such file, their patience starts over from zero, and the log says so.
+
+- By default, every save is on a generation boundary, since `steps_per_generation` equals the accumulation steps. Such a save resumes on the batches that an uninterrupted run would train on. A save inside a round that feeds several optimizer steps resumes on the same micro-step of it, on the first round that the resumed run collects. Without prefetch, this is a new rollout of the same prompts, and with prefetch, it is the oldest resubmitted round ([Data loading](../../parallelism/data-loading.md#per-trainer-sampling)). With prefetch, the resumed run also submits the batch it starts on, and this batch's prompts are already in the newest resubmitted round, so those prompts are trained on twice.
+- If you resume with a smaller `prefetch_depth`, the oldest rounds that fit in the new depth are resubmitted, and a warning is logged. The newer rounds are not trained on. If you resume with a larger `prefetch_depth`, the run starts with cold rounds until the pipeline is full.
+- The resumed run starts with cold rounds if there is no file for this world size, or if the file was drawn for a different group size, round size or DP slice. Those batches are skipped, and the next batches are trained on twice.
+- Under TP or ETP, only the leader of each group does the prefetching. A follower's file has no rounds in it, and on resume it is given none to resubmit, even if the file in the checkpoint had some.
+- The resume raises if a file is present on only some ranks (a non-shared filesystem under a different rank-to-node placement, or a torn copy). Resume with the same placement you saved with, or delete the `prefetch_pending-*` files for cold rounds. That also resets the halting counters in the files.
 
 ![One rollout server (compose default, prefetch unset): the push pauses the engine, so step time is sync + round + update](../../assets/diagrams/environmental_grpo_single_server.png)
 
@@ -181,25 +182,26 @@ A checkpoint stores each rank's submitted-but-untrained rounds, oldest first, as
 
 ## Multi-node
 
-Point `ray_address` at the cluster head ([Ray Cluster](../../infrastructure/ray.md#multi-node)) and give each
-inference node its own `rollout_server_configs` entry and `group_port`, plus `group_host` where the trainer's routable
-address differs per server.
+Set `ray_address` to the cluster head ([Ray Cluster](../../infrastructure/ray.md#multi-node)). Each inference
+node gets its own `rollout_server_configs` entry and `group_port`. Also set `group_host` where the trainer's
+routable address differs per server.
 
-- Use resolvable host names. A loopback URL is refused at startup when the run spans several nodes, because each node
-  would reach a different engine or none, and only the forwarding rank's node takes weight pushes. A single-node launch
-  keeps its loopback URL only while its Ray cluster has no other live node, since actors can be placed on any node in
-  the cluster.
-- On a local Ray, `rollout_actor_budget` is a per-node budget, split over the node's rollout ranks. On a shared one it
-  is the cluster-wide total, split over every rollout rank. Actors are soft-pinned to the rank's node
-  ([pool sizing](../../infrastructure/ray.md#pool-sizing)).
-- The trainer's NCCL address must be routable from the serving nodes. By default it is the trainer's address on the
-  route to each server. If the server cannot dial that back (NAT, asymmetric routing), set `VLLM_GROUP_HOST` or
-  `SGLANG_GROUP_HOST` ([Group rendezvous](../../infrastructure/rollout-servers.md#group-rendezvous)).
-- The sync runs over EFA when both sides use their EFA overlays
-  ([Servers on other nodes](../../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)), otherwise
-  over sockets.
-- When both sides share one host, run the trainer container with `--network=host` too, or `localhost:8000` resolves
-  inside its own namespace.
+- Use resolvable host names. If your run spans several nodes, a loopback URL is refused at startup, because
+  then each node would reach a different engine or none, and only the node of the forwarding rank takes weight
+  pushes. A single-node run keeps its loopback URL only while its Ray cluster has no other live node, because
+  actors can be placed on any node in the cluster.
+- On a local Ray, `rollout_actor_budget` is a per-node budget that is split over the rollout ranks on the
+  node. On a shared Ray, it is the cluster-wide total, split over every rollout rank. Actors are soft-pinned
+  to the node of their rank ([pool sizing](../../infrastructure/ray.md#pool-sizing)).
+- The trainer's NCCL address must be routable from the serving nodes. By default, this is the trainer's
+  address on the route to each server. If the server cannot dial this address back (NAT, asymmetric routing),
+  set `VLLM_GROUP_HOST` or `SGLANG_GROUP_HOST`
+  ([Group rendezvous](../../infrastructure/rollout-servers.md#group-rendezvous)).
+- The sync uses EFA if both sides are using their EFA overlays
+  ([Servers on other nodes](../../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)), and sockets
+  otherwise.
+- If both sides are on the same host, run the trainer container with `--network=host` as well, or
+  `localhost:8000` resolves inside its own namespace.
 
 ![Two-node topology: trainer and Ray actors on node 1, rollout server on node 2](../../assets/diagrams/multi_node_separate_inference.png)
 

@@ -33,61 +33,66 @@ rejected at config time, before any rank math runs.
 
 ## Known limitations
 
-For Online GRPO and Async GRPO with Environments, RL weight sync stages one chunk on the forwarding
-rank's GPU. The NCCL weight-sync client (`halo/weight_sync/`) stages each un-sharded policy weight on
-the sync GPU and streams it to the engine in byte-bounded chunks (`HALO_WEIGHT_SYNC_CHUNK_MB`, 1 GiB).
-It never stages the whole model and never goes through host RAM.
+For Online GRPO and Async GRPO with Environments, the RL weight sync stages one chunk at a time on the
+forwarding rank's GPU. The NCCL weight-sync client in `halo/weight_sync/` puts each un-sharded policy
+weight on the sync GPU and streams it to the engine in chunks with a byte bound
+(`HALO_WEIGHT_SYNC_CHUNK_MB`, 1 GiB). The client never stages the whole model and never goes through
+host RAM.
 
-The forwarding rank's peak is the assembled EP layer being sent plus the chunk, the largest tensor's
-snapshot and the engine path's buffers. Each is at least the chunk budget and grows past it only when a
-tensor exceeds it, as a fused expert pair does on a 100B+ MoE
-([Rollout Servers](../infrastructure/rollout-servers.md#weight-sync)). The sync is limited by the
-fabric behind one GPU (its NICs over EFA) and by the fan-out from one producer (see the limitations
-table).
+At its peak, the forwarding rank holds the assembled EP layer that is being sent, plus the chunk, the
+largest tensor's snapshot and the engine path's buffers. Each of the last three is about the size of
+the chunk budget, and it grows beyond that only when a tensor is larger than the budget, like a fused
+expert pair on a 100B+ MoE ([Rollout Servers](../infrastructure/rollout-servers.md#weight-sync)).
 
-Checkpoint saving is synchronous: training pauses for each gathered save, and there is no async save.
-Every gathered save streams, EP layer by layer and FSDP2, CP and TP chunk by chunk through the shared
-writer, so they are all bounded by write throughput rather than by host RAM. The EP save uses one rank
-per node (`HALO_CHECKPOINT_WRITERS_PER_NODE`), so a multi-node shared-filesystem save scales with the
-node count. The FSDP2, CP and TP saves use one writer. `HALO_CHECKPOINT_WRITE_THREADS` is an opt-in that
-overlaps the save rank's part writes with the next chunk's gather inside that pause
-([Checkpoints](checkpoints.md)).
+What limits the sync is the fabric behind one GPU (its NICs over EFA) and the fan-out from one producer
+(see the limitations table).
 
-The parallel-write mode only covers pure-EP layouts. `save_sharded_ep` requires a single EP group spanning
-all ranks, so `ep_group_size == world_size`, which is the shape that `ep16`/`ep32`/`ep64 --ep_scope=global`
-run. On multi-node it also requires a shared output filesystem. `reject_unmergeable_ep_sharded_save`
-refuses replicated-EP layouts (multiple EP groups), ETP, CP and expert LoRA. Dense, FSDP2, CP and TP have
-no parallel-write mode.
+There is no async save. Checkpoint saving is synchronous, so training pauses for each gathered save. All
+of these saves stream through the shared writer, EP layer by layer and FSDP2, CP and TP chunk by chunk,
+so what bounds them is write throughput and not host RAM.
 
-`merge_ep_shards.py` reassembles the artifact by streaming group by group, so peak host RAM is one
-merged MoE layer plus the output shard being filled and one per write thread, not the model.
-`--delete_input_shards` removes the per-rank shards once the merged checkpoint is complete.
+The EP save uses one rank per node (`HALO_CHECKPOINT_WRITERS_PER_NODE`), so saving to a shared
+filesystem from multiple nodes scales with the number of nodes. The FSDP2, CP and TP saves use a single
+writer. `HALO_CHECKPOINT_WRITE_THREADS` is an opt-in that overlaps the save rank's part writes with the
+gather of the next chunk, inside the training pause ([Checkpoints](checkpoints.md)).
 
-Optimizer state does not go through these writers, since each rank saves its own shard, but it does pass
-through host RAM, about 60 GB per rank at 120B/EP8 with AdamWBF16. A save holds its copy from the
-`cpu_offload` to the end of its shard write, and is throttled by the node's `max_concurrent_loading`.
-That comes to about 240 GB per 8-GPU node with the default 4, or 480 GB with `0`. A resume reads under
-the same throttle, but every rank keeps its copy until the collective apply, so a node holds all of them
-at any setting, about 480 GB. Check free host RAM before resuming.
+Parallel-write saving only works for pure-EP layouts. `save_sharded_ep` requires a single EP group that
+spans all ranks, so `ep_group_size == world_size`, which is the shape you get with
+`ep16`/`ep32`/`ep64 --ep_scope=global`. On multi-node, the output filesystem must also be shared.
+Replicated-EP layouts (multiple EP groups), ETP, CP and expert LoRA are refused by
+`reject_unmergeable_ep_sharded_save`, and dense, FSDP2, CP and TP have no parallel-write mode.
 
-If your layout does not qualify for `save_sharded_ep`, tune `save_steps`. At 400B a gathered save writes
-about 800 GB per checkpoint through the writers above, so budget it against your write bandwidth.
-`save_only_model: true` drops the optimizer shards, but the weights still go through these writers.
+You reassemble the artifact with `merge_ep_shards.py`. It streams group by group, so peak host RAM is not
+the model but one merged MoE layer, plus the output shard being filled and one per write thread. Pass
+`--delete_input_shards` to remove the per-rank shards once the merged checkpoint is complete.
+
+The optimizer state does not go through these writers, because each rank saves its own shard of it. It
+does go through host RAM, and at 120B/EP8 with AdamWBF16 that is about 60 GB per rank.
+
+A save holds on to its copy from the `cpu_offload` until the end of its shard write, and it is throttled
+by the node's `max_concurrent_loading`. With the default of 4, that is about 240 GB per 8-GPU node, and
+with `0` it is 480 GB. A resume reads under the same throttle, but there every rank keeps its copy until
+the collective apply, so a node holds all of them, about 480 GB, whatever the setting. Check the free
+host RAM before you resume.
+
+If your layout can't use `save_sharded_ep`, tune `save_steps`. A gathered save at 400B writes about 800
+GB per checkpoint through the writers above, so budget it against your write bandwidth. You can set
+`save_only_model: true` to drop the optimizer shards, but the weights still go through these writers.
 
 | Limitation | Impact | Workaround / status |
 |------------|--------|--------------------|
 | **Dense load is whole-model per GPU** | Plain FSDP2 and DDP load the whole model onto every GPU before the wrap shards it, so a dense model must fit on one GPU at its load dtype; `fsdp_reshard_after_forward` does not change the load. | Run TP node-local, so its HF-native `tp_plan` load shards the model as it loads ([Data Parallelism](../parallelism/data-parallelism.md#fsdp2-strategy-by-mode)). A [PP-registered family](../parallelism/pipeline-parallelism.md#model-support) also loads per stage. |
 | **From-scratch draws the whole model on some routes** | Some layouts draw the whole model on every rank's CPU first ([which](../training-methods/pretraining.md#random-initialization)), so the model must fit in each rank's host memory. Only `scripts/training/sft.py` threads the flag through. | Use lazy EP or PP, or build the random-init checkpoint once outside the job ([Pre-training](../training-methods/pretraining.md#a-random-init-checkpoint-ahead-of-the-job)), or use **continued** pre-training by loading a small/seed checkpoint, which works in every mode. |
-| **Streaming (on-the-fly) datasets** | The data pipeline reads a corpus from disk, either as a materialized dataset, as its per-rank shards, or as datatrove token files. It does not stream an infinite corpus. | Use **pre-tokenized sharded datasets** (`scripts/before_training/prepare_dataset.py` + `--num_shards`). Each rank loads only its shards, so this scales to very large corpora. Set `--num_shards` to a multiple of the data-parallel degree (`>= data_parallel_size`; `k×world_size` is safe). A train split with fewer shards than DP ranks hard-errors. Or train datatrove token folders in place with `token_sources` ([Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders)). Checkpoint the model often (`save_steps`) so you can restart. |
-| **Exact resume requires same world size + layout** | All sharded modes (FSDP2 DP, EP, EP+CP, EP+TP, EP+ETP, CP, PP, pure TP) save per-rank optimizer shards. A topology fingerprint gates the restore, so shards saved on one GPU count or parallelism shape cannot be remapped onto another (no resharding / elastic). | Resume on the same world size and layout to get the exact optimizer state. If the fingerprint doesn't match, or you set `save_only_model: true`, you get a warm restart: the weights, LR schedule, and trainer step still resume, and only the Adam moments are reinitialized. Under PP, a mismatch or a different layer split raises instead, since stage-local names would put the moments on the wrong layers. The weights themselves are topology-free. Every checkpoint is a standard HF model directory, so you can export and reload across topologies. |
-| **Non-shared-FS checkpoints duplicate per node** | On a non-shared output filesystem (`DIST_OUTPUT_SHARED_FILESYSTEM=0`, or the `DIST_SHARED_FILESYSTEM=0` umbrella), each node's local rank 0 writes a full checkpoint to that node's own disk; under PP a node writes only the stages it runs, and `merge_pp_stages.py` assembles them ([Per-node export](../parallelism/pipeline-parallelism.md#per-node-export)). | Use a shared FS (NFS/Lustre) to write once; otherwise this is expected. |
-| **TRL loss metrics sync per micro-batch** | TRL's DPO, KTO, GRPO and reward losses, and the GRPO term of SDPG, read their logged metrics to the host and gather them across ranks on every micro-batch (about 15 scalar all-gathers per DPO micro-batch). Halo's own losses (SFT, SMPO, offline GRPO, distillation) keep theirs on device until the log. | The right fix is upstream, keeping the metrics on device and reducing them once per log. Halo does not patch this. |
-| **Weight sync fans out from one producer** | Online and async GRPO broadcast updated weights from the trainer's forwarding rank to every rollout server. Under async GRPO's default `per_server` topology, push time grows with the number of servers, because the fan-out costs the sum of the pushes, not the slowest one. This is fine for a handful of servers, but not for a large inference fleet. | With `rollout_sync_topology: single_group`, async GRPO sends each chunk once. `auto` picks it for a fleet that qualifies ([One group over every server](../infrastructure/rollout-servers.md#one-group-over-every-server)); otherwise, keep the fleet modest. |
+| **Streaming (on-the-fly) datasets** | The data pipeline reads a corpus from disk, either as a materialized dataset, as its per-rank shards, or as datatrove token files. It does not stream an infinite corpus. | Use **pre-tokenized sharded datasets** (`scripts/before_training/prepare_dataset.py` and `--num_shards`). Each rank loads only its own shards, so this scales to very large corpora. Set `--num_shards` to a multiple of the data-parallel degree (`>= data_parallel_size`; `k×world_size` is safe). You get a hard error if a train split has fewer shards than DP ranks. You can also train datatrove token folders in place via `token_sources` ([Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders)). Checkpoint the model often (`save_steps`) so you can restart. |
+| **Exact resume requires same world size + layout** | All sharded modes (FSDP2 DP, EP, EP+CP, EP+TP, EP+ETP, CP, PP, pure TP) save per-rank optimizer shards. A topology fingerprint gates the restore, so shards saved on one GPU count or parallelism shape cannot be remapped onto another (no resharding / elastic). | The exact optimizer state can only be resumed on the same world size and layout. If the fingerprint does not match, or you set `save_only_model: true`, you get a warm restart. The weights, LR schedule and trainer step still resume, and only the Adam moments are reinitialized. Under PP, a mismatch or a different layer split raises instead, because the stage-local names would put the moments on the wrong layers. The weights themselves are topology-free. Every checkpoint is a standard HF model directory, so you can export it and reload it on a different topology. |
+| **Non-shared-FS checkpoints duplicate per node** | On a non-shared output filesystem (`DIST_OUTPUT_SHARED_FILESYSTEM=0`, or the `DIST_SHARED_FILESYSTEM=0` umbrella), each node's local rank 0 writes a full checkpoint to its own local disk. Under PP, a node only writes the stages it runs, and you combine them with `merge_pp_stages.py` ([Per-node export](../parallelism/pipeline-parallelism.md#per-node-export)). | Use a shared FS (NFS/Lustre) to write once; otherwise this is expected. |
+| **TRL loss metrics sync per micro-batch** | On every micro-batch, TRL's DPO, KTO, GRPO and reward losses, and the GRPO term of SDPG, read their logged metrics to the host and gather them across ranks. For DPO that is about 15 scalar all-gathers per micro-batch. Halo's own losses (SFT, SMPO, offline GRPO, distillation) don't do this. They keep their metrics on device until the log. | The right fix is upstream, keeping the metrics on device and reducing them once per log. Halo does not patch this. |
+| **Weight sync fans out from one producer** | Online and async GRPO both send updated weights from the trainer's forwarding rank to every rollout server. Under async GRPO's default `per_server` topology, the time to push increases as you add more servers, because the fan-out costs the sum of the pushes, not the time of the slowest one. This is not a problem for a handful of servers, but it is for a large inference fleet. | With `rollout_sync_topology: single_group`, async GRPO sends each chunk once. `auto` picks it for a fleet that qualifies ([One group over every server](../infrastructure/rollout-servers.md#one-group-over-every-server)); otherwise, keep the fleet modest. |
 | **QLoRA (bitsandbytes 4-/8-bit) + EP / TP / grouped-GEMM MoE** | The EP and grouped-GEMM loaders materialize plain de-quantized weights (the EP lazy loader streams raw tensors) and TP shards into DTensors, so bitsandbytes `Params4bit` are lost and PEFT's 4-bit adapter dispatch fails. This is rejected at model-load time in `load_distributed_model`, including an `ep_size=1` MoE run that uses only the grouped-GEMM EP layers. CP on a **dense** model is unaffected, since it uses the standard `from_pretrained` loader, but the same guard rejects a CP MoE run, because the CP loader applies the grouped-GEMM EP layers internally. | Use QLoRA under plain **DDP/FSDP** (either launcher; a MoE also needs `use_grouped_gemm: false`) or **CP on a dense model**, or **plain LoRA** (no quantization) for EP and dense pure-TP SFT. |
-| **Pipeline parallelism trains full fine-tunes on registered families** | Every adapter shape is refused, including a `PeftModel`, as are online and async GRPO, distillation, embedding, `torch_compile`, reentrant checkpointing and interleaved schedules. The bubble grows with `pp_size` at a fixed global batch. Every registered MoE family runs tiny models on the pipeline GPU tier. Of released checkpoints, the Qwen3-8B and gpt-oss-20b recipes, GLM-5.3-Flash's full fine-tune and a Qwen3-30B-A3B correctness smoke have run, as have Qwen3.5-35B-A3B and Qwen3.6-35B-A3B, and 13 steps each of Qwen3.8-Flash-Next and Nemotron 3.5 Super VL with GC on. | Train adapters without PP. Limits and the refusal list: [Pipeline Parallelism](../parallelism/pipeline-parallelism.md#rejected-combinations). |
-| **NVL72 / MNNVL rack-wide domains** | `NVLINK_DOMAIN_SIZE` makes the rack the locality unit for EP/CP/TP/ETP grouping. The fabric check (`validate_nvlink_domain_against_fabric`, run from `ParallelismConfig.__post_init__`) **raises** when a declared domain block straddles two fabric cliques, warns when the clique is wider, and no-ops where any rank cannot read its clique — it never builds groups. Ranks that disagree on the value are refused earlier in `__post_init__` (`reject_divergent_settings`). The test suite drives the path with simulated domain sizes. | Bring up a small NVLink-wide job first, and keep `NVLINK_DOMAIN_SIZE` unset on ≤8-GPU nodes. |
+| **Pipeline parallelism trains full fine-tunes on registered families** | Every adapter shape is refused, including a `PeftModel`. So are online and async GRPO, distillation, embedding, `torch_compile`, reentrant checkpointing and interleaved schedules. The bubble grows with `pp_size` at a fixed global batch. Every registered MoE family runs on the pipeline GPU tier with tiny models. Of released checkpoints, the Qwen3-8B and gpt-oss-20b recipes, GLM-5.3-Flash's full fine-tune and a Qwen3-30B-A3B correctness smoke have been run, as have Qwen3.5-35B-A3B and Qwen3.6-35B-A3B. Qwen3.8-Flash-Next and Nemotron 3.5 Super VL have each been run for 13 steps with GC on. | Train adapters without PP. Limits and the refusal list: [Pipeline Parallelism](../parallelism/pipeline-parallelism.md#rejected-combinations). |
+| **NVL72 / MNNVL rack-wide domains** | `NVLINK_DOMAIN_SIZE` makes the rack the unit of locality for grouping EP, CP, TP and ETP. The fabric check (`validate_nvlink_domain_against_fabric`) runs from `ParallelismConfig.__post_init__`. It **raises** if a declared domain block spans two fabric cliques and warns if the clique is wider than the block. The check does nothing if any rank can't read its clique, and it never builds groups. Ranks that disagree on the value are refused before this runs, earlier in `__post_init__`, via `reject_divergent_settings`. The test suite exercises this path with simulated domain sizes. | Bring up a small NVLink-wide job first, and keep `NVLINK_DOMAIN_SIZE` unset on ≤8-GPU nodes. |
 | **EP requires a de-quantized (BF16) checkpoint** | The EP path materializes experts as plain `nn.Parameter`s. The lazy EP and PP loaders decode the MXFP4 `openai/gpt-oss-*` releases (expert blocks are `uint8` on disk) to bf16 as they read them ([GPT-OSS](../models/gpt-oss.md#configs)). Any other natively-quantized MoE checkpoint fails to load: the EP patcher checks every expert tensor and raises with the workaround. A whole-model load of a gpt-oss release (TP or CP without EP, `ep_lazy_loading: false`) is left to transformers, which dequantizes it in the Halo images, so the whole decoded model is loaded per rank. | Point those configs at a BF16-dequantized checkpoint (`unsloth/gpt-oss-20b-BF16` or a locally patched BF16 export). |
-| **Tokens per rank through the DeepEP dispatch** | One rank's tokens per MoE forward are uncapped within an NVLink domain and capped at 8,192 when the EP group crosses domains. | For the cross-domain cap, use batch 1, a shorter `max_length`, or node-local EP with DP across nodes. See [Dispatch token ceiling](../infrastructure/deepep.md#dispatch-token-ceiling) and [EP over EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa) for the ceiling, where it is enforced and how to override it. |
+| **Tokens per rank through the DeepEP dispatch** | One rank's tokens per MoE forward are uncapped within an NVLink domain and capped at 8,192 when the EP group crosses domains. | To stay under the cross-domain cap, you can use batch 1 or a shorter `max_length`, or run node-local EP with DP across nodes. The ceiling, where it is enforced and how to override it are in [Dispatch token ceiling](../infrastructure/deepep.md#dispatch-token-ceiling) and [EP over EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa). |
 | **`moe_backend: mok` runs on fixed buffers** | MoK allocates its buffers once, based on the declared token budget, so every forward is padded to that budget and one that exceeds it raises on every rank. It is only supported with pure EP on Qwen3 and Qwen3.5/3.6 MoE models on B300. | Use `moe_backend: deepep`, which grows the buffer. The budget and every refusal are in [Mixture-of-Kittens backend](../parallelism/expert-parallelism.md#mixture-of-kittens-backend). |
 | **Context-parallel trainer and model limits** | CP runs only under SFT, SMPO and offline GRPO full fine-tuning; every other trainer refuses it, as do families with sequence-mixing layers or no CP wrapper. | Requirements, including the head-count rule, in [Context Parallelism](../parallelism/context-parallelism.md#requirements). |
 | **Full logits at long context** | GRPO without chunked log-probs, and SFT without fused linear cross-entropy (off by default on most families), materialize the full `[B, T, vocab]` logits, which EP does not shard. | Use `use_chunked_grpo_logprobs` ([The logits plane](../training-methods/async-grpo/performance.md#the-logits-plane)) for GRPO and, for SFT where it is not forced off, `fused_linear_cross_entropy: true` ([Liger configuration](../optimization/liger-kernels.md#configuration)). |

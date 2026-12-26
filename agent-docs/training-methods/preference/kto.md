@@ -32,15 +32,15 @@ gradient_checkpointing: true
 output_dir: checkpoints/kto-qwen3.5-9b
 ```
 
-`beta` bounds the deviation from the reference. `desirable_weight` and `undesirable_weight` re-weight the two classes when the label counts are skewed. `loss_type: apo_zero_unpaired` carries no KL term. `max_length` truncates prompt + completion, keeping the start. See [KTOConfig](../../reference/configuration-reference.md#ktoconfig-for-distributedktotrainer) for the types and defaults.
+`beta` bounds how far the policy can move from the reference. `desirable_weight` and `undesirable_weight` re-weight the two classes when the label counts are skewed. With `loss_type: apo_zero_unpaired` there is no KL term. `max_length` truncates the prompt and completion together, keeping the start. See [KTOConfig](../../reference/configuration-reference.md#ktoconfig-for-distributedktotrainer) for the types and defaults.
 
-The default `kto` loss builds each row's KL completion from its neighbors in a fixed-order batch, so TRL raises at `per_device_train_batch_size: 1` and at any `train_sampling_strategy` other than the default `sequential`. `apo_zero_unpaired` is the only exception. KTO also has no prompt cap, so a long prompt leaves fewer tokens of `max_length` for the completion.
+The default `kto` loss builds the KL completion for each row from its neighboring rows in a fixed-order batch. So TRL raises at `per_device_train_batch_size: 1`, or if `train_sampling_strategy` is anything other than the default `sequential`. The only exception is `apo_zero_unpaired`. KTO also has no prompt cap, so if a prompt is long, there are fewer tokens of `max_length` left for the completion.
 
-The reference model follows [DPO's rules](dpo.md#reference-model): PEFT, precompute under EP/TP, or a frozen copy. Under EP/TP the frozen copy is a whole dense replica per rank, and it loads with a warning. A [precompute resume](dpo.md#resuming-a-precompute-run) follows DPO's rules too. The trainer sums the policy, reference and KL sequence log-probs in fp32, but reference columns a dataset supplies keep their own precision ([DPO → Log-prob precision](dpo.md#log-prob-precision)).
+The reference model follows the same rules as in [DPO](dpo.md#reference-model): PEFT, precompute under EP/TP, or a frozen copy. If you use a frozen copy under EP/TP, it is a whole dense replica per rank, and it loads with a warning. A [precompute resume](dpo.md#resuming-a-precompute-run) also follows DPO's rules. The trainer sums the policy, reference and KL sequence log-probs in fp32. However, if your dataset supplies reference columns, they keep their own precision ([DPO → Log-prob precision](dpo.md#log-prob-precision)).
 
-Under the default `kto` loss the saved digest covers the KL completions, whose pairing depends on `per_device_train_batch_size` and `dataset_num_proc`. A resume that changes either raises when the policy was built from the checkpoint and no separate reference exists. Any other resume (an adapter or merge-on-save checkpoint, a frozen reference copy) sweeps instead.
+Under the default `kto` loss, the saved digest covers the KL completions. The pairing of these completions depends on `per_device_train_batch_size` and `dataset_num_proc`. If you resume with a different value for either of these, and the policy was built from the checkpoint and there is no separate reference, the resume raises. Any other resume (an adapter or merge-on-save checkpoint, a frozen reference copy) sweeps instead.
 
-Under pipeline parallelism, KTO supports only `loss_type: apo_zero_unpaired`, because the default `kto` needs a world-global KL baseline that no microbatch can compute. The run is text-only and needs `precompute_ref_log_probs: true` and a `ref_logps` column already in the train and every eval split. A live `ref_model` and `compute_metrics` are refused ([Rejected combinations](../../parallelism/pipeline-parallelism.md#rejected-combinations)).
+KTO supports only `loss_type: apo_zero_unpaired` under pipeline parallelism, because the default `kto` loss needs a world-global KL baseline, which no microbatch can compute. The run is text-only and requires `precompute_ref_log_probs: true`. The train and every eval split must already contain a `ref_logps` column. A live `ref_model` and `compute_metrics` are refused ([Rejected combinations](../../parallelism/pipeline-parallelism.md#rejected-combinations)).
 
 ## Launch
 
@@ -49,15 +49,15 @@ torchrun --nproc_per_node=8 scripts/training/preference/kto.py \
     examples/preference/qwen3_5/kto-qwen3.5-9b-kto-mix-14k.yaml
 ```
 
-`halo launch kto <config> --nproc 8` builds the same line. This recipe is dense, so it runs plain FSDP2 data parallel. Add `--expert_parallel_size=8` on an MoE checkpoint. If you don't set `attn_implementation`, it takes the padded scripts' default ([Flash Attention → Model-specific handling](../../optimization/flash-attention.md#model-specific-handling)).
+You can also use `halo launch kto <config> --nproc 8`, which builds the same line. This recipe is dense, so it uses plain FSDP2 data parallel. Add `--expert_parallel_size=8` for an MoE checkpoint. If you don't specify `attn_implementation`, it uses the padded scripts' default ([Flash Attention → Model-specific handling](../../optimization/flash-attention.md#model-specific-handling)).
 
 ## Vision-language
 
-To train a VLM checkpoint on `{prompt, completion, label, images}` rows, add an `images`/`image` column or name one with `images_field`. A family that declares `refuses_trl_image_rows` (Nemotron-H) raises before the load. Text-only data on a multimodal checkpoint stays on the text path. A prefix-LM checkpoint (PaliGemma) is refused on image rows before the model load ([Modality support](../../reference/trainer-architecture.md#modality-support)), so train it on images with SFT or distillation.
+To train a VLM checkpoint on `{prompt, completion, label, images}` rows, add an `images` or `image` column to the dataset, or name the column with `images_field`. A family that declares `refuses_trl_image_rows` (Nemotron-H) raises before the load. If the data is text-only, a multimodal checkpoint stays on the text path. A prefix-LM checkpoint (PaliGemma) is refused on image rows before the model is loaded ([Modality support](../../reference/trainer-architecture.md#modality-support)). To train one on images, use SFT or distillation.
 
-On a text run (no image column), a `{"type": "image"}` part in any row of `prompt`, `chosen`, `rejected` or the completion column raises before the model loads. TRL would otherwise template it as text, expanding the part into pixel-less placeholder tokens. Move the images into an `images` column, or drop the parts. The check also covers the other non-text parts of the text renderers ([SFT-VLM](../../data/dataset-formats.md#sft-vlm)).
+On a text run, which has no image column, a `{"type": "image"}` part in any row of `prompt`, `chosen`, `rejected` or the completion column raises before the model is loaded. Otherwise TRL would template the part as text, which expands it into placeholder tokens with no pixels. Move the images into an `images` column, or remove the parts. The check also covers the other non-text parts of the text renderers ([SFT-VLM](../../data/dataset-formats.md#sft-vlm)).
 
-Vision KTO only works unpaired, so a `chosen`/`rejected` column alongside images raises. Unpair the dataset first. `precompute_ref_log_probs` is rejected on vision rows, so under EP the reference is PEFT adapters or a frozen copy. TP rejects PEFT, so there the frozen copy is the only option.
+Vision KTO is only supported unpaired. A `chosen`/`rejected` column alongside the images raises, so unpair the dataset first. `precompute_ref_log_probs` is also rejected on vision rows. Under EP, that leaves PEFT adapters or a frozen copy as the reference. TP rejects PEFT, so there the frozen copy is the only option.
 
 ## Testing a setup
 

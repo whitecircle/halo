@@ -22,21 +22,23 @@ halo launch embedding examples/embedding/qwen3/embedding-qwen3-4b-nq.yaml -n 8
 Recipes for Qwen3-Embedding, Qwen3.5, GPT-OSS and Gemma 4 ship under `examples/embedding/`.
 
 - `mnrl` draws its negatives from the other rows in the same micro-batch, so
-  `per_device_train_batch_size` is the main hyperparameter. Gradient accumulation and extra GPUs do not
-  enlarge the pool. Use `cached_mnrl` if a larger batch runs out of memory.
-- `pooling_mode` must match the backbone: `lasttoken` for decoder-based embedders like
-  Qwen3-Embedding, `mean` for most encoders.
-- `batch_sampler: no_duplicates` keeps two copies of one text out of a batch, where they would become
-  each other's false negatives. Tensor and expert-tensor parallelism take only the plain
-  `batch_sampler`.
+  `per_device_train_batch_size` is the main hyperparameter. The pool does not get bigger with gradient
+  accumulation or more GPUs. Use `cached_mnrl` if you run out of memory with a larger batch.
+- `pooling_mode` must match the backbone. Use `lasttoken` for decoder-based embedders like
+  Qwen3-Embedding, and `mean` for most encoders.
+- Use `batch_sampler: no_duplicates` to keep two copies of the same text out of the same batch, where
+  they would be false negatives for each other. Tensor and expert-tensor parallelism only support the
+  plain `batch_sampler`.
 
-sentence-transformers owns tokenization and the pipeline around the backbone, so the chat-template and special-token
-knobs, the freeze patterns, `tools_field`, `reasoning_effort_field`, `log_decoded_samples`, `text_only_model` and
-`tokenizer_backend: gigatoken` raise at startup. Context and pipeline parallelism are also refused, and LoRA only runs
-on plain data parallelism, on a MoE at `use_grouped_gemm: false`. A module past pooling and normalization (a `Dense`
-head) is also refused when it trains or FSDP2 shards it. This applies under FSDP2 (`torchrun`), under expert or tensor
-parallelism, and on a MoE at the default `use_grouped_gemm`. One GPU and DDP (`accelerate launch`) train it, on a MoE
-only with `use_grouped_gemm: false`.
+sentence-transformers owns tokenization and the pipeline around the backbone, so the chat-template and
+special-token knobs, the freeze patterns, `tools_field`, `reasoning_effort_field`, `log_decoded_samples`,
+`text_only_model` and `tokenizer_backend: gigatoken` raise at startup. Context and pipeline parallelism are
+also refused. LoRA only runs on plain data parallelism, and on a MoE it needs `use_grouped_gemm: false`.
+
+A module past pooling and normalization (a `Dense` head) is also refused when it trains or FSDP2 shards it.
+This applies under FSDP2 (`torchrun`), under expert or tensor parallelism, and on a MoE at the default
+`use_grouped_gemm`. One GPU and DDP (`accelerate launch`) train it, on a MoE only with
+`use_grouped_gemm: false`.
 
 ## What to watch
 

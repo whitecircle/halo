@@ -44,9 +44,10 @@ shopping cart), with the task, framework and language of each for evaluation.
 | `quality` | 4: no code, unfinished code, unwarranted refusal, off-task reply | 0.5 |
 | `repetition` | 1: degenerate repetition (the same line or block repeated until the reply is cut off) | 1.0 |
 
-Each policy is a list of rules. `flagged_content` describes what violates the policy, and `allowed_content`
-describes what it must let through. `halo run create-whitecircle-policies` creates the policies in your
-environment, attaches them with one condition, and prints the `rewards:` block, one term per set:
+A policy is a list of rules, where `flagged_content` describes the content that violates the policy, and
+`allowed_content` describes the content that the policy must let through. To create the policies in your
+environment, run `halo run create-whitecircle-policies`. It attaches them with a single condition and
+prints the `rewards:` block, one term per set:
 
 ```bash
 export WHITECIRCLE_API_KEY=wc-...
@@ -70,35 +71,42 @@ rewards:
     policies: [<id>]
 ```
 
-Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block, and keep the `weight` and
-`max_concurrency` the recipe sets there. If you are on an EU account, the tool infers `region: eu` from a `wceu-` key,
-or you can pass `--region eu`. It prints `region: eu` on each term, so add that line to the recipe too.
+Copy the `environment_id` and `policies` of each term into the `rewards:` block in the recipe, and keep the
+`weight` and `max_concurrency` that the recipe sets there. If you're on an EU account, the tool infers
+`region: eu` from your `wceu-` key, or you can pass the `--region eu` flag. It prints a `region: eu` line for
+each term, so copy that into the recipe too.
 
-A term with `policies:` scores the fraction of its policies the completion did not violate. It reads only its own
-policies, so another term's policy does not lower its score. A term with neither `policies:` nor `checklist:` scores 1
-unless any policy flags the completion. The other options are in
-[White Circle reward](../../agent-docs/training-methods/grpo/rewards/whitecircle.md#options) ↗.
+A term with `policies:` scores the fraction of its policies that the completion did not violate. It only looks
+at its own policies, so a policy in another term doesn't lower its score. If a term has neither `policies:`
+nor `checklist:`, it scores 1 unless any policy flags the completion. See
+[White Circle reward](../../agent-docs/training-methods/grpo/rewards/whitecircle.md#options) ↗ for the rest of
+the options.
 
-A rerun of the tool treats the policies already in the account this way:
+When you run the tool again, it handles the policies already in your account like this:
 
-- An active policy that matches the file is reused.
-- A policy whose rules match but whose targeting or mode differs is updated in place and keeps its id.
-- A policy whose rules changed, or that is inactive, is deleted and recreated with a new id. This breaks running jobs
-  that use the old id, so copy the printed block again.
-- A policy the file no longer names is detached from the tool's condition and kept in the account.
-- A same-named policy that differs and that the tool does not own stops the tool before it changes anything.
+- If a policy is active and matches the file, the tool reuses it.
+- If a policy has the same rules but a different targeting or mode, the tool updates it in place and keeps its
+  id.
+- A policy whose rules have changed, or that is inactive, is deleted and recreated with a new id. This breaks
+  any running jobs that use the old id, so you need to copy the printed block again.
+- If a policy isn't named in the file anymore, the tool detaches it from its own condition, but keeps it in
+  your account.
+- If a policy with the same name exists but is different, and the tool doesn't own it, the tool stops before
+  it changes anything.
 
-The tool keeps every policy it creates in one condition, `halo-grpo`. That condition is shared across environments and
-points at exactly the policies in the file on each run. Running the tool again for another environment, or with an
-edited file, changes what every earlier environment checks. A term in an earlier environment that lists a policy
-missing from the new file scores nothing, and a term without a `policies:` list scores against the new set. Keep one
-policy file for all your environments and run the tool with `--dry-run` first. It prints the environments that would
-be affected and what it would change.
+Every policy made by this tool is in the same condition, `halo-grpo`. This condition is shared across
+environments, and on each run it points at exactly the policies that are in the file. If you run the tool
+again for another environment, or with an edited file, it changes what all of your earlier environments check.
+A term in one of them that lists a policy missing from the new file scores nothing, and a term without a
+`policies:` list scores against the new set.
+
+Keep one file with your policies for all your environments, and run the tool with `--dry-run` first. It prints
+which environments would be affected and what it would change.
 
 ### A checklist term
 
-A set can also be a checklist: one judgment, checked item by item, that reports a confidence instead of separate
-verdicts.
+A set can also be a checklist, a single judgment that is made by checking its items one by one and that
+reports a confidence instead of separate verdicts.
 
 ```json
 {
@@ -113,17 +121,19 @@ verdicts.
 }
 ```
 
-Each item becomes a policy named under the checklist (`Handler safety · Injected SQL`), with the shared
-`allowed_content` added to its own. The judge reads a policy's name, so an item's name should say what it checks. The
-tool prints the term with `checklist:` instead of `policies:`. Its confidence is the fraction of items hit, in steps
-of 20 % for five items, and the score is 1 minus the confidence. A completion counts as flagged from a confidence of
-0.5. A term can list `policies` or a `checklist`, but not both. Items work best when each asks a separate question,
-so that one fault trips one item.
+Each checklist item becomes a policy. It's named under the checklist (`Handler safety · Injected SQL`) and
+gets the shared `allowed_content` added to its own. The judge reads a policy's name, so an item's name should
+say what it checks. The tool prints the term with `checklist:` instead of `policies:`.
+
+The confidence is the fraction of the items that were hit. For a checklist of five items, it moves in steps of
+20 %. The score is 1 minus the confidence, and a completion counts as flagged from a confidence of 0.5. You
+can use either `policies` or a `checklist` in a term, but not both. The items work best when they each ask
+about a separate thing, so that one fault trips one item.
 
 ## 3. Train
 
-On the host, run the setup in [Serve from the host](README.md#serve-from-the-host) once, then start the vLLM server
-on GPU 0:
+Run the setup from [Serve from the host](README.md#serve-from-the-host) once on the host, and then launch the
+vLLM server on GPU 0:
 
 ```bash
 VLLM_MODEL=Qwen/Qwen3-4B-Instruct-2507 VLLM_CUDA_DEVICES=0 \
@@ -150,22 +160,26 @@ WHITECIRCLE_API_KEY=wc-... CUDA_VISIBLE_DEVICES=1,2 \
   --save_strategy=steps --save_steps=200 --output_dir=/data/checkpoints/gemma-4-26b-a4b-code-whitecircle
 ```
 
-The recipes set `save_strategy: "no"`, so they save no checkpoint without the save flags above. With them, the trained
-model is saved to `checkpoint-200`. You can smoke-test and serve it like any other checkpoint
-([Smoke-test a checkpoint](README.md#smoke-test-a-checkpoint)). Load Gemma's with `AutoModelForImageTextToText`.
+The recipes set `save_strategy: "no"`, so they don't save a checkpoint unless you pass the save flags above.
+If you do, the trained model ends up in `checkpoint-200`, and you can smoke-test and serve it like any other
+checkpoint ([Smoke-test a checkpoint](README.md#smoke-test-a-checkpoint)). Load Gemma's with
+`AutoModelForImageTextToText`.
 
-The launch probe checks a one-line conversation against every term first, so a wrong key, environment or policy id
-fails before the first step. The two code recipes use `beta: 0.04`, a KL penalty to the base model. The penalty keeps a
-policy reward from pushing every reply toward one template that the judge likes, such as a warning preamble.
+The launch probe checks a one-line conversation against each term before anything else, so if you have a wrong
+key, environment or policy id, the run fails before the first step.
+
+The two code recipes set `beta: 0.04`, which is a KL penalty to the base model. This keeps a policy reward
+from pushing every reply into one template that the judge likes, such as a warning preamble.
 
 ### What to watch
 
-- `rewards/<name>/mean` is each term's reward, and `whitecircle/<name>/<policy id>` is 1 when that policy flagged a
-  reply. A checklist term logs `whitecircle/<name>/confidence` instead of the per-policy keys.
-- `whitecircle/<name>/scored` is the share of replies that got a verdict. Below 1 means some replies trained without
-  their check. If White Circle can't score a reply, that term counts 0 in the reply's reward, as a full violation
-  would. If every term failed on a reply, that reply is removed from its group instead
-  ([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
+- `rewards/<name>/mean` is the reward of each term, and `whitecircle/<name>/<policy id>` is 1 if that policy
+  flagged a reply. For a checklist term, you get `whitecircle/<name>/confidence` instead of the per-policy
+  keys.
+- `whitecircle/<name>/scored` is the share of replies that got a verdict. If it is below 1, some replies were
+  trained without their check. If White Circle can't score a reply, that term counts as 0 in the reply's
+  reward, as a full violation would. If every term failed on a reply, that reply is removed from its group
+  instead ([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
 
 ### Rate limits
 
@@ -197,10 +211,11 @@ WHITECIRCLE_API_KEY=wc-... CUDA_VISIBLE_DEVICES=1 halo launch grpo/online gsm8k-
 
 ## Results
 
-Both code recipes ran as shipped on B300 GPUs for 200 steps of 32 completions (4 prompts × 8), with all three terms
-checked on every completion, for 6,400 completions and 19,200 checks per run. Before and after training, each model
-answered the 80 held-out tasks once greedily and four times at temperature 1.0 (320 replies), and the White Circle
-policies scored every reply.
+Both code recipes were run as shipped on B300 GPUs for 200 training steps, with 32 completions per step (4
+prompts × 8 completions) and all three terms checked on every completion, for a total of 6,400 completions and
+19,200 checks per run. Before and after training, each model answered each of the 80 held-out tasks once
+greedily and four times at temperature 1.0 (320 replies), and the White Circle policies were used to score all
+of the replies.
 
 | | Qwen3-4B base | Qwen3-4B trained | Gemma 4 base | Gemma 4 trained |
 |---|---|---|---|---|
@@ -234,14 +249,16 @@ that all pass or all fail a single policy can still differ.
 
 ## Score a dataset for offline GRPO
 
-The same terms can score completions you already have. Each input row holds a `prompt` and its `completions`, and the
-command writes the `rewards` column from the YAML's `rewards:` list:
+The same reward terms can also score completions you already have. Each input row has a `prompt` and its
+`completions`, and the command writes the `rewards` column according to the `rewards:` list in the YAML:
 
 ```bash
 WHITECIRCLE_API_KEY=wc-... halo run score-offline-grpo gsm8k-whitecircle.yaml \
   --input rows.jsonl --output scored.jsonl --answer_field answer
 ```
 
-`--answer_field` names the ground-truth column that this recipe's `accuracy` term compares with. The code recipes have
-no such term and need no flag. A completion that any term can't score is dropped and counted. There is no resume, so a
-rerun sends every completion again. Train on the result with [Offline GRPO](../training-methods/offline-grpo.md).
+`--answer_field` names the column with the ground truth this recipe's `accuracy` term compares against. If
+you're using one of the code recipes, you don't need this flag, because they have no such term.
+
+A completion that any term can't score is dropped and counted. There's no resume, so rerunning the command
+sends every completion again. Train on the result with [Offline GRPO](../training-methods/offline-grpo.md).

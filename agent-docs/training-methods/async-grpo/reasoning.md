@@ -11,23 +11,24 @@ per-turn reasoning cap is run-wide and the same at every level. No budget, price
 | `reasoning_effort` | `null` on `EnvironmentBase`, `medium` on `code_contests` | `low` / `medium` / `high` / `random` / `null` |
 | `reasoning_effort_profiles` | empty at every level | per-level keys |
 
-- `random` draws one level per generation group, so the group shares its conditioning. In an eval round it draws
-  from the problem's text, so every checkpoint scores the problem at the same level.
-- A row's own level reaches its episode as a `reasoning_effort` column named in `context_fields`, and it
-  takes precedence over the environment's `reasoning_effort`. A null cell leaves the environment's value
-  in place.
-- If the environment level is `random`, the trainer overwrites the level of every row with the group's draw, in
-  training and in its eval rounds. Otherwise, and in the standalone eval, the row's cell is read. A cell that is not
-  `low`, `medium`, `high` or null raises, because a row's own `random` would draw differently across its group. The
-  training script checks every rank's rows at startup and refuses such a cell, whatever the environment's level. The
-  standalone eval draws from the problem's text only for a missing or null cell.
-- Only levels the environment draws can switch on the [reasoning length terms](#reasoning-length-reward)
-  ([Construction checks](#construction-checks)). A level that only a row sets is priced only when a drawn level is.
-- A profile takes `reasoning_budget` (int ≥ 0) and `reasoning_price` (≥ 0), the
-  [reasoning length terms](#reasoning-length-reward). Environment classes add keys, such as code contests' tool
-  budgets ([Reasoning effort](environments/tasks/code-contests/README.md#reasoning-effort)).
-- An unknown level or key, a value below its minimum, a non-int count, or `reasoning_price` without
-  `reasoning_budget` raises at environment construction.
+- `random` draws one level for the whole generation group, so the group shares its conditioning. In an eval
+  round, it draws from the problem's text. That way, every checkpoint scores the problem at the same level.
+- A row can carry its own level, which reaches its episode as a `reasoning_effort` column named in
+  `context_fields`. That takes precedence over the environment's `reasoning_effort`. If the cell is null, the
+  environment's value is used.
+- If the environment's level is `random`, the trainer replaces the level of every row with the group's draw,
+  in training and in its eval rounds. Otherwise, and in the standalone eval, the row's cell is read. A cell
+  that is not `low`, `medium`, `high` or null raises, because a row's own `random` would draw differently
+  across its group. The training script checks every rank's rows at startup and refuses such a cell, whatever
+  the environment's level. The standalone eval draws from the problem's text only for a missing or null cell.
+- Only levels that the environment draws can switch on the [reasoning length terms](#reasoning-length-reward)
+  ([Construction checks](#construction-checks)). If a level is only set by a row, it is priced only if a drawn
+  level is.
+- A profile takes `reasoning_budget` (an int ≥ 0) and `reasoning_price` (≥ 0), the
+  [reasoning length terms](#reasoning-length-reward). Environment classes add keys, such as tool budgets for
+  code contests ([Reasoning effort](environments/tasks/code-contests/README.md#reasoning-effort)).
+- The environment raises at construction if it gets an unknown level or key, a value below its minimum, a
+  non-int count, or a `reasoning_price` without a `reasoning_budget`.
 
 ## Effort templates
 
@@ -69,14 +70,15 @@ does not set a reasoning length term, which would read every episode as reasonin
 | `medium` | `Reasoning effort: medium. Reason as far as the problem needs, without exhaustive exploration.` |
 | `high` | `Reasoning effort: high. Reason thoroughly: weigh alternatives and check your work before you act.` |
 
-Any other level renders just `Reasoning effort: <level>.`, and a render without a level gets no
+For any other level, the line is just `Reasoning effort: <level>.`. If the render has no level, there is no
 line.
 
-`reasoning_effort` is sent as a top-level field on the request (copied into `chat_template_kwargs` on SGLang).
-The trainer's own renders carry it too, and `rollout_chat_template_kwargs` refuses it.
+`reasoning_effort` is sent as a top-level field on the request. On SGLang, it is copied into
+`chat_template_kwargs`. The trainer's own renders also use it, and `rollout_chat_template_kwargs` refuses it.
 
-Effort templates are opt-in, so a stock template stays usable. Before any server check, the training script refuses
-each setting the run's template cannot render (`verify_rollout_template`).
+Effort templates are not enabled by default, so you can use a stock template as-is. Before any server check,
+the training script checks the run's template and refuses each setting that the template cannot render
+(`verify_rollout_template`).
 
 - **Levels** (`verify_template_states_effort`): the script refuses a template that raises at a level an episode can run
   at: the environment's levels, including a fixed one, and the levels set by the dataset's rows. Under
@@ -93,63 +95,70 @@ each setting the run's template cannot render (`verify_rollout_template`).
 
 ## Thinking off
 
-With `rollout_thinking: false`, the policy is sampled with no reasoning block, so its visible messages and tool calls
-are all it writes ([AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig)). Under the
-code-contests [notes harness](environments/tasks/code-contests/tools.md#notes), it works in its notes and its message is
-a status line. Effort levels still apply: the template states the level, and a profile's non-reasoning keys (code
-contests' tool budgets) still bind.
+The policy is sampled without a reasoning block under `rollout_thinking: false`, so its visible messages and
+tool calls are all it produces
+([AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig)). With the code-contests
+[notes harness](environments/tasks/code-contests/tools.md#notes), the policy does its work in its notes, and
+its message is a status line. The template still states the effort level, and a profile's non-reasoning keys
+(code contests' tool budgets) still hold, so effort levels apply here too.
 
-- The config adds `enable_thinking: false` to `rollout_chat_template_kwargs`, which is sent with every request
-  and used in the trainer's own renders. Unless the request's own kwargs carry `enable_thinking`, vLLM derives it
-  from the top-level `reasoning_effort`. The qwen3 reasoning parser in vLLM reads a turn under
-  `enable_thinking: false` as content.
-- The chat template must read the switch. Before any server check, the training script renders a generation prompt
-  with `enable_thinking` false and true, and refuses a template that renders both alike. The
-  [effort templates](#effort-templates) that read it close the block the way their hub does. A template whose
-  family always reasons, or never does, renders the same prompt either way and is refused.
-- Serve the same file and keep the server's other flags as they are, including `--reasoning-parser`. The
-  [startup probe](episodes.md#chat-template) refuses a server that does not answer it or whose generation prompt
-  differs from the trainer's in any way. The request carries the switch, so no derived toggle explains a difference.
+- The config adds `enable_thinking: false` to `rollout_chat_template_kwargs`. That is passed with every
+  request, and is also used in the trainer's own renders. Unless the request has its own `enable_thinking` in
+  its kwargs, vLLM derives it from the top-level `reasoning_effort`. The qwen3 reasoning parser in vLLM treats
+  a turn under `enable_thinking: false` as content.
+- The chat template must read the switch. Before any server check, the training script renders a generation
+  prompt with `enable_thinking` false and true, and refuses the template if it renders both the same way. The
+  [effort templates](#effort-templates) that read the switch close the block in the same way as their hub
+  version. If the template is from a family that always reasons, or never does, it renders the same prompt
+  either way, and it is refused.
+- Serve the same file and leave the rest of the server flags as they are, including `--reasoning-parser`. The
+  [startup probe](episodes.md#chat-template) refuses a server if it does not answer the probe, or if the
+  generation prompt it renders differs from the trainer's in any way. The request carries the switch, so there
+  is no derived toggle that can explain a difference.
 
-These settings read reasoning that no turn has, so they are refused when the config is parsed:
+The following settings read reasoning that no turn has, so they are refused at config parse time:
 
-- `reasoning_floor` above 0: an episode with no reasoning falls short of its whole budget, so every failed episode
-  would pay the full weight, which pushes the policy back toward reasoning;
-- `reasoning_price_cap` off its default, and `reasoning_terms_in_failed_groups`;
-- `rollout_max_thinking_tokens` and `rollout_max_answer_tokens`: a cap counts a turn's sampled tokens as reasoning up
-  to a close the turn never writes.
+- `reasoning_floor` above 0: an episode with no reasoning is below its budget by the whole amount, so every
+  failed episode would be charged at full weight, which would push the policy back toward reasoning.
+- `reasoning_price_cap` other than the default, and `reasoning_terms_in_failed_groups`.
+- `rollout_max_thinking_tokens` and `rollout_max_answer_tokens`: a cap counts a turn's sampled tokens as
+  reasoning up to a close that the turn never writes.
 
-The environment's `reject_settings_without_thinking` runs in the training script, in the trainer's constructor, and
-when an eval loads the training config. It also refuses:
+The training script, the trainer constructor and any eval that loads the training config all call the
+environment's `reject_settings_without_thinking`. This also refuses:
 
-- `carry_reasoning`: no turn reasons, so there is nothing to send back;
-- a `reasoning_budget` or `reasoning_price` in any level's profile;
-- code contests without the [notes harness](environments/tasks/code-contests/tools.md#notes), since the task's reply
-  rule then leaves a policy with no reasoning nowhere to work.
+- A `carry_reasoning` setting. There is no reasoning to send back, because no turn reasons.
+- A `reasoning_budget` or `reasoning_price` in any level's profile.
+- Code contests without the [notes harness](environments/tasks/code-contests/tools.md#notes), because the
+  reply rule of the task then leaves a policy that doesn't reason nowhere to work.
 
 ## Reasoning cap
 
 `rollout_max_tokens` bounds the whole turn, reasoning and answer together.
 
-`rollout_max_thinking_tokens` is the run-wide per-turn reasoning cap (vLLM `thinking_token_budget`), and
-`rollout_max_answer_tokens` is the most a turn may generate past it ([Answer room](#answer-room)). Types and defaults
-are in [AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig).
+The run-wide per-turn reasoning cap is `rollout_max_thinking_tokens` (vLLM's `thinking_token_budget`). Past
+that cap, a turn may generate at most `rollout_max_answer_tokens` ([Answer room](#answer-room)). The types and
+defaults are in [AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig).
 
-- The cap is `rollout_max_thinking_tokens`, or `rollout_max_tokens − rollout_max_answer_tokens` when that is not
-  set. If neither is set, there is no cap. The engine closes the reasoning at the cap, even mid-thought.
-- A turn's total is `rollout_max_tokens`, or the cap plus `rollout_max_answer_tokens` where that is smaller. An episode
-  output budget narrows a late turn's cap and total ([Trajectory length](episodes.md#trajectory-length)).
-- Either knob outside `[1, rollout_max_tokens)` is refused when the config is parsed.
-- If you set a cap on vLLM, you need a reasoning parser on the server, which enforces the cap on the
-  image's Model Runner V2 ([Rollout Servers](../../infrastructure/rollout-servers.md#vllm)).
-- Under the `qwen3` parser, the engine counts from the last `<think>` in the prompt and the turn. If a turn opens a
-  chat turn of its own past a forced close, it writes a new `<think>`, which is counted and cut again. The trainer
-  counts the turn's reasoning only up to its first close. Stop turns on `<|im_start|>` (`rollout_stop_tokens`), as the
-  Qwen3.6 code-contests recipes do.
-- A vLLM cap on Mistral 4 is refused at trainer construction and when an eval loads a training config. vLLM serves the
-  family with its `mistral_common` tokenizer, which encodes the `[THINK]` and `[/THINK]` markers as plain text, so the
-  budget would never start counting ([Mistral4](../../models/mistral4.md#serving)). The vLLM client lists such families
-  in `UNENFORCEABLE_THINKING_BUDGET_MODEL_TYPES` (`halo/weight_sync/clients/vllm.py`).
+- The cap on reasoning length is `rollout_max_thinking_tokens`, or
+  `rollout_max_tokens − rollout_max_answer_tokens` if that is not set. If neither is set, there is no cap. On
+  hitting the cap the engine closes the reasoning, even if it is in the middle of a thought.
+- The total length of a turn is `rollout_max_tokens`, or the cap plus `rollout_max_answer_tokens` if that is
+  smaller. An episode output budget reduces the cap and total of a late turn
+  ([Trajectory length](episodes.md#trajectory-length)).
+- Setting either knob to a value that is not in `[1, rollout_max_tokens)` is refused when the config is
+  parsed.
+- On vLLM, you need a reasoning parser on the server for a cap. The server enforces the cap on the image's
+  Model Runner V2 ([Rollout Servers](../../infrastructure/rollout-servers.md#vllm)).
+- Under the `qwen3` parser, the engine counts from the last `<think>` in the prompt and the turn. If a turn
+  starts a chat turn of its own after its reasoning was forcibly closed, it writes a new `<think>`, which is
+  counted and cut again. The trainer only counts the reasoning of the turn up to its first close. Stop turns
+  on `<|im_start|>` (`rollout_stop_tokens`), as in the Qwen3.6 code-contests recipes.
+- For Mistral 4, a vLLM cap is refused at trainer construction and when an eval loads a training config. The
+  family is served through vLLM's `mistral_common` tokenizer. This tokenizer encodes the `[THINK]` and
+  `[/THINK]` markers as plain text, so the budget would never start counting
+  ([Mistral4](../../models/mistral4.md#serving)). Such families are listed in
+  `UNENFORCEABLE_THINKING_BUDGET_MODEL_TYPES`, on the vLLM client (`halo/weight_sync/clients/vllm.py`).
 
 ### Answer room
 
@@ -165,20 +174,21 @@ Without a cap, it is the whole turn. The model is never told what it is.
 SGLang doesn't accept `thinking_token_budget`, the vLLM field that carries the cap.
 
 - `rollout_max_thinking_tokens` is refused when the config is parsed.
-- The cap that `rollout_max_answer_tokens` implies is dropped from the request, with one warning per process, so nothing
-  caps reasoning below `rollout_max_tokens`. The knob then only sets the answer room that an output budget keeps for a
-  late turn.
-- The level still reaches the template, and only the [reasoning length terms](#reasoning-length-reward) hold down
-  reasoning length.
+- The cap that `rollout_max_answer_tokens` implies is dropped from the request, with one warning per process,
+  so nothing caps reasoning below `rollout_max_tokens`. The knob then only sets the answer room that an output
+  budget keeps for a late turn.
+- The level is still passed to the template, and only the [reasoning length terms](#reasoning-length-reward)
+  hold down reasoning length.
 
 ## Thinking-cap metric
 
-`episode/thinking_cap_turns` counts turns whose reasoning (sampled ids through `rollout_reasoning_end_token`) reached
-the run's reasoning cap. It ignores the narrower cap an output budget leaves a late turn.
+`episode/thinking_cap_turns` is the number of turns whose reasoning (sampled ids through
+`rollout_reasoning_end_token`) reached the reasoning cap of the run. If an output budget leaves a late turn
+with a narrower cap, this metric ignores that cap.
 
-This is only logged on a capped vLLM run with `train_on_sampled_tokens` and a `rollout_reasoning_end_token` that
-encodes to one added token. gpt-oss, which needs six tokens to move into the final channel, does not log it, and
-neither do the standalone eval scripts.
+It is only logged on a capped vLLM run with `train_on_sampled_tokens` and a `rollout_reasoning_end_token` that
+encodes to a single added token. gpt-oss needs six tokens to move into the final channel, so it does not log
+this metric, and neither do the standalone eval scripts.
 
 ## Reasoning length reward
 
@@ -203,36 +213,37 @@ environment_kwargs:
 reasoning_floor: 0.25
 ```
 
-- Only reasoning tokens count, so visible output, code and tool calls are free. An episode whose level does not
-  set a budget pays neither term.
-- The price is 0 within the budget and the floor is 0 past it, so an episode pays at most one term. A short solve
-  pays neither, so the policy can stay short on easy problems.
-- With `drop_degenerate_groups` on (the default), both terms reach the gradient only through groups the environment's
-  reward separates, because the drop leaves these terms out of its comparison ([Advantages](objective.md#advantages)).
-- Watch `reward/reasoning_price` and `reward/reasoning_floor`, each logged while its term is on.
+- Only reasoning tokens are counted, so the model's visible output, code and tool calls are free. An episode
+  whose level has no budget set is not charged for either term.
+- The price is 0 inside the budget and the floor is 0 past the budget, so an episode pays at most one of the
+  two terms. A short solve pays neither, so the policy can stay terse on easy problems.
+- If you use `drop_degenerate_groups` (the default), both terms only contribute to the gradient through groups
+  that the environment's reward separates, because the drop leaves these terms out of its comparison
+  ([Advantages](objective.md#advantages)).
+- Watch `reward/reasoning_price` and `reward/reasoning_floor`, which are each logged while their term is on.
 
 ### Price
 
 An episode over budget, including a solve, is charged
 `-min(reasoning_price_cap, price × (tokens − budget) / 1000)`.
 
-- Price the lowest level highest, so the same trace costs the most where you asked for the least
-  reasoning.
-- At `reasoning_budget: 0` every token is priced, and group-relative advantages then reward the sibling that reasons
-  less, whatever the outcome. Pair a price with the floor, under which a failed episode loses less the closer its
-  reasoning comes to the budget. `tests/cpu/config/test_env_grpo_reward_economy.py` checks every shipped recipe against
-  this.
+- Price the lowest level of reasoning most highly, so the same trace costs the most where you asked for the
+  least reasoning.
+- At `reasoning_budget: 0` every token is priced, so group-relative advantages then reward the sibling that
+  reasons less, regardless of outcome. Pair the price with the floor, under which a failed episode loses less
+  the closer its reasoning comes to the budget. `tests/cpu/config/test_env_grpo_reward_economy.py` checks this
+  property of every shipped recipe.
 
 ### Floor
 
-A baseline episode that earned no objective and reasoned under its level's budget pays
-`-reasoning_floor × (budget − tokens) / budget`, which is the whole weight for an episode that did not reason.
+A baseline episode that earned no objective and reasoned under its level's budget is charged
+`-reasoning_floor × (budget − tokens) / budget`. An episode that did not reason pays the whole weight.
 
-- A solve never pays it, nor does an episode that is outside the group baseline or has no assistant
-  turn.
-- It reads the total, not a per-turn mean, so an extra short turn never lowers the score.
-- This is the one term that rewards more reasoning, so it can reward padding in failing episodes. Watch the
-  first-submission pass rate against reasoning length.
+- The floor is never applied to a solve, or to an episode that is outside the group baseline or has no
+  assistant turn.
+- It is computed on the total, not on a per-turn average, so an extra short turn never reduces the score.
+- This is the only term that rewards more reasoning, so it can reward padding the reasoning in failing
+  episodes. Watch the first-submission pass rate against the reasoning length.
 
 ### Failed groups
 
@@ -249,15 +260,18 @@ it) is not charged either term.
 
 ### Construction checks
 
-Trainer construction reads the levels the environment can draw (all three under `random`) and refuses:
+When the trainer is constructed, it reads the levels the environment can draw (all three under `random`) and
+refuses:
 
 - a profile `reasoning_budget` or `reasoning_price` while the environment's `reasoning_effort` is unset;
-- `reasoning_price_cap` off its default, or `reasoning_terms_in_failed_groups` with the floor off, while no drawn
-  level prices reasoning;
-- `reasoning_floor` while the environment draws no level, or a drawn level sets no `reasoning_budget` above 0;
+- `reasoning_price_cap` off its default while no drawn level prices reasoning, or
+  `reasoning_terms_in_failed_groups` while no drawn level prices reasoning and the floor is off;
+- `reasoning_floor` while the environment draws no level, or while a drawn level sets no `reasoning_budget`
+  above 0;
 - a drawn level's `reasoning_budget` that neither its price nor the floor reads;
-- `reasoning_budget` or `reasoning_price` among `rollout_chat_template_kwargs`, where the template could state it;
-- the floor, and the price while failed groups are waived, under a reward that prices no success above zero (no
+- `reasoning_budget` or `reasoning_price` in `rollout_chat_template_kwargs`, where the template could state
+  it;
+- the floor, and the price while failed groups are waived, if the reward prices no success above zero (no
   environment term, or one of weight ≤ 0), because every episode would read as failed.
 
 ### Sizing

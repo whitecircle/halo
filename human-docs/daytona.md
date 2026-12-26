@@ -8,13 +8,15 @@ recipe below uses one machine of up to 8 GPUs.
 ## Environmental GRPO with Daytona sandboxes
 
 The trainer and rollout servers stay on your 8-GPU host, but each test run and each submission grade
-gets its own Daytona sandbox, which has its network blocked and is deleted when the call ends. The
-policy's programs can't read your host's files or `.env` secrets, which the default `local` sandbox
-exposes.
+gets its own sandbox. The sandboxes are created by Daytona, their network is blocked, and each one
+is deleted when its call ends.
 
-This example trains Qwen3.6-35B-A3B on code contests with LoRA at EP4. Read
-[Before a GRPO run](cookbooks/README.md#before-a-grpo-run) first, because the recipe's `dataset` is
-a placeholder and its judge reward needs `OPENROUTER_API_KEY`.
+The policy's programs can't read your host's files or the secrets in `.env`, which the default
+`local` sandbox exposes.
+
+The recipe below trains Qwen3.6-35B-A3B on code contests with LoRA at EP4. Read
+[Before a GRPO run](cookbooks/README.md#before-a-grpo-run) first, because the `dataset` in the
+recipe is a placeholder, and the judge reward needs `OPENROUTER_API_KEY`.
 
 1. Add the keys to the `.env` file in the repo root, which the training container reads with
    `--env-file .env`. The recipe logs to W&B:
@@ -25,9 +27,8 @@ a placeholder and its judge reward needs `OPENROUTER_API_KEY`.
    WANDB_API_KEY=...
    ```
 
-2. From a host shell set up as in
-   [Serve from the host](cookbooks/README.md#serve-from-the-host), start two
-   vLLM servers on GPUs 4–7:
+2. Start two vLLM servers on GPUs 4–7, from a host shell set up as in
+   [Serve from the host](cookbooks/README.md#serve-from-the-host):
 
    ```bash
    export VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1
@@ -55,21 +56,24 @@ a placeholder and its judge reward needs `OPENROUTER_API_KEY`.
      --output_dir=/data/checkpoints/qwen3.6-35b-a3b-grpo-daytona
    ```
 
-Size the run to your Daytona quota. `max_concurrent_rollouts: 50` caps the number of episodes in
-flight for a round on each of the recipe's four ranks, so an eval round runs 200 episodes at once.
-Prefetch rolls out the next training round alongside it, 24 episodes per rank
-(`gradient_accumulation_steps: 24`), so up to 296 episodes run at once, each using at most one
-sandbox at a time. Each sandbox is the default `daytona-medium`, 2 vCPUs and 4 GiB, so 296 sandboxes
-need 592 vCPUs and 1,184 GiB. If you exceed your quota, a create fails and its episode is voided.
+The size of the run has to fit your Daytona quota. `max_concurrent_rollouts: 50` limits the number
+of episodes that can be in flight for a round on each of the recipe's four ranks, so a round of eval
+runs 200 episodes at once. Prefetch rolls out the next training round at the same time, which is 24
+episodes per rank (`gradient_accumulation_steps: 24`), so up to 296 episodes can be running
+concurrently, each using at most one sandbox at a time.
 
-If your quota is smaller, either raise it or lower `max_concurrent_rollouts` and
-`eval_rollout_batch_size` together, since the trainer refuses an eval round larger than the cap. If
-the cap is below a rank's Ray actor count, it is raised to that count. The recipe's
-`rollout_actor_budget: 128` gives each of the four ranks 32 actors, so lower the budget too if you
-want a cap under 32.
+Each sandbox is the default `daytona-medium`, 2 vCPUs and 4 GiB, so running 296 sandboxes at once
+needs 592 vCPUs and 1,184 GiB. If you go over your quota, a create fails and its episode is voided.
 
-To change the snapshot or the timeouts, set `sandbox_backend: daytona` and
-`sandbox_options` under `environment_kwargs`
+If your quota is smaller than that, you can either raise it or lower `max_concurrent_rollouts` and
+`eval_rollout_batch_size` together, since the trainer refuses an eval round that is larger than the cap.
+
+If the cap is lower than the number of Ray actors per rank, it is raised to that number. The recipe sets
+`rollout_actor_budget: 128`, which gives each of the four ranks 32 actors. To get a cap below 32, you need to
+lower the budget as well.
+
+To change the snapshot or the timeouts, set `sandbox_backend: daytona` and `sandbox_options` under
+`environment_kwargs`
 ([Daytona Sandboxes](../agent-docs/training-methods/async-grpo/environments/sandbox.md#daytona-sandboxes) ↗).
 
 ## Training in a GPU sandbox
@@ -125,9 +129,9 @@ access.
    dataloader_num_workers: 4
    ```
 
-2. Save the driver as `train_halo_daytona.py`. It builds the snapshot on its
-   first run, creates the volume and the sandbox, uploads the config, trains,
-   prints the log every minute and deletes the sandbox at the end:
+2. Save the driver as `train_halo_daytona.py`. It creates the volume and the sandbox, uploads the
+   config, trains, prints the log every minute and deletes the sandbox at the end. On its first run
+   it starts by building the snapshot:
 
    ```python
    import contextlib
@@ -227,15 +231,15 @@ access.
    python train_halo_daytona.py qwen3-4b-daytona.yaml
    ```
 
-The config pushes the model to the Hub under `hub_model_id`, and the run writes
-its checkpoints and `logs/qwen3-4b-daytona.log` to the `halo-runs` volume.
+The run pushes the model to the Hub under the config's `hub_model_id`. Its checkpoints and
+`logs/qwen3-4b-daytona.log` are written to the `halo-runs` volume.
 
-- Use the `hopper-1.3.1` image and the matching `GpuType` on H100 or H200. Lower `GPUS` for fewer
-  GPUs. The snapshot name contains the size, so each size gets its own snapshot.
-- The Hub cache and `TMPDIR` are placed on the sandbox disk, as the volume is a FUSE mount over
-  object storage and too slow for them.
-- Daytona sets the size of `/dev/shm`, and you can't pass `--shm-size`. The first `exec` prints the
-  size, because NCCL between 8 GPUs fails with 64 MB.
+- Use the `hopper-1.3.1` image and the matching `GpuType` on an H100 or H200. Lower `GPUS` if you
+  want fewer GPUs. The snapshot name includes the size, so each size gets its own snapshot.
+- The Hub cache and `TMPDIR` are put on the sandbox's own disk, because the volume is a FUSE mount
+  over object storage and too slow for either.
+- Daytona decides the size of `/dev/shm`, and you can't pass `--shm-size`. The first `exec` prints
+  the size because NCCL between 8 GPUs fails with 64 MB.
 - To read a checkpoint from the volume, mount it in a small CPU sandbox and call
   `sandbox.fs.download_file(...)`.
 

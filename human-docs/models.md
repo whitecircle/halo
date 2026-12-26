@@ -43,39 +43,43 @@ and it wins over a recipe when they disagree.
 
 ## Cookbooks
 
-A family whose name links to a [cookbook](cookbooks/README.md) has a worked path from `docker pull`
-to a served checkpoint, including the exact `halo launch` lines and the LoRA and RL variants the
-family supports. If yours has one, start there. The index also lists
-[which cookbook shows a feature](cookbooks/README.md#find-a-feature).
+If a family's name links to a [cookbook](cookbooks/README.md), it has a worked path from
+`docker pull` to a served checkpoint. It includes the exact `halo launch` commands and the LoRA and
+RL variants the family supports. If your family has a cookbook, start there. The index also has a
+list of [which cookbook shows a feature](cookbooks/README.md#find-a-feature).
 
 ## Multimodal checkpoints
 
-Gemma 4, Mistral 4, Ministral 3, Muse Glimmer, Command A+, Inkling, Inkling 2, GLM-5 Next,
-Step-3.7 Flash, Nemotron 3.5 Super VL, Qwen3.5/3.6, Qwen3.8-Flash-Next and Qwen3-VL are
-natively multimodal. Halo loads the full vision-and-text model and picks the data path from your
+Gemma 4, Mistral 4, Ministral 3, Muse Glimmer, Command A+, Inkling, Inkling 2, GLM-5 Next, Step-3.7
+Flash, Nemotron 3.5 Super VL, Qwen3.5/3.6, Qwen3.8-Flash-Next and Qwen3-VL are natively multimodal.
+Halo loads the full model, vision and text together, and uses the data path that matches your
 dataset, not the checkpoint:
 
-- Rows with images train through the VLM pipeline, with standard padding.
-  Images can't be packed.
-- A text-only dataset on the same checkpoint trains through the text pipeline,
-  with packing available.
+- If a row contains images, then it trains with the VLM pipeline, which uses standard padding. You
+  can't pack images.
+- If your dataset is text-only, then it trains on the same checkpoint with the text pipeline, and
+  you can pack.
 
-To load a multimodal checkpoint as text-only, set `text_only_model: true`, as the Qwen3.8-Flash-Next,
-Qwen4-35B-A3B and Nemotron 3.5 Super VL recipes do. Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B,
-Nemotron 3.5 Super VL and Llama 4 have a text-only variant, and the others refuse it. If you leave
-`text_only_model` unset, SFT and distillation train Qwen4-35B-A3B's image rows on the whole model, which
-is experimental ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗). Muse Spark Open is
-multimodal too, but it refuses both image rows and `text_only_model`. It loads whole and trains on text
-rows, with its vision and audio towers frozen.
+Some multimodal checkpoints have a text-only variant: Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B,
+Nemotron 3.5 Super VL and Llama 4. To use it, set `text_only_model: true`, as the Qwen3.8-Flash-Next,
+Qwen4-35B-A3B and Nemotron 3.5 Super VL recipes do. The other multimodal checkpoints refuse it. If you
+do not set `text_only_model`, SFT and distillation train Qwen4-35B-A3B's image rows on the whole model,
+which is experimental ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗).
 
-Image data works with SFT, DPO, KTO, SMPO, offline GRPO, and both distillation trainers. PaliGemma
-accepts images for SFT and distillation only, and Nemotron-H refuses them for DPO and KTO. Reward
-modeling accepts images only on checkpoints with a multimodal sequence-classification head, like
-Gemma 4 and Qwen3.5/3.6. Classification, online and async GRPO, and embedding are text-only.
+Muse Spark Open is also multimodal, but it refuses both image rows and `text_only_model`. It loads whole
+and trains on text rows, with its vision and audio towers frozen.
+
+You can use image data with SFT, DPO, KTO, SMPO, offline GRPO and both distillation trainers.
+PaliGemma accepts images for SFT and distillation only, and Nemotron-H refuses them for DPO and KTO.
+You can also do reward modeling on images, but only if the checkpoint has a multimodal
+sequence-classification head, like Gemma 4 and Qwen3.5/3.6. Classification, online GRPO, async GRPO
+and embedding are text-only.
 
 ## Adding a family
 
-If your family trains under plain FSDP2, you don't write any code. Context parallelism needs one
-wrapper class, which registers itself. Expert parallelism needs one EP layer file, the family's spec
-and a roster import. See [Model integration cost](model-integration-cost.md) for what an EP layer
-costs and [Adding a Model](../agent-docs/models/adding-a-model.md) ↗ for the procedure.
+If your family trains under plain FSDP2, you don't need to write any code. If you want context
+parallelism, you write one wrapper class, which registers itself. If you want expert parallelism,
+you write one EP layer file and the family's spec, and add an import to the roster.
+
+See [Model integration cost](model-integration-cost.md) for what an EP layer costs and
+[Adding a Model](../agent-docs/models/adding-a-model.md) ↗ for the procedure.

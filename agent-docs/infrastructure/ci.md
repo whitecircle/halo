@@ -15,36 +15,37 @@ scanning setup), GitGuardian and CodeRabbit report on every PR from outside `.gi
 
 ## Hosted tier
 
-- **`lint.yml`.** It runs `ruff format --check` and the full pyproject rule set, including `PLC0415`,
-  the no-inline-imports rule, plus `actionlint` over the workflows. The self-hosted labels are
-  declared in `.github/actionlint.yaml`. The `conventions` job runs the convention tests it lists, the
-  ones that read the tree without importing it, on Python 3.12 with pytest alone.
-  `tests/cpu/conventions/test_hosted_conventions_are_stdlib.py` fails, in the image too, when one of
-  those tests reaches torch, `halo` or any other non-stdlib import. It follows the listed file, each
-  package `__init__.py` and conftest pytest runs for it, and every file one of them imports or loads.
+- **`lint.yml`.** It runs `ruff format --check`, the full pyproject rule set (including `PLC0415`, which
+  forbids inline imports) and `actionlint` over the workflows. The self-hosted labels are declared in
+  `.github/actionlint.yaml`. The `conventions` job runs the convention tests it lists, the ones that read
+  the tree without importing it, on Python 3.12 with pytest alone.
+  `tests/cpu/conventions/test_hosted_conventions_are_stdlib.py` fails, in the image too, if one of those
+  tests reaches torch, `halo` or any other non-stdlib import. It follows the listed file, each package
+  `__init__.py` and conftest that pytest runs for it, and every file one of them imports or loads.
   `.github/scripts/locked_version.py` reads each job's tool pin (ruff, pytest) out of `uv.lock`.
 - **`docs.yml`.** `scripts/docs/check_links.sh` blocks on a broken relative link or heading anchor in
-  `agent-docs/`, `human-docs/`, `skills/` or the root markdown (an anchor must be GitHub's slug, so a
-  `{#id}` heading fails). It also checks that the code those pages name exists: a repo-root path must
-  exist, and a dotted first-party name must name a module and a name that module binds, which the check
-  reads off the source. It also blocks on a raw HTML tag in an `agent-docs/` or `human-docs/` page.
-  `scripts/docs/figure_manifest.sh check` blocks when a figure is stale. `make diagrams` records in
-  `agent-docs/assets/figures.sha256` the SHA-256 of every figure PNG and of what it is rendered from (its
-  page, the data folders the page names, `skills/visuals/kit/`, `render.sh` and `canvas-size.sh`). The
-  check fails when any of them changed since, or when a page was never rendered.
-- **`sensitive-label.yml`.** A PR whose own commits touch a path listed in `.github/sensitive-paths` (a
-  moved file counts under its old path) fails until it carries the `sensitive` label, which a maintainer
-  adds once the change is approved as `CLAUDE.md` requires. A label change re-runs the check. It runs on
-  `pull_request_target`, so the workflow, the check (`.github/scripts/check_sensitive_label.py`) and the
-  list are read from the base branch, and a PR that edits any of them is still judged by the base copy.
+  `agent-docs/`, `human-docs/`, `skills/` or the root markdown. An anchor must be GitHub's slug, so a
+  `{#id}` heading fails. The script also checks that the code those pages name exists. A repo-root path
+  must exist, and a dotted first-party name must name a module and a name that module binds, which the
+  check reads off the source. A raw HTML tag in an `agent-docs/` or `human-docs/` page blocks too.
+  `scripts/docs/figure_manifest.sh check` blocks when a figure is stale. `make diagrams` records the
+  SHA-256 of every figure PNG and of what it is rendered from (its page, the data folders the page names,
+  `skills/visuals/kit/`, `render.sh` and `canvas-size.sh`) in `agent-docs/assets/figures.sha256`. The
+  check fails if any of these changed since, or if a page was never rendered.
+- **`sensitive-label.yml`.** A PR whose own commits touch a path listed in `.github/sensitive-paths`
+  fails until it carries the `sensitive` label, which a maintainer adds once the change is approved as
+  `CLAUDE.md` requires. A moved file counts under its old path. A label change re-runs the check. The
+  workflow runs on `pull_request_target`, so the workflow, the check
+  (`.github/scripts/check_sensitive_label.py`) and the list are all read from the base branch, and a PR
+  that edits any of them is still judged by the base copy.
   `tests/cpu/conventions/test_sensitive_label.py` also fails when a listed glob matches no file.
-- **`whitehalo.yml`.** A PR or push to `main` touching `packages/whitehalo/`, the license files or either
-  `whitehalo` workflow triggers the package's own checks on Python 3.12, 3.13 and 3.14: locked sync,
-  ruff, strict pyright, pytest, then a wheel build smoke-tested in a clean venv.
-- **`publish-whitehalo.yml`.** On a `v*` tag push or a manual run, this workflow runs ruff, pyright
-  and pytest on Python 3.12, then builds the wheel and sdist, and fails a tag if it differs from the
-  package version. It uploads to PyPI only from a tag, only while the `PUBLISH_TO_PYPI` repository
-  variable is `true`, and on a manual run only when `verify_only` is off.
+- **`whitehalo.yml`.** A PR or push to `main` that touches `packages/whitehalo/`, the license files or
+  either `whitehalo` workflow triggers the package's own checks on Python 3.12, 3.13 and 3.14. These are
+  a locked sync, ruff, strict pyright, pytest, and then a wheel build smoke-tested in a clean venv.
+- **`publish-whitehalo.yml`.** On a `v*` tag push or a manual run, this workflow runs ruff, pyright and
+  pytest on Python 3.12, then builds the wheel and sdist. It fails a tag that differs from the package
+  version. It uploads to PyPI only from a tag and only while the `PUBLISH_TO_PYPI` repository variable is
+  `true`. On a manual run, `verify_only` must also be off.
 
 The checks that block a merge are the `main` ruleset's **required status checks**, which are `ruff`,
 `actionlint` and `build`. A PR with a red check outside that set can still be merged. `conventions` and
@@ -90,23 +91,23 @@ make seed-hf-cache
 make test-cpu EXTRA_DOCKER_ENV="-e HF_HUB_OFFLINE=1 -e HALO_TEST_REQUIRE_HUB_CACHE=1" PYTEST_ARGS="-n 8"
 ```
 
-Gated repos (`GATED_REPOS` in `tests/common/hub_seed.py`) can't be fetched anonymously, so the tests
-that load them are still skipped. If a test loads a new repo, add it to `tests/common/models.py` so the
-seed fetches it.
+The tests that load a repo in `GATED_REPOS` (`tests/common/hub_seed.py`) are still skipped, since those
+repos can't be fetched anonymously. If you add a test that loads a new repo, add the repo to
+`tests/common/models.py` so that the seed fetches it.
 
 ### Enabling the test tiers (repo admin)
 
-1. Register a self-hosted runner on the GPU box (repo Settings, Actions, Runners) with labels
-   `self-hosted` and `halo`, version 2.327.1 or newer (the pinned actions run on Node 24), as a systemd
-   service under a dedicated non-root user in the `docker` group.
-2. Build the image on that box (`make build-blackwell`); CI reuses it, so refresh it when the
-   `Dockerfile` or the dependencies change.
-3. In the repo Settings, under Actions, General, require approval of fork-PR runs for **all outside
-   collaborators**. The *first-time contributors* setting does not gate returning ones. This must be
-   done before step 4, because the CPU tier has no label gate and per-run approval is its only
-   opt-in.
-4. Uncomment the `push` / `pull_request` triggers in `cpu-tests.yml` and the `pull_request` trigger in
-   `gpu-tests.yml`.
+1. On the GPU box, set up a self-hosted runner (repo Settings, Actions, Runners) as a systemd service,
+   under a dedicated non-root user that is in the `docker` group. It needs the `self-hosted` and `halo`
+   labels, and it must be version 2.327.1 or newer, since the pinned actions run on Node 24.
+2. Run `make build-blackwell` on that box to build the image. CI uses the same image, so rebuild it
+   when the `Dockerfile` or the dependencies change.
+3. Require approval of fork-PR runs for **all outside collaborators**, in the repo Settings under
+   Actions, General. The *first-time contributors* setting is not enough, because it does not gate
+   returning ones. You must do this before step 4, since the CPU tier has no label gate and per-run
+   approval is its only opt-in.
+4. Uncomment the `push` and `pull_request` triggers in `cpu-tests.yml` and the `pull_request` trigger
+   in `gpu-tests.yml`.
 5. Create the `run-ci-gpu` label.
 
 ## Release validation
@@ -117,14 +118,14 @@ Halo 1.3.1 was validated with these runs, the GPU ones on 8× B300 machines:
 - **GPU core tier:** 473 one- and two-GPU launches passed on a release candidate's training image, and the 42
   four-GPU launches on an earlier candidate.
 - **Other GPU rows:** 1,362 launches of `-m "gpu and not core"` on the released images, including the
-  rollout-server rows against the vLLM 0.32.0 and SGLang 0.5.22 images, all pass except the Step-3.7 vLLM
-  weight-sync end-to-end row (`tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py`). On that release,
-  the row held one probe position to 0.06 nats, while the Step-3.7 push-exact rows on the same checkpoint and
-  server image see the trainer and the server up to 0.36 nats apart on identical weights
+  rollout-server rows against the vLLM 0.32.0 and SGLang 0.5.22 images. All of them pass except the Step-3.7
+  vLLM weight-sync end-to-end row (`tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py`). On that
+  release, the row held one probe position to 0.06 nats, while the Step-3.7 push-exact rows on the same
+  checkpoint and server image see the trainer and the server up to 0.36 nats apart on identical weights
   ([Trainer and engine noise](../training-methods/async-grpo/objective.md#trainer-and-engine-noise)).
 - **Throughput against 1.3.0:** Qwen3-8B FSDP2 is within 0.2% a step, gpt-oss-20b EP8 is 0.4% slower, and
-  Qwen3.5-35B-A3B EP8 is about 2% slower (cause not found). These are 20-step launches on one machine, two to four
-  a side, with Transformers 5.26.0 installed over the 1.3.0 image.
+  Qwen3.5-35B-A3B EP8 is about 2% slower (cause not found). These are 20-step launches on one machine, two to
+  four a side, with Transformers 5.26.0 installed over the 1.3.0 image.
 - **Full-size checkpoints:** The pages for the three families added in 1.3.1 report their runs on the released
   checkpoints: [Qwen4-35B-A3B](../models/qwen4_exp.md#qwen4-35b-a3b),
   [Muse Glimmer 30B](../models/muse-glimmer.md#status) and
@@ -135,63 +136,67 @@ The runs on more than one machine are listed in
 
 ## Contribution gate
 
-Three workflows implement the issue-first gate [`CONTRIBUTING.md`](../../CONTRIBUTING.md#the-gate-read-first)
-states:
+The issue-first gate that [`CONTRIBUTING.md`](../../CONTRIBUTING.md#the-gate-read-first) states is
+implemented by three workflows:
 
-- `.github/workflows/pr-gate.yml` runs on `pull_request_target` (opened/reopened) and comments on and
-  closes a PR whose author is not a bot, a write-access maintainer, or listed in
-  `.github/APPROVED_CONTRIBUTORS`. It reads the allowlist via the API and checks out nothing, so PR
+- `.github/workflows/pr-gate.yml` runs when a PR is opened or reopened, via `pull_request_target`. It
+  comments on and closes a PR whose author is not a bot, not a maintainer with write access and not listed in
+  `.github/APPROVED_CONTRIBUTORS`. It reads the allowlist via the API and does not check out anything, so PR
   code never runs.
-- `.github/workflows/approve-contributor.yml`: a maintainer's `/approve @username` comment (several lines
-  approve several users) adds each user to the allowlist and assigns them to the issue, since `stale.yml`
-  exempts assigned issues. GitHub refuses to assign a user who has never commented on the issue, so the
-  workflow reports that user with a `keep-open` hint. The workflow checks the commenter's write access
-  first, since `issue_comment` also triggers on PR comments. If the permission check errors, the run fails
-  and says on the issue that nobody was approved. The workflow skips bot comments.
-- `.github/workflows/approve-merged-contributor.yml` adds the author of a merged PR to the
-  allowlist, so repeat contributors skip the gate. Authors with write access already pass the gate
-  and are not added.
+- `.github/workflows/approve-contributor.yml` acts on an `/approve @username` comment from a maintainer (one
+  comment can approve several users, one per line). It adds each user to the allowlist and assigns them to
+  the issue, since `stale.yml` exempts assigned issues. GitHub refuses to assign a user who has never
+  commented on the issue, so the workflow reports that user on the issue, with a `keep-open` hint. The
+  workflow first checks that the commenter has write access, as `issue_comment` triggers on PR comments as
+  well. If the permission check errors, the run fails and says on the issue that nobody was approved. The
+  workflow skips comments from bots.
+- `.github/workflows/approve-merged-contributor.yml` is triggered when a PR is merged, and adds the author of
+  the PR to the allowlist so that repeat contributors skip the gate. Authors with write access already pass
+  the gate, and are not added.
 
-The org's signed-commit ruleset applies to every branch and has no bypass actor, so a PR only merges
-once every commit on its head, including commits from a fork, is signed.
+The org has a signed-commit ruleset that applies to every branch and has no bypass actor, so you can't
+merge a PR until every commit on its head is signed, including commits from forks.
 
 The allowlist lives on the **`allowlist` branch**, outside `main`'s ruleset, because GitHub refuses the
-Actions app as a ruleset bypass actor. The approval workflows commit to it through
-`createOrUpdateFileContents`, which produces GitHub-signed commits, and `main` keeps a pointer stub at
-the same path. Failures (missing branch, permissions) are reported on the issue or PR. If two approvals
-race on the file sha, the workflows refetch and retry up to five times, after a random wait.
+Actions app as a ruleset bypass actor. The approval workflows commit to it with
+`createOrUpdateFileContents`, which creates GitHub-signed commits. `main` keeps a stub file at the same
+path that points to that branch. Failures, such as a missing branch or missing permissions, are
+reported on the issue or PR. If two approvals race on the file sha, the workflows wait a random amount
+of time, refetch the file and retry, up to five times.
 
-`pr-gate.yml` fails open on a transient API error, because a maintainer's PR must never be auto-closed by
-a 500. It treats a missing branch or file as an empty list, which gates every outsider, so protect the branch
-with a repository ruleset on `refs/heads/allowlist` carrying the `deletion` and `non_fast_forward` rules. If
-the branch is ever deleted, recreate it as a single signed commit whose tree holds
-`.github/APPROVED_CONTRIBUTORS` (one username per line, `#` comments).
+`pr-gate.yml` fails open on a transient API error, so that a maintainer's PR is never auto-closed by a 500.
+However, if the branch or the file is missing, it treats the list as empty, and an empty list gates every
+outsider, so protect the branch with a repository ruleset on `refs/heads/allowlist` that has the `deletion`
+and `non_fast_forward` rules. If the branch is ever deleted, recreate it as a single signed commit whose tree
+contains `.github/APPROVED_CONTRIBUTORS`, with one username per line and `#` for comments.
 
 ## Security
 
-The self-hosted runner executes contributor code on your hardware, beside training and secrets:
+The self-hosted runner runs code from contributors on your hardware, next to your training and your secrets:
 
-- The GPU tier is creds-free but still mounts the scratch volume. `make test-gpu-core ENV_FILE= AWS_DIR=` drops
-  the `.env` and `~/.aws` mounts, but `MNT_MOUNT` still bind-mounts all of `HALO_SCRATCH` read-write, which
-  includes the HF cache, the dataset caches and the checkpoints. Fork-PR approval is the boundary, and the label
-  only selects which approved PRs run. The mount and the in-container `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR`
-  and `HALO_DATA_ROOT` are all derived from `HALO_SCRATCH`, so export it in the runner's environment. If you
+- The GPU tier gets no credentials, but it does mount your scratch volume.
+  `make test-gpu-core ENV_FILE= AWS_DIR=` removes the `.env` and `~/.aws` mounts, but `MNT_MOUNT` still
+  bind-mounts all of `HALO_SCRATCH` into the container, read-write. That includes the HF cache, the dataset
+  caches and the checkpoints. The boundary is your approval of fork PRs, and the label only selects which
+  approved PRs run. Set `HALO_SCRATCH` in the environment of the runner itself, because the mount and the
+  in-container `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` are all derived from it. If you
   don't, it falls back to the local mount with the most free space, which can move the seeded HF cache between
-  runs. Inject `HF_TOKEN` from a repo secret only if you need a gated model.
-- The CPU tier mounts the host's HF cache: `DOCKER_RUN_CPU` bind-mounts `HF_CACHE` (default
-  `$(HALO_SCRATCH)/hf`) read-write, so PR code can write into the cache that every later job reads.
-  Tests in this tier that call `from_pretrained` directly fail hard if the cache is missing and the Hub
-  is unreachable, while tests that use `tests/common/tokenizers.py` skip. Setting `HF_CACHE=` runs the
-  tier without a cache, so those tests skip and the guards that refuse an all-skipped file fail.
-- The test workflows use `pull_request`, not `pull_request_target`, so a fork PR gets no repository
-  secrets. A same-repo branch is a maintainer's and gets them. `pr-gate.yml` uses
-  `pull_request_target` but checks out nothing. `sensitive-label.yml` uses `pull_request_target` so
-  that a PR cannot edit its own gate, but it checks out the base branch and only fetches and diffs the
-  PR's commits, with a read-only token.
-- The label gate is not the boundary: a `pull_request` run executes the PR's own copy of the workflow
-  and the Makefile, and the label survives later pushes, so fork approval has to keep unreviewed code
-  off the box. Require approval for all outside collaborators before enabling the triggers, since
-  `pr-gate` closing an unapproved PR does not stop the workflows that the same `opened` event started.
+  runs. Only inject `HF_TOKEN` from a repo secret if you need a gated model.
+- The CPU tier mounts the HF cache of the host. `DOCKER_RUN_CPU` bind-mounts `HF_CACHE` (default
+  `$(HALO_SCRATCH)/hf`) read-write, so code from a PR can write into the cache that every later job reads. If
+  the cache is missing and the Hub is unreachable, tests in this tier that call `from_pretrained` directly
+  fail hard, and tests that use `tests/common/tokenizers.py` skip. You can set `HF_CACHE=` to run the tier
+  without a cache. Those tests then skip, and the guards that refuse an all-skipped file fail.
+- The test workflows use `pull_request`, not `pull_request_target`. A PR from a fork therefore gets no
+  repository secrets, while a branch in the same repository is a maintainer's and does get them.
+  `pr-gate.yml` uses `pull_request_target`, but it does not check out anything. `sensitive-label.yml`
+  uses `pull_request_target` so that a PR cannot edit its own gate. It checks out the base branch,
+  only fetches and diffs the PR's commits, and has a read-only token.
+- The label gate is not the boundary. A `pull_request` run executes the workflow and the Makefile from
+  the PR itself, and the label persists across later pushes, so fork approval has to keep unreviewed
+  code off the box. Before you enable the triggers, require approval for all outside collaborators.
+  `pr-gate` closing an unapproved PR is not enough, because that does not stop the workflows that the
+  same `opened` event started.
 
 ## Repo hygiene
 

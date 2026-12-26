@@ -29,17 +29,19 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --output_dir=/data/checkpoints/muse-glimmer-30b-sft
 ```
 
-It peaked at 126.2 GiB per GPU on eight B300s, with two rows of up to 4,096 tokens per micro-batch.
+On eight B300s, with two rows of up to 4,096 tokens per micro-batch, it peaked at 126.2 GiB per GPU.
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+Add one of these to the full fine-tune command. If the command already sets a flag, the new value
+replaces it.
 
 - CP2, for long rows (shipped as `muse-glimmer-30b-ultrachat-cp2.yaml`): `--context_parallel_size=2 --max_length=32768 --per_device_train_batch_size=1 --per_device_eval_batch_size=1 --gradient_accumulation_steps=16`
 - TP2, when weight memory is the limit (shipped as `muse-glimmer-30b-ultrachat-tp2.yaml`): `--tensor_parallel_size=2 --gradient_accumulation_steps=8`
 
-Pipeline parallelism needs two `torchrun` agents, one per stage. A single agent of eight GPUs is refused at
-startup, because a stage must fill a whole node. On one machine, give each agent half of the GPUs:
+With pipeline parallelism, you need to launch two `torchrun` agents, one for each stage. A single agent
+with eight GPUs is refused at startup, because each stage must fill a whole node. On a single machine, give
+each agent half of the GPUs:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
@@ -63,13 +65,14 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --output_dir=/data/checkpoints/muse-glimmer-30b-lora
 ```
 
-One GPU is enough. Keep the recipe's `lora_target_modules` pattern, which adapts the language model alone. A
-plain name list also adapts part of the vision tower and the gate on each attention output, and PEFT has no
-default targets for this model. The same pattern works under CP2.
+A single GPU is enough to run this recipe. Keep the `lora_target_modules` pattern from the recipe. It adapts
+only the language model. A plain list of names would also adapt part of the vision tower and the gate on the
+output of each attention block, and PEFT has no default targets for this model. The same
+`lora_target_modules` pattern works under CP2.
 
 ### Images
 
-The LoRA recipe trains image rows with only its dataset changed. Copy it:
+To train on images, you can use the LoRA recipe with only the dataset changed. Copy it:
 
 ```bash
 cp examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml muse-glimmer-images.yaml
@@ -82,8 +85,9 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   halo launch sft muse-glimmer-images.yaml --output_dir=/data/checkpoints/muse-glimmer-30b-images
 ```
 
-An image row longer than `max_length` raises, since a cut would separate the image from its tokens. The full
-recipe trains the tower too, unless you add `--freeze_vision_tower=true`. Video parts are refused.
+An image row longer than `max_length` raises, because truncation would split the image from its tokens. By
+default the full recipe trains the vision tower as well, but you can set `--freeze_vision_tower=true` to
+freeze it. Video parts are refused.
 
 ### Other methods
 
@@ -126,8 +130,10 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 ### GRPO
 
 Read [Before a GRPO run](README.md#before-a-grpo-run) first. The online recipe is a three-step smoke test on
-GSM8K that saves no checkpoint. On the host, serve the SFT checkpoint on GPU 0 with the command under
-[Export and serve](#export-and-serve). In the training container, launch on GPUs 1–4:
+GSM8K that doesn't save a checkpoint.
+
+On the host, use the command in [Export and serve](#export-and-serve) to serve the SFT checkpoint on GPU 0.
+Then, in the training container, launch on GPUs 1–4:
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2,3,4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
@@ -136,11 +142,12 @@ CUDA_VISIBLE_DEVICES=1,2,3,4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --output_dir=/data/checkpoints/muse-glimmer-30b-online-grpo
 ```
 
-It tests the weight sync and little else. On the release, 43 of 48 answers were correct and only the first of
-six steps had a policy gradient, so pick harder problems for a real run.
+This is mostly a test of the weight sync. On the release, 43 of 48 answers were correct, and only the first of
+the six steps had a policy gradient. For a real run, pick harder problems.
 
-The environment recipes train on closed-book exam questions with two servers. In the host shell that holds the
-exports from [Export and serve](#export-and-serve), stop the smoke server and start two on GPUs 4 and 5:
+The environment recipes train on closed-book exam questions, and they use two servers. In the host shell that
+has the exports from [Export and serve](#export-and-serve), stop the smoke server and start two servers on
+GPUs 4 and 5:
 
 ```bash
 docker compose -f docker-compose.vllm.yml down
@@ -166,15 +173,17 @@ though a weight push into SGLang passed. Serve it on ports 30000 and 30001 with 
 
 ## Settings that matter
 
-- **Chat template.** The recipes pin `muse-glimmer-reasoning-effort.jinja`. The hub template writes the
-  current date into the system block, so the same row would render differently on another day, and it reads no
-  `reasoning_effort`. Serve the same file.
-- **Reasoning data.** Put reasoning in a message's `reasoning_content`. A `<think>` block left inside
-  `content` trains as part of the answer, with no warning.
-- **Reasoning parser.** Without `VLLM_REASONING_PARSER=muse_glimmer` the reasoning header lands in the reply,
-  and short turns end before an answer.
-- **CP and TP size.** Neither goes above 2, because it must divide the model's two KV heads.
-- **Packing.** The recipes run unpacked. Packed documents stay apart on FA4 and FA2, so text runs can pack.
+- **Chat template.** The recipes pin `muse-glimmer-reasoning-effort.jinja`, which you need to serve too. The
+  hub template writes the current date into the system block, so the same row would be rendered differently on
+  another day. It also does not read `reasoning_effort`.
+- **Reasoning data.** Put reasoning in the `reasoning_content` of a message. If there is a `<think>` block in
+  `content`, it is trained as part of the answer, with no warning.
+- **Reasoning parser.** Without `VLLM_REASONING_PARSER=muse_glimmer` the reasoning header is part of the
+  reply, and short turns end before an answer.
+- **CP and TP size.** Neither can be greater than 2, because it must divide the number of KV heads in the
+  model, which is two.
+- **Packing.** The recipes run unpacked. Documents stay apart on FA4 and FA2 when packed, so text runs can be
+  packed.
 
 ## Limits
 
@@ -187,11 +196,12 @@ though a weight push into SGLang passed. Serve it on ports 30000 and 30001 with 
 
 ## Export and serve
 
-A full fine-tune saves the whole model under the release's own keys, tower included. Smoke-test it with
-`AutoModelForImageTextToText` ([snippet](README.md#smoke-test-a-checkpoint)). A reward or classification
-checkpoint loads only after `import halo.models.upstream.seq_cls_heads`, since transformers ships no such head
-for this model. Merge a pipeline run saved on per-node storage first
-([Per-node PP saves](../checkpoints.md#per-node-pp-saves)).
+A full fine-tune writes the complete model, vision tower included, under the release's own keys. You can
+smoke-test it with `AutoModelForImageTextToText` ([snippet](README.md#smoke-test-a-checkpoint)).
+
+To load a reward or classification checkpoint, you must first `import halo.models.upstream.seq_cls_heads`,
+because transformers has no such head for this model. If you ran pipeline parallelism and saved on per-node
+storage, merge that run first ([Per-node PP saves](../checkpoints.md#per-node-pp-saves)).
 
 To serve from the [host](README.md#serve-from-the-host), run vLLM on port 8000:
 

@@ -1,9 +1,9 @@
 # Gemma 4 MoE Cookbook
 
-[Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) routes each token to eight of
-its 128 experts. The checkpoint accepts text and images, but the shipped recipes train on text. Its
-router sits outside the expert block, and its global attention layers use a 512-wide head, which no
-flash kernel supports.
+[Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) is a text and image model that
+routes each token to eight of its 128 experts. The shipped recipes train on text. The router lives
+outside of the expert block, and the global attention layers use a 512-wide head, which no flash
+kernel supports.
 
 ## Support
 
@@ -47,9 +47,9 @@ halo launch sft examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-lora
 ```
 
-These targets only adapt the language model. The vision tower's projections share the names, but PEFT
-can't adapt their wrapper class, so Halo skips them with a warning. Use `all-linear` to adapt the
-tower too.
+These targets only adapt the language model. The names also exist on the vision tower's projections,
+but PEFT can't adapt the wrapper class, so Halo skips those and logs a warning. To adapt the vision
+tower as well, use `all-linear`.
 
 ### Images
 
@@ -59,8 +59,8 @@ Copy the SFT recipe:
 cp examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml gemma4-images.yaml
 ```
 
-Point its `dataset` at rows with images. The images sit in the message content or in a column that
-`images_field` names. Then launch with packing off, because images can't be packed:
+Point its `dataset` at rows with images. The images can be in the message content, or in a column
+that `images_field` names. Then launch with packing off, because images can't be packed:
 
 ```bash
 halo launch sft gemma4-images.yaml -n 8 --packing=false \
@@ -114,8 +114,8 @@ Method pages: [Preference](../training-methods/preference.md),
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. Online GRPO trains single-turn math against a
-rule-based reward. On the host, serve the model on GPU 0:
+Read [Before a GRPO run](README.md#before-a-grpo-run) first. This is online GRPO on single-turn math with
+a rule-based reward. On the host, serve the model on GPU 0:
 
 ```bash
 VLLM_MODEL=google/gemma-4-26B-A4B-it VLLM_CUDA_DEVICES=0 \
@@ -130,13 +130,13 @@ CUDA_VISIBLE_DEVICES=1,2 halo launch grpo/online \
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-online-grpo
 ```
 
-To train code against White Circle policies the same way, see the
-[White Circle cookbook](halo-whitecircle-cookbook.md), which runs
+You can train code against White Circle policies the same way. The
+[White Circle cookbook](halo-whitecircle-cookbook.md) does this with
 `examples/grpo/online/whitecircle/gemma4-26b-a4b-code-whitecircle.yaml`.
 
-The environment GRPO recipes train on code contests. This one is a full fine-tune at EP4 with two vLLM servers
-on GPUs 4–7. On the host, stop the server above, which holds GPU 0 and port 8000, then start these on the SFT
-checkpoint:
+The environment GRPO recipes train on code contests. This one is a full fine-tune at EP4 that uses two vLLM
+servers, on GPUs 4–7. The server from above holds GPU 0 and port 8000, so stop it on the host first. Then
+start these two on the SFT checkpoint:
 
 ```bash
 export VLLM_MODEL=/data/checkpoints/gemma-4-26b-a4b-sft/checkpoint-<step>
@@ -163,31 +163,31 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
   --output_dir=/data/checkpoints/gemma-4-26b-a4b-grpo
 ```
 
-The other configs in `examples/grpo/environmental/gemma4/vllm/` switch to LoRA or to ep1. The ep1 configs in
-`examples/grpo/environmental/gemma4/sglang/` run on SGLang, so serve them on ports 30000 and 30001 with
+The rest of the configs in `examples/grpo/environmental/gemma4/vllm/` use LoRA or ep1 instead. For the ep1
+configs in `examples/grpo/environmental/gemma4/sglang/`, run SGLang on ports 30000 and 30001, with
 `SGLANG_CHAT_TEMPLATE` set to the same file and `SGLANG_REASONING_PARSER=gemma4`.
 
 ## Settings that matter
 
-- **Attention.** Keep `attn_implementation: sdpa`. Halo redirects any flash label to SDPA and builds the
-  model with FlexAttention on the sliding-window layers and, when rows are short, matmul attention on
-  the global layers. At 16,384 tokens, full SFT runs 3.9 times as fast as with plain SDPA (EP2 on two
-  B300s).
-- **Chat template.** The SFT, preference, self-distillation and offline GRPO recipes pin
-  `gemma4-chat.jinja`. With thinking off, the hub template opens a served reply with an empty thought
-  channel but trains each reply without one, so this file makes training write the channel too. Use
-  it for the 26B-A4B and 31B. The E2B and E4B keep their stock template, which has no such gap
+- **Attention.** Leave `attn_implementation: sdpa` as is. Halo redirects any flash label to SDPA, and
+  uses FlexAttention for the sliding-window layers and, when the rows are short, matmul attention for
+  the global layers. At 16,384 tokens, this runs 3.9 times as fast as plain SDPA for full SFT (EP2 on
+  two B300s).
+- **Chat template.** The SFT, preference, self-distillation and offline GRPO recipes all use
+  `gemma4-chat.jinja`. With thinking off, the template from the hub opens a served reply with an empty
+  thought channel, but trains each reply without one. This file makes training write the channel as
+  well. Use it for the 26B-A4B and 31B. The E2B and E4B use their stock template, which has no such gap
   ([details](../../agent-docs/models/gemma4.md#training-chat-template)).
-- **Batch size.** Keep `per_device_train_batch_size: 1` and use `gradient_accumulation_steps` to
-  scale. Packing builds a dense mask over the whole batch, so its memory grows with the square of
+- **Batch size.** Leave `per_device_train_batch_size: 1` and use `gradient_accumulation_steps` to scale.
+  Packing builds a dense mask over the whole batch, which means its memory use grows with the square of
   `batch size × max_length`.
-- **Precision.** `fp32_experts: true` is the recipe default. `fp32_non_ep_params` is refused under EP,
-  and `fp32_router` does nothing, because the router sits outside the EP layer.
-- **No router balancing.** Keep `moe_balancing: none`. Gemma 4 has no auxiliary loss, and an explicit
-  bias mode raises.
-- **RL.** The environment GRPO recipes set `use_chunked_grpo_logprobs: true` because of the
-  262k-token vocabulary. Their vLLM servers also need `VLLM_TOOL_PARSER=gemma4`, because `hermes` leaves
-  the tool calls as text and the run stops by its second round.
+- **Precision.** `fp32_experts: true` is the default in the recipe. `fp32_non_ep_params` is refused when
+  using EP, and `fp32_router` does nothing since the router is not in the EP layer.
+- **No router balancing.** Leave `moe_balancing: none`. Gemma 4 doesn't come with an auxiliary loss, and
+  if you explicitly set a bias mode, it raises.
+- **RL.** The environment GRPO recipes set `use_chunked_grpo_logprobs: true` because of the 262k-token
+  vocabulary. You also need `VLLM_TOOL_PARSER=gemma4` on their vLLM servers. With `hermes`, the tool
+  calls are left as text, and the run stops by its second round.
 
 ## Limits
 

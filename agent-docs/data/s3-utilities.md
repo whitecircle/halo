@@ -1,9 +1,9 @@
 # S3 Utilities
 
-Halo reads and writes HuggingFace `Dataset`/`DatasetDict` objects and arbitrary folders in S3, with a local cache for
-distributed training and a CLI. The default bucket comes from `HALO_S3_DEFAULT_BUCKET`, which you should set to your
-own bucket. The code is split into four modules plus the CLI and its commands, so a consumer only takes on the
-dependency it needs:
+Halo has utilities for reading and writing HuggingFace `Dataset`/`DatasetDict` objects, as well as arbitrary
+folders, in S3. It also has a local cache for distributed training and a CLI. The default bucket is taken from
+`HALO_S3_DEFAULT_BUCKET`, which you should set to your own bucket. There are four modules, plus the CLI and
+its commands, so a consumer only takes on the dependency it needs:
 
 | File | Holds |
 |---|---|
@@ -16,81 +16,101 @@ dependency it needs:
 
 ## Dataset path formats
 
-`parse_dataset_source` sorts a path into `('s3' | 'hf_hub' | 'local', bucket, key)`:
+`parse_dataset_source` works out what kind of path you have, and returns
+`('s3' | 'hf_hub' | 'local', bucket, key)`:
 
-- S3 is an `s3://` URI, such as `"s3://my-bucket/datasets/my_dataset/train"`.
-- The Hub is a path with exactly one slash and no part starting with a dot, such as
-  `"HuggingFaceH4/ultrachat_200k"`. A `:config` suffix picks a dataset config (`"openai/gsm8k:main"`), and an
-  `@split` suffix picks one split when the repo has no plain `train` (`"HuggingFaceH4/ultrachat_200k@train_sft"`).
-  The key keeps the suffixes, and the load strips them.
-- Everything else is local: an absolute path, a path starting with `./` or `../`, a `file://` URI (the
-  prefix is stripped), any path ending in `.jsonl`, `.json`, `.parquet`, `.arrow` or `.csv`, or a relative
-  path that has no slash or more than one.
+- An `s3://` URI is an S3 path, as in `"s3://my-bucket/datasets/my_dataset/train"`.
+- A Hub path has exactly one slash and no part that starts with a dot, as in `"HuggingFaceH4/ultrachat_200k"`.
+  You can add a `:config` suffix to select a dataset config (`"openai/gsm8k:main"`) or an `@split` suffix to
+  select a single split when the repo doesn't have a plain `train` split
+  (`"HuggingFaceH4/ultrachat_200k@train_sft"`). The key keeps the suffixes, and the load strips them.
+- Anything else is a local path. This can be an absolute path, a path that starts with `./` or `../`, a
+  `file://` URI (in which case the prefix is stripped), any path that ends in `.jsonl`, `.json`, `.parquet`,
+  `.arrow` or `.csv`, or a relative path that has no slash or has more than one.
 
-Every reader (training, `prepare_dataset.py --input`, the eval runner and the deduplication tool) refuses a
-Hub-shaped path that also names a local directory (`preprocessed/my_dataset` beside a directory of that name). Use
-`./preprocessed/my_dataset` or an absolute path for the directory, without a `:config` or `@split` suffix, since a
-saved split is its own subdirectory. This is the `reject_ambiguous_hub_source` check, which training runs inside
-the rank-joined load and probe, so a directory present on some nodes only fails every rank with the same cause.
+All of the readers (training, `prepare_dataset.py --input`, the eval runner and the deduplication tool) refuse
+a Hub-shaped path that also names a local directory. For example, if you pass `preprocessed/my_dataset` and
+that relative path is also the path to a directory, the path is refused.
 
-`parse_dataset_destination` classifies a bare `org/name` as local, the opposite of its read-side twin, so a
-write only targets the Hub with an explicit `hf://org/name`. See [Dataset Formats](dataset-formats.md) for how
-to combine sources and the required schemas.
+If you want to load from a local directory, write `./preprocessed/my_dataset` or the absolute path, without a
+`:config` or `@split` suffix, because a saved split is its own subdirectory. The check behind this is
+`reject_ambiguous_hub_source`. In training it runs as part of the rank-joined load and probe. That way, if you
+have a directory that only exists on some of the nodes, every rank fails with the same cause.
+
+`parse_dataset_destination` parses a bare `org/name` as local, which is the opposite of its read-side twin, so
+if you want to write to the Hub you need to use an explicit `hf://org/name`. See
+[Dataset Formats](dataset-formats.md) for how to combine sources and the required schemas.
 
 ## Caching
 
-S3 datasets are cached locally to avoid re-downloading. The cache directory is
-`$HALO_DATA_ROOT/s3_datasets` (default `~/.cache/halo/s3_datasets`). Point `HALO_DATA_ROOT` at a
-large mount, or override this cache alone with `HALO_S3_DATASET_CACHE_DIR`:
+Halo caches S3 datasets locally to avoid re-downloading them. The cache directory is
+`$HALO_DATA_ROOT/s3_datasets` (default `~/.cache/halo/s3_datasets`). You can point `HALO_DATA_ROOT`
+to a large mount, or override just this cache with `HALO_S3_DATASET_CACHE_DIR`:
 
 ```bash
 HALO_S3_DATASET_CACHE_DIR="$LARGE_VOLUME"/s3_datasets torchrun --nproc_per_node=8 \
     scripts/training/sft.py examples/sft/qwen3/qwen3-4b-ultrachat.yaml
 ```
 
-Each dataset gets a subdirectory named by the MD5 of `bucket/key`. A `filelock.FileLock` prevents two processes from
-downloading the same dataset at once. If a complete cache's fingerprint matches live S3, or cannot be checked, the
-cache is served without the lock, so a pre-staged cache on a read-only mount works.
+The cache directory is organized into a subdirectory for each dataset. The name of the subdirectory is the MD5
+of `bucket/key`.
 
-A `.download_complete` file marks a valid cache. It records the source URI and the ETag content fingerprint of the S3
-prefix, listed before the download (or after it, when that listing fails). If the prefix's listing changes during the
-download, the download raises and publishes nothing, since the copy may contain files from both states.
+Before downloading, a process takes a `filelock.FileLock`. This prevents two processes from downloading the
+same dataset at the same time. If the fingerprint of a complete cache matches live S3, or if it cannot be
+checked, the cache is served without taking the lock. This is what makes it possible to use a pre-staged cache
+on a read-only mount.
 
-The tree downloads through the client's parallel transfer (`download_dataset_tree`) into a unique temp directory, which an atomic rename then publishes. A crashed writer therefore never leaves a half-valid cache behind, and no second copy waits under `TMPDIR`. A tree larger than the cache volume's free space raises before the first byte is transferred. A tree missing its load gates, from a torn promote, raises and its partial download is removed. A stale tree that cannot be renamed aside, on a permission error for example, raises and discards the fresh download instead of serving the stale rows.
+A `.download_complete` file is used to indicate that a cache is valid. It records the source URI and the ETag
+content fingerprint of the S3 prefix.
 
-On a cache hit, the marker's fingerprint is checked against live S3. If a dataset was re-pushed in place to the same
-URI, the ETags change, so the stale dataset tree or shard is downloaded again. A stale `token_sources` folder is
-refused instead, also without the lock
-([Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders)). A marker without a
-fingerprint is trusted and upgraded in place.
+The prefix is listed before the download. If that listing fails, it is listed after the download instead. If
+the listing of the prefix changes during the download, the download raises, and nothing is published, because
+the downloaded copy may contain files from both states of the prefix.
 
-A complete cache skips the existence probe and the download, and its staleness probe fails soft: if S3 is
-unreachable (no credentials, expired SSO, an outage), it is treated as "cannot validate" and the cache is served.
-A cold cache with S3 unreachable raises, naming the cache path and how to get past it.
+The tree is downloaded with the client's parallel transfer (`download_dataset_tree`) into a unique temp directory, and then atomically renamed into place. A crashed writer can therefore never leave behind a half-valid cache, and no second copy waits under `TMPDIR`.
 
-`metadata.json` and `shard_index.json` are read by `read_control_json_with_cache`, which writes a local mirror under
-`$HALO_S3_DATASET_CACHE_DIR/control/` on every live read and serves it when S3 is unreachable, so the preprocessed and
-sharded classification survives an outage too. A live read wins, and a live 404 drops the mirror, so a re-pushed raw
-dataset cannot keep its old classification offline. A training script reads these files once per launch. Global rank 0
-reads the stamp and both shard indexes (`share_s3_control_files`), and every rank's later probes and loads use that
-read. Each node's local rank 0 writes the mirror. A file rank 0 cannot read is left to every rank's own read.
+If the tree is larger than the free space on the cache volume, it raises before the first byte is transferred. If the tree is missing its load gates, due to a torn promote, it raises and the partial download is removed. If a stale tree cannot be renamed aside, due to a permission error for example, the load raises and discards the fresh download instead of serving the stale rows.
 
-Sharded pre-processed datasets (`halo/data/sources/sharded_dataset.py`) use the same marker and fingerprint for
-their per-shard cache. The first probe that finds S3 unreachable logs a warning and skips the remaining shard
-probes, so an offline run that is fully cached waits out a few control-read timeouts (the sharded probe and each
-per-split index try live first) rather than one per shard. An empty prefix listing is treated as a real absence and
-leaves the probes armed.
+On a cache hit, Halo checks the fingerprint in the marker against live S3. If you re-pushed a dataset in place
+to the same URI, the ETags have changed, so the stale dataset tree or shard is downloaded again. A stale
+`token_sources` folder is not downloaded again but refused, also without the lock
+([Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders)). If a marker has no
+fingerprint, it is trusted and upgraded in place.
 
-Each rank's shard load joins across the world on the c10d store (`DIST_STORE_TIMEOUT_HOURS`), so if one rank fails or is slow to download on a first run, every rank reports the real cause instead of an NCCL watchdog dump.
+A complete cache is used without the existence probe or the download. Its staleness probe is allowed to fail,
+so if S3 is unreachable (no credentials, expired SSO, an outage), Halo treats it as "cannot validate" and
+serves the cache. If the cache is cold and S3 is unreachable, the load raises, naming the cache path and how
+to get past it.
 
-Force a re-download with `load_dataset_from_s3_uri(..., use_cache=False)`. Clear the cache by removing the
-resolved cache directory (`$HALO_DATA_ROOT/s3_datasets` unless overridden above).
+`metadata.json` and `shard_index.json` are read by `read_control_json_with_cache`. This function writes a
+local mirror to `$HALO_S3_DATASET_CACHE_DIR/control/` on every live read. When S3 is unreachable, it serves
+the mirror instead, so the preprocessed and sharded classification of a dataset survives an outage too.
 
-On multi-node with a shared filesystem (NFS/Lustre), the cache is shared, so only one node downloads.
-With per-node local storage, each node caches independently, so set `DIST_SHARED_FILESYSTEM=0`
-([Filesystem Handling](filesystem-handling.md)). A node can then serve its own stale cache while S3 is
-unreachable from it, so the load agrees the rows across ranks and fails the launch if they disagree
-([Distributed Data Loading](../parallelism/data-loading.md)).
+A live read wins over the mirror. A live 404 drops the mirror, so if you re-push a raw dataset, it can't keep
+its old classification offline.
+
+A training script reads these files once per launch. Global rank 0 reads the stamp and both shard indexes
+(`share_s3_control_files`). The later probes and loads of every rank then use that same read. Each node's
+local rank 0 writes the mirror. If rank 0 can't read a file, every rank reads it itself.
+
+The sharded pre-processed datasets (`halo/data/sources/sharded_dataset.py`) use the same marker and fingerprint for their cache, per shard.
+
+The first probe that finds S3 unreachable logs a warning and skips the probes of the remaining shards. If you are running offline and everything is already cached, you therefore wait for a few timeouts from the control reads instead of one per shard. The control reads come from the sharded probe itself, as well as from each per-split index, which try live first.
+
+An empty prefix listing is treated as a real absence, and so the probes remain armed.
+
+The shard load of each rank joins across the world on the c10d store (`DIST_STORE_TIMEOUT_HOURS`), so if a rank fails or is slow in downloading on a first run, all the ranks report the real cause rather than an NCCL watchdog dump.
+
+To force a re-download, use `load_dataset_from_s3_uri(..., use_cache=False)`. To clear the cache, delete
+the resolved cache directory, which is `$HALO_DATA_ROOT/s3_datasets` unless you override it as shown
+above.
+
+On multi-node runs with a shared filesystem, such as NFS or Lustre, the cache is shared, so only one node
+downloads. If you have per-node local storage, each node has its own cache. In that case, set
+`DIST_SHARED_FILESYSTEM=0` (see [Filesystem Handling](filesystem-handling.md)). A node can then serve its
+own stale cache while it can't reach S3. For that reason the load checks that the rows agree across all
+ranks and fails the launch if they don't agree (see
+[Distributed Data Loading](../parallelism/data-loading.md)).
 
 ## Authentication
 
@@ -173,7 +193,7 @@ key (or `list`'s prefix) given as a full `s3://bucket/key` URI names its own buc
 | `--yes/-y` | delete | Skips the confirmation |
 | `--max_keys/-n` | list | Default 100 here, unlike `list_objects`'s 1000 |
 
-Without `--recursive`, the CLI `delete` command removes a single object and refuses to delete a
-prefix, rather than reporting success as a no-op. That refusal, a `--recursive` delete of a single
-object, and a failed delete all exit non-zero. If a key has nothing behind it, the CLI reports this
-and exits 0.
+If you don't pass `--recursive`, the CLI `delete` command deletes one object, and refuses to delete
+a prefix rather than reporting success as a no-op. It exits non-zero when it refuses a prefix, when
+you use `--recursive` on a single object, and when a delete fails. If the key has nothing behind it,
+the CLI reports that but still exits 0.

@@ -50,51 +50,56 @@ docker run -d --rm --name <job> --gpus all \
     bash -lc "torchrun --nproc_per_node=8 scripts/training/sft.py <config> > \"$D/<job>.log\" 2>&1"
 ```
 
-These flags matter:
+The flags that matter do the following:
 
-- `--env-file .env` loads `WANDB_API_KEY` and `HF_TOKEN`, and `AWS_DEFAULT_REGION` once you uncomment it
-  and give it a value. Nothing loads `.env` for you. Create it from the template (`cp .env.example .env`),
-  because the GPU `make` targets and the dev container both require it.
-- Set `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` to move the caches, temp files and
-  Halo's scratch root (S3 dataset cache under `s3_datasets/`, profiler artifacts under `profiling/`) off
-  the small root FS. None of these is a code default: unset, they fall back to `~/.cache/huggingface`, the
-  system `/tmp` and `~/.cache/halo`. Keep `TMPDIR` a short path, because a multiprocessing socket under it
-  is capped at 108 bytes ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)).
-- `--ipc=host` gives the container the host's IPC namespace, which a trainer and a rollout server in
-  separate containers on the same host need to sync weights. `docker-compose.vllm.yml` sets `ipc: host`
-  on both containers. The container then uses the host's `/dev/shm`, so `--shm-size` has no effect.
-- `--shm-size=128g` sets the size of `/dev/shm` in a container with its own IPC namespace, where
-  docker's default is 64 MB. NCCL creates its shared-memory segments there, and DataLoader workers
-  (`dataloader_num_workers` above 0) pass every batch through it. If a worker's batch does not fit,
-  the worker logs `unable to allocate shared memory(shm)` and the run hangs.
-- `--ulimit memlock=-1` lifts the locked-memory limit, which NCCL's container guidance asks for
-  alongside a larger `/dev/shm`. The EFA compose overlays set it on every service.
-- `--ulimit stack=67108864` holds the stack limit at 64 MiB, which the environment sandbox's compiled
-  programs take as their cap ([Sandbox → Limits](../training-methods/async-grpo/environments/sandbox.md#limits)).
-- `--cap-add=SYS_PTRACE` lets py-spy attach for hang triage (`halo run py-spy-diag`).
+- `--env-file .env` loads `WANDB_API_KEY` and `HF_TOKEN` from the file. If you uncomment
+  `AWS_DEFAULT_REGION` and set it, that is loaded too. Nothing loads `.env` for you. Create it from the
+  template (`cp .env.example .env`), because the GPU `make` targets and the dev container both require it.
+- `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` move the caches, temp files and Halo's
+  scratch root (S3 dataset cache under `s3_datasets/`, profiler artifacts under `profiling/`) off the
+  small root filesystem. None of the four is a code default. If you do not set them, they fall back to
+  `~/.cache/huggingface`, the system `/tmp` and `~/.cache/halo`. Keep `TMPDIR` to a short path, because
+  the path of a multiprocessing socket under it is capped at 108 bytes
+  ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)).
+- `--ipc=host` gives the container the host's IPC namespace. A trainer and a rollout server in separate
+  containers on the same host need this to sync weights. `docker-compose.vllm.yml` sets `ipc: host` on
+  both containers. The container then uses the host's `/dev/shm`, so `--shm-size` has no effect.
+- `--shm-size=128g` sets the size of `/dev/shm` in a container that has its own IPC namespace. The default
+  size in Docker is 64 MB. NCCL allocates shared memory segments in `/dev/shm`. When `dataloader_num_workers`
+  is larger than 0, the DataLoader workers use `/dev/shm` to pass each batch. If the batch of one of the
+  workers does not fit, the run hangs and the worker logs `unable to allocate shared memory(shm)`.
+- `--ulimit memlock=-1` removes the limit on locked memory. NCCL's container guidance asks for this in
+  addition to increasing `/dev/shm`, and the EFA compose overlays set this ulimit on every service.
+- `--ulimit stack=67108864` sets the stack limit to 64 MiB. The compiled programs that the environment sandbox
+  runs use this limit as their cap
+  ([Sandbox → Limits](../training-methods/async-grpo/environments/sandbox.md#limits)).
+- `--cap-add=SYS_PTRACE` allows py-spy to attach to the process for hang triage (`halo run py-spy-diag`).
 
-A single process on a single GPU needs neither `--ipc=host` nor `--ulimit memlock=-1`. It needs
-`--shm-size` only when the batches its DataLoader workers hold at once do not fit in docker's 64 MB
-`/dev/shm`. The workers hold `dataloader_num_workers` × `dataloader_prefetch_factor` batches, with the
-factor defaulting to 2. Keep `--ulimit stack=67108864` when an environment grades compiled programs in the
-local sandbox, because their stack limit is the container's hard stack limit, which is otherwise whatever
-the docker daemon or the platform sets.
+If you are running a single process on a single GPU, you do not need `--ipc=host` or
+`--ulimit memlock=-1`. Whether you need `--shm-size` depends on the DataLoader workers. The number of
+batches they hold at the same time is `dataloader_num_workers` times `dataloader_prefetch_factor`, which
+defaults to 2, and you only need the flag if those batches do not fit in docker's 64 MB `/dev/shm`.
 
-`HALO_SCRATCH` is the one knob for the scratch volume: the Makefile derives the mount and the four
-variables from it, the dev container requires it, and `docker-compose.vllm.yml` mounts it. If you
-leave it unset, the Makefile resolves it with the recipe above and stops a target that needs it when
-no mount qualifies, while the compose file has no fallback
-([Rollout server images](#rollout-server-images)). Export it on a host with more than one large
-volume, where the recipe picks by free space, and on a CI runner whose seeded HF cache must stay in
-place. Check the volume with `findmnt` or `df -h` before any multi-GB write.
+If an environment grades compiled programs in the local sandbox, keep `--ulimit stack=67108864`, because
+their stack limit is the container's hard stack limit, which is otherwise whatever the docker daemon or
+the platform sets.
 
-On a host whose docker default runtime rejects `--gpus` (sysbox-runc, for one), set
+`HALO_SCRATCH` is the one knob for the scratch volume. The Makefile derives the mount and the four
+variables from it, `docker-compose.vllm.yml` mounts it, and the dev container requires it. If you don't
+set it, the Makefile resolves it with the recipe above and stops a target that needs it when no mount
+qualifies. The compose file has no fallback ([Rollout server images](#rollout-server-images)).
+
+The recipe picks by free space, so export `HALO_SCRATCH` when you have more than one large volume on your
+host. Export it on a CI runner as well if its seeded HF cache must stay in place. Check the volume with
+`findmnt` or `df -h` before any multi-GB write.
+
+If the docker default runtime on your host rejects `--gpus` (sysbox-runc, for one), set
 `DOCKER_RUNTIME=nvidia` on any `make` target.
 
-Drop `--gpus all`, the ulimits and the shm size for a CPU-only job (CPU tests, a one-off script), as
-the Makefile's `DOCKER_RUN_CPU` does. Keep both mounts: without `-v "$D:$D"` the log dies with the
-`--rm` container, and the CPU tests that call `from_pretrained` directly fail without an HF cache once
-the Hub is unreachable.
+For a CPU-only job (CPU tests, or a one-off script), drop `--gpus all`, the ulimits and the shm size,
+as the Makefile's `DOCKER_RUN_CPU` does. Keep both mounts. Without `-v "$D:$D"` the log is lost with
+the `--rm` container, and the CPU tests that call `from_pretrained` directly fail without an HF cache
+once the Hub is unreachable.
 
 ```bash
 docker run -d --rm --name <job> \
@@ -157,54 +162,57 @@ docker build --build-arg SOURCE_REVISION=$(git rev-parse --short HEAD) \
   --build-arg BUILD_DATE=$(date -u +%Y-%m-%d) --build-arg TARGET_GPU=blackwell -t halo:blackwell .
 ```
 
-A bare `docker build` targets Hopper (`ARG TARGET_GPU=hopper`). The server tags carry the engine
-release read off `Dockerfile.vllm` / `Dockerfile.sglang` (`ARG VLLM_VERSION`, `ARG VLLM_INKLING2_VERSION`,
-`ARG SGLANG_VERSION`).
+If you run a bare `docker build`, it targets Hopper (`ARG TARGET_GPU=hopper`). The engine release in the
+server tags is read from `Dockerfile.vllm` / `Dockerfile.sglang` (`ARG VLLM_VERSION`,
+`ARG VLLM_INKLING2_VERSION`, `ARG SGLANG_VERSION`).
 
-- **uv, not Poetry.** Dependencies install into the system interpreter. `uv export --locked` writes the dev
-  group plus the `gigatoken`, `flash-optimizers`, `modal` and `whitecircle` extras to a requirements file, and
-  `uv pip install --system --no-deps -r` installs it. Keep `--no-deps`, because without it the resolver
-  reinstalls torch, Flash Attention and DeepEP over the source builds. The source-built pre-installs
-  (`causal-conv1d`, `flash-linear-attention`) take it too, so their dependencies come from the lock.
-  `make check-lock` replays this install in a throwaway container and fails on a stale lock.
-- **`SOURCE_REVISION`** busts the source-COPY cache: `make build-*` stamps the short git SHA, so a
-  code-only change reruns only the COPY and the editable reinstall. All five images carry it as
-  `org.opencontainers.image.revision`, with `VERSION` and `BUILD_DATE` as `.version` and `.created`
-  (a raw build without the stamps labels the revision `dev` and leaves the date empty), so
-  `docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' halo:blackwell`
-  names the commit an image carries.
-- **Every upstream clone is pinned** to a commit or tag: DeepEP `af9a040`; Blackwell's DeepGEMM `5081f85` and
-  Mixture-of-Kittens `f3a8bd2`;
-  Hopper's FA2 `v2.8.3.post1` and FA3 at the `main` commit `c46b8144` (no FA3 release supports CUDA 13);
-  `aws-ofi-nccl` at the commit the EFA script pins, configured `--disable-tests` (its tests need `mpi.h`);
-  `gdrcopy` at `GDRCOPY_COMMIT`. Blackwell's FA2 comes from `BASE_IMAGE` (default
-  `nvcr.io/nvidia/pytorch:26.03-py3`).
-- **Mixture-of-Kittens build.** The build refuses an nvcc other than torch's CUDA 13.0, but the base ships 13.2,
-  so for this step the Blackwell build installs the 13.0 compiler and the CUDA development headers that torch's
-  own headers include, then purges them afterwards, since the extension links cudart statically. It also
-  installs with `--no-deps`, so pip keeps the locked NCCL that DeepEP was built against and does not replace it
-  with torch's metadata pin.
-- **Hopper FA2 split-K stub.** The build works around a hang in CUDA 13.2's ptxas on the 24 sm_90 split-K kernels
-  by replacing them with throw-stubs (`docker/training/flash_attn_split_stubs_hopper.cpp`). It also pins the dense
-  and varlen forwards to one split by changing `num_splits` from 0 to 1 in `flash_api.cpp`, which the build
-  asserts. Otherwise their split heuristic would pick split-K for a small unpadded batch and for decode under GQA.
-  The backward never uses split-K, and only `flash_attn_with_kvcache`, which nothing in Halo calls, can still
-  reach a stub.
-- **No `flash_attn.cute` on Hopper.** FA2's source build also installs an old copy of FA4's CuTe DSL
-  sources, which does not import against the pinned cutlass-dsl; the Hopper build removes it, so every
-  FA4 probe reads FA4 as not installed there.
-- **Known `pip check` gaps.** The cutlass-dsl metapackage requires its CUDA 12 runtime flavor, which
-  neither image has (both run CUDA 13), and neither has the `nvidia-cuda-nvdisasm` wheel it declares,
-  because the pinned set is installed without its dependencies. cutlass-dsl only runs `nvdisasm` to
-  keep SASS (`CUTE_DSL_KEEP=sass`).
-- **Build-time checks.** `docker/training/verify_image.py` imports the stack, the target GPU's
-  attention kernels, the cutlass-dsl the locked install re-pins and the extras. The build then runs
-  `halo --help` and checks the bubblewrap jail's subordinate id maps. DeepEP's kernels need a GPU, so
-  they are checked at runtime ([Verifying](#verifying-and-debugging)).
-- **License.** The images are labeled `LicenseRef-Halo` and carry `LICENSE` + `APACHE-2.0.txt`.
+- **uv, not Poetry.** The dependencies get installed into the system interpreter. `uv export --locked` exports
+  the dev group, plus the `gigatoken`, `flash-optimizers`, `modal` and `whitecircle` extras, to a requirements
+  file, which `uv pip install --system --no-deps -r` then installs. This last step must keep its `--no-deps`
+  flag. Without it, the resolver reinstalls torch, Flash Attention and DeepEP on top of the source builds. The
+  source-built pre-installs (`causal-conv1d`, `flash-linear-attention`) also use this flag, so that their
+  dependencies come from the lock. You can run `make check-lock` to do this install again in a throwaway
+  container, and it fails if the lock is stale.
+- **`SOURCE_REVISION`** is used to invalidate the cache of the source COPY. `make build-*` sets it to the
+  short git SHA of the current commit, so a code-only change re-runs only the COPY and the editable reinstall.
+  All five images also carry it as `org.opencontainers.image.revision`, along with `VERSION` and `BUILD_DATE`
+  as `.version` and `.created`. This way you can run
+  `docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' halo:blackwell` to
+  see which commit an image carries. If you run a raw build without setting those variables, the revision is
+  labeled `dev` and the date is empty.
+- **Every upstream clone is pinned** to a commit or tag. DeepEP is at `af9a040`. On Blackwell, DeepGEMM is at
+  `5081f85`, Mixture-of-Kittens is at `f3a8bd2`, and FA2 comes from `BASE_IMAGE` (default
+  `nvcr.io/nvidia/pytorch:26.03-py3`). On Hopper, FA2 is at `v2.8.3.post1` and FA3 is at the `main` commit
+  `c46b8144` (no FA3 release supports CUDA 13). `aws-ofi-nccl` is at the commit that the EFA script pins, and
+  it is configured with `--disable-tests`, because its tests require `mpi.h`. `gdrcopy` is at
+  `GDRCOPY_COMMIT`.
+- **Mixture-of-Kittens build.** The build refuses an nvcc other than torch's CUDA 13.0, but the base image
+  ships 13.2. So for this step the Blackwell build installs the 13.0 compiler and the CUDA development headers
+  that torch's own headers include. It removes them again afterwards, which works because the extension links
+  cudart statically. It also installs with `--no-deps`, so that pip does not replace the locked NCCL that
+  DeepEP was built against with the NCCL that torch's package metadata pins.
+- **Hopper FA2 split-K stub.** The build works around a hang in CUDA 13.2's ptxas on the 24 sm_90 split-K
+  kernels. It replaces them with stubs that throw (`docker/training/flash_attn_split_stubs_hopper.cpp`). It
+  also pins the dense and varlen forwards to one split by changing `num_splits` from 0 to 1 in
+  `flash_api.cpp`, which the build asserts. Otherwise their split heuristic would pick split-K for a small
+  unpadded batch, and for decode under GQA. The backward never uses split-K. The only way to reach a stub is
+  `flash_attn_with_kvcache`, which nothing in Halo calls.
+- **No `flash_attn.cute` on Hopper.** The Hopper build removes an old copy of the FA4 CuTe DSL
+  sources, which the FA2 source build also installs, because that copy does not import against the
+  pinned cutlass-dsl. Any FA4 probe therefore says that FA4 is not installed on Hopper.
+- **Known `pip check` gaps.** Neither image has the CUDA 12 runtime flavor that the cutlass-dsl
+  metapackage requires, because both run on CUDA 13. Neither image has the `nvidia-cuda-nvdisasm`
+  wheel that the metapackage declares, because the pinned set is installed without its dependencies.
+  cutlass-dsl only runs `nvdisasm` to keep SASS (`CUTE_DSL_KEEP=sass`).
+- **Build-time checks.** `docker/training/verify_image.py` imports the stack, the attention kernels
+  for the target GPU, the cutlass-dsl that the locked install re-pins and the extras. After that, the
+  build runs `halo --help` and checks the subordinate id maps of the bubblewrap jail. DeepEP's kernels
+  are checked at runtime because they need a GPU ([Verifying](#verifying-and-debugging)).
+- **License.** The images are labeled `LicenseRef-Halo` and include the `LICENSE` and `APACHE-2.0.txt`
+  files.
 
-Rebuild after a `pyproject.toml` / `uv.lock` change (run `uv lock` first) or to move Flash Attention,
-DeepEP or the base image.
+Rebuild the image when you change `pyproject.toml` or `uv.lock` (run `uv lock` first), or to move
+Flash Attention, DeepEP or the base image.
 
 ## Baked-in environment variables
 
@@ -212,7 +220,7 @@ DeepEP or the base image.
 |----------|-------|--------|
 | `CUDA_DEVICE_MAX_CONNECTIONS` | `1` | This is latched by the driver at `cuInit` (DeepEP import), so it must be set from PID 1. EP is validated with this setting ([DeepEP](deepep.md#environment-variables)), but it does not make racy single-domain multi-group EP safe, which `ParallelismConfig` rejects. |
 | `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` | `0` | The NGC base defaults fp32 matmuls to TF32, whose 10-bit mantissa collapses adjacent RoPE positions past 2048 in remote code that computes RoPE with a matmul. |
-| `USE_HUB_KERNELS` | `NO` | With `kernels` installed, a stock `from_pretrained` kernelizes the model by default, swapping layer forwards for kernel-hub builds it fetches from the Hub at load time. `NO` turns this off for every load, even an explicit `use_kernels=True`. Halo's own loads pass `use_kernels=False` either way. Set `YES` to let your own stock loads in the image kernelize, which fetches the builds from the Hub. `NO` also leaves `kernels`' per-call wrappers off every modeling module imported after `halo`, which saves host time on each layer forward ([Qwen3.5 → Linear attention](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)). Outside the image the variable is unset, which transformers reads as `YES`, so set `NO` there too. |
+| `USE_HUB_KERNELS` | `NO` | When `kernels` is installed, a stock `from_pretrained` kernelizes the model by default. This swaps the layer forwards for kernel-hub builds, which are downloaded from the Hub when the model is loaded. `NO` disables this for every load, even if you pass `use_kernels=True` explicitly. Halo's own loads pass `use_kernels=False` either way. Set `YES` to let your own stock loads in the image be kernelized, which downloads the builds from the Hub. `NO` also leaves the per-call wrappers of `kernels` off every modeling module imported after `halo`. This saves host time on each layer forward ([Qwen3.5 → Linear attention](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)). Outside the image, this variable is not set, which transformers reads as `YES`, so set `NO` there too. |
 | `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED` | `1` | Persist the FA4 CuTe DSL kernel cache. FA4 compiles each kernel on its first use: the first call of one forward kernel at 4,096 tokens and 16 heads took 2.4 s on one B300, and 2.9 ms from a filled cache ([GPU Training Theory → The first call is slow](../reference/gpu-training-theory.md#the-first-call-is-slow)). |
 | `CUTE_DSL_ENABLE_TVM_FFI` | `1` | TVM-FFI direct-invocation ABI for CuTe DSL kernels. Liger's CuTe DSL RoPE returns wrong results under it, so Halo pins Liger's RoPE to Triton ([Liger → Kernel implementation](../optimization/liger-kernels.md#kernel-implementation)). |
 | `EP_SUPPRESS_NCCL_CHECK` | `1` | Silences DeepEP's duplicate-NCCL-runtime check, which flags the NGC base's HPC-X NCCL transport plugin beside the pip `libnccl.so.2`. |
@@ -223,53 +231,65 @@ DeepEP or the base image.
 | `HF_HUB_DISABLE_TELEMETRY` | `1` | Stops the Hub usage pings, such as the one TRL's trainers send from rank 0 at construction. Export `0` to send them. |
 | `TRANSFORMERS_NO_ADVISORY_WARNINGS` | `1` | Silences transformers' advisory warnings. |
 
-`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` and `TRITON_CACHE_DIR` are not baked into the image. When they are
-unset, Halo points each at `$HF_HOME/<subdir>` (else the temp dir), so one mounted volume keeps every
-kernel cache across `--rm` containers. If the location is not writable, Halo falls back with a warning.
-Set the variables to use a different location. fla's autotuners persist measured configs in the Triton
-cache (`FLA_CACHE_RESULTS` defaults on), and some keys are shape-derived, so an ephemeral cache
-re-benchmarks for each sequence length on every run.
+The image does not bake in `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` or `TRITON_CACHE_DIR`. If they are not set,
+Halo points each at `$HF_HOME/<subdir>` (else the temp directory), so a single mounted volume keeps every
+kernel cache across `--rm` containers. If the location is not writable, Halo falls back with a warning. To use
+a different location, set the variables.
 
-When an autotuner starts from a fresh cache, it can pick a different config, which changes bf16 rounding, and routing
-and index selection can amplify this. Across separate cold caches, tiny GLM-5 Next's logits moved by up to 12.4%,
-while Qwen3.5-35B-A3B, Qwen3.6-35B-A3B and GLM-5.3-Flash cut to six layers stayed bit-identical. Across two runs that
-shared one cold cache, tiny Qwen3-Next's gradients moved by up to 6.1e-5, Qwen3.5 MoE's by 2.4e-7 and
-Qwen3.8-Flash-Next's by 6e-8, while the 13 other tiny families stayed bit-identical. Runs that need to match bit for
-bit must share an already warm cache, and no other run may fill that cache in the meantime.
+The Triton cache is also where fla's autotuners save the configs they measured (`FLA_CACHE_RESULTS` defaults
+on). Some of the cache keys are derived from the shapes, so if you use an ephemeral cache, every run
+re-benchmarks for each sequence length.
 
-The FA4 cache serializes each kernel file's writer with `flock`. If `flock` fails (Lustre without
-`flock`), the first use of each kernel raises after a 15 s lock timeout, even mid-run. If locks are
-node-local (NFS `nolock` or `local_lock=flock`, Lustre `localflock`), one node can load a file another
-is still writing. In either case, set `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` to node-local storage.
+A fresh cache can also cause an autotuner to choose a different config. That changes the bf16 rounding, and
+routing and index selection can amplify this. Across separate cold caches, tiny GLM-5 Next's logits changed by
+up to 12.4%, while Qwen3.5-35B-A3B, Qwen3.6-35B-A3B and GLM-5.3-Flash cut to six layers were bit-identical.
+Across two runs that shared one cold cache, the gradients changed by up to 6.1e-5 on tiny Qwen3-Next, 2.4e-7
+on Qwen3.5 MoE and 6e-8 on Qwen3.8-Flash-Next, and the other 13 tiny families were bit-identical. If you need
+runs to match bit for bit, they must share an already warm cache, and no other run may fill that cache in the
+meantime.
 
-The runtime NCCL is the pip wheel `nvidia-nccl-cu13`, pinned to the exact version in `uv.lock`. The
-NGC `NCCL_VERSION` environment variable is the base image's label and does not reflect this pin. All
-three Dockerfiles read the pin through `docker/nccl_pin.py`, which also holds the DeepEP V2 floor.
-Its `--verify` fails the build if a later step re-resolved the wheel or if the `libnccl.so.2` a
-process resolves is not that wheel's (otherwise the base's older system copy would reach the
-weight-sync communicator).
+The FA4 cache uses `flock` to serialize the writing of each kernel file. If `flock` fails (Lustre
+without `flock`), the first use of each kernel raises after a 15 s lock timeout, even if the run is
+already underway. If locks are local to a node (NFS with `nolock` or `local_lock=flock`, Lustre with
+`localflock`), a node can load a file another node is still writing. In either case, set
+`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` to a path on node-local storage.
 
-The runtime cuBLAS is the pip wheel `nvidia-cublas`, pinned with an `override-dependencies` entry in
-`pyproject.toml`, because torch's `cuda-toolkit[cublas]` extra pins 13.1.0.3, which drops the trailing rows
-of some bf16 matmuls ([pytorch/pytorch#203481](https://github.com/pytorch/pytorch/issues/203481)). 13.8.0.4
-passes the reproducer cases, while 13.7.0.27 was reported to still fail. The wheel's `nvidia-cuda-nvrtc`
-dependency is not pinned and stays at torch's lock. `docker/training/verify_image.py` fails the build if the
-library torch loads is not this wheel. The pin only reaches the two training images. The vLLM and SGLang
-rollout images use the cuBLAS of their own bases and do not pin or check it.
+The runtime NCCL is the pip wheel `nvidia-nccl-cu13`, pinned in `uv.lock` to an exact version. The
+`NCCL_VERSION` environment variable from NGC is the base image's label and does not reflect this pin.
+All three Dockerfiles read the pin through `docker/nccl_pin.py`, which also holds the DeepEP V2 floor.
+Its `--verify` flag fails the build if a later step re-resolved the wheel, or if the `libnccl.so.2`
+that a process resolves is not that wheel's. Without this check, the older system copy from the base
+image would reach the weight-sync communicator.
+
+The cuBLAS that the runtime uses is the pip wheel `nvidia-cublas`, which is pinned via an
+`override-dependencies` entry in `pyproject.toml`, because torch's `cuda-toolkit[cublas]` extra pins
+13.1.0.3, which drops the trailing rows of some bf16 matmuls
+([pytorch/pytorch#203481](https://github.com/pytorch/pytorch/issues/203481)). 13.8.0.4 passes the reproducer
+cases, while 13.7.0.27 was reported to still fail.
+
+The wheel depends on `nvidia-cuda-nvrtc`, which is not pinned and stays at torch's lock.
+
+`docker/training/verify_image.py` checks that the library that torch loads is this wheel, and fails the
+build if it is not.
+
+The pin only reaches the two training images. The vLLM and SGLang rollout images use the cuBLAS that comes
+with their base images, and do not pin or check it.
 
 ## RDMA networking (InfiniBand and EFA)
 
-Every image is EFA-ready as built. `docker/efa/install_efa_userspace.sh` installs the EFA installer
-1.46.0's rdma-core (60) and AWS libfabric 2.3.1amzn4.0 (`/opt/amazon/efa`), replacing the NGC base's
-MOFED rdma-core in the training images and the distro rdma-core of the server bases. It also builds
-`aws-ofi-nccl` at one pinned commit against the `uv.lock` NCCL. The plugin is GIN-capable and exposed
-as `libnccl-gin.so`, with GDRCopy's `libgdrapi` alongside it in the training images. Both ends of a
-weight-sync group must run this one build, rdma-core included
+Every image is EFA-ready as built. You select EFA per job, so there is no separate `-efa` tag.
+
+`docker/efa/install_efa_userspace.sh` installs the EFA installer 1.46.0's rdma-core (60) and AWS libfabric
+2.3.1amzn4.0 (`/opt/amazon/efa`). These replace the NGC base's MOFED rdma-core in the training images and the
+distro rdma-core of the server bases. The script also builds `aws-ofi-nccl` at one pinned commit against the
+NCCL in `uv.lock`. The plugin is GIN-capable and is exposed as `libnccl-gin.so`, with GDRCopy's `libgdrapi`
+next to it in the training images.
+
+Both ends of a weight-sync group must run this one build, rdma-core included
 ([Rollout Servers → Servers on other nodes](rollout-servers.md#servers-on-other-nodes-efa)).
 
-InfiniBand and RoCE run on the [baked defaults](#baked-in-environment-variables); EFA is selected per
-job, so there is no separate `-efa` tag. [Multi-Node → RDMA fabrics](../parallelism/multi-node.md#rdma-fabrics)
-gives the launch env per fabric.
+InfiniBand and RoCE run on the [baked defaults](#baked-in-environment-variables).
+[Multi-Node → RDMA fabrics](../parallelism/multi-node.md#rdma-fabrics) gives the launch env per fabric.
 
 ## Rollout server images
 
@@ -299,26 +319,32 @@ docker pull public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133   # Inkling 2
 docker pull public.ecr.aws/whitecircle/halo:sglang-0.5.22
 ```
 
-Each moving tag has an immutable release pin: `blackwell-1.3.1`, `hopper-1.3.1`, `vllm-0.32.0-1.3.1`,
-`vllm-0.34.0rc1.dev1133-1.3.1`, `sglang-0.5.22-1.3.1`. There is deliberately no `latest` tag, which would let a
-Hopper host pull a Blackwell image. Use trainer and server images from the same release, because the vLLM image
-unpickles the trainer's `ncclUniqueId` through a shim at the trainer's module path. To pin a release, pull its tag
-and retag it under the local name the `make` targets use:
+The moving tags each come with an immutable tag that pins the release: `blackwell-1.3.1`, `hopper-1.3.1`,
+`vllm-0.32.0-1.3.1`, `vllm-0.34.0rc1.dev1133-1.3.1`, `sglang-0.5.22-1.3.1`. There is no `latest` tag, on
+purpose, because it would let a Hopper host pull a Blackwell image.
+
+Trainer and server images should come from the same release, because the vLLM image unpickles the trainer's
+`ncclUniqueId` through a shim at the trainer's module path.
+
+To pin a release, pull its tag and retag it with the local name that the `make` targets use:
 
 ```bash
 docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.1
 docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.1 halo:hopper
 ```
 
-The compose files take the server images from `VLLM_IMAGE` / `SGLANG_IMAGE` (default: the local
-`halo:vllm-0.32.0` / `halo:sglang-0.5.22`) and build nothing, so a pulled server image needs no
-retag: `export VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0`.
+The compose files take the server images from `VLLM_IMAGE` and `SGLANG_IMAGE` (defaulting to the local
+`halo:vllm-0.32.0` and `halo:sglang-0.5.22`) and do not build anything, so if you pull a server image,
+you do not need to retag it: `export VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0`.
 
-Maintainers publish with `make push-public-all` (`ecr-public-login` plus the five `push-public-*`
-targets). To host the images elsewhere, `docker tag` and `docker push` the local builds, which hold
-nothing sensitive. `tests/cpu/config/test_release_version_in_sync.py` holds every statement of the
-release to `pyproject.toml`'s `version`: the `uv.lock` entry, the `Makefile` `VERSION`, each Dockerfile's
-`ARG VERSION`, `CITATION.cff`, the README's newest release entry and every documented image pin.
+Maintainers publish the images with `make push-public-all`. This runs `ecr-public-login` and the five
+`push-public-*` targets. You can also `docker tag` and `docker push` the local builds to host the images
+elsewhere. They do not contain anything sensitive.
+
+`tests/cpu/config/test_release_version_in_sync.py` checks that every place that states the release is in
+sync with the `version` in `pyproject.toml`: the `uv.lock` entry, the `VERSION` in the `Makefile`, the
+`ARG VERSION` in each Dockerfile, `CITATION.cff`, the newest release entry in the README, and every image
+pin in the docs.
 
 ## Verifying and debugging
 
@@ -347,24 +373,25 @@ checkout at `/workspace`, its own skills replace them.
 
 ## Cloud and dev setup
 
-[RunPod](runpod.md), [SkyPilot](skypilot.md) and [Nomad](nomad.md) have their own pages, and
+[RunPod](runpod.md), [SkyPilot](skypilot.md) and [Nomad](nomad.md) each have their own page, and
 [Development Environment](../contributing/development-environment.md) covers VS Code, the dev container and a
 host `.venv`.
 
 ### Platforms that start the container
 
-Platforms like Modal start the container themselves and do not accept `docker run` flags. The image's
+Platforms like Modal start the container themselves, and they do not accept `docker run` flags. The image's
 ENTRYPOINT is NGC's `nvidia_entrypoint.sh`, which prints the NGC banner and then runs the command it is
-given (`exec "$@"`), or bash when it gets none. The default CMD prints `Halo ready.` and exits, so a
-platform that runs the CMD stops there. Give it a command instead, such as `sleep infinity` on RunPod.
-Clear the entrypoint only to drop the banner.
+given (`exec "$@"`), or bash if it is given no command. The default CMD prints `Halo ready.` and exits, so
+if a platform runs the CMD, that is where it stops. Give it a command instead, like `sleep infinity` on
+RunPod. Clear the entrypoint only to drop the banner.
 
-`halo launch` and `halo run` work from any directory because the package is installed editable at
-`/workspace`. `halo launch` resolves a relative config path against your directory first and the repo root
-second, then runs the script from the repo root. Every recipe sets a relative `output_dir`
-(`checkpoints/<run>`), so its checkpoints land under `/workspace` inside the container. Pass `--output_dir`
-on a mounted volume if you want them to outlast the container. Check `df -h /dev/shm` in the platform's
-container before you raise `dataloader_num_workers` ([Standard training launch](#standard-training-launch)).
+`halo launch` and `halo run` both work from any directory, because the package is installed editable at
+`/workspace`. `halo launch` resolves a relative config path against the current directory first, then
+against the repo root, and then runs the script from the repo root. Every recipe sets a relative
+`output_dir` (`checkpoints/<run>`), so its checkpoints are written under `/workspace` inside the container.
+If you want them to outlive the container, pass `--output_dir` on a mounted volume. Before you raise
+`dataloader_num_workers`, check `df -h /dev/shm` in the platform's container
+([Standard training launch](#standard-training-launch)).
 
 This minimal Modal app runs one SFT recipe and keeps its checkpoints on a volume. Most recipes report to
 Weights & Biases, so it passes `--report_to=none` to run without a key:

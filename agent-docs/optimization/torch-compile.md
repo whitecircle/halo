@@ -6,15 +6,17 @@ On EP MoE, `torch.compile` gains at most 1%, and its `reduce-overhead` mode is s
 
 ## Expert activations are not compiled
 
-No expert activation is wrapped in `torch.compile`. Every GLU combine on the roster except Inkling 2's eager softcapped SwiGLU is a Triton kernel that takes its shape-dependent and numeric arguments at runtime (`halo/kernels/fused_glu.py`): the plain SwiGLU / tanh-GELU pair, DeepSeek-V4 and GLM-5 Next's clamped SwiGLU (`GluCombine.clamped_silu`), Step-3.7 Flash's post-activation clamp (`GluCombine.clamped_silu(..., clamp_activated=True)`), and GptOss's `GluCombine.gptoss` on the loop, grouped-GEMM and ETP paths alike.
+Halo does not wrap any expert activation in `torch.compile`. Every GLU combine on the roster except Inkling 2's eager softcapped SwiGLU is a Triton kernel (`halo/kernels/fused_glu.py`), and its shape-dependent and numeric arguments are passed at runtime. These kernels are the plain SwiGLU / tanh-GELU pair, the clamped SwiGLU of DeepSeek-V4 and GLM-5 Next (`GluCombine.clamped_silu`), the post-activation clamp of Step-3.7 Flash (`GluCombine.clamped_silu(..., clamp_activated=True)`), and `GluCombine.gptoss`, which GptOss uses on the loop, grouped-GEMM and ETP paths alike.
 
-A `torch.compile`d combine that takes a bound (or `alpha`) as a Python float re-traces it as a symbolic input once the token count goes dynamic. The inductor C++ backend then serves every later value from the first graph, so every layer after the first gets a silently wrong clamp.
+If a combine takes a bound (or `alpha`) as a Python float and is compiled with `torch.compile`, that float is re-traced as a symbolic input once the token count goes dynamic. From then on, the inductor C++ backend serves every later value from the first graph, so the clamp is silently wrong in every layer after the first.
 
-The clamped combines are latched into `_fused_glu_mul`, the GLU-combine seam that every base expert path reads. DeepSeek-V4 arms its combine only when the block's activation probes as exactly SiLU, falling back to the family's eager clamped GLU otherwise. Step-3.7 takes the same probe, but only on a layer whose `swiglu_limit` is finite, and its unclamped layers keep the plain fused SiLU combine. GLM-5 Next's experts hardcode clamp-then-SiLU structurally, so its combine runs unconditionally.
+The clamped combines are latched into `_fused_glu_mul`, the GLU-combine seam that all of the base expert paths read. Under DeepSeek-V4, the combine is only armed if the activation of the block probes as exactly SiLU. Otherwise, it falls back to the family's eager clamped GLU. Step-3.7 performs the same probe, but only for a layer with a finite `swiglu_limit`. Its unclamped layers run the plain fused SiLU combine. For GLM-5 Next, the clamp-then-SiLU is hardcoded into the expert structure, so the combine runs unconditionally there.
 
-The EP routing sort is eager too. The counting sort in `halo/kernels/moe_route_sort.py`, which every grouped-GEMM path runs on CUDA, is marked `torch.compiler.disable`, so a compiled EP layer breaks its graph there. Its three Triton kernels are already fused, and tracing it would turn the dispatch's host-side receive counts, which size the sort, into graph inputs that change every step.
+The EP routing sort is also not compiled. The counting sort in `halo/kernels/moe_route_sort.py`, which is used by every grouped-GEMM path on CUDA, is marked with `torch.compiler.disable`, so a compiled EP layer has a graph break there. The three Triton kernels that make up the sort are already fused, and tracing the sort would turn the dispatch's host-side receive counts, which size the sort, into graph inputs that change every step.
 
-The cached EP expert-weight quantize-dequantize round-trip is compiled for the power-of-two-scale formats, mxfp8 and mxfp4. If compilation fails, it falls back to eager for the rest of the run, while any other error propagates. nvfp4 uses its fused kernel on a GPU that runs it, and eager elsewhere. Uncached weights, such as the FSDP2-managed ep1 experts, are not compiled. They quantize on every call through the format's fused kernel, or eagerly on a GPU older than that kernel needs ([Low-Precision MoE](low-precision-moe-kernels.md)).
+The quantize-dequantize round trip of the cached EP expert weights is compiled for the power-of-two-scale formats, mxfp8 and mxfp4. If the compilation fails, this falls back to eager for the rest of the run. Any other error propagates. With nvfp4, a GPU that runs the fused kernel uses it, and other GPUs run eagerly.
+
+Weights that are not cached, such as the FSDP2-managed ep1 experts, are not compiled. They are quantized on every call. This happens with the fused kernel of the format, or eagerly if the GPU is older than that kernel needs ([Low-Precision MoE](low-precision-moe-kernels.md)).
 
 ## Chunked log-prob head
 
@@ -30,26 +32,21 @@ torch_compile_backend: inductor
 
 The CLI form is `torchrun ... scripts/training/sft.py --torch_compile=true --torch_compile_mode=default`.
 
-`torch_compile_mode` and `torch_compile_backend` are HF `TrainingArguments` fields, and the mixin's compile call (`_apply_torch_compile`) uses `default` and `inductor` when they are not set, so `reduce-overhead` (CUDA graphs) only runs when you set it explicitly. On an accelerate-managed launch, the mixin compiles in `__init__` before Accelerate's `prepare`. A single-process `prepare` does not compile again, but a multi-process DDP `prepare` wraps the model and compiles the DDP wrapper with its `TorchDynamoPlugin`, which takes the same `torch_compile_mode` and also resolves an unset one to `default`.
+`torch_compile_mode` and `torch_compile_backend` are HF `TrainingArguments` fields. The mixin's compile call, `_apply_torch_compile`, uses `default` and `inductor` when they are not set, so `reduce-overhead` (CUDA graphs) only runs if you set it explicitly.
 
-On the mixin-managed path, `DistributedTrainerMixin` compiles after FSDP wrapping, at the end of
-`_configure_distributed_modes`, because compiling before FSDP fails once FSDP restructures the parameter layout. To
-keep HF Trainer from compiling too early, the mixin clears Accelerate's `ACCELERATE_DYNAMO_*` env vars while
-building its plain accelerator, then applies `torch.compile` itself and assigns both `self.model` and
-`self.model_wrapped` (the training loop runs the latter).
+On an accelerate-managed launch, the mixin compiles in `__init__`, before Accelerate's `prepare`. `prepare` does not compile again on a single-process launch, but on a multi-process DDP launch it wraps the model and compiles the DDP wrapper with its `TorchDynamoPlugin`, which takes the same `torch_compile_mode` and also resolves it to `default` if it is not set.
 
-Pipeline parallelism refuses `torch_compile`, because the schedule captures the stage module at setup, so a compiled
-wrapper installed afterwards never runs ([PP rejected combinations](../parallelism/pipeline-parallelism.md#rejected-combinations)).
+On the mixin-managed path, `DistributedTrainerMixin` compiles the model after FSDP-wrapping it, at the end of `_configure_distributed_modes`. The other order fails once FSDP restructures the parameter layout. HF Trainer would compile too early, so while `DistributedTrainerMixin` builds its plain accelerator, it clears the `ACCELERATE_DYNAMO_*` environment variables that Accelerate reads, and then calls `torch.compile` itself and assigns both `self.model` and `self.model_wrapped`. `self.model_wrapped` is what the training loop runs.
 
-Compilation costs steps up front. `torch.compile()` returns immediately, and the first step compiles (6–15 s
-on Qwen3-30B-A3B EP=2, against 4–5 s eager). Each rank recompiles for dynamic shapes when it first meets a
-second sequence length, which costs a 2–7 s step each time. Under `reduce-overhead`, slow steps keep coming
-after that (up to 2.4 s against a 1.5 s median), which does not happen in `default` mode, without CUDA
-graphs.
+`torch_compile` is refused together with pipeline parallelism. With pipeline parallelism the schedule captures the stage module at setup time, so if a compiled wrapper is installed afterwards, it never runs (see [PP rejected combinations](../parallelism/pipeline-parallelism.md#rejected-combinations)).
+
+Compilation makes the first steps slower. `torch.compile()` returns immediately, but the model is compiled in the first step, which takes 6–15 s on Qwen3-30B-A3B EP=2, compared to 4–5 s in eager mode. When a rank first sees a second sequence length, it recompiles to support dynamic shapes, which costs a 2–7 s step each time. With `reduce-overhead`, slow steps also keep coming after that, up to 2.4 s, compared to a 1.5 s median. That doesn't happen with the `default` mode, since that does not use CUDA graphs.
 
 ## Benchmark results
 
-The runs trained Qwen3-30B-A3B-Instruct-2507 (128 experts, top_k=8) on 2× B300 at EP=2, with sequence length 16384 and batch 1, in bf16 with FA4 and gradient checkpointing. Each took 20 steps with the first 5 excluded, so the recompiles fall outside the window. Each process runs one cell, a cell is the mean of 2–3 runs, and the spread is (max − min) / mean. All were measured on the Blackwell image, Halo 1.1.0 or earlier, with the [benchmark below](#running-benchmarks):
+All of these runs trained Qwen3-30B-A3B-Instruct-2507 (128 experts, top_k=8) on 2× B300 at EP=2, with sequence length 16384 and batch 1. They used bf16, FA4 and gradient checkpointing. Each run did 20 steps, and the first 5 are excluded, so the recompiles don't count.
+
+Each process runs one cell. A cell is the mean of 2–3 runs, and the spread is (max − min) / mean. The runs were all measured on the Blackwell image, on Halo 1.1.0 or earlier, with the [benchmark below](#running-benchmarks):
 
 | Mode | Liger | Compile | Step (s) | tokens/s/GPU | Spread | Peak mem (GiB) |
 |------|:-----:|:-------:|---------:|-------------:|-------:|--------------:|
@@ -60,7 +57,9 @@ The runs trained Qwen3-30B-A3B-Instruct-2507 (128 experts, top_k=8) on 2× B300 
 | `compile_only` | OFF | `reduce-overhead` | 1.54 | 10,600 (−7%) | 5.4% | 126.9 |
 | `liger_compile` | ON | `reduce-overhead` | 1.26 | 13,024 (−10% vs `liger_only`) | 7.5% | 135.8 |
 
-Liger gives 27% more throughput with 2 GiB less memory. Compile adds 0.3% on top in `default` mode but takes 10% away in `reduce-overhead`, whose slow steps also make the result noisy (5–8% between identical runs, against ≤ 0.5% for every other cell). With Liger on, compile also raises peak memory by 9–23 GiB. These peaks are from warm-cache runs, and each compiled cell's first run, on a cold compile cache, peaked 14–37 GiB higher.
+Liger gives you 27% more throughput while using 2 GiB less memory. Compilation on top of that gives you 0.3% more throughput in `default` mode, and in `reduce-overhead` mode it costs you 10%. In `reduce-overhead` mode there are also slow steps, so the measurement is noisy and you can see a 5–8% difference between identical runs, while every other cell is within 0.5%. Compiling also increases peak memory usage when Liger is on, by 9–23 GiB.
+
+The peak memory numbers here are from warm-cache runs. The first run of each compiled cell, when the compile cache is cold, peaked 14–37 GiB higher.
 
 ## Graph breaks
 
@@ -71,18 +70,18 @@ Compile fuses the spans between graph breaks (norms, projections), not across th
 - **Hyper-connection kernels** of GLM-5 Next and DeepSeek-V4 run under `torch.compiler.disable`, since they are already fused and tracing them would make the token count a graph input.
 - **Gradient checkpointing** adds graph breaks where it is reentrant, and EP, CP and every MoE force `use_reentrant=True`. On a dense model outside EP and CP, the config's `use_reentrant` is used.
 - **TP** does not break the graph. The TP linears and their collectives trace on their local shards. Once Halo retargets the replicated-grad hooks after transformers' `tp_plan` load, the rest of a dense decoder layer's DTensor dispatch compiles into aten ops plus functional collectives. transformers' own module-level backward hooks would break the graph.
-- **CP (Ulysses)** adds no break of its own, as each exchange is a single `all_to_all_single` wrapped in an autograd function. Reentrant checkpointing, which CP forces, does break the graph.
+- **CP (Ulysses)** doesn't introduce any graph breaks of its own, since each exchange is a single `all_to_all_single` wrapped in an autograd function. It does force reentrant checkpointing, though, and that does break the graph.
 
 ## Compile caches at scale
 
-Every DP and EP rank compiles the same graphs, and Inductor keeps them in `TORCHINDUCTOR_CACHE_DIR`, which defaults to `$TMPDIR/torchinductor_<user>` (`/tmp` when `TMPDIR` is unset). The launch recipe sets `TMPDIR="$D/tmp"`, so it already lands on the verified scratch volume. Each process compiles with up to 32 worker threads, so an 8-GPU node starts up to 256 compile workers at warm-up. On a large job:
+All DP and EP ranks compile the same graphs. Inductor keeps them in `TORCHINDUCTOR_CACHE_DIR`, which is `$TMPDIR/torchinductor_<user>` by default (`/tmp` when `TMPDIR` is unset). Because the launch recipe sets `TMPDIR="$D/tmp"`, the cache is already on the verified scratch volume. With up to 32 worker threads per process, an 8-GPU node starts up to 256 compile workers at warm-up. On a large job:
 
-- where `$D` is one NFS/Lustre directory shared by every node, point `TORCHINDUCTOR_CACHE_DIR` at a node-local directory, because the cache's file-locked writes on a shared directory put every rank of the job on the same few keys;
-- set `TORCHINDUCTOR_COMPILE_THREADS` to the node's CPUs divided by its local ranks.
+- If `$D` is one NFS/Lustre directory that all nodes share, set `TORCHINDUCTOR_CACHE_DIR` to a node-local directory. The cache uses file-locked writes, and on a shared directory they put every rank of the job on the same few keys.
+- Set `TORCHINDUCTOR_COMPILE_THREADS` to the number of CPUs on the node divided by its local ranks.
 
 ## Running benchmarks
 
-`tests/gpu/profiling/benchmark_torch_compile.py` runs one cell of the Liger × compile matrix per process (`--mode neither|liger_only|compile_only|liger_compile`, required). Liger patches the model classes process-wide, so a second cell in the same process would inherit the first one's kernels. `--compile_mode` picks the compile mode (default `default`, the trainer's fallback):
+`tests/gpu/profiling/benchmark_torch_compile.py` runs one cell of the Liger × compile matrix per process, selected with `--mode neither|liger_only|compile_only|liger_compile` (required). It has to be one process per cell, because Liger patches the model classes process-wide, and a second cell in the same process would inherit the first one's kernels. The compile mode is selected with `--compile_mode`, which defaults to `default`, the trainer's fallback:
 
 ```bash
 for mode in neither liger_only compile_only liger_compile; do

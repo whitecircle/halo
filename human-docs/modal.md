@@ -23,8 +23,9 @@ Modal Volumes v2, so you don't need a local GPU or an image build.
 
 ## Modal GPUs and Halo images
 
-Pin a release tag, such as `1.3.1`, so Modal caches the image once and later runs start in seconds.
-[Installation](installation.md#2-get-the-image) lists the tags Halo publishes.
+Pin your image tag to a specific release, for example `1.3.1`, so that Modal caches the image once
+and later runs start in seconds. [Installation](installation.md#2-get-the-image) lists the tags that
+Halo publishes.
 
 | Modal `gpu=` | Architecture and memory | Halo image |
 | --- | --- | --- |
@@ -32,17 +33,19 @@ Pin a release tag, such as `1.3.1`, so Modal caches the image once and later run
 | `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
 | `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
 
-Use Modal Image Builder `2025.06` or newer, or set `MODAL_IMAGE_BUILDER_VERSION=2025.06`, so that
-Modal's runtime is isolated from Halo's Python package versions. If you use the legacy Image
-Builder, add `.run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12'")` to
+Use Modal Image Builder `2025.06` or newer, or set `MODAL_IMAGE_BUILDER_VERSION=2025.06`. This
+isolates the Modal runtime from the Python package versions in Halo.
+
+If you're using the legacy Image Builder, then add
+`.run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12'")` to your image, to
 restore the versions Halo expects.
 
 ## SFT on one B200 with whitehalo
 
-Inside a Halo image, `whitehalo` runs Halo directly, without Docker, so you can launch a shipped
-example or an `InlineConfig` from Python. See [whitehalo](whitehalo.md) for how it detects a Halo
-container. If it tries to reach a Docker daemon, add `"HALO_IN_CONTAINER": "1"` to the image's
-`env`.
+If you're inside a Halo image, `whitehalo` runs Halo directly, without Docker. This lets you launch
+a shipped example or an `InlineConfig` from Python. See [whitehalo](whitehalo.md) for how it detects
+that it's running in a Halo container. If it tries to reach a Docker daemon, add
+`"HALO_IN_CONTAINER": "1"` to the image's `env`.
 
 Save `train_halo_modal.py`:
 
@@ -337,27 +340,28 @@ before your code runs. To fix this, add
 For Modal 1.7.0 this installs Modal and eight packages it needs, and changes no version already in
 the image.
 
-The image ships with vLLM's development routes enabled, as RL weight sync uses them. They let any
-caller sleep or pause the engine, load weights into it and call methods on its workers. Disable them
-with `VLLM_SERVER_DEV_MODE=0` on a server that only answers requests
-([the routes](../agent-docs/infrastructure/rollout-servers.md#vllm) ↗).
+The image has the development routes enabled in vLLM (see
+[the routes](../agent-docs/infrastructure/rollout-servers.md#vllm) ↗), which are needed for RL
+weight sync. They let any caller sleep or pause the engine, load weights into it and call methods on
+its workers. Set `VLLM_SERVER_DEV_MODE=0` to disable the routes if you only want your server to
+answer requests.
 
-In the function, start `vllm serve` with the flags from
+In your function, start vLLM with `vllm serve`, passing the flags from
 [A LoRA adapter on vLLM](checkpoints.md#a-lora-adapter-on-vllm) and the path to your adapter on the
-Volume. The port refuses connections until the model is loaded, so poll
-`http://localhost:8000/health` until it returns 200 before you send your first request. If you want
-to use the model from outside Modal, expose the port as a web endpoint, as in Modal's
-[vLLM example](https://modal.com/docs/examples/vllm_inference).
+Volume. Connections to the port are refused until the model is loaded, so poll
+`http://localhost:8000/health` until it returns 200 and only then send your first request.
+
+If you would like to use the model from outside of Modal, expose the port as a web endpoint, as in
+Modal's [vLLM example](https://modal.com/docs/examples/vllm_inference).
 
 ## Volume and image settings
 
-- Create the Volume with `version=2`. Halo checkpoints and Hub caches hold
-  many files and large `.safetensors` shards, and Volumes v2 avoid v1's
-  file-count limits and commit faster.
-- Call `volume.commit()` before the function returns. Other containers only see writes to
+- Create the Volume with `version=2`. Halo checkpoints and Hub caches have many files and large
+  `.safetensors` shards, and Volumes v2 don't have the file-count limits of v1 and commit faster.
+- Call `volume.commit()` before the function returns. Other containers only see the files written to
   `/mnt/halo` after the commit.
-- `.entrypoint([])` clears the image's NGC entrypoint script,
-  `/opt/nvidia/nvidia_entrypoint.sh`, which Modal does not need.
+- `.entrypoint([])` clears the entrypoint script that the NGC image has,
+  `/opt/nvidia/nvidia_entrypoint.sh`. Modal does not need it.
 
 See also [Installation](installation.md), [whitehalo](whitehalo.md),
 [Clusters and multi-node](clusters.md) and [Checkpoints](checkpoints.md).

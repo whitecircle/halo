@@ -24,9 +24,9 @@ The dataset has three conversational columns. A group is one row, so every compl
 {"prompt": [{"role": "user", "content": "What is 2+2?"}], "completions": [[{"role": "assistant", "content": "4"}], [{"role": "assistant", "content": "5"}]], "rewards": [1.0, -0.5]}
 ```
 
-- A singleton or exactly-tied group has advantage 0 under every method. So does any group with IQR 0 under `robust`, such as one success among seven failures.
-- A `completions`/`rewards` length mismatch, an empty tokenized prompt, or a non-finite reward raises, naming the row or group.
-- Strict templates (Qwen3.5) work because the script renders `prompt + completion` and strips the prompt.
+- Whatever method you use, a group with a single completion, or one whose rewards are exactly tied, has advantage 0. The same is true of any group with IQR 0 under `robust`, such as one success among seven failures.
+- If the lengths of `completions` and `rewards` do not match, a prompt tokenizes to nothing or a reward is non-finite, the run raises and names the row or group.
+- Strict templates such as Qwen3.5's work, because the script renders `prompt + completion` and then strips the prompt.
 - A `tools_field` column is passed as `tools=`, and a `reasoning_effort_field` column as `reasoning_effort=`.
 - Every split, including the one you pass to `evaluate()`, must be a map-style `datasets.Dataset`, because the sampler cuts rows by group. Anything else raises.
 
@@ -34,26 +34,26 @@ The dataset has three conversational columns. A group is one row, so every compl
 
 ### Images
 
-If the checkpoint is multimodal and the dataset has image data, the run is an image run, resolved the same way as for SMPO. The images are image parts in `prompt`, or the `images` / `image` column (or the one `images_field` names), whose entries fill the prompt's `{"type": "image"}` parts in order.
+If the checkpoint is multimodal and the dataset has image data, the run is an image run, which is decided the same way as for SMPO. In that case the images are image parts in `prompt`, or they are in the `images` or `image` column (or the one `images_field` names), and the entries of the column fill in the `{"type": "image"}` parts of the prompt in order.
 
-- Images belong in the prompt, which every completion of the group shares; an image part in a completion raises.
-- The map expands each group's prompt once through the processor and stores the expanded ids, so `max_prompt_length` counts the image tokens. A group over the limit is dropped, not cut, because cutting it would split the placeholders. A lower `max_pixels` lowers the image-token count. The log reports how many groups were kept, and a split that ends up empty raises on every rank. The image processor's settings key the map's cache, so changing `max_pixels` or `min_pixels` maps the split again.
-- The map stores each image the same way the SFT map does ([Dataset Formats → SFT-VLM](../../data/dataset-formats.md#sft-vlm)): the source file when the row gives one, otherwise a lossless copy of the pixels. This way the collator, the forward and the reference read the same pixels.
-- The collator re-runs the processor alongside the pixels and raises if the ids differ from the stored ones. It also pads the per-token types (`mm_token_type_ids`, `token_type_ids`) over the completion, which is how Gemma 4's vision block and Qwen3-VL's positions read them.
-- Both log-prob paths take the pixels. The [per-row scorer](#row-positions) cannot cut a batch's row-major `pixel_values`, so an image run whose chunked path would forward a batch of two or more rows one row at a time (FA4, or a row-position family) is refused before the model load. Set both batch sizes to 1 and raise `gradient_accumulation_steps`, or turn `use_chunked_grpo_logprobs` off where the family allows it.
-- `freeze_vision_tower` and adapters on the tower work the same way as in [SFT](../sft.md#vision-language-models), and a text-only batch is likewise refused where FSDP2's reduces cannot pair.
-- Set `generate_eval_examples: false`: the generation prompts are text-only, so the default `true` is refused.
-- An image run refuses CP, PP, the template columns (`tools_field`, `reasoning_effort_field`) and a preprocessed `pixel_values` column, which the map would skip. Under `use_chunked_grpo_logprobs` it also refuses a backbone whose forward takes no `pixel_values`. Image runs also refuse a prefix LM (PaliGemma), whose `token_type_ids` of 0 mark the bidirectional prefix. The collator fills the completion with 0, so each completion token would see its own target.
-- The run-start [reference](#reference-model) also keys each row on a hash of its images, so two groups with the same tokens but different images never share a score.
-- A micro-batch encodes each distinct image list once. When the batch has repeated lists (rows of one group share a hash of their images), the collator processes each distinct list once more. The forward then encodes those and indexes the features into slot order as `mm_encoder_outputs`, keeping the batch's own `pixel_values` and grids for the positions. The run-start reference sweep encodes the same way.
-- With repeats encoded once, the fp32 loss and gradients are identical to the per-row encode, up to the order in which a trained tower sums its slots' gradient terms. In bf16 the tower's kernels round the smaller batch differently, which moves a row's mean log-prob by about 1e-3 on Qwen3-VL-2B.
-- The first forward of a batch that repeats an image encodes every row and checks that the family's features hold one entry per image. A batch with lists of one image each cannot tell an entry per image from an entry per row (Idefics3), because the two look the same and index alike, so the first batch that repeats a longer list checks again. A batch with as many rows as images cannot tell the two apart either, because a text-only row's entry is empty, so the check waits for a later batch. It also waits where every image encodes to one token, because an entry per image and an entry per token (Inkling) look the same there. A family whose features hold another layout keeps encoding every row, and the log says so once. Every forward also encodes every row while dropout runs in the image path.
-- The row shuffle rarely puts two rows from the same group in a micro-batch. Setting `group_contiguous_batches: true` shuffles groups instead, so a step of 16 rows from groups of 8 contains 2 or 3 groups, not up to 16.
-- A reference that is scored live with the adapters off reuses the policy pass's image features (`mm_encoder_outputs`) and skips the image encoder, so an adapter run does half as many forwards of the image encoder. It re-encodes when the two encodes would differ or the family cannot take the features, and the log at construction names the cause:
-  - an adapter or `modules_to_save` anywhere outside the language model and the head (a tower, a projector, Idefics' connector), or on the input embeddings, which Apertus 1.5 embeds its images with
-  - a multimodal model that names no language model apart from itself (Chameleon)
-  - a family whose forward takes no `mm_encoder_outputs`, which also encodes every row's images
-- If the family's forward returns no `image_outputs`, as with Emu3 and Granite 4 Vision, the reference encodes its images again from its first image forward, which logs it. It also encodes them again on any training pass where dropout is active outside the language model, from a dropout layer or a float rate.
+- Images go in the prompt, which is shared by all the completions in a group. A completion with an image part raises an error.
+- The map expands the prompt of each group once through the processor and stores the expanded ids. `max_prompt_length` is applied to this expanded prompt, so it counts the image tokens. If a group exceeds it, it is dropped, not truncated, because truncating it would split the image placeholders. You can lower the number of image tokens by lowering `max_pixels`. The log shows how many groups were kept, and if a split ends up with no groups, an error is raised on every rank. The image processor's settings are used as a key for the map's cache, so changing `max_pixels` or `min_pixels` causes the split to be mapped again.
+- The map stores each image the same way as the SFT map (see [Dataset Formats → SFT-VLM](../../data/dataset-formats.md#sft-vlm)). If the row provides a source file, that is what is stored. Otherwise, a lossless copy of the pixels is stored. This way, the collator, the forward and the reference all read the same pixels.
+- The collator runs the processor again alongside the pixels and raises an error if the ids are different from the ones that were stored. It also pads the per-token types (`mm_token_type_ids` and `token_type_ids`) over the completion. Gemma 4's vision block and Qwen3-VL's positions read them that way.
+- Both log-prob paths accept images. The [per-row scorer](#row-positions) cannot split a batch's `pixel_values`, which are row-major. An image run is therefore refused before the model load if its chunked path would forward a batch of two or more rows one row at a time (FA4, or a row-position family). Either set both batch sizes to 1 and raise `gradient_accumulation_steps`, or turn off `use_chunked_grpo_logprobs` where the family allows it.
+- `freeze_vision_tower` and adapters on the tower work the same way as in [SFT](../sft.md#vision-language-models). As in SFT, a text-only batch is refused where FSDP2's reduces cannot pair.
+- Set `generate_eval_examples: false`. The generation prompts are text-only, so the default `true` is refused.
+- CP, PP, the template columns (`tools_field`, `reasoning_effort_field`) and a preprocessed `pixel_values` column, which the map would skip, are all refused in an image run. Under `use_chunked_grpo_logprobs`, so is a backbone whose forward does not accept `pixel_values`. Image runs also refuse a prefix LM (PaliGemma), whose `token_type_ids` of 0 mark the bidirectional prefix. The collator fills the completion with 0, so each completion token would see its own target.
+- The run-start [reference](#reference-model) also uses a hash of the images as part of each row's key, so two groups with the same tokens but different images never share a score.
+- When a micro-batch contains repeated image lists, each distinct list is only encoded once. The rows in a group share a hash of their images, and for such a batch the collator processes each distinct list once more. The forward then encodes those and indexes the features into slot order as `mm_encoder_outputs`. The batch's own `pixel_values` and grids are kept for the positions. The run-start reference sweep encodes the same way.
+- With the repeats only encoded once, the fp32 loss and gradients are the same as if each row were encoded separately, up to the order in which a trained tower sums the gradient terms of its slots. In bf16, however, the kernels used in the tower round the smaller batch differently, which changes a row's mean log-prob by about 1e-3 on Qwen3-VL-2B.
+- In the first forward of a batch that repeats an image, the model encodes every row and checks that the family's features have one entry per image. A batch with lists of one image each gives no signal, because one entry per image and one entry per row (Idefics3) look the same and index the same there. The first batch that repeats a longer list then checks again. A batch with as many rows as images cannot tell them apart either, because a text-only row has an empty entry, so the check waits for a later batch. The check also waits if every image encodes to one token, because one entry per image and one entry per token (Inkling) look the same there. If a family's features hold a different layout, the forward keeps encoding every row, and the log says so once. Every forward also encodes every row while dropout runs in the image path.
+- The row shuffle rarely puts two rows from the same group in a micro-batch. If you set `group_contiguous_batches: true`, the groups are shuffled instead, so a step of 16 rows from groups of 8 contains 2 or 3 groups, not up to 16.
+- When a reference is scored live with the adapters off, it reuses the image features from the policy pass (`mm_encoder_outputs`) and skips the image encoder. An adapter run therefore does half as many forwards of the image encoder. The reference encodes the images again if the two encodes would differ or the family cannot take the features, and the log at construction names the cause:
+  - an adapter or `modules_to_save` on the input embeddings, which Apertus 1.5 uses to embed its images, or anywhere outside the language model and the head (a tower, a projector, Idefics' connector)
+  - a multimodal model that names no language model other than itself (Chameleon)
+  - a family whose forward does not accept `mm_encoder_outputs`, which also means every row's images are encoded
+- If the family's forward does not return `image_outputs`, as is the case for Emu3 and Granite 4 Vision, the reference encodes the images again from its first image forward, which logs it. It also re-encodes the images on any training pass where dropout is active outside the language model, whether that comes from a dropout layer or a float rate.
 
 ## Configuration
 
@@ -71,10 +71,10 @@ expert_parallel_size: 8
 learning_rate: 5.0e-06
 ```
 
-With the default `policy_gradient_formulation: prob_weighted`, the per-token loss is `-(π·A)`, and with `reinforce` it is `-(log π·A)`. `min_log_prob`, a value below 0, floors the log-probs of negative-advantage rows only. If you set `initial_min_log_prob`, the floor ramps linearly from it, and setting it without a floor to ramp toward is refused. `kl_beta` is the coefficient of the k3 KL, Schulman's KL estimator ([Reference model](#reference-model)). [OfflineGRPOConfig](../../reference/configuration-reference.md#offlinegrpoconfig) lists the types and defaults.
+The per-token loss is `-(π·A)` with the default `policy_gradient_formulation: prob_weighted`, and `-(log π·A)` with `reinforce`. `min_log_prob` is a value below 0 that floors the log-probs of rows with a negative advantage, and only those. If you set `initial_min_log_prob`, the floor starts at that value and ramps linearly. Setting it without a floor to ramp toward is refused. `kl_beta` is the coefficient of the k3 KL, which is Schulman's KL estimator ([Reference model](#reference-model)). See [OfflineGRPOConfig](../../reference/configuration-reference.md#offlinegrpoconfig) for the types and defaults.
 
-- The shipped recipes use `learning_rate: 5.0e-06`, the top of the SFT full-FT band. A wider batch helps ([sizing](../sft.md#learning-rate-and-global-batch-size)).
-- Both length knobs truncate, except that an image run drops the group if its prompt is over `max_prompt_length` ([Images](#images)). The tokenizer's window is only pinned when both are bounded. A completion cut at its cap gets no EOS, so the model is never taught to stop there.
+- The shipped recipes use `learning_rate: 5.0e-06`, the top of the SFT full-FT learning rate range. It helps to use a wider batch ([sizing](../sft.md#learning-rate-and-global-batch-size)).
+- Both of the length settings truncate. An image run is the one exception. It drops the group if the prompt is too long for `max_prompt_length` ([Images](#images)). The tokenizer's window is only pinned when both are bounded. A completion that is cut off at its cap does not get an EOS added, so the model is never taught to stop at that point.
 
 ### Advantages
 
@@ -93,7 +93,9 @@ Rewards map to advantages per group at preprocessing, then clip to `[-10, 10]`.
 
 ### Loss types
 
-Each row carries the weight `w = 1/group_size`. The loss divides by one denominator over every row of the optimizer step (all accumulation micro-batches on every data-parallel rank, including a shorter last window), so how `per_device_train_batch_size`, `gradient_accumulation_steps` and the data-parallel ranks split the step's rows does not change any row's weight. In the table, `T` is the number of supervised tokens in a row, and the sums run over the step's rows.
+The weight that each row carries is `w = 1/group_size`. The loss is divided by a single denominator that covers all the rows in the optimizer step: all micro-batches from gradient accumulation, on all data-parallel ranks, including a shorter last window. That way the weight of a row does not depend on how `per_device_train_batch_size`, `gradient_accumulation_steps` and the data-parallel ranks split up the rows of the step.
+
+In the table, `T` is the number of supervised tokens in a row. The sums run over all the rows in the optimizer step.
 
 | `loss_type` | Row weight in the step | Use |
 |---|---|---|
@@ -108,20 +110,26 @@ Each row carries the weight `w = 1/group_size`. The loss divides by one denomina
 
 ### Row positions
 
-DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 3 and Devstral Small 2) read a token's row index in attention: DeepSeek-V4's compressors cut KV windows at fixed indices, and the llama-4 query scale steps at a position. A left-padded row would score as another row, so these models always use the chunked scorer, which forwards each row alone, trimmed to its real tokens. `attention_reads_row_positions` decides this from the family spec's flag or a nonzero `llama_4_scaling_beta` in the tower's `rope_parameters`. At `per_device_train_batch_size` above 1 this means one forward per row before each backward. PP's stages forward the collated batch whole, so DeepSeek-V4 under PP is refused above one row per batch.
+DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 3 and Devstral Small 2) use a token's row index in attention. For DeepSeek-V4, the compressors cut KV windows at fixed indices. For the other towers, the llama-4 query scale steps at a position. A left-padded row would be scored as if it were some other row, so these models always use the chunked scorer, which forwards each row individually, trimmed to its real tokens.
+
+`attention_reads_row_positions` decides whether a model is one of these. It reads the family spec's flag, or a nonzero `llama_4_scaling_beta` in the tower's `rope_parameters`.
+
+At `per_device_train_batch_size` greater than 1, the chunked scorer means one forward per row before each backward. The PP stages forward the collated batch whole, so DeepSeek-V4 is refused under PP above one row per batch.
 
 ### Chunked log-probs
 
-The default path materializes `[B, T_completion, vocab]` logits, which is the memory peak on wide vocabularies with long completions (twice per micro-batch when the reference is scored live). Setting `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always uses that path, as do the [row-position families](#row-positions). See [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs) for its limits.
+The default path materializes `[B, T_completion, vocab]` logits, which is the memory peak on wide vocabularies with long completions (and happens twice per micro-batch when the reference is scored live). Set `use_chunked_grpo_logprobs: true` to instead compute the same log-probs from `last_hidden_state` using a vocab-chunked softmax.
+
+The chunked path is always used with CP, and also with the [row-position families](#row-positions). See [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs) for its limits.
 
 ### MoE balancing
 
-`moe_balancing: aux_loss` warns and does nothing, since a policy-gradient loss adds no router aux term. It raises at construction instead if `output_router_logits` is on and `router_aux_loss_coef` is positive. `bias_update` works on a family that exports its bias ([Callbacks](../callbacks.md#balancingbiascallback)). The recipes set `none`.
+`moe_balancing: aux_loss` warns and does nothing, because a policy-gradient loss does not add a router aux term. When `output_router_logits` is on and `router_aux_loss_coef` is positive, it raises at construction instead. `bias_update` works for a family that exports its bias (see [Callbacks](../callbacks.md#balancingbiascallback)). The recipes set `none`.
 
 ### Reference model
 
-When `kl_beta > 0`, the loss includes a k3 KL to a reference policy, with the log-ratio capped at 5
-nats.
+Whenever `kl_beta > 0`, the loss also includes a k3 KL to a reference policy. The log-ratio is
+capped at 5 nats.
 
 | Policy | Reference scoring |
 |---|---|
@@ -130,19 +138,19 @@ nats.
 | PEFT (outside CP) | Live at every step with the adapters disabled; no sweep, no sidecar |
 | Native expert-only LoRA | Live at every step against a required frozen base `ref_model`, which the script loads from `model_name_or_path` (never the resume checkpoint) with the policy's revision, attention and sinks settings |
 
-If you pass a reference, it is moved to the policy's device and frozen in eval mode. A run without KL rejects a
-`ref_model` that is not used.
+If you pass a reference, it is moved to the policy's device and frozen in eval mode. In a run without KL, a
+`ref_model` that is not used is rejected.
 
 #### The sweep
 
-- It requires finite unsharded `datasets.Dataset` splits. The script refuses a pre-sharded dataset, or one that already has a `ref_per_token_logps` column, before the model loads, and the trainer refuses it at construction. With KL disabled, or with PEFT or expert LoRA, neither restriction applies and unused reference columns are dropped.
-- It finishes before step 1 and does not rerun on resume.
-- Global rank 0 writes the scores on shared storage, and each node's local rank 0 writes them on node-local storage. Every rank then memory-maps the merged file. A write, merge or mapping failure on any rank raises on every rank.
+- It only works with finite unsharded `datasets.Dataset` splits. The script refuses a pre-sharded dataset, or one that already has a `ref_per_token_logps` column, before loading the model, and the trainer refuses the same at construction. These restrictions do not apply with KL disabled or when using PEFT or expert LoRA, in which case unused reference columns are dropped.
+- It completes before step 1 and does not rerun on resume.
+- Global rank 0 writes the scores to shared storage, and each node's local rank 0 writes them to node-local storage. Every rank then memory-maps the merged file. If any rank fails to write, merge or map the file, it raises on every rank.
 - DPO and KTO share this persistence and resume lifecycle ([Checkpoints](../../reference/checkpoints.md#what-gets-saved)).
 
 #### Resume
 
-Every checkpoint also saves the raw completion-token scores in a sidecar file, `reference_logps.pt`. A resumed run restores this as the original anchor, with the `min_log_prob` clamp applied live.
+Every checkpoint also saves the raw completion-token scores in a sidecar file called `reference_logps.pt`. When you resume, Halo restores these as the original anchor, and applies the `min_log_prob` clamp live.
 
 - The resume must match the original run's token digests, row counts, reference settings and scoring precision (fp32 on the chunked and CP paths, the compute dtype on the full-logits path). A bf16 or fp16 resume off CP that also toggles `use_chunked_grpo_logprobs` is refused, with instructions on how to regenerate.
 - Non-finite scores or rank-divergent reference values raise.
@@ -162,10 +170,10 @@ The mapped files live under `_reference_cache/<launch>/` in `output_dir` for the
 
 #### Evaluating new rows
 
-`evaluate(new_tokenized_dataset)` reuses the original scores for token-identical rows and keeps new rows' scores for the run. Unseen rows need the exact original frozen policy:
+`evaluate(new_tokenized_dataset)` reuses the scores it already has from the original policy for token-identical rows, and keeps the scores of new rows for the run. Unseen rows can only be scored with the exact original frozen policy:
 
-- outside CP, pass the run-start weights as `original_reference_model`, fully frozen and in eval mode;
-- under CP, declare evaluation splits before training.
+- If you are not using CP, pass the run-start weights as `original_reference_model`, fully frozen and in eval mode.
+- If you are using CP, declare the evaluation splits before training.
 
 ## Launch
 
@@ -174,7 +182,7 @@ torchrun --nproc_per_node=8 scripts/training/grpo/offline.py \
     examples/grpo/offline/qwen3_5/offline-grpo-qwen3.6-35b-a3b-gsm8k.yaml --expert_parallel_size=8
 ```
 
-`halo launch grpo/offline <config> --nproc 8` builds the same line. From Python, load the model through `load_distributed_model` and pass the same `ParallelismConfig` to the trainer.
+You can also use `halo launch grpo/offline <config> --nproc 8` to build the same line. If you are running from Python, load the model through `load_distributed_model` and pass the same `ParallelismConfig` to the trainer.
 
 ## Testing a setup
 

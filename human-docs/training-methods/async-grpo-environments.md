@@ -1,16 +1,16 @@
 # Async GRPO with Environments
 
-This method runs GRPO on multi-turn episodes. The model works inside an environment (calling tools, running code,
-searching, editing a workspace) until the episode ends. The environment grades the whole trajectory, and
-GRPO trains on the group of episodes that shared a prompt.
+This method runs GRPO on multi-turn episodes. The model works inside an environment, where it searches, calls
+tools, runs code or edits a workspace, until the episode finishes. The environment then grades the whole
+trajectory, and GRPO trains on the group of episodes that shared a prompt.
 
-Use this when the reward comes from what the model did. For single-turn verifiable rewards,
-[Online GRPO (RLVR)](online-grpo.md) is cheaper. For pre-scored data, use
-[Offline GRPO](offline-grpo.md).
+If your reward comes from what the model did, this is the method to use. If you have single-turn verifiable
+rewards, [Online GRPO (RLVR)](online-grpo.md) is cheaper. If you have pre-scored data, use
+[Offline GRPO](offline-grpo.md) instead.
 
-Rollouts run in a separate vLLM or SGLang container, driven by Ray actors, which hold the environments and
-their tools. Ray configures itself on a single node, so you only need to start the server yourself
-([Rollout Servers](../rollout-servers.md)).
+The rollouts happen in a separate vLLM or SGLang container, which is driven by Ray actors. The actors hold the
+environments and their tools. Ray configures itself on a single node, so you only need to start the server
+yourself ([Rollout Servers](../rollout-servers.md)).
 
 ![One async GRPO step: a weight push to every engine, episodes run over Ray actors and the servers until done or
 max_turns, the environment grades each one, every assistant turn becomes a training row sharing its episode's
@@ -20,42 +20,49 @@ history](../../agent-docs/assets/diagrams/batch_rollout_pipeline.png)
 
 ## The environments
 
-`environment_type` selects the environment: `react_math` and `react_search` (plain-text actions),
-`native_math`, `native_coding` and `native_combined` (native tool calls), `qa_search`, `exam_qa`, `swe`
-(an edit-run-test loop over a workspace), `code_contests`, `codeforces`, or `mcp` (whatever tools an MCP
-server advertises). You can also register your own environment class
+`environment_type` picks the environment. `react_math` and `react_search` use plain-text actions, and
+`native_math`, `native_coding` and `native_combined` use native tool calls. The others are `qa_search`,
+`exam_qa`, `swe` (an edit-run-test loop over a workspace), `code_contests`, `codeforces` and `mcp`, which
+exposes whatever tools an MCP server advertises. You can also register your own environment class
 ([Custom Environments](../../agent-docs/training-methods/async-grpo/environments/custom.md) ↗). The
 [registry](../../agent-docs/training-methods/async-grpo/environments/README.md#registry) ↗ lists the tools
-and turn budget of each. An environment that grades against `answer` refuses to start on a dataset without
-that column
+and turn budget of each environment.
+
+An environment that grades against `answer` refuses to start on a dataset without that column
 ([`requires_answer`](../../agent-docs/training-methods/async-grpo/environments/README.md#common-knobs) ↗).
 
-The Ray actor hosts need whatever their environment needs: a sandbox and a large `TMPDIR` for the code
-environments, outbound network and usually a search API key for the search ones, and the MCP server's
-launcher on `PATH` for `mcp`. The actors also score the `judge`, `reward_model` and `whitecircle` terms, so
-their hosts need those terms' keys, a route to their services and a reward model's tokenizer. If you join a
-cluster with `ray_address`, export the keys before `ray start` on each node, since the actors take that
-daemon's environment, not the trainer's.
+The Ray actor hosts need whatever their environment needs. The code environments need a sandbox and a large
+`TMPDIR`. The search environments need outbound network and usually a search API key. The `mcp` environment
+needs the MCP server's launcher on `PATH`.
 
-Export `RAY_prestart_worker_first_driver=0` before `ray start` as well. Without it, the Ray that `ray start` launches
-starts one idle worker per CPU it counts when the first trainer rank joins, which can use up the container's thread
-limit on a many-core node ([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗). A Ray that is already
-running does not read the trainer's export. The Ray that Halo starts itself, when no `ray start` Ray runs on the host
-and neither `ray_address` nor Ray's `RAY_ADDRESS` is set, runs without those workers
+The actors also score the `judge`, `reward_model` and `whitecircle` terms, so their hosts need the keys for
+those terms, a route to their services and, for a reward model, its tokenizer. If you join a cluster with
+`ray_address`, export the keys before you run `ray start` on each node, because the actors take their
+environment from that daemon, not from the trainer.
+
+Also export `RAY_prestart_worker_first_driver=0` before you run `ray start`. Without it, when the first
+trainer rank connects to the Ray that `ray start` launched, that Ray starts one idle worker per CPU it counts.
+On a many-core node, this can use up the container's thread limit
+([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗). A Ray that is already running does not
+read the trainer's export.
+
+Halo starts its own Ray when there is no Ray running on the host from a `ray start`, and neither `ray_address`
+nor Ray's own `RAY_ADDRESS` is set. That Ray does not start those extra workers
 ([Ray Cluster → Lifecycle](../../agent-docs/infrastructure/ray.md#lifecycle) ↗).
 
 > [!WARNING]
-> The default `local` sandbox does not confine the program it runs, so code the policy writes can read the
-> trainer's environment, including `--env-file` secrets. For RL on untrusted code, set
-> `sandbox_backend: bubblewrap` (or `remote`) under `environment_kwargs`, or launch with
-> `--halo-rollout-backend modal` or `daytona` ([Daytona](../daytona.md)). `bubblewrap` needs extra
-> container rights
+> The default `local` sandbox does not confine the program it runs, so code that the policy writes can read
+> the trainer's environment, including any secrets passed with `--env-file`. If you are doing RL on
+> untrusted code, set `sandbox_backend: bubblewrap` (or `remote`) under `environment_kwargs`, or launch
+> with `--halo-rollout-backend modal` or `daytona` ([Daytona](../daytona.md)). `bubblewrap` needs some
+> extra container rights
 > ([Sandboxes](../../agent-docs/training-methods/async-grpo/environments/sandbox.md#choosing-a-backend) ↗).
 
 ## Data
 
-`prompt` is the task, and `answer` the ground truth where the environment grades against one. Rename
-either with `prompt_field` / `answer_field`, and pass extra columns through `context_fields`.
+`prompt` is the task and `answer` is the ground truth, if the environment grades against one. You
+can rename these with `prompt_field` and `answer_field`, and pass in extra columns with
+`context_fields`.
 
 ```jsonl
 {"prompt": "Solve: ...", "answer": "42"}
@@ -95,8 +102,9 @@ Each component logs as `reward/<name>` (`reward/objective` for the environment t
 
 ## Config
 
-These lines are from `examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-react-math-full-ep4.yaml`,
-which takes four trainer GPUs and one server on the other four, at the default `rollout_server_url`,
+The following lines are taken from
+`examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-react-math-full-ep4.yaml`, which uses four GPUs
+for the trainer and the other four for one server, at the default `rollout_server_url`,
 `http://localhost:8000`.
 
 ```yaml
@@ -115,68 +123,76 @@ gradient_accumulation_steps: 8
 learning_rate: 1.0e-06
 ```
 
-`examples/grpo/environmental/environmental-grpo-template.yaml` is the annotated starting point. Recipes ship for
-GPT-OSS, Qwen3.5/3.6, Gemma 4, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer under
-`examples/grpo/environmental/<family>/{vllm,sglang}/`. The MoE recipes on SGLang are `ep1` only, and Qwen3.8-Flash-Next
-and Inkling 2 have vLLM recipes only. Qwen4-35B-A3B's SGLang recipe has run four steps and a resume.
+Start from the annotated `examples/grpo/environmental/environmental-grpo-template.yaml`, or from one of the
+recipes under `examples/grpo/environmental/<family>/{vllm,sglang}/`. They cover GPT-OSS, Qwen3.5/3.6, Gemma 4,
+Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer. Qwen3.8-Flash-Next and Inkling 2 have vLLM
+recipes only, and the MoE recipes on SGLang are `ep1` only. Qwen4-35B-A3B's SGLang recipe has run four steps
+and a resume.
 
-Qwen4's recipe is experimental. Qwen4 writes out its working, which the exam grader scores as wrong, so the recipe asks
-for the final answer alone in `\boxed{}`. It ran for 24 steps, with some right answers in every step and a gradient on
-15 of them ([Qwen4 → Environment GRPO on vLLM](../../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). Muse
-Glimmer's recipes are not validated, and on exam QA every reward was 0. Inkling 2 trains LoRA that its own vLLM tag
-loads as an adapter, with no weight push. Start it with `make build-vllm-inkling2`, `make up-vllm-inkling2` and
-`make train-inkling2` instead of the commands under Run
-([Inkling 2 → Rollouts](../../agent-docs/models/inkling2.md#rollouts) ↗).
+Qwen4's recipe is experimental. It asks for the final answer alone, in `\boxed{}`, because the model writes
+out its working and the exam grader scores that as wrong. It ran for 24 steps, with some right answers in
+every step and a gradient on 15 of them
+([Qwen4 → Environment GRPO on vLLM](../../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). Muse
+Glimmer's recipes are not validated, and on exam QA every reward was 0.
 
-- **Sampling** is controlled by the `rollout_*` fields. TRL's `top_p`, `top_k`, `min_p`,
-  `repetition_penalty`, and `generation_kwargs` do not reach the sampler here, and setting one raises at
-  startup.
-- **`beta`** above 0 on a full fine-tune or native expert-only LoRA loads a frozen reference, a full unsharded copy on
-  every rank, under plain FSDP2 as under EP, ETP or TP. A PEFT policy uses its own weights with the adapter disabled as
-  reference.
+Inkling 2 trains a LoRA that its own vLLM tag loads as an adapter, with no weight push. Start it with
+`make build-vllm-inkling2`, `make up-vllm-inkling2` and `make train-inkling2` instead of the commands under
+Run ([Inkling 2 → Rollouts](../../agent-docs/models/inkling2.md#rollouts) ↗).
 
-- **`use_maxrl`** weights rare successes up, as in [Online GRPO](online-grpo.md#run). Here it also refuses
-  a reasoning price or floor, because both subtract from the reward.
-- **`score_centering_top_k`** (SGLang only) reduces drift from sampling with a policy that differs from
-  the trainer's, such as low-precision or stale rollouts. Raise it until
-  `score_centering/sampler_head_mass_mean` is close to 1 and, with `score_centering_weights: tis`,
-  `score_centering/tail_ratio_mean` stays below 1 / `vllm_importance_sampling_clip_max`
+- **Sampling** is controlled by the `rollout_*` fields. Setting TRL's `top_p`, `top_k`, `min_p`,
+  `repetition_penalty` or `generation_kwargs` raises at startup, because they don't reach the sampler here.
+
+- **`beta`** above 0 loads a frozen reference model on a full fine-tune or native expert-only LoRA. It is a
+  full unsharded copy of the model on every rank, under plain FSDP2 as well as under EP, ETP or TP. A PEFT
+  policy uses its own weights, with the adapter disabled, as the reference.
+
+- **`use_maxrl`** upweights rare successes, as in [Online GRPO](online-grpo.md#run). Here it also refuses a
+  reasoning price or floor, as both of those subtract from the reward.
+
+- **`score_centering_top_k`** (SGLang only) reduces drift due to sampling with a policy that differs from the
+  trainer's, such as low-precision or stale rollouts. Raise it until `score_centering/sampler_head_mass_mean`
+  is close to 1 and, if you set `score_centering_weights: tis`, `score_centering/tail_ratio_mean` stays below
+  1 / `vllm_importance_sampling_clip_max`
   ([Score centering](../../agent-docs/training-methods/async-grpo/objective.md#score-centering) ↗).
 
 Get these three things right before anything else:
 
-- **Turn budget.** `rollout_max_tokens` caps a single turn, `max_turns` the number of turns, and
-  `rollout_max_episode_tokens` (off by default, set by the code-contests recipes) the total sampled per
-  episode. A row longer than the context window fails the step. If `episode/turns` is pinned at the cap,
-  raise `max_turns`; if it is well below, lower it
+- **Turn budget.** `rollout_max_tokens` caps the tokens in a single turn, `max_turns` caps the number of
+  turns, and `rollout_max_episode_tokens` caps the total sampled per episode (it is off by default, but is
+  set in the code-contests recipes). A row that runs longer than the context window fails the step. If
+  `episode/turns` is pinned at the cap, raise `max_turns`. If it is well below the cap, lower it
   ([Trajectory length](../../agent-docs/training-methods/async-grpo/episodes.md#trajectory-length) ↗).
-- **Reasoning effort.** `environment_kwargs.reasoning_effort` (`low` / `medium` / `high` / `random`)
-  controls how much the model should think. The model only sees this through a chat template that renders
-  it, so pin one, like your family's effort template, with `chat_template:` and `force_chat_template: true`,
-  and serve the same file. The training script refuses to start if the level you set cannot be rendered by
-  your template
-  ([Effort templates](../../agent-docs/training-methods/async-grpo/reasoning.md#effort-templates) ↗).
-- **Tool rewards.** `tool_success_reward`, `tool_error_penalty` and `tool_reward_cap` set the reward for tool
-  calls. Keep these small compared to the objective reward, or the model earns more by calling tools than by
-  finishing the task.
+- **Reasoning effort.** `environment_kwargs.reasoning_effort` (`low` / `medium` / `high` / `random`) controls
+  how much the model should think. The model only sees this if the chat template renders it, so pin one that
+  does, like your family's effort template, with `chat_template:` and `force_chat_template: true`, and serve
+  the same file. If your template cannot render the level of effort you set, the training script refuses to
+  start ([Effort templates](../../agent-docs/training-methods/async-grpo/reasoning.md#effort-templates) ↗).
+- **Tool rewards.** `tool_success_reward`, `tool_error_penalty` and `tool_reward_cap` control the reward for
+  tool calls. Keep these small compared to the objective reward, or the model earns more by calling tools
+  than by finishing the task.
 
-A turn the engine cut at its cap, an empty turn, or one where every tool call was invalid gets no reward.
-It is trained only as a penalty, when its episode scored below the group's mean
+If the engine cut a turn at its cap, or the turn is empty, or every tool call in it was invalid, it is
+not rewarded. It is only trained as a penalty, when its episode scored lower than the mean of its group
 ([Untrainable turns](../../agent-docs/training-methods/async-grpo/objective.md#untrainable-turns) ↗).
 
 ### Reasoning caps and budgets
 
-The chat template tells the model its effort level, but nothing else about how it reasons. The engine caps each
-turn's reasoning with one cap for the whole run, the same at every level. The cap is `rollout_max_thinking_tokens`,
-or if it's unset, `rollout_max_tokens` less `rollout_max_answer_tokens`. It only binds on vLLM;
-`rollout_backend: sglang` refuses `rollout_max_thinking_tokens` and `carry_reasoning`
+The chat template tells the model what effort level it's running at, but nothing else about how it should
+reason. The engine puts a cap on how much the model can reason per turn. There is one cap for the whole run,
+and it is the same for every level of effort.
+
+The cap is `rollout_max_thinking_tokens`, or if that's not set, `rollout_max_tokens` less
+`rollout_max_answer_tokens`. It only binds on vLLM. `rollout_backend: sglang` refuses
+`rollout_max_thinking_tokens` and `carry_reasoning`
 ([Reasoning cap](../../agent-docs/training-methods/async-grpo/reasoning.md#reasoning-cap) ↗).
 
-Each level in `reasoning_effort_profiles` sets a `reasoning_budget`, the number of reasoning tokens an episode may use
-uncharged, summed over its turns, and a `reasoning_price`, the charge per 1,000 tokens beyond it. `reasoning_floor`
-charges a failed episode that reasons under its budget. Neither is charged in a group where no episode earned the
-objective, unless `reasoning_terms_in_failed_groups: true`
-([Reasoning length reward](../../agent-docs/training-methods/async-grpo/reasoning.md#reasoning-length-reward) ↗).
+Each level in `reasoning_effort_profiles` sets a `reasoning_budget` and a `reasoning_price`. The budget is the
+number of reasoning tokens an episode may use uncharged, summed over its turns. `reasoning_price` is the
+charge per 1,000 tokens over that budget. `reasoning_floor` charges an episode that fails and reasons under
+its budget. Neither one is charged in a group where no episode earned the objective, unless
+`reasoning_terms_in_failed_groups: true`
+([Reasoning length reward](../../agent-docs/training-methods/async-grpo/reasoning.md#reasoning-length-reward)
+↗).
 
 `rollout_thinking: false` trains without a reasoning step, and refuses these caps and budgets. The no-thinking code-contests curriculum uses this with the [notes harness](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/tools.md#notes) ↗, starting from a [notes SFT checkpoint](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/README.md#notes-sft-checkpoint) ↗ ([Thinking off](../../agent-docs/training-methods/async-grpo/reasoning.md#thinking-off) ↗).
 
@@ -219,42 +235,45 @@ halo run eval-env --training_config <config>.yaml --dataset <hub-id-or-path> --s
 ```
 
 `--training_config` holds the environment and rollout settings, not the dataset fields, so make sure
-`--split` (default `test`) and `--answer_field` match the dataset in the config. Evaluation during
-training uses the same loop: set `eval_strategy`, and `num_generations_eval: 1` for a fast pass@1
-monitor ([Evaluation](../../agent-docs/training-methods/async-grpo/evaluation.md#during-training) ↗).
+`--split` (default `test`) and `--answer_field` match the dataset in the config.
+
+You can also evaluate during training, with the same loop. Set `eval_strategy`, and set
+`num_generations_eval: 1` for a fast pass@1 monitor
+([Evaluation](../../agent-docs/training-methods/async-grpo/evaluation.md#during-training) ↗).
 
 ## What to watch
 
-- `reward/objective` is the one to watch for learning. If the total reward goes up but the objective is
-  flat, the gain comes from the shaping terms. Code contests also log `outcome/solve_rate`.
-- `episode/turns` and `episode/truncation_rate` say whether episodes finish.
-- A near-zero `reward/within_group_std` means all the episodes in a group scored the same, so the group's
-  prompt doesn't teach anything. `drop_degenerate_groups`, on by default, drops these groups.
-  `sampling/degenerate_group_frac` counts them.
-- If `sampling/logratio_mean` drifts steadily negative, the weight sync is broken and the policy is
-  training on stale rollouts. If `advantage/net_token_mass` also stays negative and `entropy` climbs,
-  it is a KL-free run drifting instead. Arm the early stop with `early_stop_entropy_band` or
-  `early_stop_logratio_gap`. `balance_token_mass` cancels the net push, which has a small measured
-  effect on entropy.
-- An `episode/reward_scored` below 1 means a judge, reward model or White Circle check is failing, and
-  `<source>/<name>/scored` tells you which one. Under `on_error: invalid` those episodes also leave training,
-  and `sampling/invalid_episode_frac` rises.
+- `reward/objective` is the metric to watch for learning. If the total reward goes up but the objective is
+  flat, that gain comes from the shaping terms. For code contests, you can also look at `outcome/solve_rate`.
+- `episode/turns` and `episode/truncation_rate` tell you whether your episodes are finishing.
+- A near-zero `reward/within_group_std` means that all of the episodes in a group scored the same, so the
+  group's prompt doesn't teach anything. `drop_degenerate_groups` is on by default and drops these groups,
+  and `sampling/degenerate_group_frac` counts them.
+- If you see `sampling/logratio_mean` drifting steadily negative, the weight sync is broken and you are
+  training on stale rollouts. If `advantage/net_token_mass` is also staying negative and `entropy` is
+  climbing, you have a KL-free run that is drifting instead. Arm the early stop with
+  `early_stop_entropy_band` or `early_stop_logratio_gap`. `balance_token_mass` cancels the net push, which
+  has a small measured effect on entropy.
+- If `episode/reward_scored` is below 1, a judge, reward model or White Circle check is failing. You can look
+  at `<source>/<name>/scored` to find out which one. Under `on_error: invalid`, those episodes also leave
+  training and `sampling/invalid_episode_frac` goes up.
 
-Rollouts land in `<output_dir>/completions/` as parquet, one directory per logged step holding a part
-per rank.
-[Monitoring](../../agent-docs/training-methods/async-grpo/monitoring.md) ↗ lists every metric, including the
-prefetch hit rate, and
-[Troubleshooting](../../agent-docs/training-methods/async-grpo/troubleshooting.md) ↗ pairs symptoms with fixes.
+Rollouts are written to `<output_dir>/completions/` as parquet. There is one directory per logged step, and it
+holds a part per rank. See [Monitoring](../../agent-docs/training-methods/async-grpo/monitoring.md) ↗ for
+every metric, including the prefetch hit rate, and
+[Troubleshooting](../../agent-docs/training-methods/async-grpo/troubleshooting.md) ↗ for a list of symptoms
+and their fixes.
 
 ## Sizing a run
 
-Measure the engine's decode speed with the run's own prompts at the concurrency the run will use, since
-nothing in the config predicts it. Then set:
+Measure the decode speed of the engine with your run's own prompts, at the same concurrency the run will
+use, because there is no way to predict it from the config. Then set:
 
-- `request_timeout`: at least twice one turn's budget at that speed.
-- `episode_timeout`: the time for a full episode plus tool time, below the NCCL watchdog
-  (`DIST_NCCL_TIMEOUT_MINUTES`), or startup raises.
-- Serving GPUs: start from one per trainer GPU, one engine per GPU while the model and its KV cache fit.
+- `request_timeout`: at least twice the time that one turn's budget takes at the measured speed.
+- `episode_timeout`: the time for a full episode, plus the time spent in the tools. It must be lower
+  than the NCCL watchdog, which is set by `DIST_NCCL_TIMEOUT_MINUTES`, or startup raises.
+- Serving GPUs: start with one per trainer GPU. Use one engine per GPU, as long as the model and its KV
+  cache fit.
 
 [Memory and Throughput](../../agent-docs/training-methods/async-grpo/performance.md#sizing-a-run) ↗ has the
 concurrency formula and worked numbers.

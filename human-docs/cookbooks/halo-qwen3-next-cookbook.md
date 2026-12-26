@@ -9,15 +9,15 @@ GatedDeltaNet linear attention. The routed experts hold 97% of its parameters.
 See the Qwen3-Next row of the [Supported Matrix](../supported-matrix.md#model-families) for the modes.
 Online RL is not supported ([Rollout engines](../supported-matrix.md#rollout-engines)).
 
-- **Checkpoint:** `Qwen/Qwen3-Next-80B-A3B-Instruct`. The Thinking release loads through the same class, but the
-  recipe's chat template writes no think block, so give that model a template of its own.
-- **GPUs:** eight at EP8, 64 experts per GPU, at 16,384 tokens. The expert weights, gradients and optimizer
-  moments take about 77 GB per GPU before any activation, so the recipe needs B200s or B300s and does not fit an
-  80 GB H100.
-- **Disk:** about 163 GB for the download, and the same again for each full save.
-- **What ran:** tiny models only. There, EP matches the reference model, and the tests for the export, the merged
-  LoRA save and a resume under EP, ETP and EP+ETP pass. No run has trained the 80B checkpoint, and the memory
-  figure above is computed. Try a few steps with `--max_steps=5` before a long run.
+- **Checkpoint:** `Qwen/Qwen3-Next-80B-A3B-Instruct`. The Thinking release can be loaded with the same class,
+  but this recipe's chat template doesn't write a think block, so use a different template for that model.
+- **GPUs:** eight at EP8, which puts 64 experts on each GPU, at 16,384 tokens. The expert weights, gradients
+  and optimizer moments alone take about 77 GB per GPU before you count activations. That means you need B200s
+  or B300s for this recipe, and it won't fit on an 80 GB H100.
+- **Disk:** about 163 GB for the model download, and the same amount again for each full save.
+- **What ran:** only tiny models, where EP matches the reference model. The tests for the export, the merged
+  LoRA save and a resume also pass there under EP, ETP and EP+ETP. The 80B checkpoint has not been trained in
+  any run, and the memory figure above is computed, so try a few steps with `--max_steps=5` before a long run.
 
 ## Recipes
 
@@ -32,7 +32,8 @@ halo launch sft examples/sft/qwen3_next/qwen3-next-80b-a3b-ultrachat-ep.yaml -n 
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+Add one of these to the full fine-tune command. If the command already sets a flag, the new value
+replaces it.
 
 - Pure ETP8, experimental, to shard every expert instead of placing whole experts: `--expert_parallel_size=1 --expert_tensor_parallel_size=8`
 - EP4 + ETP2, experimental, a 4-way expert split: `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
@@ -47,15 +48,18 @@ halo launch sft examples/sft/qwen3_next/qwen3-next-80b-a3b-ultrachat-ep.yaml -n 
   --output_dir=/data/checkpoints/qwen3-next-80b-a3b-lora
 ```
 
-The four attention targets adapt the 12 full-attention layers. The other three go to Halo's grouped expert LoRA,
-and `merge_expert_lora_on_save` folds both halves into each save. For an attention-only adapter, drop the last
-three targets and that flag, then merge the result with `halo run merge-peft-adapters`. The router stays frozen
-under these targets, so there is no routing to balance.
+The first four targets are the attention ones, and they adapt the 12 layers that use full attention. The other
+three targets go to Halo's grouped expert LoRA, and `merge_expert_lora_on_save` folds both halves into each
+save.
+
+If you only want an adapter for attention, drop the last three targets and that flag, and then run
+`halo run merge-peft-adapters` on the result. The router stays frozen under these targets, so there is no
+routing to balance.
 
 ### MTP head
 
-A normal run drops the release's `mtp.*` multi-token-prediction head, so its checkpoints carry none. To keep a
-head that a server can draft with, train it beside the model:
+A normal run drops the release's `mtp.*` multi-token-prediction head, so its checkpoints don't have one. To
+keep a head that a server can use for drafting, train it beside the model:
 
 ```bash
 halo launch sft examples/sft/qwen3_next/qwen3-next-80b-a3b-ultrachat-ep.yaml -n 8 \
@@ -70,32 +74,33 @@ release.
 
 ### GRPO
 
-Qwen3-Next can't train with online or async GRPO ([Limits](#limits)), so use
-[Offline GRPO](../training-methods/offline-grpo.md) instead, which trains on pre-generated, scored
-completions and doesn't need a server.
+You can't train Qwen3-Next with online or async GRPO ([Limits](#limits)). Use
+[Offline GRPO](../training-methods/offline-grpo.md) instead. It trains on pre-generated, scored
+completions and doesn't require a server.
 
 ## Settings that matter
 
-- **Attention.** Keep `attn_implementation: flash_attention_2`, which the recipe pins for its packed rows on
-  Blackwell and Hopper alike. Rows that are not packed can take FA4 on Blackwell.
-- **Packing.** Packed documents stay apart only with the `fla` and `causal-conv1d` kernels, which the images hold.
-  Halo refuses `packing` where they are missing.
-- **Router balancing.** Unset, `moe_balancing` resolves to `aux_loss`, which balances through the loss and exports
-  as it trained. `bias_update` raises because the router has no bias slot. `bias_update_transient` only balances
-  training, so near-tied expert picks can then differ between trainer and server.
-- **Chat template.** The recipe pins `qwen3-multiturn.jinja`, which drops system turns and writes replies with no
-  think block. The save carries that template, so serve under it. Without the think block, replies read far worse
-  on Qwen3.6-35B-A3B; on this model that is not measured, so check the first `loss` values.
+- **Attention.** Keep `attn_implementation: flash_attention_2`. The recipe pins this for its packed rows, on
+  Blackwell and Hopper alike. If you are not packing rows, you can use FA4 on Blackwell.
+- **Packing.** Packed documents are only kept separate by the `fla` and `causal-conv1d` kernels. They are
+  installed in the images. Halo refuses `packing` where they are missing.
+- **Router balancing.** If you leave `moe_balancing` unset, you get `aux_loss`, which balances through the
+  loss, and the model exports as it trained. `bias_update` raises because the router has no bias slot.
+  `bias_update_transient` only balances during training. If two experts are very close in score, they can then
+  be picked differently by the trainer and the server.
+- **Chat template.** The recipe pins `qwen3-multiturn.jinja`, which drops system turns and writes replies with
+  no think block. The save carries this template, so serve with it. Without the think block, replies are much
+  worse on Qwen3.6-35B-A3B. On this model that is not measured, so check the first `loss` values.
 
 ## Limits
 
-- There is no CP, because the linear-attention layers can't split the sequence across ranks.
-- There is no TP or pipeline parallelism, because the family has no TP attention entry and no stage spec. Both are
-  refused by name.
-- Expert adapters are refused when `expert_tensor_parallel_size` is above 1. Attention LoRA under pure ETP is not
-  tested on this family.
-- Online RL is not supported. Both engines load the per-expert names, but no weight sync into either is validated, so
-  Halo refuses online and async GRPO at startup, before loading the model.
+- There is no CP, because the linear-attention layers can't be split across ranks along the sequence.
+- There is no TP or pipeline parallelism, because this model family has no TP attention entry and no stage
+  spec. Both are refused by name.
+- Expert adapters are refused when `expert_tensor_parallel_size` is greater than 1. Attention LoRA under pure
+  ETP has not been tested on this family.
+- Online RL is not supported. Both of the engines load the per-expert names, but no weight sync into either
+  has been validated, so Halo refuses online and async GRPO at startup, before the model is loaded.
 
 ## Export and serve
 

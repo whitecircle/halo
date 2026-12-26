@@ -6,13 +6,13 @@ The trainer is `DistributedRewardTrainer`, the script is `scripts/training/rewar
 
 ## Dataset
 
-Reward modeling uses the same pairwise `prompt` / `chosen` / `rejected` format as DPO and SMPO. It also supports implicit-prompt datasets, which do not have a `prompt` column and instead repeat the common turns in both sides, like `Skywork/Skywork-Reward-Preference-80K-v0.2`. See [Dataset Formats](../data/dataset-formats.md#reward-modeling).
+Reward modeling uses the same pairwise data format as DPO and SMPO, with `prompt` / `chosen` / `rejected` columns. It also supports implicit-prompt datasets, which don't have a `prompt` column and instead repeat the common turns in both sides, like `Skywork/Skywork-Reward-Preference-80K-v0.2`. See [Dataset Formats](../data/dataset-formats.md#reward-modeling).
 
-TRL's `RewardTrainer` chat-templates and tokenizes the raw columns itself, concatenating `prompt + chosen` / `prompt + rejected`, with no hub-shape normalization. If the completions repeat the turns of your `prompt` column, it silently renders the prompt twice. DPO and SMPO strip that prefix, and so does the reward VLM path.
+TRL's `RewardTrainer` does its own chat-templating and tokenization on the raw columns, with no hub-shape normalization. It concatenates `prompt + chosen` / `prompt + rejected`. If the completions repeat the turns of your `prompt` column, it silently renders the prompt twice. DPO and SMPO strip that prefix, and so does the reward VLM path.
 
-Prompt messages may have keys that the replies don't, such as `thinking` or `tool_calls`, so the trainer retypes the reply column to hold them before TRL writes the prompt into it ([Dataset maps](../data/dataset-formats.md#dataset-maps)).
+The messages in the prompts can have keys that the messages in the replies do not, such as `thinking` or `tool_calls`. Before TRL writes the prompt into the reply column, the trainer therefore retypes the reply column to hold these keys ([Dataset maps](../data/dataset-formats.md#dataset-maps)).
 
-An optional `margin` column widens the target gap per row.
+You can also provide an optional `margin` column, which widens the target gap for each row.
 
 ## Configuration
 
@@ -31,13 +31,13 @@ gradient_checkpointing: true
 output_dir: checkpoints/rm-qwen3.5-9b-skywork-pref80k
 ```
 
-TRL drops pairs whose chosen or rejected side is longer than `max_length`. `center_rewards_coefficient` penalizes `(chosen + rejected)²`, pulling scores toward zero mean. `tools_field` names a column of per-row tool schemas, aliased onto `tools` and rendered on conversational rows only. `reasoning_effort_field` is refused, since TRL reads a level only from its own `chat_template_kwargs` column. `images_field` is covered under [Vision-language](#vision-language). See [RewardConfig](../reference/configuration-reference.md#trl-trainer-configs) and [RewardScriptArguments](../reference/configuration-reference.md#other-script-arguments) for the types and defaults.
+TRL drops pairs where the chosen or rejected side is longer than `max_length`. `center_rewards_coefficient` penalizes `(chosen + rejected)²` to pull the scores toward zero mean. `tools_field` names a column holding per-row tool schemas. It is aliased onto `tools`, and is only rendered on conversational rows. `reasoning_effort_field` is refused: TRL only reads a level from its own `chat_template_kwargs` column. `images_field` is covered in [Vision-language](#vision-language). See [RewardConfig](../reference/configuration-reference.md#trl-trainer-configs) and [RewardScriptArguments](../reference/configuration-reference.md#other-script-arguments) for the types and defaults.
 
-`max_length: null` resolves to the model's context window. `learning_rate` defaults to TRL's `1e-4`, which is high for a full fine-tune. A `chat_template_kwargs` column is also splatted into the template.
+`max_length: null` uses the model's context window. The default `learning_rate` is TRL's `1e-4`, which is high for a full fine-tune. You can also provide a `chat_template_kwargs` column, which is splatted into the template.
 
-If you leave `attn_implementation` unset, it takes the padded scripts' default ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). Under `reset_sinks: false` it requests nothing, and only a sink-carrying backend is accepted. `text_only_model` and `log_decoded_samples` both raise at startup, since neither can take effect.
+If you don't set `attn_implementation`, you get the default of the padded scripts ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). With `reset_sinks: false`, that default requests nothing, and only a sink-carrying backend is accepted. `text_only_model` and `log_decoded_samples` both raise at startup, because neither can take effect.
 
-If the tokenizer pads with eos (DeepSeek-V4), the recorded `config.pad_token_id` binds `nn.Embedding(padding_idx=<eos id>)` on the next load, which masks the gradient on that row of the input embedding, and an INFO line says so. If you want the EOS embedding to train on the input side, give that base a `pad_token:` of its own.
+If your tokenizer pads with eos, as DeepSeek-V4's does, then the `config.pad_token_id` that gets recorded binds `nn.Embedding(padding_idx=<eos id>)` on the next load. This masks the gradient on that row of the input embedding, and an INFO line says so. If you want the EOS embedding to train on the input side, give that base a `pad_token:` of its own.
 
 ## Launch
 
@@ -68,9 +68,9 @@ LoRA is rejected under TP, EP+TP and PP ([PEFT](../optimization/peft.md#parallel
 
 ## Vision-language
 
-Image-carrying pairs train on families that have both a vision tower and a sequence-classification head. transformers 5.26 has one for `gemma3`, `qwen3_5` (dense), `qwen4` (dense), `t5gemma2`, `modernvbert` and `ultravbert`. Halo registers Gemma 4, MoE Qwen3.5/3.6 and Muse Glimmer in `halo/models/upstream/seq_cls_heads.py`. A checkpoint from a family outside that live registry is refused before the model load, with the supported list named.
+For image-carrying pairs, you need a model family that has both a vision tower and a sequence-classification head. transformers 5.26 has one for `gemma3`, `qwen3_5` (dense), `qwen4` (dense), `t5gemma2`, `modernvbert` and `ultravbert`. Halo registers Gemma 4, MoE Qwen3.5/3.6 and Muse Glimmer in `halo/models/upstream/seq_cls_heads.py`. A checkpoint from a family that is not in that live registry is refused before the model is loaded, and the error names the families that are supported.
 
-The data path follows the run, not the checkpoint: a run is a vision run when its dataset has an `images` or `image` column, or when `images_field` names one. A text recipe on a multimodal checkpoint stays on TRL's tokenize map.
+The data path is decided by the run, not the checkpoint. A run is a vision run if its dataset has an `images` or `image` column, or if `images_field` names one. A text recipe on a multimodal checkpoint stays on TRL's tokenize map.
 
 ```yaml
 model_name_or_path: google/gemma-4-26B-A4B-it
@@ -102,7 +102,7 @@ Once the model is trained, use `scripts/inference/reward_model/score.py` and `re
 | `margin` | Mean chosen − rejected score |
 | `min_reward` / `mean_reward` / `max_reward` | Score range; `center_rewards_coefficient` pulls `mean_reward` toward zero |
 
-Failure signatures:
+How you would know that something is wrong:
 
-- Rows disappear at prep because `max_length` filters and does not truncate. The text path drops them silently, and only the VLM path reports a count. Compare the split sizes, then raise `max_length` or shorten the pairs.
-- If accuracy stays near 0.5 under LoRA, the freshly initialized score head is not training. Set `lora_task_type: SEQ_CLS` so PEFT trains and saves it, or add it to `lora_modules_to_save`. Either way, you need an attention target in `lora_target_modules`: an expert-only LoRA run is not PEFT-wrapped, so `lora_task_type` leaves the head frozen and `lora_modules_to_save` raises.
+- If rows disappear during prep, `max_length` is filtering out the longer pairs, since it does not truncate them. The text path drops them silently. Only the VLM path reports a count. Compare the sizes of the splits, and then either increase `max_length` or shorten the pairs.
+- If accuracy is stuck near 0.5 with LoRA, the score head is not being trained and is still freshly initialized. Use `lora_task_type: SEQ_CLS` to train and save the head with PEFT, or put it in `lora_modules_to_save`. You need an attention target in `lora_target_modules` in either case, because if you only train experts, the run is not PEFT-wrapped, and as a result `lora_task_type` leaves the head frozen and `lora_modules_to_save` raises.
