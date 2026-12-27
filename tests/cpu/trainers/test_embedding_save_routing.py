@@ -21,6 +21,7 @@ from halo.checkpoint.parallel.writing import conversion_chunk_key
 from halo.checkpoint.reading import load_full_state_dict
 from halo.checkpoint.writing import cast_to_save_dtype, normalize_gathered_state_dict
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.kernels.lowp.spec import LowpSpec
 from halo.models.peft_adapters import has_adapter_layers
 from halo.trainers.embedding import trainer as embedding_module
 from halo.trainers.embedding.trainer import EmbeddingTrainer
@@ -88,6 +89,7 @@ def _host(*, has_lora: bool = False, is_save_rank: bool = True, max_shard_size: 
 
 
 class _ParallelismStub:
+    lowp = LowpSpec()
     is_pp_mode = False
     is_cp_mode = False
     is_tp_mode = False

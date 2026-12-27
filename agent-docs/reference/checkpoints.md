@@ -122,6 +122,7 @@ merges the node directories ([Per-node export](../parallelism/pipeline-paralleli
 | `prefetch_pending-<rank>-of-<world>.pt` | Yes | Yes | Each environmental GRPO rank saves its layout, pending prompts, halting counters and, inside a round, the [scored batch and its position](../training-methods/async-grpo/setup.md#prefetch-across-a-resume). |
 | `resume_adapter/`, `resume_adapter.json` | Yes | Yes | `merge_expert_lora_on_save` and embedding LoRA only: the unmerged adapter the merged checkpoint resumes from, and the marker that says so ([Merge-on-save checkpoints](#merge-on-save-checkpoints)) |
 | `training_provenance.json` | Yes | Yes | GptOss adapter saves only: whether the attention sinks were live or neutralized ([PEFT saving](#peft-lora-saving)) |
+| `lowp_training.json` | Yes | Yes | A low-precision run only: every `lowp_*` setting and `moe_backend`, removed by a later bf16 save into the same directory. A resume under other values is refused before the model loads. `quantize_to_lowp.py` refuses an export off its scope and names its activation mode and backends in the manifest, and a model merge, adapter merge or vocabulary patch drops it ([Activation precision](../optimization/low-precision-moe-kernels.md#activation-precision)) |
 
 A torchrun sharded mode (FSDP2, pure TP) never writes `optimizer.pt`. It holds per-rank shards, so the base
 Trainer's copy would be the save rank's own state a second time. The mixin writes `scheduler.pt` itself in

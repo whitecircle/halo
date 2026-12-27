@@ -17,6 +17,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from halo.checkpoint.lowp_record import write_lowp_record
 from halo.checkpoint.tools import lowp_export
 from halo.checkpoint.tools.compressed_tensors_layout import BLOCK_SCALED, COMPRESSED_TENSORS
 from halo.checkpoint.tools.lowp_calibration import (
@@ -30,6 +31,7 @@ from halo.checkpoint.tools.lowp_gptq import GPTQ_DIRECTORY, read_gptq_weights
 from halo.entrypoints.lowp_gptq import GptqSettings, _Group, _Output, _Roster, round_and_write
 from halo.kernels.lowp.gptq import GPTQ_FORMATS, HessianAccumulator
 from halo.kernels.lowp.quantization import dequantize
+from halo.kernels.lowp.spec import LowpSpec
 from tests.common.mtp_heads import write_checkpoint_with_tail
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import TINY_MOE_FAMILIES, build_tiny_family_checkpoint
@@ -241,6 +243,25 @@ def test_a_correlated_pass_is_written_as_rounded_and_recorded(tmp_path, fmt):
     assert manifest["rounding"]["round_to_nearest_modules"] == 0
     assert manifest["note"].startswith(f"Rounded to {fmt} by GPTQ")
     assert _manifest(tmp_path / "rtn")["rounding"] == {"method": "rtn"}
+
+
+def test_a_gptq_export_of_a_qat_run_names_the_activation_operand_it_trained_with(tmp_path):
+    """The codes are GPTQ's and the activation operand is the run's own, so the manifest and its note say both. Flags
+    off the run's recorded scope are refused as in a round-to-nearest export."""
+    gptq = _gptq(tmp_path, _weights(), "nvfp4")
+    src = _write(tmp_path / "src", _weights())
+    write_lowp_record(
+        SimpleNamespace(lowp=LowpSpec(precision="fp4", activation_precision="bf16"), moe_backend="deepep"), src
+    )
+    options = {"export_format": COMPRESSED_TENSORS, "rounding": "gptq", "gptq_dir": gptq}
+    with pytest.raises(ValueError, match=r"Pass --lowp_apply_dense_mlp\."):
+        quantize_checkpoint(src, str(tmp_path / "out"), "nvfp4", apply_dense_mlp=False, **options)
+    assert not (tmp_path / "out").exists()
+    quantize_checkpoint(src, str(tmp_path / "out"), "nvfp4", **options)
+    manifest = _manifest(tmp_path / "out")
+    assert manifest["rounding"]["method"] == "gptq" and manifest["scope"]["activation_precision"] == "bf16"
+    assert manifest["note"].startswith("Rounded to nvfp4 by GPTQ")
+    assert "lowp_activation_precision 'bf16'" in manifest["note"]
 
 
 def test_a_starved_expert_is_rounded_to_nearest(tmp_path, caplog):

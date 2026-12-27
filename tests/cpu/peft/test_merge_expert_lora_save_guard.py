@@ -19,6 +19,7 @@ import halo.trainers.parallelism.adapter_rules as adapter_rules
 import halo.trainers.parallelism.grad_sync as grad_sync_mod
 import halo.trainers.parallelism.mode_setup as mode_setup_mod
 from halo.checkpoint.reading import load_full_state_dict
+from halo.kernels.lowp.spec import LowpSpec
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.adapter_rules import reject_unmergeable_expert_lora_save
 from tests.common.adapters import randomize_adapters
@@ -43,7 +44,7 @@ class _StubTrainer:
     def __init__(self, model, merge_expert_lora_on_save):
         self.model = model
         self.parallelism_config = SimpleNamespace(
-            merge_expert_lora_on_save=merge_expert_lora_on_save, fp32_grad_reduce=False
+            lowp=LowpSpec(), merge_expert_lora_on_save=merge_expert_lora_on_save, fp32_grad_reduce=False
         )
 
     _install_qlora_grad_sync = DistributedTrainerMixin._install_qlora_grad_sync
