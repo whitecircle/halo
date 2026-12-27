@@ -108,8 +108,9 @@ that copy even if you call them from another directory.
 
 To use [whitehalo](whitehalo.md) in the job, for its `--request-json` input or its JSON output, run
 it with `uvx whitehalo==1.3.2`. It depends only on `msgspec` and PyYAML, so it does not touch the
-image's `torch`. Inside a Halo image it runs Halo directly, not through Docker. If it tries to talk
-to a Docker daemon, add `HALO_IN_CONTAINER=1` to the job's environment.
+image's `torch`. Inside a Halo image it runs Halo directly, not through Docker. On Hugging Face
+Jobs, `whitehalo` 1.3.2 needs `HALO_IN_CONTAINER=1` in the job's environment because the container
+has no `/.dockerenv` or `/run/.containerenv` marker.
 
 ```python
 import os
@@ -137,6 +138,7 @@ job = run_job(
     timeout="2h",
     name="whitehalo-sft-h200",
     env={
+        "HALO_IN_CONTAINER": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
         "HF_DATASETS_CACHE": "/tmp/hf-datasets",
@@ -161,6 +163,7 @@ hf jobs run --dry-run \
   --timeout 2h \
   --secrets HF_TOKEN \
   --secrets WANDB_API_KEY \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -185,6 +188,7 @@ hf jobs run --detach \
   --timeout 2h \
   --secrets HF_TOKEN \
   --secrets WANDB_API_KEY \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -248,6 +252,7 @@ hf jobs run --detach \
   --flavor h200 \
   --timeout 1h \
   --secrets HF_TOKEN \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -316,6 +321,7 @@ hf jobs run --detach \
   --flavor rtx-pro-6000 \
   --timeout 2h \
   --secrets HF_TOKEN \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -412,7 +418,7 @@ hf jobs cancel <job_id>     # stop a running job
   ```bash
   hf buckets cp \
     hf://buckets/<YOUR_USER>/halo-runs/<dir>/model-streaming-00003.safetensors \
-    hf://buckets/<YOUR_USER>/halo-runs/<dir>/model-00003-of-00004.safetensors
+    hf://buckets/<YOUR_USER>/halo-runs/<dir>/model-00003-of-00004.safetensors && \
   hf buckets rm <YOUR_USER>/halo-runs/<dir>/model-streaming-00003.safetensors
   ```
 - `save_strategy: "no"` writes no weights. If you want them saved, use `save_strategy: steps` with
