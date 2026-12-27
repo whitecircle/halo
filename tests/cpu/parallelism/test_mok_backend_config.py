@@ -791,5 +791,23 @@ def test_a_layers_forward_launches_its_recipe_in_the_warm_up_and_the_run(monkeyp
     assert launched == [lowp is not None] * 2, "the warm-up's launch, then the forward's"
 
 
+def test_a_layer_under_autocast_hands_mok_bf16_tokens_and_returns_its_callers_dtype(monkeypatch):
+    received = []
+
+    def apply(x, router_weights, *args):
+        received.append((x.dtype, router_weights.dtype))
+        return x
+
+    layer = _build(EPQwen3MoELayer, _qwen3_block(256), monkeypatch)
+    layer.dispatcher = _experts(1)
+    monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=apply))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        output = layer._dispatch_compute_combine(
+            torch.zeros(8, 256), torch.zeros(8, 2, dtype=torch.long), torch.zeros(8, 2), torch.float32
+        )
+    assert set(received) == {(torch.bfloat16, torch.float32)}, "the tokens in bf16, their routing weights in fp32"
+    assert output.dtype == torch.float32
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

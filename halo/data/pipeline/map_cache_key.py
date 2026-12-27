@@ -10,7 +10,7 @@ import inspect
 import json
 import logging
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from datasets import Dataset, DatasetDict, Features
@@ -385,3 +385,17 @@ def packed_cache_file_name(dataset: Dataset, strategy: str, seq_length: int, spl
         f"packed_{strategy}_{seq_length}_{rank_stable_dataset_id(dataset)}_{columns}_{split}"
         f"_{_RENDER_LIBRARY_VERSIONS}.arrow"
     )
+
+
+def flattened_cache_file_name(dataset: Dataset, token_digests: Mapping[str, str], batch_rows: int) -> str:
+    """Names the flattened copy by the rows' content, a column that ``token_digests`` holds through its digest: a plain
+    filter keeps its source's cache stamp, two selections of one file share its path, and ``_fingerprint`` differs
+    across ranks. Another ``batch_rows`` gives another name, since batch boundaries enter the hash."""
+    column_digests = {name: value for name, value in token_digests.items() if name in dataset.column_names}
+    digest = hashlib.sha256(json.dumps(column_digests, sort_keys=True).encode())
+    digest.update(dataset.features.arrow_schema.serialize())
+    for column in [name for name in dataset.column_names if name not in column_digests]:
+        for table in dataset.select_columns([column]).with_format("arrow").iter(batch_size=batch_rows):
+            for batch in table.combine_chunks().to_batches():
+                digest.update(batch.serialize())
+    return f"flattened-{digest.hexdigest()}.arrow"

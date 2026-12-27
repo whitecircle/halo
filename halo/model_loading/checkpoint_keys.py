@@ -10,9 +10,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 import torch
-from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.conversion_mapping import get_checkpoint_conversion_mapping, get_model_conversion_mapping
 from transformers.core_model_loading import WeightConverter, WeightRenaming, dot_natural_key, rename_source_key
 
+from halo.models.introspection.config_access import config_model_types
 from halo.models.introspection.model_classes import transformers_model_class
 from halo.models.upstream.conversion_overrides import verify_conversion_overrides_intact
 
@@ -85,6 +86,16 @@ def resolve_model_conversions(model: torch.nn.Module, *, add_legacy: bool) -> li
     finally:
         for module, wrapped_class in swapped:
             module.__class__ = wrapped_class
+
+
+def config_conversions(config) -> list:
+    """transformers' conversion entries for each of ``config``'s model types, for a caller holding no model; empty where
+    it ships none."""
+    return [
+        entry
+        for model_type in config_model_types(config)
+        for entry in get_checkpoint_conversion_mapping(model_type) or ()
+    ]
 
 
 def is_expert_bank_merge(entry) -> bool:
