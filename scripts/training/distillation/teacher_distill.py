@@ -17,6 +17,7 @@ from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.token_alignment import reject_tokenizer_without_byte_offsets
 from halo.data.turn_markers import resolve_eos_token_ids
+from halo.data.vlm_detection import reject_audio_columns_across_ranks
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -99,14 +100,10 @@ def _teacher_is_student_checkpoint(args, model_config) -> bool:
     )
 
 
-def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset_presharded: bool):
+def _load_cached_teacher_targets(args, training_config, dataset, *, dataset_presharded: bool):
     """COLLECTIVE: pin one cache manifest for all ranks before loading the student, refusing a cache whose label setup
-    differs from this run's (the eos set waits for the tokenizer)."""
-    if is_vlm:
-        raise ValueError(
-            "teacher_targets serves text rows, and this run takes the VLM path. Distill an image run from a live "
-            "teacher_model."
-        )
+    differs from this run's (the eos set waits for the tokenizer), and rows with audio."""
+    reject_audio_columns_across_ranks(dataset, "Distillation from teacher_targets")
     if dataset_presharded:
         raise ValueError(
             "teacher_targets attaches to the whole split by row order, and this dataset loads a disjoint shard per "
@@ -151,7 +148,7 @@ def main():
         _load_cached_teacher_targets(
             args,
             training_config,
-            is_vlm=is_vlm,
+            ds,
             dataset_presharded=dataset_presharded,
         )
         if args.teacher_targets
@@ -269,8 +266,8 @@ def main():
         )
         if aligned_groups:
             data_collator = TeacherTokensCollator(data_collator)
-        if teacher_targets is not None:
-            data_collator = TeacherTargetsCollator(data_collator)
+    if teacher_targets is not None:
+        data_collator = TeacherTargetsCollator(data_collator)
 
     log_script_dataset_examples({"train": train_dataset, "test": eval_dataset}, tokenizer, args, training_config)
 

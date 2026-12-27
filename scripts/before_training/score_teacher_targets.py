@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Score a teacher-distillation YAML's text rows with its teacher once and write cached sampled targets into
+"""Score a teacher-distillation YAML's text or image rows with its teacher once and write cached sampled targets into
 ``--output_dir`` (Random Sampling KD, arXiv:2503.16870). Train on them with ``teacher_targets: <output_dir>`` in place
 of ``teacher_model``. Producer settings: ``--teacher_target_samples`` (N) and ``--teacher_target_seed``."""
 
