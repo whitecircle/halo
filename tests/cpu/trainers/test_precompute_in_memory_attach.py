@@ -33,7 +33,8 @@ def kind(request):
 
 
 @pytest.mark.parametrize("main_process", [False, True], ids=["other_rank", "main_process"])
-def test_every_rank_attaches_the_swept_columns_without_a_file(kind, tmp_path, main_process):
+def test_every_rank_attaches_the_swept_columns_without_a_file(kind, tmp_path, monkeypatch, main_process):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets"))
     dataset_dir = tmp_path / "dataset"
     token_rows(kind).save_to_disk(str(dataset_dir))
     dataset = load_from_disk(str(dataset_dir))
@@ -43,6 +44,7 @@ def test_every_rank_attaches_the_swept_columns_without_a_file(kind, tmp_path, ma
     prepared = trainer._precompute_ref_logps(dataset, "train", SWEEP_BATCH_SIZE)
 
     assert sorted(os.listdir(dataset_dir)) == files_before, "the sweep wrote a file beside the dataset"
+    assert not (tmp_path / "datasets").exists(), "rows without an indices mapping were copied into the datasets cache"
     token_sums = trainer.data_collator(list(dataset))
     for index, name in enumerate(REFERENCE_COLUMNS[kind]):
         assert name in prepared.column_names

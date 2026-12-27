@@ -130,6 +130,7 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.introspection.param_roles import fp32_pinned_names
+from halo.models.moe.family_specs import find_moe_family_spec
 from halo.models.upstream.seq_cls_heads import Gemma4TextForSequenceClassification
 from tests.common.distributed import shared_scratch_dir
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, TINY_INKLING2_VISION
@@ -727,6 +728,9 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
         attention_targets=("o_proj",),
     ),
 }
+CHECKPOINTED_MOE_FAMILIES = tuple(
+    name for name in TINY_MOE_FAMILIES if find_moe_family_spec(name).supports_gradient_checkpointing
+)
 TINY_GEMMA4_UNIFIED_FAMILY = TinyFamily(
     _tiny_gemma4_unified,
     load_class=AutoModelForImageTextToText,
