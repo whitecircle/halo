@@ -1,0 +1,260 @@
+[
+  {
+    "query_id": "halo_01_dataset_num_proc",
+    "gold_pages": [
+      "agent-docs/reference/configuration-reference.md",
+      "agent-docs/data/filesystem-handling.md",
+      "agent-docs/data/dataset-formats.md"
+    ],
+    "question": "presharded per rank dataset how do ranks split map worker processes on a node",
+    "choices": [
+      "all ranks map together with 1/LOCAL_WORLD_SIZE workers",
+      "load rank runs full count first then waiting ranks share 1/LOCAL_WORLD_SIZE",
+      "rank 0 maps every shard while other ranks stay idle",
+      "not_documented"
+    ],
+    "gold_choice": "load rank runs full count first then waiting ranks share 1/LOCAL_WORLD_SIZE"
+  },
+  {
+    "query_id": "halo_02_flash_adamw_sharding",
+    "gold_pages": ["agent-docs/optimization/flash-adamw.md"],
+    "question": "flashoptim state_dict refusing fsdp2 dtensor at checkpoint save what shape fails",
+    "choices": [
+      "sharded dim does not divide mesh size",
+      "sharded dim is not divisible by mesh size",
+      "inner hidden dim is not a multiple of 128",
+      "not_documented"
+    ],
+    "gold_choice": "sharded dim is not divisible by mesh size"
+  },
+  {
+    "query_id": "halo_03_lora_under_tp",
+    "gold_pages": [
+      "agent-docs/reference/troubleshooting.md",
+      "agent-docs/optimization/peft.md",
+      "agent-docs/reference/checkpoints.md",
+      "human-docs/parallelism.md",
+      "human-docs/supported-matrix.md"
+    ],
+    "question": "is plain lora always rejected under tensor parallelism tp",
+    "choices": [
+      "yes tp and ep+tp reject every lora run",
+      "allowed only for dense sft under pure tp at dp=1",
+      "allowed for moe expert lora under ep+tp",
+      "not_documented"
+    ],
+    "gold_choice": "allowed only for dense sft under pure tp at dp=1"
+  },
+  {
+    "query_id": "halo_04_explicit_aux_loss_zero_coef",
+    "gold_pages": ["agent-docs/training-methods/callbacks.md"],
+    "question": "explicit aux_loss on model without router logits param when router_aux_loss_coef is 0",
+    "choices": [
+      "always raises an error at startup regardless of coef",
+      "switches automatically to transient bias update",
+      "leaves flag off and warns when coef is zero",
+      "not_documented"
+    ],
+    "gold_choice": "leaves flag off and warns when coef is zero"
+  },
+  {
+    "query_id": "halo_05_shared_fs_checkpoint_writers",
+    "gold_pages": [
+      "agent-docs/reference/configuration-reference.md",
+      "human-docs/clusters.md",
+      "agent-docs/data/filesystem-handling.md",
+      "agent-docs/reference/checkpoints.md"
+    ],
+    "question": "with DIST_SHARED_FILESYSTEM=1 does literally only global rank 0 write files on save",
+    "choices": [
+      "yes only global rank 0 writes any checkpoint file",
+      "rank 0 writes model except optimizer shards and striped ep saves",
+      "every node local rank 0 writes a full copy",
+      "not_documented"
+    ],
+    "gold_choice": "rank 0 writes model except optimizer shards and striped ep saves"
+  },
+  {
+    "query_id": "halo_06_collator_terminatorless_refusal",
+    "gold_pages": ["agent-docs/data/collators.md"],
+    "question": "which sft routes refuse a chat template that has no turn terminator",
+    "choices": [
+      "refused on packed padding-free and padded rows",
+      "refused only on padded rows packed and padding-free accept it",
+      "refused only on offline bake and tree packing",
+      "not_documented"
+    ],
+    "gold_choice": "refused only on padded rows packed and padding-free accept it"
+  },
+  {
+    "query_id": "halo_07_collator_next_turn_marker",
+    "gold_pages": ["agent-docs/data/collators.md"],
+    "question": "completion only collator when does special first token of response marker open another roles turn",
+    "choices": [
+      "when that special token appears and full marker does not follow",
+      "whenever the full response marker immediately follows it",
+      "never special tokens cannot bound another roles turn",
+      "not_documented"
+    ],
+    "gold_choice": "when that special token appears and full marker does not follow"
+  },
+  {
+    "query_id": "halo_08_env_grpo_answer_field_context",
+    "gold_pages": ["agent-docs/data/dataset-formats.md"],
+    "question": "env grpo dataset has answer col and renamed answer_field plus answer in context_fields which wins",
+    "choices": [
+      "renamed answer_field overwrites rows answer column",
+      "raises duplicate column error during dataset map",
+      "rows own answer is kept and renamed answer_field is dropped",
+      "not_documented"
+    ],
+    "gold_choice": "rows own answer is kept and renamed answer_field is dropped"
+  },
+  {
+    "query_id": "halo_09_checkpoint_hub_token_leak",
+    "gold_pages": [
+      "human-docs/checkpoints.md",
+      "agent-docs/reference/checkpoints.md"
+    ],
+    "question": "which file in single gpu checkpoint dir leaks hub_token if i hf upload it",
+    "choices": [
+      "training_args.bin pickled by hf trainer save",
+      "trainer_state.json written last on save",
+      "scheduler.pt saved beside optimizer state",
+      "not_documented"
+    ],
+    "gold_choice": "training_args.bin pickled by hf trainer save"
+  },
+  {
+    "query_id": "halo_10_remote_code_tied_keys_list",
+    "gold_pages": ["agent-docs/models/adding-a-model.md"],
+    "question": "what does remote code compat shim turn legacy v4 list _tied_weights_keys into",
+    "choices": [
+      "empty dict because v4 list has no tie source key",
+      "populated v5 target to source dict of tied keys",
+      "tuple of tied names read by save_pretrained",
+      "not_documented"
+    ],
+    "gold_choice": "empty dict because v4 list has no tie source key"
+  },
+  {
+    "query_id": "halo_11_sft_eval_tail_padding",
+    "gold_pages": ["agent-docs/reference/trainer-architecture.md"],
+    "question": "do sft eval token accuracy and entropy trim uneven last batch padding rows",
+    "choices": [
+      "no sft worldmetrics eval fractions count duplicate padded tail rows",
+      "yes eval_split_rows trims duplicate padded rows before worldmetrics",
+      "yes packing flattens eval rows first so no padded tail exists",
+      "not_documented"
+    ],
+    "gold_choice": "no sft worldmetrics eval fractions count duplicate padded tail rows"
+  },
+  {
+    "query_id": "halo_12_whitehalo_plan_teacher_distill",
+    "gold_pages": ["human-docs/whitehalo.md"],
+    "question": "how to dry run teacher distill job in whitehalo python sdk client",
+    "choices": [
+      "call client.plan_launch with LaunchRequest and TrainingMethod.TEACHER_DISTILL",
+      "call client.teacher_distill with dry_run True on HaloClient",
+      "call client.launch with plan_only True and teacher_distill string",
+      "not_documented"
+    ],
+    "gold_choice": "call client.plan_launch with LaunchRequest and TrainingMethod.TEACHER_DISTILL"
+  },
+  {
+    "query_id": "halo_13_empty_parity_probe_env",
+    "gold_pages": ["agent-docs/reference/configuration-reference.md"],
+    "question": "what happens in sft if HALO_WEIGHT_SYNC_PARITY_PROBE is exported empty in .env",
+    "choices": [
+      "treats empty string as unset and uses warn default",
+      "logs one warning and falls back to warn default",
+      "raises ValueError at startup during rank uniform env check",
+      "not_documented"
+    ],
+    "gold_choice": "raises ValueError at startup during rank uniform env check"
+  },
+  {
+    "query_id": "halo_14_rank_uniform_ep_disable_gin",
+    "gold_pages": ["agent-docs/reference/configuration-reference.md"],
+    "question": "head node exports default env value worker leaves it unset which rank uniform var still fails",
+    "choices": [
+      "every rank uniform env var fails if only head exports it",
+      "only EP_DISABLE_GIN fails because others compare resolved values",
+      "only DIST_NCCL_TIMEOUT_MINUTES and DIST_STORE_TIMEOUT_HOURS fail",
+      "not_documented"
+    ],
+    "gold_choice": "only EP_DISABLE_GIN fails because others compare resolved values"
+  },
+  {
+    "query_id": "halo_15_callback_nonzero_exit",
+    "gold_pages": ["agent-docs/training-methods/callbacks.md"],
+    "question": "how to make custom halo callback abort training with nonzero exit code",
+    "choices": [
+      "subclass StopsTrainingEarly and set self.stopped True",
+      "subclass TrainerCallback and set should_training_stop True",
+      "raise SystemExit on rank 0 inside on_log hook",
+      "not_documented"
+    ],
+    "gold_choice": "subclass StopsTrainingEarly and set self.stopped True"
+  },
+  {
+    "query_id": "halo_16_bare_srun_slurm_vars",
+    "gold_pages": ["agent-docs/parallelism/launch-recipes.md"],
+    "question": "bare srun container per task which slurm step env vars must enter container",
+    "choices": [
+      "SLURM_PROCID SLURM_LOCALID SLURM_STEP_NUM_TASKS SLURM_STEP_TASKS_PER_NODE",
+      "SLURM_PROCID SLURM_NTASKS SLURM_NTASKS_PER_NODE SLURM_JOB_NODELIST",
+      "SLURM_NODEID SLURM_GTIDS SLURM_JOB_NUM_NODES SLURM_TASKS_PER_NODE",
+      "not_documented"
+    ],
+    "gold_choice": "SLURM_PROCID SLURM_LOCALID SLURM_STEP_NUM_TASKS SLURM_STEP_TASKS_PER_NODE"
+  },
+  {
+    "query_id": "halo_17_whitehalo_rdma_efa",
+    "gold_pages": ["human-docs/whitehalo.md"],
+    "question": "how whitehalo launch --rdma efa differs from --rdma infiniband",
+    "choices": [
+      "passes individual uverbs devices and sets FI_PROVIDER=efa",
+      "adds --privileged and loads docker-compose.vllm.efa.yml",
+      "mounts whole /dev/infiniband dir and sets NCCL_NET=EFA",
+      "not_documented"
+    ],
+    "gold_choice": "passes individual uverbs devices and sets FI_PROVIDER=efa"
+  },
+  {
+    "query_id": "halo_18_whitehalo_inlineconfig_nested",
+    "gold_pages": ["human-docs/whitehalo.md"],
+    "question": "how to pass nested list or dict in whitehalo InlineConfig extra",
+    "choices": [
+      "wrap them in ConfigList and ConfigTable objects",
+      "pass plain python list and dict in ConfigEntry",
+      "encode nested values as json strings in ConfigEntry",
+      "not_documented"
+    ],
+    "gold_choice": "wrap them in ConfigList and ConfigTable objects"
+  },
+  {
+    "query_id": "halo_19_whitehalo_output_dir_tmp",
+    "gold_pages": ["human-docs/whitehalo.md"],
+    "question": "can i pass output_dir /tmp on zero clone whitehalo launch sft",
+    "choices": [
+      "no exact /tmp is refused as output_dir but /tmp/sub works",
+      "yes whitehalo bind mounts /tmp directly into container",
+      "no every path under /tmp including subdirs is refused",
+      "not_documented"
+    ],
+    "gold_choice": "no exact /tmp is refused as output_dir but /tmp/sub works"
+  },
+  {
+    "query_id": "halo_20_whitehalo_incontainer_logs",
+    "gold_pages": ["human-docs/whitehalo.md"],
+    "question": "what does whitehalo job.logs return for detached job started inside halo container",
+    "choices": [
+      "always returns empty string because no container engine used",
+      "reads latest lines from output_dir log run.log on disk",
+      "streams buffered stdout from detached torchrun subprocess",
+      "not_documented"
+    ],
+    "gold_choice": "always returns empty string because no container engine used"
+  }
+]

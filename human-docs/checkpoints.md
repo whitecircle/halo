@@ -204,7 +204,9 @@ hf upload my-org/my-model checkpoints/sft-qwen3-4b-ultrachat/checkpoint-1000
 Upload the checkpoint directory (or a converted copy), not the whole `output_dir`, and leave out its
 training state, because it would be public with the weights:
 
-- `trainer_state.json` and `scheduler.pt`;
+- `trainer_state.json`, `scheduler.pt`, and `training_args.bin` (written on single-GPU and
+  `accelerate launch` saves without EP layers, where HF `Trainer.save_model()` pickles `TrainingArguments`
+  including `hub_token` when configured and local host paths);
 - `optimizer*` and `rng_state*`, unless the run set `save_only_model: true`;
 - `router_balancing_biases.pt` (bias balancing);
 - `moe_expert_token_counts.json` (MoE runs that log expert load or balance

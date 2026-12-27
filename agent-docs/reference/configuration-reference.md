@@ -11,6 +11,15 @@ At parse time, every numeric knob Halo declares refuses a bool, a NaN and an inf
 
 Working configs per method and model family live under `examples/`.
 
+| Section | Covers |
+|---|---|
+| [Sequence length](#sequence-length-caps-vs-generation-budgets), [Performance & balancing](#performance--balancing-flags), [Optimizers](#optimizer-selection), [Model & checkpoint flags](#model-checkpoint-and-from-scratch-flags) | Token caps vs rollout budgets, callbacks and MoE balancing, `AdamWBF16` / `muon` / `flash_adamw`, sinks, `text_only_model`, `save_sharded_ep` |
+| [Environment variables](#environment-variables) | All `DIST_*`, `HALO_*`, `NVLINK_*`, `VLLM_*`, `SGLANG_*`, cache and tracking variables |
+| [Trainer-to-config map](#trainer-to-config-quick-reference), [TRL configs](#trl-trainer-configs), [ParallelismConfig](#parallelismconfig) | `SFTConfig`, `DPOConfig`, `KTOConfig`, `GRPOConfig`, `RewardConfig`, EP / CP / TP / ETP / PP / FSDP2 / lowp knobs |
+| [OfflineGRPOConfig](#offlinegrpoconfig), [SMPOConfig](#smpoconfig), [TeacherDistillationConfig](#teacherdistillationconfig), [Classification](#classificationconfig), [Embedding](#embeddingconfig) | Method-specific trainer configs |
+| [EnvironmentConfig](#environmentconfig), [AsyncRolloutConfig](#asyncrolloutconfig), [Script arguments](#script-arguments) | Multi-turn RL rollouts, RLRR, SDPG, self-distillation, `dataset_num_proc`, SFT packing and VLM arguments |
+| [YAML shape](#yaml-shape), [Parsing](#parsing), [CLI overrides](#cli-overrides) | YAML 1.2 boolean rules, `strftime` `output_dir`, required `--key=value` syntax, `--field=none` clearing |
+
 ## Sequence length: caps vs generation budgets
 
 Three knobs control the lengths. Each one means the same thing in every trainer, but it is enforced differently from trainer to trainer, because some data can be safely truncated and some cannot.
@@ -123,6 +132,8 @@ Every training script parses these flags. `reset_sinks`, `train_sinks` and `text
 Everything in this table is set in the environment, not in the YAML, so you can put it either in your launch command or in `.env`. The table is a mix of Halo's own knobs and third-party variables that a run sets or relies on.
 
 For Halo's own booleans, the values `1`, `true`, `yes` and `on` mean true and the values `0`, `false`, `no` and `off` mean false, case-insensitive. If you pass anything else, you get a warning once and the default value is kept, same as with a malformed number.
+
+An exported empty string (`VAR=""`) counts as unset for boolean and numeric variables and for `HALO_DATA_ROOT` and `HALO_FP32_MATMUL_PRECISION`. The two string-mode selectors `HALO_WEIGHT_SYNC_PARITY_PROBE` (checked on every training script startup in `agree_rank_uniform_env`) and `HALO_QSA_KERNEL` read the raw string without falling back on `""`, so exporting either as empty raises `ValueError` at startup. Variables checked by `agree_rank_uniform_env` (`halo/distributed/rank_uniform_env.py`) compare resolved values across ranks, so exporting a default value on rank 0 alone still passes, except `EP_DISABLE_GIN`, which compares the raw string (`"0"` or `"1"`) against unset `None` and fails startup if exported on only some ranks.
 
 The CuTe DSL variables that are part of the image are described in [Docker](../infrastructure/docker.md#baked-in-environment-variables). The Liger RoPE pin is in [Liger Kernels](../optimization/liger-kernels.md#kernel-implementation). Third-party credentials (`WANDB_API_KEY`, `HF_TOKEN`, `OPENAI_API_KEY`, the web-search backends' keys) are in [Dev Environment](../contributing/development-environment.md).
 
