@@ -86,6 +86,7 @@ class _Host(AsyncRolloutMixin, TPLeaderBroadcastMixin):
         self._environment_spec, self._env_config_dict = "env", {}
         self._rollout_env = types.SimpleNamespace(TOOLS_ARRIVE_ON_RESET=False)
         self._rollout_manager = None
+        self._weight_version = 0
         self._engine_rescore_clients = None
         self._rollout_start_callback = None
         self._rollout_stop_token_ids = None
