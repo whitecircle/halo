@@ -53,7 +53,6 @@ which no FlashAttention build runs on), except:
 | Inkling 2 | `inkling2_relative_flex` on CUDA, chosen automatically; eager on CPU or when you pin `attn_implementation: eager` |
 | Laguna with `trust_remote_code: true` | SDPA, and a flash pin is refused |
 | Ling 3.0 | set `attn_implementation: sdpa`; the flash label fails the build |
-| LFM2-VL | SDPA, chosen automatically |
 
 Padded-batch scripts use a different default on GPUs other than Blackwell
 ([Writing a config](configuration.md#the-keys-that-matter)). CP picks its own kernel and ignores the

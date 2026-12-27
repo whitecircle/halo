@@ -128,8 +128,9 @@ VLM mode, `--is_vlm`, refuses packing and stores `input_ids` with
 vision placeholders expanded, `attention_mask`, `labels` (image tokens masked to -100),
 `pixel_values` (float16 bytes), `pixel_values_shape`, and the patch grid (`image_grid_thw`, or `image_grid_hw` on Nemotron-H).
 
-A row with a video or audio part raises, since no collator feeds one and dropping it would leave an
-artifact that looks whole.
+A row with a video or audio part raises, and so does an `audios` column, since the artifact stores neither and dropping
+them would leave one that looks whole. SFT and distillation train audio rows through the runtime VLM path
+([Dataset Formats → SFT-VLM](dataset-formats.md#sft-vlm)).
 
 `--is_vlm` raises and points at the runtime VLM path when you combine it with `--tools_field`, `--reasoning_effort_field` or `--interleaved_thinking`, because the offline render would diverge from the runtime one. It also does so when the processor emits a vision key outside this fixed schema on an image row (`mm_token_type_ids` and the like, which the model needs at forward). The Qwen2.5-VL, Qwen3-VL, Qwen3.5/3.6, Qwen3.8-27B, Qwen3.8-Flash-Next and Gemma 4 processors all emit it, so their image rows train through the runtime VLM path and `--is_vlm` bakes only their text rows.
 

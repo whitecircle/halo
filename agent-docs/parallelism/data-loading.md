@@ -159,7 +159,9 @@ the counter starts at 0, the start of a round.
 advantages are pre-computed per example at tokenization time (`compute_group_advantages` normalizes a
 group's rewards via `advantage_method`), the sampler does not pack a group into one batch. It emits each
 group's indices in group-appearance order, shards the sequence across DP ranks itself, then seed-shuffles
-each rank's slice and re-shuffles it each epoch.
+each rank's slice and re-shuffles it each epoch. The shuffle moves single rows by default. Under
+`group_contiguous_batches: true` it moves groups, and the rank's rows of each group stay together and in order
+([Offline GRPO → Images](../training-methods/grpo/offline.md#images)).
 
 The dataloader passes `num_processes=1` to skip Accelerate's sharding. Per-rank index counts differ (the remainder
 goes to the first ranks), so the loader all-reduces the per-rank batch count with MIN and truncates to the global
