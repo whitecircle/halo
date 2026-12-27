@@ -50,9 +50,9 @@ whitehalo setup --with-vllm-inkling2
 whitehalo setup --engine podman
 ```
 
-By default, `setup` pulls the tags of the release the package pins, so `whitehalo` 1.3.1 pulls
-`public.ecr.aws/whitecircle/halo:blackwell-1.3.1` or `hopper-1.3.1`. It then tags each image locally
-twice, as `halo:blackwell-1.3.1` and `halo:blackwell` for example, unless you pass `--no-retag`. Use
+By default, `setup` pulls the tags of the release the package pins, so `whitehalo` 1.3.2 pulls
+`public.ecr.aws/whitecircle/halo:blackwell-1.3.2` or `hopper-1.3.2`. It then tags each image locally
+twice, as `halo:blackwell-1.3.2` and `halo:blackwell` for example, unless you pass `--no-retag`. Use
 `--version` to pull another release and `--moving` for the moving tags. You can see which of these
 images you have with `whitehalo images`, and which Halo containers are running with `whitehalo jobs`
 (`--all` also shows stopped ones).

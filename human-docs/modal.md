@@ -23,14 +23,14 @@ Modal Volumes v2, so you don't need a local GPU or an image build.
 
 ## Modal GPUs and Halo images
 
-Pin a release tag, such as `1.3.1`, so Modal caches the image once and later runs start in seconds.
+Pin a release tag, such as `1.3.2`, so Modal caches the image once and later runs start in seconds.
 [Installation](installation.md#2-get-the-image) lists the tags Halo publishes.
 
 | Modal `gpu=` | Architecture and memory | Halo image |
 | --- | --- | --- |
-| `"B200"` / `"B200:8"` | Datacenter Blackwell SM100 (180 GB / GPU) | `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` |
-| `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
-| `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
+| `"B200"` / `"B200:8"` | Datacenter Blackwell SM100 (180 GB / GPU) | `public.ecr.aws/whitecircle/halo:blackwell-1.3.2` |
+| `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.2` |
+| `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.2` |
 
 Use Modal Image Builder `2025.06` or newer, or set `MODAL_IMAGE_BUILDER_VERSION=2025.06`, so that
 Modal's runtime is isolated from Halo's Python package versions. If you use the legacy Image
@@ -54,11 +54,11 @@ import modal
 app = modal.App("halo-sft-b200")
 
 image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.1")
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.2")
     .entrypoint([])
     # The typing_extensions and aiohttp pins matter only on the legacy Image Builder.
     .run_commands(
-        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.1'"
+        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.2'"
     )
     .env(
         {
@@ -124,7 +124,7 @@ Run it from your machine:
 modal run train_halo_modal.py --hub-model-id <YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
-Like every job on this page, this one runs the Halo 1.3.1 that the image has at `/workspace`, not
+Like every job on this page, this one runs the Halo 1.3.2 that the image has at `/workspace`, not
 your checkout, so your changes to Halo don't reach it. `halo launch` and `whitehalo launch` run that
 copy too, even if you run them from a different directory.
 
@@ -195,7 +195,7 @@ override:
 ```python
 @app.function(
     image=image,
-    gpu="B200:8",  # or "H200:8" with public.ecr.aws/whitecircle/halo:hopper-1.3.1
+    gpu="B200:8",  # or "H200:8" with public.ecr.aws/whitecircle/halo:hopper-1.3.2
     volumes={"/mnt/halo": volume},
     secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=12 * 3600,
@@ -311,14 +311,14 @@ modal volume get halo-runs /checkpoints/qwen3-4b-lora ./local-qwen3-4b-lora
 ## Serving with vLLM
 
 To serve a trained model or a LoRA adapter, for example to score it, use the
-vLLM image of your Halo release, `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1`.
+vLLM image of your Halo release, `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.2`.
 Inkling 2 is served from its own vLLM image ([Installation](installation.md)).
 
 ```python
 import modal
 
 vllm_image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1")
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.2")
     .entrypoint([])
     # Off for a server other people can reach; see below.
     .env({"VLLM_SERVER_DEV_MODE": "0"})

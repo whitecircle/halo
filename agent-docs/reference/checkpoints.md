@@ -421,7 +421,7 @@ python scripts/after_training/merge_ep_shards.py \
 ```
 
 The merge carries the resume state along with the weights: step counters, scheduler, balancing biases,
-reference log-probs, pending prefetch rounds, RNG states, and every rank's optimizer shard with the
+reference log-probs, the active and pending rollout rounds with their halting counters, RNG states, and every rank's optimizer shard with the
 `optimizer_meta.pt` that vouches for them. So the merged directory resumes exactly on the topology that wrote
 it, and under any other topology it meets the same [fingerprint gates](#warm-restart-vs-exact-resume-torchrun)
 as the save. The merge refuses a meta that names a rank whose shard is absent, and a resume pointed at the
