@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,43 @@ def test_discover_scratch_policies(tmp_path: Path) -> None:
 def test_execution_mode_env_override() -> None:
     assert detect_execution_mode({"HALO_IN_CONTAINER": "1"}) is ExecutionMode.CONTAINER
     assert detect_execution_mode({"HALO_IN_CONTAINER": "0"}) is ExecutionMode.DOCKER
+
+
+DOCKER_MARK, PODMAN_MARK = "/.dockerenv", "/run/.containerenv"
+ARCH, SCRIPTS, CLI = "/etc/cuda_arch", "/workspace/scripts/training", "halo"
+
+
+@pytest.mark.parametrize(
+    ("present", "expected"),
+    [
+        # A Kubernetes runtime leaves no container marker; Hugging Face Jobs is one.
+        ({ARCH, SCRIPTS, CLI}, ExecutionMode.CONTAINER),
+        ({ARCH, SCRIPTS}, ExecutionMode.CONTAINER),
+        ({ARCH, CLI}, ExecutionMode.CONTAINER),
+        ({DOCKER_MARK, SCRIPTS, CLI}, ExecutionMode.CONTAINER),
+        ({PODMAN_MARK, SCRIPTS, CLI}, ExecutionMode.CONTAINER),
+        # A host with Halo's CLI installed and a checkout at /workspace.
+        ({SCRIPTS, CLI}, ExecutionMode.DOCKER),
+        ({ARCH}, ExecutionMode.DOCKER),
+        # Another image.
+        ({DOCKER_MARK, CLI}, ExecutionMode.DOCKER),
+        ({DOCKER_MARK, SCRIPTS}, ExecutionMode.DOCKER),
+        (set[str](), ExecutionMode.DOCKER),
+    ],
+)
+def test_execution_mode_from_what_the_image_holds(
+    present: set[str], expected: ExecutionMode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def is_present(path: Path) -> bool:
+        return str(path) in present
+
+    def which(name: str) -> str | None:
+        return name if name in present else None
+
+    for probe in ("exists", "is_file", "is_dir"):
+        monkeypatch.setattr(Path, probe, is_present)
+    monkeypatch.setattr(shutil, "which", which)
+    assert detect_execution_mode({}) is expected
 
 
 @pytest.mark.parametrize(

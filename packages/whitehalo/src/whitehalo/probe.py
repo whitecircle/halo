@@ -62,12 +62,14 @@ def _has_container_marker() -> bool:
     return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
 
 
-def _has_halo_runtime_marker() -> bool:
-    if Path("/etc/cuda_arch").is_file() and (
-        Path("/workspace/scripts/training").is_dir() or shutil.which("halo") is not None
-    ):
-        return True
-    return Path("/workspace/scripts/training").is_dir() and shutil.which("halo") is not None
+def _inside_halo_image() -> bool:
+    """Only Halo's Dockerfile writes ``/etc/cuda_arch``, so beside it no container marker is needed: Kubernetes runtimes
+    leave none."""
+    has_scripts = Path("/workspace/scripts/training").is_dir()
+    has_cli = shutil.which("halo") is not None
+    if Path("/etc/cuda_arch").is_file():
+        return has_scripts or has_cli
+    return has_scripts and has_cli and _has_container_marker()
 
 
 def detect_execution_mode(env: Mapping[str, str] | None = None) -> ExecutionMode:
@@ -78,9 +80,7 @@ def detect_execution_mode(env: Mapping[str, str] | None = None) -> ExecutionMode
         return ExecutionMode.CONTAINER
     if override in _FALSE_STRINGS:
         return ExecutionMode.DOCKER
-    if _has_container_marker() and _has_halo_runtime_marker():
-        return ExecutionMode.CONTAINER
-    return ExecutionMode.DOCKER
+    return ExecutionMode.CONTAINER if _inside_halo_image() else ExecutionMode.DOCKER
 
 
 def is_in_container() -> bool:
