@@ -190,6 +190,12 @@ class OptimizerShardStore:
             )
 
             placements = gather_placements(placement) if self._places_shards else None
+            if placement is not None and placements is None and is_global_main_process():
+                # Rank 0's own refusal is logged where it was raised; a peer's reaches the log here alone.
+                logger.warning(
+                    "This optimizer state resumes only under the saving layout: another rank could not place its shard, "
+                    "or trains other parameters than rank 0."
+                )
 
             # One meta writer per node (read per node on resume), fenced like the shard write.
             if is_fs_save_rank():

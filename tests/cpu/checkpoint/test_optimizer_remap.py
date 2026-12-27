@@ -537,6 +537,29 @@ def test_shards_no_table_can_place_are_saved_without_one(tmp_path):
     assert "'exp_avg' of 'weight' is not shaped like its parameter" in warned["packed"][0]
 
 
+def _one_unplaced_worker(rank: int, root: str) -> None:
+    model = nn.Linear(4, 3, bias=False)
+    optimizer = _optimizer("AdamW", model)
+    _fill(model, optimizer)
+    if rank == 1:
+        state = optimizer.state[model.weight]
+        state["exp_avg"] = state["exp_avg"].flatten()
+    messages = _halo_messages()
+    OptimizerShardStore(shard_store_context(model, optimizer, _config(DP2))).save(root)
+    _write_record(root, rank, messages)
+
+
+def test_a_shard_one_rank_cannot_place_is_reported_by_rank_0(tmp_path):
+    """The table goes for every rank, and the peer's own refusal is in no log."""
+    run_gloo_ranks(_one_unplaced_worker, DP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    assert "placements" not in torch.load(tmp_path / OPTIMIZER_META_FILE)
+    warned = [
+        [message for message in messages if "resumes only under the saving layout" in message]
+        for messages in _read_records(str(tmp_path), DP2.world)
+    ]
+    assert [len(messages) for messages in warned] == [1, 0] and "another rank could not place" in warned[0][0]
+
+
 @pytest.mark.parametrize(
     "placement",
     [Shard(0), Shard(1), _StridedShard(0, split_factor=2), _StridedShard(1, split_factor=4)],

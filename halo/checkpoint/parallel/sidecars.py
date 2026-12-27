@@ -13,14 +13,14 @@ from halo.checkpoint.format import ROUTER_BALANCING_BIASES_FILE, SCHEDULER_STATE
 from halo.checkpoint.parallel.reading import consensus_read
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.collectives import combine_across_ranks
-from halo.runtime.consensus import barrier_on_exit, gather_rank_reasons, gathered_failure_summary, rank_consensus
+from halo.runtime.consensus import barrier_on_exit, rank_consensus, reject_across_ranks
 from halo.runtime.filesystem import is_fs_save_rank
 from halo.runtime.ranks import get_global_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
 # The lists a scheduler's state dict holds one entry per param group in.
-_PER_GROUP_SCHEDULE_FIELDS = ("base_lrs", "_last_lr", "lr_lambdas", "min_lrs")
+_PER_GROUP_SCHEDULE_FIELDS = ("base_lrs", "_last_lr", "lr_lambdas", "min_lrs", "max_lrs", "_init_lrs")
 
 
 def save_lr_scheduler(lr_scheduler, checkpoint_dir: str) -> None:
@@ -47,8 +47,9 @@ def _fit_schedule_to_groups(saved: dict[str, Any], live: dict[str, Any]) -> str 
             values = state.get(field) or [None]
             if any(value != values[0] for value in values):
                 return (
-                    f"it covers {saved_groups} param group(s), this run's optimizer has {live_groups}, and {field} differs "
-                    f"between {owner} groups ({values}), so nothing says which group follows which schedule"
+                    f"{SCHEDULER_STATE_FILE} covers {saved_groups} param group(s), this run's optimizer has {live_groups}, "
+                    f"and {field} differs between {owner} groups ({values}), so nothing says which group follows which "
+                    "schedule. Resume with the param groups of the save."
                 )
     for field in _PER_GROUP_SCHEDULE_FIELDS:
         if saved.get(field):
@@ -83,10 +84,8 @@ def restore_lr_scheduler(lr_scheduler, optimizer, checkpoint: str) -> bool:
     )
     if path is None or lr_scheduler is None:
         return False
-    # Gathered, since the param groups are a PP stage's own.
-    what = f"Restoring the LR schedule of {checkpoint}"
-    if failure := gathered_failure_summary(gather_rank_reasons(misfit), what):
-        raise RuntimeError(f"{failure}. Resume with the param groups of the save.{remedy}")
+    # Joined, since the param groups are a PP stage's own.
+    reject_across_ranks(f"{misfit}{remedy}" if misfit else None, f"Restoring the LR schedule of {checkpoint}")
     # load_state_dict updates the scheduler alone and HF steps the optimizer first, so the first resumed
     # step would run at the LR _initial_step() left in param_groups (~0 under a warmup).
     last_lr = getattr(lr_scheduler, "_last_lr", None)
