@@ -11,16 +11,16 @@ the gate and working from a fork. Report security issues privately
 
 ## Own your code
 
-You can use AI to write code, but you must understand and own every line you submit. Halo itself is
-built with AI, and the images ship [skills](ai-tooling.md) that teach an agent this codebase. Don't
-submit code you can't explain. The PR template asks you to disclose the scaffold and models you
-used.
+Halo itself is built with AI, and the images ship [skills](ai-tooling.md) that teach an agent how to
+work in this codebase. You are welcome to use AI to write code too, but you must understand and own
+every line of it. Don't submit code you can't explain. The PR template asks you to disclose the
+scaffold and models you used.
 
 ## Checklist
 
-1. Get an issue accepted and approved, then open a focused PR and keep the diff under about 2,000
-   lines.
-2. Pull or build the image and run the gates:
+1. You need an accepted and approved issue first. Then open a PR that is focused, and keep the diff
+   under about 2,000 lines.
+2. Pull or build the image, and run the following gates:
 
    ```bash
    make lint && make format   # host

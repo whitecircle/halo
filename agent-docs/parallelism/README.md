@@ -11,17 +11,17 @@ Multi-GPU DP modes sync gradients through FSDP2, which pure TP at DP=1 and a sin
 
 ## Parallelism modes
 
-- **Expert parallelism (EP)** distributes MoE expert layers across GPUs, using DeepEP all-to-all or Mixture-of-Kittens' fused kernels under `moe_backend: mok` ([backend](expert-parallelism.md#mixture-of-kittens-backend)). Each GPU holds a subset of experts and routes tokens to the owning GPU, while the router stays replicated on every rank. It applies to MoE models. See the [Expert Parallelism Guide](expert-parallelism.md).
-- **Expert tensor parallelism (ETP)** (experimental) shards each expert's FFN weights `expert_tp_size`-way. Pure ETP replicates the experts, while EP+ETP also distributes them under EP. It applies to MoE models. See [Expert Tensor Parallelism](expert-tensor-parallelism.md).
-- **Tensor parallelism (TP)** shards dense attention and MLP weights across GPUs via DTensor with all-reduce. It is for large dense models such as Llama 70B+ and Mistral Large that exceed single-GPU memory. Plain FSDP2 and DDP load the whole model onto every GPU first ([why](data-parallelism.md#fsdp2-strategy-by-mode)), while TP's HF `tp_plan` load shards the weights as it reads them, so TP gets past that limit inside one NVLink domain. Across domains, PP's stage loader does. See the [Tensor Parallelism Guide](tensor-parallelism.md).
-- **Context parallelism (CP)** splits long sequences across GPUs using Ulysses-style attention with all-to-all, for long-context training at 32K+ tokens. See the [Context Parallelism Guide](context-parallelism.md).
-- **Pipeline parallelism (PP)** splits the decoder layers into stages, one contiguous rank block each. It is the only axis meant to cross NVLink domains, and it is off by default ([why](#when-pipeline-parallelism-is-worth-it)). See [Pipeline Parallelism](pipeline-parallelism.md).
+- **Expert parallelism (EP)** is for MoE models. It distributes the expert layers across GPUs, using DeepEP all-to-all or, with `moe_backend: mok`, the fused kernels from Mixture-of-Kittens ([backend](expert-parallelism.md#mixture-of-kittens-backend)). Each GPU holds a subset of experts and routes tokens to the GPU that owns them. The router is replicated on every rank. See the [Expert Parallelism Guide](expert-parallelism.md).
+- **Expert tensor parallelism (ETP)** is also for MoE models, and it is experimental. It shards the FFN weights within each expert `expert_tp_size`-way. The experts are replicated in pure ETP, and distributed under EP in EP+ETP. See [Expert Tensor Parallelism](expert-tensor-parallelism.md).
+- **Tensor parallelism (TP)** shards the weights of dense attention and MLP layers across GPUs, using DTensor and all-reduce. It is for large dense models that do not fit in the memory of a single GPU, like Llama 70B+ and Mistral Large. Plain FSDP2 and DDP cannot get past that limit, because they load the whole model onto every GPU first ([why](data-parallelism.md#fsdp2-strategy-by-mode)). TP can, inside a single NVLink domain, because its HF `tp_plan` load shards the weights as it reads them. Across domains, PP's stage loader gets past this limit. See the [Tensor Parallelism Guide](tensor-parallelism.md).
+- **Context parallelism (CP)** splits long sequences over multiple GPUs. It uses Ulysses-style attention with all-to-all, and is meant for long-context training, at 32K+ tokens. See the [Context Parallelism Guide](context-parallelism.md).
+- **Pipeline parallelism (PP)** splits the decoder layers of a model into stages, and each stage gets one contiguous block of ranks. It is the only one of these axes that is meant to be used across NVLink domains. It is off by default ([why](#when-pipeline-parallelism-is-worth-it)). See [Pipeline Parallelism](pipeline-parallelism.md).
 
 [Supported Models → Compatibility matrix](../models/README.md#compatibility-matrix) lists which MoE families each axis wraps.
 
 ## Supported combinations
 
-Every mode that leaves a DP dimension to shard over uses FSDP2 (`fully_shard`, per [unit of decoder layers](data-parallelism.md#shard-groups)). See [FSDP2 strategy by mode](data-parallelism.md#fsdp2-strategy-by-mode) for what each mode shards and how EP's routers and experts sync outside FSDP2.
+All modes that leave a DP dimension to shard over use FSDP2 (`fully_shard`, applied per [unit of decoder layers](data-parallelism.md#shard-groups)). [FSDP2 strategy by mode](data-parallelism.md#fsdp2-strategy-by-mode) describes what each mode shards, and how EP syncs its routers and experts outside FSDP2.
 
 | Mode | Data Parallel Size | Notes |
 |------|-------------------|-------|
@@ -32,61 +32,63 @@ Every mode that leaves a DP dimension to shard over uses FSDP2 (`fully_shard`, p
 | EP+CP | `world_size / cp_size` | Only CP reduces DP |
 | EP+TP | `world_size / tp_size` | Attention sharded (node-local TP), experts distributed; TP adds no expert sharding |
 | ETP (pure, `ep_size=1`) | `world_size / expert_tp_size` | Expert FFN sharded `expert_tp_size`-way; experts replicated. MoE only — a dense model raises. See [ETP guide](expert-tensor-parallelism.md) |
-| EP+ETP | `world_size / expert_tp_size` | Experts distributed `ep_size`-way and each expert's FFN sharded `expert_tp_size`-way (`ep_group_size = ep_size × expert_tp_size`). Experimental. The expert-TP reduce runs in token space, outside the DeepEP dispatch→combine span |
+| EP+ETP | `world_size / expert_tp_size` | Experts are distributed `ep_size` ways and each expert's FFN is sharded `expert_tp_size` ways (`ep_group_size = ep_size × expert_tp_size`). Experimental. The expert-TP reduce happens in token space, outside the DeepEP dispatch→combine span |
 | PP | `world_size / pp_size` | Stages are contiguous rank blocks of whole NVLink domains; every other axis runs unchanged inside one stage. See [Pipeline Parallelism](pipeline-parallelism.md) |
 | PP+EP | `world_size / pp_size` | EP inside each stage; the cross-replica expert average is deferred to a post-backward sweep |
-| PP+ETP | `world_size / (pp_size × expert_tp_size)` | Pure ETP (`ep_size=1`) inside each stage. The deferred sweep divides the expert leg by `stage_world_size / expert_tp_size` — ETP partners share a batch and are not DP replicas |
+| PP+ETP | `world_size / (pp_size × expert_tp_size)` | Pure ETP (`ep_size=1`) inside each stage. ETP partners share a batch and are not DP replicas, so the deferred sweep divides the expert leg by `stage_world_size / expert_tp_size` |
 | Anything else | Not supported | Rejected at config time with the mechanism named (below) |
 
-The supported set is an **allowlist** (`SUPPORTED_AXIS_SETS` in
-`halo/distributed/parallelism_rules.py`), which `reject_unsupported_axes` checks first, before any
-rank math, so a combination nobody considered is refused rather than run unvalidated. Adding one
-means adding the equivalence gate that proves its gradients against an unsplit reference. Rejections
-quote the flags you typed and the mechanism from `AXIS_SET_MECHANISMS` that would break, for example:
+The supported set is an **allowlist**. It is defined by `SUPPORTED_AXIS_SETS` in `halo/distributed/parallelism_rules.py`, which `reject_unsupported_axes` checks first, before any rank math. If you attempt a combination that nobody has considered, it is refused instead of run unvalidated. To support a new combination, you need to add the equivalence gate that proves its gradients against an unsplit reference.
 
-- **TP+CP.** TP shards attention over a DTensor `(dp, tp)` mesh while CP's Ulysses groups partition the same ranks a second, incompatible way.
-- **TP+ETP.** With or without EP, attention TP and expert TP would shard the same ranks along two different axes. Use EP+TP or pure ETP.
-- **ETP+CP.** Expert-TP partners must see the same tokens, since they hold shards of one expert and `SumAcrossGroup` sums their outputs element-wise in token space. CP hands each rank a different sequence chunk, so that sum would add unrelated tokens.
-- **Other PP sets.** PP pairs only with EP or pure ETP; the full PP refusal list is in [Pipeline Parallelism → Rejected combinations](pipeline-parallelism.md#rejected-combinations).
+When a combination is refused, the error quotes the flags you typed and the mechanism from `AXIS_SET_MECHANISMS` that would break. Here are a few examples:
+
+- **TP+CP.** TP uses a DTensor `(dp, tp)` mesh to shard attention across ranks. CP uses Ulysses groups, which partition the same ranks in a second way that is incompatible with the first.
+- **TP+ETP.** Expert-TP and attention-TP would shard the same ranks along two different axes. This is true with or without EP. Use EP+TP instead, or pure ETP.
+- **ETP+CP.** Expert-TP partners must see the same tokens, because they hold shards of the same expert and `SumAcrossGroup` sums their outputs element-wise in token space. CP gives each rank a different chunk of the sequence, which would cause that sum to add unrelated tokens.
+- **Other PP sets.** PP can only be combined with EP or pure ETP. See [Pipeline Parallelism → Rejected combinations](pipeline-parallelism.md#rejected-combinations) for the full list of what PP refuses.
 
 ### Topology rules
 
-Inside an allowed set, `reject_invalid_composition` checks the layout against the NVLink domain
-(`nvlink_domain_size`: the OS node, or the rack on NVL72), also before the model loads:
+Within an allowed set, Halo checks the layout with `reject_invalid_composition` against the NVLink
+domain (`nvlink_domain_size`, which is the OS node, or the rack on NVL72). This also happens before the
+model is loaded:
 
-- **Locality.** `tp_size`, `cp_size` and `expert_tp_size` divide the domain (`_reject_tp`,
-  `_reject_cp_locality`, `_reject_expert_tp`). A node-scope `ep_group_size` divides the domain; a
-  global one must tile the stage's ranks as equal contiguous per-domain blocks (`_reject_ep_group`,
-  [Multi-Node](multi-node.md#node-local-vs-cross-node-ep)). `world_size` is a multiple of both
-  `gpus_per_node` and the domain (`ParallelismConfig._resolve_nvlink_domain`).
-- **One domain, one dispatch group.** Within a single domain pure EP runs at `ep_size == 2` or with
-  `ep_group_size` filling the domain; `ep4` on 8 GPUs is refused (`_reject_single_domain_multigroup_ep`,
+- **Locality.** `tp_size`, `cp_size` and `expert_tp_size` all have to divide the NVLink domain
+  (`_reject_tp`, `_reject_cp_locality`, `_reject_expert_tp`). So does `ep_group_size`, if it is node
+  scoped. If it is global, it must tile the stage's ranks as equal contiguous per-domain blocks
+  (`_reject_ep_group`, [Multi-Node](multi-node.md#node-local-vs-cross-node-ep)). `world_size` must be a
+  multiple of `gpus_per_node` and of the domain (`ParallelismConfig._resolve_nvlink_domain`).
+- **One domain, one dispatch group.** On a single domain, pure EP must have `ep_size == 2`, or an
+  `ep_group_size` that fills the domain. `ep4` on 8 GPUs is refused
+  (`_reject_single_domain_multigroup_ep`,
   [mechanism and evidence](expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)).
-- **EP+TP.** `ep_size` is a multiple of `tp_size`. TP leaves `ep_group_size` at `ep_size`, so the
-  single-domain rule applies unchanged: `ep2+tp2` and `ep8+tp2` on 8 pass, `ep4+tp2` is refused.
-  Across domains the EP group must be a single global one (`ep_size == world_size`,
-  `ep_scope: global`), because multi-group EP there defers its replica average by sharding over the
-  EP group, while EP+TP shards over the `(dp, tp)` mesh (`_reject_tp`).
-- **EP+CP.** EP is node-local with `ep_group_size == nvlink_domain_size`; global-scope EP is refused
-  (`_reject_ep_cp`). `cp_size` only has to divide the domain, so `ep8+cp2`, `ep8+cp4` and `ep8+cp8` all
-  run on one 8-GPU node.
-- **EP+ETP.** The ETP groups stay inside one domain. EP may cross domains as a single EP group with
-  exactly one ETP group per domain. Multi-group EP+ETP across domains is refused, since expert TP keeps
-  the deferred replica average off (`_reject_expert_tp`,
+- **EP+TP.** `ep_size` must be a multiple of `tp_size`. The single-domain rule applies as is, since TP
+  leaves `ep_group_size` at `ep_size`. `ep2+tp2` and `ep8+tp2` are fine on 8 GPUs, but `ep4+tp2` is
+  refused. Across domains, the EP group must be a single global one (`ep_size == world_size`,
+  `ep_scope: global`), because multi-group EP across domains defers its replica average by sharding over
+  the EP group, but EP+TP shards over the `(dp, tp)` mesh (`_reject_tp`).
+- **EP+CP.** EP must be node-local (`ep_group_size == nvlink_domain_size`). Global-scope EP is refused
+  (`_reject_ep_cp`). `cp_size` only needs to be a factor of the domain size, so `ep8+cp2`, `ep8+cp4` and
+  `ep8+cp8` are all valid on one 8-GPU node.
+- **EP+ETP.** The ETP groups must stay within a single domain. EP may span domains as a single EP group, but
+  then there must be exactly one ETP group per domain. Multi-group EP+ETP across domains is refused, because
+  expert TP disables the deferred replica average (`_reject_expert_tp`, see
   [ETP validation rules](expert-tensor-parallelism.md#validation-rules)).
-- **`moe_backend: mok`** takes pure EP alone: TP, ETP, CP and PP are refused beside it, `expert_parallel_size`
-  is 1, 4 or 8 with each EP group node-local, and the single-domain rule above applies at 4 and 8 (`_reject_mok`,
+- **`moe_backend: mok`** is only compatible with pure EP. TP, ETP, CP and PP are all refused, and
+  `expert_parallel_size` must be 1, 4 or 8. Every EP group must be node-local, and at 4 and 8 the
+  single-domain rule above applies too (`_reject_mok`, see
   [Mixture-of-Kittens backend](expert-parallelism.md#mixture-of-kittens-backend)).
-- **HSDP** composes with pure DP and CP only (`_reject_hsdp`), and the FSDP shaping knobs have their
-  own per-axis rules (`_reject_fsdp_settings`,
+- **HSDP** is only compatible with pure DP and pure CP (`_reject_hsdp`). Each axis has its own set of rules
+  for the FSDP shaping knobs (`_reject_fsdp_settings`, see
   [Data Parallelism → Limitations](data-parallelism.md#limitations)).
-- **Model shape.** `reject_unsupported_model` reads `config.json` before any weight. It checks that `num_experts`
-  is divisible by `ep_size`, `expert_tp_size` divides the expert FFN width, head counts are divisible by
-  `tp_size`, and the declared per-rank token budget is under DeepEP's cross-domain dispatch ceiling
-  ([DeepEP backend](expert-parallelism.md#deepep-backend)). Then `reject_unsupported_structure` checks a
-  meta-device shell of the model, still before any weight: the Ulysses refusals and CP head counts under CP
-  ([Context Parallelism](context-parallelism.md#requirements)), and the zero-shard check under selective TP
-  ([Tensor Parallelism](tensor-parallelism.md#limitations)).
+- **Model shape.** `reject_unsupported_model` examines `config.json` before any weights are loaded. It checks
+  that `num_experts` is divisible by `ep_size`, that `expert_tp_size` divides the expert FFN width, that the
+  head counts are divisible by `tp_size`, and that the declared per-rank token budget is under the DeepEP
+  cross-domain dispatch limit (see [DeepEP backend](expert-parallelism.md#deepep-backend)).
+  `reject_unsupported_structure` then checks a meta-device shell of the model, also before any weights are
+  loaded. It checks the Ulysses refusals and the CP head counts under CP (see
+  [Context Parallelism](context-parallelism.md#requirements)), and does the zero-shard check under selective
+  TP (see [Tensor Parallelism](tensor-parallelism.md#limitations)).
 
 ## Communication and data flow
 
@@ -170,17 +172,18 @@ domain, and EP+ETP shards the expert FFN there.
 
 ## torch.compile
 
-`torch.compile` gains at most 1% on EP MoE, and PP refuses it, so keep `torch_compile` off and Liger on ([torch.compile](../optimization/torch-compile.md)).
+Leave `torch_compile` off and use Liger, because `torch.compile` gains at most 1% on EP MoE and PP refuses it ([torch.compile](../optimization/torch-compile.md)).
 
 ## Limitations per axis
 
-Each axis page lists the knobs it rejects, every one traced to the code that raises:
-[EP](expert-parallelism.md#limitations) · [ETP](expert-tensor-parallelism.md#limitations) ·
+The page for each axis lists the knobs that the axis rejects, and each one is traced to the code that
+raises: [EP](expert-parallelism.md#limitations) · [ETP](expert-tensor-parallelism.md#limitations) ·
 [TP](tensor-parallelism.md#limitations) · [CP](context-parallelism.md#limitations) ·
 [PP](pipeline-parallelism.md#rejected-combinations) · [DP](data-parallelism.md#limitations). No trainer
-refuses EP, ETP or TP. CP and PP are declared per class (`SUPPORTS_CP` / `PP_REFUSAL`), as
-[Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) lists. The
-[Compatibility matrix](../models/README.md#compatibility-matrix) shows which family runs which axis.
+refuses EP, ETP or TP. CP and PP are declared per class (`SUPPORTS_CP` / `PP_REFUSAL`), and
+[Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) has that list.
+Which family runs which axis is in the
+[Compatibility matrix](../models/README.md#compatibility-matrix).
 
 ## Recommendations
 
@@ -211,7 +214,9 @@ verdicts and its qualifiers (Zaya trains without gradient checkpointing in every
 
 ## When pipeline parallelism is worth it
 
-On a single 8-GPU machine, run as two 4-GPU agents, PP runs 8.5% below `dp8` on Qwen3-8B and 9.2% above `ep8` on gpt-oss-20b. On gpt-oss, halving the dispatch group saves more in DeepEP cost than the bubble adds. Across domains, the layouts differ in which traffic crosses RDMA. Global-scope EP puts four latency-bound all-to-alls on RDMA per MoE layer per microbatch (dispatch and combine, each repeated in backward). PP keeps EP node-local and sends `2 × (pp_size − 1)` point-to-point activations per microbatch. On an NVL72 rack, an EP group that divides the declared domain runs at node scope on NVLink, so none of its all-to-alls cross RDMA ([Large-Scale Scenarios](large-scale-scenarios.md#nvlink-domain-width)).
+On a single 8-GPU machine, run as two 4-GPU agents, PP is 8.5% slower than `dp8` on Qwen3-8B and 9.2% faster than `ep8` on gpt-oss-20b. On gpt-oss, halving the dispatch group saves more in DeepEP cost than the bubble adds.
+
+Across domains, the two layouts move different traffic onto RDMA. A global-scope EP group puts four latency-bound all-to-alls on RDMA per MoE layer per microbatch (dispatch and combine, each repeated in backward). PP keeps EP node-local and sends `2 × (pp_size − 1)` point-to-point activations per microbatch. On an NVL72 rack, an EP group that divides the declared domain runs at node scope on NVLink, so none of its all-to-alls cross RDMA ([Large-Scale Scenarios](large-scale-scenarios.md#nvlink-domain-width)).
 
 On two 8-GPU B300 machines connected by a fast link, DP that keeps any experts on one machine is faster than PP, which runs 4.0% below `dp16` and 15.9% below `ep8` with DP. On the same link, PP runs at 1.63× the rate of `dp8 × tp2` and 3.82× that of `ep16`, whose expert dispatch crosses the link. With both machines forced onto plain TCP sockets, PP runs at 13.8× the rate of `dp16`. GLM-5.3-Flash is too large for one machine's expert group, so `ep8` with DP runs out of memory, and PP runs at 1.61× the rate of `ep16`. See [Measured throughput](pipeline-parallelism.md#measured-throughput) for the rows.
 

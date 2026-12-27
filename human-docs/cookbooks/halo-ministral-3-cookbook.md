@@ -29,14 +29,17 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --output_dir=/data/checkpoints/ministral-3-8b-sft
 ```
 
-It trained 7,850 tokens per second per GPU on eight B300s, with 58 to 62 GiB in use on each.
+This run trained 7,850 tokens per second per GPU on eight B300s, using 58 to 62 GiB on each GPU.
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+Add one of these to the full fine-tune command. If the command already sets a flag, the new value
+replaces it.
 
-- Packed rows, when your conversations are much shorter than `max_length`: `--packing=true --per_device_train_batch_size=1`
-- TP2, which has not run on a release: `--tensor_parallel_size=2 --gradient_accumulation_steps=4`
+- If your conversations are much shorter than `max_length`, you can pack the rows:
+  `--packing=true --per_device_train_batch_size=1`
+- You can also try TP2, but it has not run on a release:
+  `--tensor_parallel_size=2 --gradient_accumulation_steps=4`
 
 ### LoRA
 
@@ -48,8 +51,9 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --output_dir=/data/checkpoints/ministral-3-14b-lora
 ```
 
-The recipe picks its targets with a pattern that starts at `language_model`. Keep it: a plain list such as
-`q_proj,v_proj` also matches the vision tower, and `all-linear` adapts the tower and the projector too.
+Keep the pattern that the recipe uses to select the target modules, which starts at `language_model`. If
+you use a plain list like `q_proj,v_proj`, it also matches the vision tower. `all-linear` adapts both the
+vision tower and the vision projector, as well as the language model.
 
 ### Images
 
@@ -68,10 +72,14 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --freeze_vision_tower=true --output_dir=/data/checkpoints/ministral-3-8b-images
 ```
 
-Image training has not run on a Ministral 3 release, so check the loss on a few steps first. A row whose
-image tokens push it past `max_length` stops the run, so filter such rows first. Image rows can't be packed. Drop
-`--freeze_vision_tower=true` to train the tower as well. If your images sit in their own column, name it with
-`--images_field=<column>`.
+Image training has not been run on any of the Ministral 3 releases, so if you want to train on images, check
+the loss on a few steps first.
+
+If a row's image tokens push it past `max_length`, the run stops. If you have such rows, filter them out
+before training. Image rows cannot be packed.
+
+The vision tower is frozen here. If you want to train it too, remove `--freeze_vision_tower=true`. If your
+images are in their own column, name it with `--images_field=<column>`.
 
 ### Other methods
 
@@ -85,7 +93,7 @@ halo launch dpo examples/preference/ministral3/dpo-ministral3-8b-tulu3-prefmix.y
   --output_dir=/data/checkpoints/ministral-3-8b-dpo
 ```
 
-DPO holds a frozen copy of the model on every GPU; SMPO holds none and needs about a third less memory.
+DPO keeps a frozen copy of the model on every GPU. SMPO does not, and needs about a third less memory.
 
 For offline GRPO, copy the recipe:
 
@@ -101,15 +109,18 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --output_dir=/data/checkpoints/ministral-3-8b-offline-grpo
 ```
 
-Pick prompts the model sometimes fails. On 1,400 GSM8K prompts with four completions each, 1,304 groups scored a
-tie, and a tied group trains nothing.
+Choose prompts that the model sometimes gets wrong. On 1,400 GSM8K prompts, with four completions per prompt,
+1,304 groups were ties, and a tied group doesn't train anything.
 
-Method pages: [Preference](../training-methods/preference.md), [Offline GRPO](../training-methods/offline-grpo.md).
+See the [Preference](../training-methods/preference.md) and
+[Offline GRPO](../training-methods/offline-grpo.md) pages for more information.
 
 ### GRPO
 
-No recipe ships for Ministral 3, so this one starts from the template. Read
-[Before a GRPO run](README.md#before-a-grpo-run) first. On the host, serve the SFT checkpoint with vLLM on GPU 4:
+Because there is no Ministral 3 recipe for online or environment GRPO, this run starts from the template. Read
+[Before a GRPO run](README.md#before-a-grpo-run) first.
+
+On the host, start vLLM on GPU 4 to serve the SFT checkpoint:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/ministral-3-8b-sft/checkpoint-<step> VLLM_CUDA_DEVICES=4 \
@@ -133,11 +144,13 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 \
   --output_dir=/data/checkpoints/ministral-3-8b-grpo
 ```
 
-The empty `VLLM_TOOL_CALLING_FLAGS=` suits the template's `react_math`, which sends no tool schema. An
-environment with native tools needs a tool parser, and Halo has not validated one for this model.
+With the template's `react_math`, which doesn't send a tool schema, the empty `VLLM_TOOL_CALLING_FLAGS=`
+works. If you use an environment with native tools, you need a tool parser, and Halo has not validated one for
+this model.
 
-To use SGLang instead, stop the vLLM server, take the image from Halo 1.3.0 or later, serve the same checkpoint
-and add `--rollout_backend=sglang --rollout_server_url=http://localhost:30000` to the trainer command:
+To use SGLang instead of vLLM, stop the vLLM server, use the image from Halo 1.3.0 or newer, serve the same
+checkpoint and add `--rollout_backend=sglang --rollout_server_url=http://localhost:30000` to the trainer
+command:
 
 ```bash
 SGLANG_MODEL="$HALO_SCRATCH/checkpoints/ministral-3-8b-sft/checkpoint-<step>" SGLANG_CUDA_DEVICES=4 \
@@ -146,32 +159,35 @@ SGLANG_MODEL="$HALO_SCRATCH/checkpoints/ministral-3-8b-sft/checkpoint-<step>" SG
 
 ## Settings that matter
 
-- **vLLM's context window.** Cap a Halo checkpoint at `--max-model-len 16384`. vLLM does not apply the model's
-  query scaling to it, so tokens past that position would be scored off-policy, and the trainer refuses a longer
-  window. A Hub release has no such cap when you serve it with `--config-format mistral`. SGLang applies the
-  scaling to both.
-- **Weight sync.** Keep `rollout_adapter_sync: false`. Both engines take the full weights, and adapter sync is
+- **vLLM's context window.** Cap a Halo checkpoint at `--max-model-len 16384`. vLLM doesn't apply the model's
+  query scaling to such a checkpoint, so it would score tokens past that position off-policy, and the trainer
+  refuses to use a larger window. A Hub release can be served without this cap when you use
+  `--config-format mistral`. SGLang applies the query scaling to both.
+- **Weight sync.** Keep `rollout_adapter_sync: false`. Both engines use the full weights, and adapter sync is
   refused for this model.
-- **Packing.** The recipes run unpacked, as they were measured. Packed documents stay apart on this text tower,
-  so a text run can turn packing on.
-- **System prompt and date.** The hub template adds a default system prompt, which states the day's date, to
-  every conversation without one. Give your rows a system message if they must render the same on every day.
-- **Liger.** Keep `use_liger_kernel: false`. Liger has no kernels for this class, so turning it on only warns.
+- **Packing.** The recipes are run without packing, as they were measured. Packed documents are not allowed to
+  attend to each other in the text tower, so you may enable packing for a text run.
+- **System prompt and date.** The template in the model repo adds a default system prompt to a conversation
+  that doesn't have one. That prompt includes the day's date. If your conversations must be identical every
+  day, give them a system message.
+- **Liger.** Keep `use_liger_kernel: false`. Liger does not have kernels for this model class, so setting it
+  to true only results in a warning.
 
 ## Limits
 
-- There is no CP or pipeline parallelism, since neither has an implementation for this text tower.
+- There is no support for CP or pipeline parallelism, as there is no implementation of either for this text
+  tower.
 - `text_only_model: true` is refused, so every run loads the vision tower.
-- Reward modeling and classification have no recipe. transformers ships that head for the text tower alone,
-  not for the composite the releases load as.
-- The chat template refuses an empty assistant turn. The preference trainers drop a pair with an empty
-  reply; remove such rows from SFT data yourself.
+- There is no recipe for reward modeling or classification. transformers has that head for the text tower
+  only, not for the composite that the releases load as.
+- The chat template raises an exception if it is given an empty assistant turn. The preference trainers
+  drop a pair with an empty reply, but you have to remove such rows from your SFT data yourself.
 
 ## Export and serve
 
-A full fine-tune saves the whole model, with the vision tower exactly as it shipped if you trained on text.
-Smoke-test it with `AutoModelForImageTextToText` ([snippet](README.md#smoke-test-a-checkpoint)). Merge the LoRA
-adapter first:
+With a full fine-tune, the save contains the entire model. If you trained on text, the vision tower in it is
+exactly as it shipped. You can smoke-test the save with `AutoModelForImageTextToText`
+([snippet](README.md#smoke-test-a-checkpoint)). If you trained a LoRA adapter, merge it first:
 
 ```bash
 halo run merge-peft-adapters --adapter_dir /data/checkpoints/ministral-3-14b-lora/checkpoint-<step> \

@@ -1,24 +1,24 @@
 # Expert Tensor Parallelism (ETP)
 
-`expert_tp_size` shards expert FFN weights only (`gate_proj`, `up_proj`, `down_proj`) across
-NVLink-local groups, cutting per-rank expert memory without touching attention. It has two shapes:
+`expert_tp_size` shards only the expert FFN weights (`gate_proj`, `up_proj`, `down_proj`) across
+NVLink-local groups. It lowers per-rank expert memory without touching attention. It comes in two
+shapes:
 
-- **Pure ETP** (`ep_size=1, expert_tp_size>1`): each expert's FFN is sharded `expert_tp_size` ways,
-  and the experts are replicated, not distributed.
+- **Pure ETP** (`ep_size=1, expert_tp_size>1`): each expert's FFN is sharded `expert_tp_size` ways.
+  The experts are replicated, not distributed.
 - **EP+ETP** (`ep_size>1` and `expert_tp_size>1`, experimental): the experts are distributed `ep_size`
   ways, and each expert's FFN is sharded `expert_tp_size` ways, so
   `ep_group_size = ep_size · expert_tp_size`. The EP group is split into `expert_tp_size` DeepEP
   dispatch groups that are coupled by a strided expert-TP all-reduce.
 
-Pure ETP also runs inside each pipeline stage ([PP + ETP](pipeline-parallelism.md#pp--etp-moe)); EP+ETP
-does not compose with PP.
+Pure ETP can also be used within each pipeline stage ([PP + ETP](pipeline-parallelism.md#pp--etp-moe)).
+However, EP+ETP cannot be combined with PP.
 
-Use ETP when the expert weights don't fit per rank after EP distribution, but the attention fits on
-a single GPU. It reduces the per-rank expert memory by about a factor of `expert_tp_size`, at the
-cost of reducing DP, since ranks in the same ETP group share a batch.
+Use ETP when the expert weights still don't fit on a rank after EP distribution, but the attention does
+fit on a single GPU. It reduces the per-rank expert memory by about a factor of `expert_tp_size`, but
+this comes at the cost of reducing DP, since the ranks of one ETP group share a batch.
 
-`expert_tp_size` cannot be combined with attention TP or CP
-([why](README.md#supported-combinations)).
+You cannot use `expert_tp_size` with attention TP or CP ([why](README.md#supported-combinations)).
 
 | Term | Meaning |
 |------|---------|
@@ -37,39 +37,44 @@ tokens, routing weights → SumGradAcrossGroup (identity fwd, all-reduce bwd)
        → SumAcrossGroup (all-reduce SUM fwd, identity bwd) → output
 ```
 
-With `use_grouped_gemm: true`, expert compute is one grouped GEMM over the local shards on every
-family. On gpt-oss-20b, this is 68.6% faster than the per-expert loop at ep4 × etp2, and it runs at
-3.17× the loop's rate at pure etp8, at equal peaks (8× B300, sequence length 4096, Halo 1.2.0, three
-rounds).
+On every family, `use_grouped_gemm: true` turns the expert compute into one grouped GEMM over the local
+shards. On gpt-oss-20b, this is 68.6% faster than the per-expert loop at ep4 × etp2, and it reaches
+3.17× the loop's rate at pure etp8. Both figures are at equal peaks (8× B300, sequence length 4096,
+Halo 1.2.0, three rounds).
 
-The expert-TP all-reduce happens at the layer boundary, in token space, **outside** the DeepEP
-dispatch-to-combine span (`EPMoELayerBase._dispatch_compute_combine`). Because the combine is linear in
-the expert outputs, summing the per-shard partials in token space gives exactly the same result as
-summing them in recv space (`combine(Σ) = Σ combine`).
+The all-reduce across the expert-TP ranks happens in token space at the layer boundary, **outside** the
+DeepEP dispatch-to-combine span (`EPMoELayerBase._dispatch_compute_combine`). Summing the per-shard
+partials there gives exactly the same result as summing them in recv space (`combine(Σ) = Σ combine`),
+because the combine is linear in the expert outputs.
 
-The all-reduce must stay outside that span. Inside, it would couple the dispatch groups within DeepEP's
-intranode combine barrier, and under FSDP2 multi-stream drift they would form a circular wait and time out
-the barrier.
+The all-reduce must stay outside that span. If it were inside, it would couple the dispatch groups within
+DeepEP's intranode combine barrier, and under FSDP2 multi-stream drift they would form a circular wait and
+time out the barrier.
 
-The sum is only correct if every partner selects the same experts for every token. Otherwise, a token gets one
-partner's share of one expert and the other's share of another, and its MoE output is then a third or more away
-from any route the router can take. Even identical batches do not guarantee bitwise-identical layer inputs
-([Limitations](#limitations)), so `EPMoELayerBase.__call__` makes every tensor argument of an expert-TP layer the
-group's first rank's copy (`AgreeAcrossGroup`) before any hook or the forward runs. The router, the experts and
-the shared expert of every partner then read that one copy. A family whose router sits beside its EP layer names
-it (`_SIBLING_ROUTER_ATTR`, Gemma 4), and `apply_ep_layers` hooks that router's input the same way, through a
-closure over the group that a PEFT `modules_to_save` copy of the router keeps. Of its own call arguments, Gemma
-4's EP layer agrees the hidden states alone (`_agreed_call_inputs`), because the picks and weights it is passed
-come from that router, which computed them from the agreed input, as a router inside an EP layer does.
+The sum only gives the right answer if all the partners pick the same experts for each token. Otherwise, a
+token gets one partner's share of one expert and the other's share of a different expert, and its MoE output
+is then a third or more away from any route the router can take.
 
-The broadcast happens at the entry of the layer, in the gap that the expert-TP all-reduce already uses
-and never between dispatch and combine. It runs in every forward of the layer on every partner, including
-the recompute of a checkpoint and the no-grad passes. Its backward is the identity, because
-`SumGradAcrossGroup` has already summed the routed input gradient, and each partner gives its own
+Even if the batches are identical, the layer inputs are not guaranteed to be bit-for-bit the same
+([Limitations](#limitations)), so `EPMoELayerBase.__call__` makes every tensor argument of the expert-TP layer
+the copy held by the group's first rank (`AgreeAcrossGroup`) before any hook or the forward runs. The router,
+the experts and the shared expert of every partner then all read this one copy.
+
+If a family's router sits beside its EP layer, the family names that router with `_SIBLING_ROUTER_ATTR` (Gemma
+4), and `apply_ep_layers` hooks the input of that router in the same way, using a closure over the group that
+a PEFT `modules_to_save` copy of the router keeps. Of its own call arguments, Gemma 4's EP layer makes only
+the hidden states agree (`_agreed_call_inputs`), because the picks and weights it gets come from that router,
+which computed them from the agreed input, as a router inside an EP layer does.
+
+The broadcast happens at the entry of the layer, in the gap that the expert-TP all-reduce already uses,
+and never between dispatch and combine. It runs in every forward of the layer on every partner. That
+includes the recompute of a checkpoint and the no-grad passes. Its backward is the identity, because
+`SumGradAcrossGroup` has already summed the gradient of the routed input, and each partner gives its own
 upstream graph the full gradient.
 
 On B300, the agreement cost Qwen3.5-35B-A3B at EP2 x ETP2 0.8% of a step, which is within run-to-run
-noise. Gemma 4 agrees two tensors per layer: the router's input and the experts' hidden states.
+noise. Gemma 4 agrees two tensors per layer, the input of the router and the hidden states of the
+experts.
 
 The two all-reduces are the Megatron-LM scatter-gather pattern, a matched autograd pair in
 `halo/distributed/grad_reduce.py` that TP also uses:
@@ -118,33 +123,38 @@ torchrun --nproc_per_node=2 \
 
 ## Validation rules
 
-`halo/distributed/parallelism_rules.py` enforces these before model loading:
+`halo/distributed/parallelism_rules.py` rejects a config that breaks one of these rules before the
+model is loaded:
 
-- `expert_tp_size` must divide the NVLink domain (= `gpus_per_node` on a standard node, the rack on
-  NVL72).
-- `ep_group_size` must divide the NVLink domain (`ep_scope=node`). Under `ep_scope=global` it must
-  tile the world as equal contiguous per-domain blocks, which divisibility alone does not ensure
-  ([Multi-Node](multi-node.md#node-local-vs-cross-node-ep)).
-- Cross-node EP (`ep_scope=global`) + ETP is supported as **one ETP group per NVLink domain** only:
-  `expert_tp_size == EP members per domain` and `ep_size == domains spanned`. A finer split that
-  would straddle a domain boundary is rejected, since the ETP all-reduce must stay on NVLink.
-- Multi-domain multi-group EP+ETP is rejected. Expert TP disables the deferred cross-replica DP path
-  (`is_deferred_dp`), so FSDP2's DP-wide reduce-scatter would race the narrower DeepEP combine
-  across domains.
+- `expert_tp_size` must divide the NVLink domain, which is `gpus_per_node` on a standard node and
+  the rack on NVL72.
+- With `ep_scope=node`, `ep_group_size` must divide the NVLink domain too. With `ep_scope=global` it
+  must tile the world as equal contiguous per-domain blocks, and divisibility alone is not enough
+  for that ([Multi-Node](multi-node.md#node-local-vs-cross-node-ep)).
+- Cross-node EP (`ep_scope=global`) with ETP is supported only as **one ETP group per NVLink
+  domain**, with `expert_tp_size == EP members per domain` and `ep_size == domains spanned`. The ETP
+  all-reduce must stay on NVLink, so a finer split that would straddle a domain boundary is
+  rejected.
+- Multi-domain multi-group EP+ETP is rejected, because expert TP disables the deferred cross-replica
+  DP path (`is_deferred_dp`) and FSDP2's DP-wide reduce-scatter would then race the narrower DeepEP
+  combine across domains.
 
-    This rule, not the one above, refuses `ep2+etp4` and `ep4+etp2` on 2×8 at either scope, since
-    both leave `ep_group_size=8` under a 16-rank world; `ep2+etp8` is the working shape.
+    On 2×8, this rule and not the one above refuses `ep2+etp4` and `ep4+etp2` at either scope,
+    because both leave `ep_group_size=8` under a 16-rank world. The shape that works there is
+    `ep2+etp8`.
 
-- On a single NVLink domain, the EP rule keys on `ep_group_size`. `ep4+etp2` on 8 GPUs passes because it fills the
-  domain, and `ep_size > 2` with `ep_group_size` short of the domain is refused, like bare `ep4` (`ep3+etp2` on 12;
-  [single-domain rule](expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)). `ep2+etp2` on 8 passes
-  because its dispatch groups are 2 ranks wide. `make bench` measures `ep4+etp2`, and the GPU test matrix runs
-  `ep2+etp4` (the 8-GPU Mistral4 and Cohere2 MoE matrices, `tests/gpu/manifest.py`), which is the same 8-way split
-  through 2-rank dispatch groups, but at DP 2 instead of 4.
+- On a single NVLink domain, the EP rule looks at `ep_group_size`. `ep_size > 2` is refused when
+  `ep_group_size` is smaller than the domain, so `ep3+etp2` on 12 GPUs is refused like bare `ep4`
+  ([single-domain rule](expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)), while `ep4+etp2`
+  on 8 GPUs fills the domain and passes. `ep2+etp2` on 8 GPUs passes too, because its dispatch groups are 2
+  ranks wide. `make bench` measures `ep4+etp2`. The GPU test matrix runs `ep2+etp4` (the 8-GPU Mistral4 and
+  Cohere2 MoE matrices in `tests/gpu/manifest.py`), which is the same 8-way split, but with 2-rank dispatch
+  groups and at DP 2 instead of 4.
 
-ETP reduces data parallelism, since within a stage it counts toward the max of TP, CP and ETP
-([Stacking the dimensions](README.md#stacking-the-dimensions)). On 8 GPUs at `ep_group_size = 8`,
-EP-only `ep8` runs at DP 8, `ep4+etp2` at DP 4, `ep2+etp4` at DP 2 and pure ETP `etp8` at DP 1.
+Within a stage, ETP counts toward the max of TP, CP and ETP, so it reduces data parallelism
+([Stacking the dimensions](README.md#stacking-the-dimensions)). With 8 GPUs and `ep_group_size = 8`,
+you get DP 8 with EP-only `ep8`, DP 4 with `ep4+etp2`, DP 2 with `ep2+etp4` and DP 1 with pure ETP
+`etp8`.
 
 ## Process groups (EP+ETP combo)
 
@@ -163,10 +173,11 @@ Sub-EP (dispatch):  [0,1,2,3]  [4,5,6,7]          ← DeepEP, size = ep_size = 4
 ETP groups:         [0,4] [1,5] [2,6] [3,7]       ← NCCL all-reduce of FFN shards
 ```
 
-Under cross-node EP (`ep_scope=global`) the layout is mirrored: each domain's contiguous block is
-one ETP group, and the dispatch group strides across domains over the internode Gin path. That gives
-`expert_tp_rank = ep_rank % expert_tp_size` and `dispatch_ep_rank = ep_rank // expert_tp_size`. For
-example, on 16 GPUs (2×8) with `ep_size=2, expert_tp_size=8`:
+Cross-node EP (`ep_scope=global`) mirrors this layout. The contiguous block of ranks in each domain
+is one ETP group, while the dispatch group strides across the domains over the internode Gin path.
+This gives you `expert_tp_rank = ep_rank % expert_tp_size` and
+`dispatch_ep_rank = ep_rank // expert_tp_size`. For example, on 16 GPUs (2×8) with
+`ep_size=2, expert_tp_size=8`:
 
 ```text
 EP group:           [0..15]   (domain0 [0-7], domain1 [8-15])
@@ -174,40 +185,43 @@ ETP groups:         [0-7]  [8-15]                 ← node-local NCCL all-reduce
 Sub-EP (dispatch):  [0,8] [1,9] ... [7,15]        ← cross-node DeepEP, size = ep_size = 2
 ```
 
-This cross-node shape gives each rank the expert memory of a much larger pure-EP group. On two 8-GPU
-B300 nodes over RDMA (before 1.2.0), gpt-oss-20b at `ep_size=2, expert_tp_size=8` uses about 18 GB per
-rank, the footprint of EP=16. The eight ETP partners share one batch, so this shape saves expert memory
-and adds no throughput. Validate convergence on your own config before a long run.
+This cross-node shape gives each rank the expert memory of a much larger pure-EP group. For example,
+gpt-oss-20b with `ep_size=2, expert_tp_size=8` uses about 18 GB per rank on two 8-GPU B300 nodes over
+RDMA (before 1.2.0), which is the footprint of EP=16. You save expert memory but get no extra
+throughput, because the eight ETP partners are working on the same batch. Validate convergence on your
+own config before a long run.
 
 ## Weight sharding
 
-ETP shards the intermediate dimension `M` of expert FFN weights; the recipe is keyed on the model's
-expert layout (`halo/distributed/expert_parallel/moe_layer/compute.py` + `families/`).
+In ETP, the expert FFN weights are sharded along the intermediate dimension `M`. The recipe depends
+on the model's expert layout (see `halo/distributed/expert_parallel/moe_layer/compute.py` and
+`families/`).
 
-- GptOss fuses an interleaved GLU: `gate_up_proj [E, H, 2M]` is `[g0,u0,g1,u1,…]`. ETP
-  de-interleaves it (`gate = [...,::2]`, `up = [...,1::2]`), shards each half along dim 2 to
-  `[E, H, M/tp]` and shards `down_proj [E, M, H]` along dim 1.
-- Every other family that stores a fused `gate_up_proj` stores contiguous halves,
-  `[gate(M) | up(M)]`, sharded through the base `_init_fused_glu_params`. ETP splits the halves
-  first and stores separate `gate_proj`/`up_proj`/`down_proj` parameters, because slicing the fused
-  tensor along dim 2 would mismatch the gate/up pairing.
-- Qwen3 and Bailing keep separate GLU projections. The base `_store_separate_glu_params` shards `M`
-  and stores matmul-convention `gate_proj`/`up_proj [E, H, M/tp]`, `down_proj [E, M/tp, H]` for
-  [Grouped GEMM](../optimization/grouped-gemm.md).
-- Nemotron-H has no gate and runs its experts on a latent: `up_proj [E, L, M/tp]`,
-  `down_proj [E, M/tp, L]`, with the expert-TP sums inside the latent projections.
+- GptOss uses an interleaved GLU, so its fused `gate_up_proj [E, H, 2M]` is `[g0,u0,g1,u1,…]`. ETP
+  de-interleaves it with `gate = [...,::2]` and `up = [...,1::2]`. Then it shards each half along
+  dim 2 to `[E, H, M/tp]` and `down_proj [E, M, H]` along dim 1.
+- The other families that store a fused `gate_up_proj` all store it as contiguous halves,
+  `[gate(M) | up(M)]`, and use the base `_init_fused_glu_params` for sharding. Slicing the fused
+  tensor along dim 2 would mismatch the gate/up pairing, so ETP splits the halves first and stores
+  `gate_proj`, `up_proj` and `down_proj` as separate parameters.
+- Qwen3 and Bailing keep separate GLU projections. For them the base `_store_separate_glu_params`
+  shards `M` and stores `gate_proj`/`up_proj [E, H, M/tp]` and `down_proj [E, M/tp, H]` in matmul
+  convention for [Grouped GEMM](../optimization/grouped-gemm.md).
+- Nemotron-H has no gate. Its experts operate on a latent, with `up_proj [E, L, M/tp]` and
+  `down_proj [E, M/tp, L]`, and the expert-TP sums are done inside the latent projections.
 
 ## Checkpoints
 
-[Checkpoints](../reference/checkpoints.md) covers save formats, resume paths and merge scripts. The
-ETP-unique step is that a gathered save all-gathers each expert attribute's TP shards within
-`expert_tp_group` (`EPGatherMixin.EXPERT_TP_SHARD_DIMS`) before the dispatch-EP gather, giving the full
-runtime tensors, which the family's `ExpertLayout` then writes as it would without ETP:
+[Checkpoints](../reference/checkpoints.md) covers the save formats, the resume paths and the merge
+scripts. One step is unique to ETP: a gathered save all-gathers each expert attribute's TP shards
+within `expert_tp_group` (see `EPGatherMixin.EXPERT_TP_SHARD_DIMS`) before the dispatch-EP gather. That
+produces the full runtime tensors, and then the family's `ExpertLayout` writes them as it would without
+ETP:
 
 - GptOss re-interleaves.
-- Contiguous-halves families concatenate gate and up along dim 2 and transpose back from matmul
-  convention.
-- GLM4/GLM-5 Next/Laguna/LFM2/Qwen3-Next (`FUSED_SPLIT_PER_EXPERT`) split that to per-expert names.
+- Families with contiguous halves concatenate the gate and up along dim 2 and transpose back from
+  matmul convention.
+- GLM4/GLM-5 Next/Laguna/LFM2/Qwen3-Next (`FUSED_SPLIT_PER_EXPERT`) split this to per-expert names.
 - Qwen3/Bailing (`SEPARATE_GLU`) write per-expert `experts.{i}.{gate,up,down}_proj.weight`.
 - Nemotron-H (`SEPARATE_MLP`) writes per-expert `experts.{i}.{up,down}_proj.weight`.
 
@@ -216,28 +230,30 @@ re-applied at model patching.
 
 ## Limitations
 
-**Trainers.** No trainer refuses ETP or EP
-([Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) has the matrix).
+**Trainers.** No trainer refuses ETP or EP. For the matrix, see
+[Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
 **Models.** ETP is supported on every EP-capable MoE family ([roster](expert-parallelism.md#supported-models))
 except one whose spec sets `expert_tp_refusal`
-([restrictions](expert-parallelism.md#per-family-ep-restrictions)), which `reject_unsupported_model` refuses
-based on `config.json`. ETP shards only the expert FFN weights. The router stays replicated in every family,
-whether it lives outside the EP layer and is FSDP-managed (Gemma 4) or inside it and is synced by the EP router
-hook (everyone else, including Zaya). A dense model raises at load, because pure ETP has `ep_group_size > 1`,
-which `reject_ep_without_family` refuses where no EP layer wraps.
+([restrictions](expert-parallelism.md#per-family-ep-restrictions)). `reject_unsupported_model` refuses such a
+family based on `config.json`. A dense model raises at load, because pure ETP has `ep_group_size > 1`, which
+`reject_ep_without_family` refuses when no EP layer wraps the model.
 
-`expert_tp_size` must divide the intermediate size of each expert, otherwise the top units of every
-expert would be silently dropped. `reject_unsupported_model` checks this off `config.json` at the
-top of the model load, via `resolve_expert_ffn_width`.
+ETP shards only the expert FFN weights. The router stays replicated in every family, whether it is outside the
+EP layer and managed by FSDP, as in Gemma 4, or inside the EP layer and kept in sync by the EP router hook, as
+in all other families, including Zaya.
+
+`expert_tp_size` has to divide the intermediate size of each expert. Otherwise the top units of
+every expert would be silently dropped. `reject_unsupported_model` checks this off `config.json` at
+the top of the model load, using `resolve_expert_ffn_width`.
 
 **Axis combinations.** Pure ETP, EP+ETP and pure ETP inside PP stages are allowed
 ([allowlist](README.md#supported-combinations)).
 
 **Knobs.** ETP inherits the [EP knob rules](expert-parallelism.md#limitations), where `has_ep_group`
-is `ep_group_size > 1` (which pure ETP satisfies), except the fp32-training refusal, which keys on
-`expert_parallel_size > 1` because pure ETP never reaches DeepEP's 2-byte transport. In addition to
-those rules:
+is `ep_group_size > 1` (which pure ETP satisfies). The fp32-training refusal is the exception. It
+keys on `expert_parallel_size > 1`, because pure ETP never reaches DeepEP's 2-byte transport. In
+addition to those rules:
 
 | Knob | Under ETP | Gate |
 |---|---|---|
@@ -250,33 +266,39 @@ those rules:
 | online GRPO `rollout_func` | rejected, as under TP — it replaces the generation that hands every ETP partner its leader's completions, so partners would feed different tokens into the expert-TP all-reduce | `reject_unshared_rollout_func` |
 
 ETP partners must have identical batches, because `SumAcrossGroup` sums element-wise in token space.
-The rank layout, the DP-rank-sharded dataloader and the ETP-leader rollout broadcast keep them
-identical. **Nothing checks this at runtime**, so a custom data path that bypasses those would sum
-unrelated tokens with no error.
+Halo keeps them identical through the rank layout, the DP-rank-sharded dataloader and the ETP-leader
+rollout broadcast. **Nothing checks this at runtime**. If you use a custom data path that bypasses
+those, it sums unrelated tokens and you get no error.
 
-Even identical batches do not guarantee bitwise-identical activations. fla's Triton autotuners choose a
-kernel config per rank by timing the first call of each key, and two configs can round a linear-attention
-output differently in the last bit. Partners that read the same cache directory
-([`TRITON_CACHE_DIR`](../reference/configuration-reference.md#environment-variables)) agree on every key
-already in it. They can still split on a key that is tuned cold (a fresh or read-only cache, a new
-sequence-length bucket, two ranks of one container timing it at once), or run after run when the partners
-read different directories, as partners in containers or on nodes that mount no common cache do. The
-families that run fla ahead of a router are Qwen3.5/3.6 MoE, Qwen3-Next, Qwen4-35B-A3B and
+Even identical batches do not guarantee bitwise-identical activations. fla's Triton autotuners pick a
+kernel configuration per rank by timing the first call for each key. Two different configs can round a
+linear-attention output differently in the last bit.
+
+Partners that read the same directory for
+[`TRITON_CACHE_DIR`](../reference/configuration-reference.md#environment-variables) agree on every key
+already present in that directory. They can still split on a key that is tuned cold (a fresh or read-only
+cache, a new sequence length bucket, two ranks of the same container timing the same key at the same
+time), and they can disagree run after run when they read different directories, as partners do in
+containers or on nodes that mount no common cache.
+
+The model families that run fla before a router are Qwen3.5/3.6 MoE, Qwen3-Next, Qwen4-35B-A3B and
 Qwen3.8-Flash-Next (Gated DeltaNet), GLM-5 Next and Ling 3.0 (Kimi Delta Attention) and
-Ring-mini-linear-2.0 (Lightning Attention-2). Under pure ETP, EP+ETP and ETP in PP stages the agreement
-([Forward path](#forward-path)) keeps such a split at rounding level. Every MoE layer routes, and returns
-its output, alike on the partners, so their residual streams differ only by rounding, and their gradients
-are averaged as any replica's are. Attention TP and EP+TP agree each MoE block's input the same way
+Ring-mini-linear-2.0 (Lightning Attention-2). Under pure ETP, EP+ETP and ETP in PP stages, the agreement
+([Forward path](#forward-path)) keeps such a split at the rounding level. Every MoE layer routes, and
+returns its output, the same way on the partners, so their residual streams differ only by rounding, and
+their gradients are averaged like those of any replica. Attention TP and EP+TP agree the input of each
+MoE block in the same way
 ([Identical-input requirement](tensor-parallelism.md#identical-input-requirement)).
 
 ## Troubleshooting
 
-- "Node-local EP group size (N) cannot exceed the NVLink domain (M)": `ep_size * expert_tp_size`
-  must fit one domain under `ep_scope=node`. Reduce either, or use `ep_scope=global`.
-- "Cross-node EP+ETP supports one ETP group per NVLink domain only": set
-  `expert_tensor_parallel_size` to the EP members per domain and `expert_parallel_size` to the domain
-  count, both quoted in the message, or use `ep_scope=node`.
-- "Sharded EP save (save_sharded_ep=True) is not supported with expert_tensor_parallel_size=N": use
-  the default gathered save.
-- If you hit OOM, raise `expert_tp_size`, or use EP+TP if attention is also a bottleneck. The two
-  are mutually exclusive.
+- `ep_size * expert_tp_size` must fit within one NVLink domain under `ep_scope=node`. If you see
+  "Node-local EP group size (N) cannot exceed the NVLink domain (M)", reduce one of them or set
+  `ep_scope=global`.
+- If you see "Cross-node EP+ETP supports one ETP group per NVLink domain only", set
+  `expert_tensor_parallel_size` to the number of EP members in each domain and `expert_parallel_size`
+  to the number of domains (both numbers are in the error message), or set `ep_scope=node`.
+- If you see "Sharded EP save (save_sharded_ep=True) is not supported with
+  expert_tensor_parallel_size=N", use the default gathered save.
+- If you run into an OOM, raise `expert_tp_size`, or use EP+TP if attention is also a bottleneck. The
+  two are mutually exclusive.

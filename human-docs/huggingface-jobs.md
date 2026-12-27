@@ -37,8 +37,10 @@ GPU or an image build.
    hf buckets create halo-runs --private
    ```
 
-   The job's container disk is deleted when the job exits, so save anything you need to your bucket.
-   Personal buckets are public by default. To make an existing one private, use
+   Anything you want to keep needs to be saved to your bucket, because the job's container disk is
+   deleted when the job exits.
+
+   Personal buckets are public by default. If you want to make an existing one private, run
    `hf buckets settings /halo-runs --private`.
 
 ## Hardware flavors and Halo images
@@ -306,11 +308,14 @@ hf jobs run --detach \
 
 ## Online GRPO in a network group
 
-Jobs in the same network group (`--network-group`, `--network-alias`) can reach each other on any
-port, so Halo's vLLM rollout server and the GRPO trainer can run as two jobs side by side. The
-image's entrypoint is `vllm serve` and its `CMD` holds the default server flags. The job replaces
-both with your command, so start it with `vllm serve` and pass the server flags the trainer needs
-yourself ([Rollout servers](rollout-servers.md#start-a-vllm-server)):
+If two jobs are in the same network group (`--network-group`, `--network-alias`), they can reach
+each other on any port, so you can run Halo's vLLM rollout server and the GRPO trainer as two
+separate jobs next to each other.
+
+The image's entrypoint is `vllm serve`, and its `CMD` holds the default server flags. When you
+launch the job, your command replaces both, so you need to start it with `vllm serve` and pass the
+server flags that the trainer needs yourself
+([Rollout servers](rollout-servers.md#start-a-vllm-server)):
 
 ```bash
 # 1. Start the pinned vLLM rollout server in network group "halo-grpo"
@@ -361,18 +366,18 @@ hf jobs wait <job_id>       # wait for completion
 hf jobs cancel <job_id>     # stop a running job
 ```
 
-- To debug in a shell, register an SSH public key on Hugging Face, pass
-  `--ssh` to `hf jobs run` and connect with `hf jobs ssh <job_id>`.
-- If DataLoader workers crash with `SIGBUS` or `Bus error` on a smaller
-  flavor, pass `--dataloader_num_workers=0`.
+- If you want to debug in a shell, register an SSH public key with Hugging Face, pass `--ssh` to
+  `hf jobs run`, and then connect with `hf jobs ssh <job_id>`.
+- On a smaller flavor, pass `--dataloader_num_workers=0` if your DataLoader workers are crashing
+  with `SIGBUS` or `Bus error`.
 - If a dataset `map` or `filter` dies with
   `One of the subprocesses has abruptly died during map operation`, check that `HF_DATASETS_CACHE`
-  is on the job's own disk, as in the commands above. `load_dataset` renames its cache folder right
-  after writing it, and if a bucket mount is still uploading those files, it saves them under the
-  old name and the map workers can't find them. A job that kept this cache on the bucket will leave
-  it broken for the next one, so delete it with
+  is on the job's own disk, like in the commands above. `load_dataset` renames the folder it created
+  in the cache right after it is done writing to it. If a bucket mount is still uploading the files,
+  it saves them under the old name, and the map workers can't find them. A job that kept this cache
+  on the bucket leaves it in a broken state for the next job, so delete it with
   `hf buckets rm --recursive <YOUR_USER>/halo-runs/hf/datasets/ --include 'hf/datasets/*'`. Keep the
-  filter: without it, an older `hf` will also delete paths that only start with that name.
+  filter, because an older `hf` without it also deletes paths that only start with that name.
 - If the map workers run out of memory instead, lower their number with
   `-e HALO_DATASET_NUM_PROC=<n>` ([Environment variables](environment-variables.md#when-to-set-the-others)).
 - `save_strategy: "no"` writes no weights. If you want them saved, use `save_strategy: steps` with

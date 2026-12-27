@@ -75,13 +75,17 @@ halo launch sft examples/sft/qwen3_5/qwen3.6-35b-a3b-mtp-joint.yaml -n 8 \
   --output_dir=/data/checkpoints/qwen3.6-35b-a3b-mtp-joint
 ```
 
-The first command scores held-out rows before its first step and again at its last, and exits non-zero if acceptance
-fell. Its last checkpoint then holds the rejected head, so don't serve that one. A fit over another run's export has
-only run on tiny models. Over the release, the head served at 0.834 acceptance on vLLM after 150 steps, compared to
-0.831 for the release head, so no served gain is measured. Serve with
-`VLLM_SPECULATIVE_CONFIG='{"method":"mtp","num_speculative_tokens":1}'` and
-`VLLM_PREFIX_CACHING_FLAG=--no-enable-prefix-caching`, since drafting can poison the prefix cache, or on SGLang with
-[its one-draft flags](../../agent-docs/optimization/mtp-heads.md#serving) ↗.
+The first command scores held-out rows before its first step and then again at its last, and exits non-zero if
+acceptance went down. If that happens, the last checkpoint of the run contains the rejected head. Don't serve
+it.
+
+Fitting a head over the export from another run has only been done on tiny models. Over the release, the head
+served at 0.834 acceptance on vLLM after 150 steps, compared with 0.831 for the release head, so there is no
+measured served gain.
+
+To serve the head on vLLM, use `VLLM_SPECULATIVE_CONFIG='{"method":"mtp","num_speculative_tokens":1}'` and
+`VLLM_PREFIX_CACHING_FLAG=--no-enable-prefix-caching`, because drafting can poison the prefix cache. On
+SGLang, use [its one-draft flags](../../agent-docs/optimization/mtp-heads.md#serving) ↗.
 
 ### Images
 
@@ -121,8 +125,9 @@ halo launch teacher-distill examples/distillation/qwen3_5/distill-qwen3.5-9b-fro
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. Each pair below is a server command for the host, then a
-trainer command for the training container. Stop one server before you start the next.
+Before you start, read [Before a GRPO run](README.md#before-a-grpo-run). Each pair below is a server command
+to run on the host, then a trainer command to run in the training container. Stop one server before starting
+the next one.
 
 [Online GRPO](../training-methods/online-grpo.md) trains single-turn math:
 
@@ -198,34 +203,35 @@ template file and `SGLANG_REASONING_PARSER=qwen3`.
 
 ### FP8 rollouts
 
-A server on block-FP8 weights needs less memory. Export its checkpoint in the training container:
+A server with block-FP8 weights uses less memory. Export its checkpoint in the training container:
 
 ```bash
 halo run export-block-fp8 --input_dir /data/checkpoints/qwen3.6-35b-a3b-sft/checkpoint-<step> \
   --output_dir /data/models/qwen3.6-35b-a3b-fp8
 ```
 
-Serve that directory, then add `--rollout_weight_precision=fp8_block --model_name=/data/models/qwen3.6-35b-a3b-fp8`
-to the code-contests command. The trainer stays in bf16. On Qwen3.5-35B-A3B a weight push to one vLLM server took
-4.3 s against 1.4 s in bf16 ([FP8 rollouts](../../agent-docs/infrastructure/rollout-servers.md#fp8-rollouts) ↗).
+Point the rollout server at that directory, then add
+`--rollout_weight_precision=fp8_block --model_name=/data/models/qwen3.6-35b-a3b-fp8` to the code-contests
+command. The trainer stays in bf16. On Qwen3.5-35B-A3B, pushing weights to one vLLM server took 4.3 s in FP8
+vs 1.4 s in bf16 ([FP8 rollouts](../../agent-docs/infrastructure/rollout-servers.md#fp8-rollouts) ↗).
 
 ## Settings that matter
 
-- **Router balancing.** The SFT recipes that train the trunk use `moe_balancing: bias_update_transient`. Plain
-  `bias_update` raises because the router has no bias slot. The transient bias only balances training. Exported
-  checkpoints are served without it, so near-tied expert picks can differ between trainer and server. `aux_loss`
-  balances through the loss, so its effect is already in the exported weights. The GRPO recipes and LoRA, whose
-  router is frozen, use `none`.
-- **Chat template.** The SFT recipes for Qwen3.5 use `qwen3-multiturn.jinja`, which renders assistant turns with no
-  think block. On this render, Qwen3.6 starts at an `eval_loss` of about 3.3, so the full and LoRA commands here use
-  `qwen3.6-reasoning-effort.jinja`, which renders an empty think block before every reply. Train and serve under the
-  same render.
-- **Shared prefixes.** When many rows open with the same long document, copy the SFT recipe and add
-  `tree_packing: true` and `tree_share_markers: ["\nQuestions:\n"]`, with the text that ends the shared part
-  ([Tree Packing](../../agent-docs/optimization/tree-packing.md) ↗).
-- **Tool and reasoning parsers.** Set `VLLM_TOOL_PARSER=qwen3_xml` so vLLM parses the XML tool calls. The default
-  `hermes` leaves them as text, and the run stops by its second round. A thinking cap requires
-  `VLLM_REASONING_PARSER=qwen3`, or every request fails with a 400
+- **Router balancing.** The SFT recipes that train the trunk set `moe_balancing: bias_update_transient`. Plain
+  `bias_update` raises here, because the router has no bias slot. The transient bias only balances training,
+  and exported checkpoints are served without the bias, so the trainer and the server can pick different
+  experts when there is a near tie. `aux_loss` balances the routing through the loss, so its effect is already
+  in the exported weights. The GRPO recipes, and LoRA, whose router is frozen, use `none`.
+- **Chat template.** The SFT recipes for Qwen3.5 use `qwen3-multiturn.jinja`, which doesn't render a think
+  block on the assistant turns. With it, Qwen3.6 starts at an `eval_loss` of about 3.3, so the full and LoRA
+  commands on this page use `qwen3.6-reasoning-effort.jinja`, which renders an empty think block before every
+  reply. Train and serve under the same render.
+- **Shared prefixes.** When many rows in the dataset open with the same long document, copy the SFT recipe and
+  add `tree_packing: true` and `tree_share_markers: ["\nQuestions:\n"]`, where the marker is the text that
+  ends the shared part. See [Tree Packing](../../agent-docs/optimization/tree-packing.md) ↗.
+- **Tool and reasoning parsers.** To parse the XML tool calls in vLLM, set `VLLM_TOOL_PARSER=qwen3_xml`. The
+  default `hermes` parser leaves them as text, and the run stops by its second round. If you also want to cap
+  thinking, you need to set `VLLM_REASONING_PARSER=qwen3`. Otherwise every request fails with a 400
   ([Reasoning caps and budgets](../training-methods/async-grpo-environments.md#reasoning-caps-and-budgets)).
 - **Qwen3.5 in RL.** Set the recipe's `chat_template` and the server's template to
   `jinja-templates/qwen3/qwen3.5-reasoning-effort.jinja`
@@ -233,14 +239,14 @@ to the code-contests command. The trainer stays in bf16. On Qwen3.5-35B-A3B a we
 
 ## Limits
 
-- There is no CP, because the linear-attention layers can't split the sequence across ranks.
-- TP is capped at 2 because the checkpoints have two KV heads. Only the 10 full-attention layers are
-  sharded, so per-GPU memory drops much less than `1/tp_size`.
-- Pipeline parallelism takes the text tower only, so set `text_only_model: true`, and use
+- There is no CP, because the linear-attention layers can't have the sequence split across ranks.
+- TP is limited to 2, because the checkpoints have two KV heads. Only the 10 full-attention layers are
+  sharded, so per-GPU memory goes down much less than `1/tp_size` would suggest.
+- Pipeline parallelism only works on the text tower. If you use it, set `text_only_model: true` and
   `moe_balancing: none`.
-- Online RL refuses `text_only_model: true`. On SGLang, `rollout_max_thinking_tokens` and `carry_reasoning` are
-  refused at startup.
-- Saves drop the hub checkpoint's MTP head unless the run trains it.
+- Online RL refuses `text_only_model: true`. On SGLang, `rollout_max_thinking_tokens` and `carry_reasoning`
+  are also refused at startup.
+- The MTP head from the hub checkpoint is dropped from saves, unless the run trains it.
 
 ## Export and serve
 

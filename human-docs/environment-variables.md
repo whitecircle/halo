@@ -17,19 +17,22 @@ its rollout server ([Before a GRPO run](cookbooks/README.md#before-a-grpo-run)) 
 
 ## Paths
 
-Point all four at a large disk, since their defaults land on the root filesystem, which is usually
-too small for real runs:
+By default all four of these end up on the root filesystem, and that is usually too small for a real
+run, so point them at a large disk:
 
-- `HF_HOME`: model downloads.
-- `HF_DATASETS_CACHE`: the dataset and Arrow cache.
-- `TMPDIR`: temp files.
-- `HALO_DATA_ROOT`: Halo's scratch (S3 dataset cache, profiler output).
+- `HF_HOME` is where model downloads go.
+- `HF_DATASETS_CACHE` holds the dataset and Arrow cache.
+- `TMPDIR` is for temp files.
+- `HALO_DATA_ROOT` is Halo's own scratch space, used for the S3 dataset cache and profiler output.
 
 On the host, the `make` targets mount the volume named by `HALO_SCRATCH` and put all four on it. If
-`HALO_SCRATCH` is not set, they pick the local mount other than `/` with the most free space. The compose
-`training` service uses `HALO_SCRATCH` for `TMPDIR` and `HALO_DATA_ROOT`. The vLLM compose file refuses to
-start without `HALO_SCRATCH`, even for the server alone, and its HF cache follows the host's `HF_HOME`.
-Export `HALO_SCRATCH` in your shell to choose the volume yourself, since `make` does not read `.env` and a
+`HALO_SCRATCH` is not set, they use the local mount other than `/` with the most free space.
+
+In the compose `training` service, `HALO_SCRATCH` is used for `TMPDIR` and `HALO_DATA_ROOT`. The vLLM
+compose file refuses to start without `HALO_SCRATCH`, even if you only want to run the server, and its HF
+cache follows the `HF_HOME` on the host.
+
+To pick the volume yourself, export `HALO_SCRATCH` in your shell, since `make` doesn't read `.env` and a
 value set only there affects only compose.
 
 ## Secrets
@@ -57,46 +60,44 @@ value set only there affects only compose.
 
 ## When to set the others
 
-For booleans, `1`, `true`, `yes` and `on` are treated as true, and `0`, `false`, `no` and `off` are
-treated as false. Anything else logs a warning and falls back to the default, and so does a
-malformed number in a numeric variable.
+For boolean variables, `1`, `true`, `yes` and `on` are interpreted as true, and `0`, `false`, `no`
+and `off` are interpreted as false. Anything else, as well as a malformed number in a numeric
+variable, logs a warning and falls back to the default.
 
-- **Per-node disks:** set `DIST_SHARED_FILESYSTEM=0`. On NFS or EFS that reports
+- **Per-node disks:** set `DIST_SHARED_FILESYSTEM=0`. If you're on NFS or EFS and it reports
   `Stale file handle`, set only `DIST_INPUT_SHARED_FILESYSTEM=0` and leave the output side shared
-  ([Clusters](clusters.md#storage)). Use the same values on every rank.
-- **Long waits:** raise `DIST_STORE_TIMEOUT_HOURS` if one rank's download, dataset pack, queued
-  model load or checkpoint write runs longer than the timeout. Raise `DIST_NCCL_TIMEOUT_MINUTES` if
-  cross-node all-to-alls are slow or a gathered-save part takes longer than the timeout to write.
-- **Shared NFS with long attribute caching:** raise
-  `DIST_FS_PROBE_TIMEOUT_SECONDS` when the multi-node startup probe refuses a
-  mount you declared shared.
-- **Slow EP saves on a shared filesystem:** raise `HALO_CHECKPOINT_WRITERS_PER_NODE` (default `1`)
-  to have that many ranks per node write a gathered checkpoint. Every writer holds one gathered
+  ([Clusters](clusters.md#storage)). Set the same values on every rank.
+- **Long waits:** increase `DIST_STORE_TIMEOUT_HOURS` if one rank takes longer than the timeout for
+  a download, dataset pack, queued model load or checkpoint write. Increase
+  `DIST_NCCL_TIMEOUT_MINUTES` if the cross-node all-to-alls are slow, or if a gathered-save part
+  takes longer than the timeout to write.
+- **Shared NFS with long attribute caching:** increase `DIST_FS_PROBE_TIMEOUT_SECONDS` if the
+  multi-node startup probe refuses a mount that you declared shared.
+- **Slow EP saves on a shared filesystem:** increase `HALO_CHECKPOINT_WRITERS_PER_NODE` (default
+  `1`), which is how many ranks per node write a gathered checkpoint. Each writer holds one gathered
   layer and the part it is filling in host RAM.
-- **NVL72:** set `NVLINK_DOMAIN_SIZE=72`, since the NVLink domain spans the rack.
+- **NVL72:** the NVLink domain spans the rack, so set `NVLINK_DOMAIN_SIZE=72`.
 - **Dense SFT, DPO or SMPO launch:** prefix the command with
-  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, as their examples do. With `make train`, use
-  `EXTRA_DOCKER_ENV="-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"`. Don't put it in a `.env`
-  that EP runs also read, since it costs throughput under EP
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, as their examples do. If you're using
+  `make train`, use `EXTRA_DOCKER_ENV="-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"`. This
+  setting costs throughput under EP, so don't put it in a `.env` that EP runs also read
   ([Performance](performance.md#levers-that-help)).
-- **One W&B run across restarts:** set a fixed `WANDB_RUN_ID` on the whole job, with
-  `WANDB_RESUME=allow` ([Monitoring](monitoring.md)).
+- **One W&B run across restarts:** set a fixed `WANDB_RUN_ID` on the whole job, with `WANDB_RESUME=allow`
+  ([Monitoring](monitoring.md)).
 - **S3 helpers given a bare key:** set `HALO_S3_DEFAULT_BUCKET`.
-- **Dataset map and packing workers:** by default, Halo uses three quarters of the CPUs the process
-  may use (at most 64), or all but two in `prepare_dataset.py`. Set `HALO_DATASET_NUM_PROC` to
-  override this, for example on a memory-tight host.
+- **Dataset map and packing workers:** by default, Halo uses three quarters of the CPUs the process may
+  use, up to 64. In `prepare_dataset.py` it uses all but two. Set `HALO_DATASET_NUM_PROC` to override
+  this, for example on a host that is short on memory.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
-  - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next and Qwen4-35B-A3B,
-    which go back to tiled SDPA.
-  - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next and
-    Qwen4-35B-A3B.
-  - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
-    sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
-    run of such a model on more than one GPU needs it too.
+  - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next and Qwen4-35B-A3B, which go back to tiled
+    SDPA.
+  - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+  - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of sliding-window models such as Gemma
+    4 and Step-3.7. You also need this for a `full_determinism` run of such a model on more than one GPU.
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the held size the
   message gives, for example `1536` for Step-3.7 Flash under `fp32_non_ep_params`.
 - **RL code sandboxes:** choose one with `HALO_SANDBOX_BACKEND`. The default `local` does not
@@ -105,7 +106,7 @@ malformed number in a numeric variable.
   set `VLLM_GROUP_HOST` or `SGLANG_GROUP_HOST`
   ([Rollout servers](rollout-servers.md#how-the-trainer-finds-it)).
 
-The rollout-server switches in the compose files (`VLLM_ENABLE_R3`, `VLLM_SPECULATIVE_CONFIG`, the
-`*_ATTENTION_BACKEND` pair and others) are `docker compose` interpolation variables, so export them
-or put them in `.env` where you run compose. The `HALO_TEST_*` variables are for the test launcher
-([Contributing](../agent-docs/contributing/README.md) ↗).
+If you want to change one of the rollout-server switches in the compose files (`VLLM_ENABLE_R3`,
+`VLLM_SPECULATIVE_CONFIG`, the `*_ATTENTION_BACKEND` pair and others), export it or put it in `.env`
+where you run compose, because they are `docker compose` interpolation variables. The `HALO_TEST_*`
+variables are for the test launcher ([Contributing](../agent-docs/contributing/README.md) ↗).

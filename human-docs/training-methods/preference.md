@@ -7,13 +7,12 @@ pairs instead.
 
 ## Which one
 
-- **SMPO** needs no reference model, so one model is in memory instead of two. Its margin loss is
-  exactly zero once a pair is far enough apart, and it has a built-in SFT anchor to keep generation
-  quality from drifting. Start here unless you have a reason not to.
-- **DPO** keeps the policy close to a frozen reference through a KL term. Choose it if staying close to
-  a specific checkpoint is the goal and you have memory for the second model.
-- **KTO** takes one completion per row with a boolean label, and is the right choice if you never
-  collected pairs.
+- **SMPO** doesn't need a reference model, so you only have to fit one model in memory instead of two.
+  Its margin loss is exactly zero once a pair is far enough apart, and it comes with a built-in SFT
+  anchor to keep generation quality from drifting. Start here unless you have a reason not to.
+- **DPO** keeps the policy close to a frozen reference through a KL term. Use it if you want to stay
+  close to a specific checkpoint and have the memory for the second model.
+- **KTO** takes one completion per row with a boolean label. Use it if you never collected pairs.
 
 ## Data
 
@@ -45,17 +44,19 @@ halo launch dpo  examples/preference/qwen3_5/dpo-qwen3.5-9b-tulu3-prefmix.yaml -
 halo launch kto  examples/preference/qwen3_5/kto-qwen3.5-9b-kto-mix-14k.yaml -n 8
 ```
 
-These recipes are dense. The MoE recipes are in `examples/preference/gptoss/`, `examples/preference/gemma4/` and `examples/preference/nemotron_h/` and run expert parallelism. SMPO alone also supports context parallelism. All three support pipeline parallelism, but DPO and KTO need precomputed reference log-probs there. KTO under pipeline parallelism only supports `loss_type: apo_zero_unpaired`, text-only, with a `ref_logps` column already in the dataset ([Supported matrix](../supported-matrix.md#training-methods)).
+The three recipes above are for dense models. The MoE recipes are in `examples/preference/gptoss/`, `examples/preference/gemma4/` and `examples/preference/nemotron_h/` and run expert parallelism. SMPO is the only one of the three methods that also supports context parallelism.
 
-- **SMPO**: `target_margin` is the log-probability gap a pair should reach, and `chosen_sft_ratio` splits
-  the anchor between the chosen and rejected sides.
-- **DPO** keeps a reference model next to the policy. With `use_peft: true`, the reference is the base model with
-  the adapter disabled. Otherwise it is a second full model, an unsharded copy on every rank. Under expert or tensor
-  parallelism, set `precompute_ref_log_probs: true` to score the reference once before step 1. KTO follows the same
-  rules.
-- **KTO**'s `kto` loss needs `per_device_train_batch_size` of at least 2, because it derives the KL
-  term for each row from the other rows in the batch. If your labels are imbalanced, set
-  `desirable_weight` and `undesirable_weight` to the inverse label ratio.
+All three support pipeline parallelism, but there DPO and KTO need precomputed reference log-probs. KTO is limited further under pipeline parallelism: it only supports `loss_type: apo_zero_unpaired`, text-only, and the `ref_logps` column has to be in the dataset already ([Supported matrix](../supported-matrix.md#training-methods)).
+
+- **SMPO**: `target_margin` is the log-probability gap you want a pair to reach, and `chosen_sft_ratio`
+  controls how the anchor is split between the chosen and rejected sides.
+- **DPO** keeps a reference model next to the policy. With `use_peft: true`, this is the base model with the
+  adapter turned off. Otherwise it is a second full model that is not sharded, one copy on every rank. If you
+  are using expert or tensor parallelism, set `precompute_ref_log_probs: true` to score the reference once,
+  before step 1. KTO has the same rules.
+- **KTO**: the `kto` loss requires `per_device_train_batch_size` to be at least 2, since it derives the KL
+  term for each row from the other rows in the batch. If your labels are imbalanced, set `desirable_weight`
+  and `undesirable_weight` to the inverse of the label ratio.
 
 ## What to watch
 
@@ -68,7 +69,7 @@ These recipes are dense. The MoE recipes are in `examples/preference/gptoss/`, `
 - A NaN loss on SMPO usually means the log-prob clips (`min_log_prob`, `lower_clip_percentile`) were
   turned off.
 
-The reference pages for [SMPO](../../agent-docs/training-methods/preference/smpo.md) ↗,
+For every knob and loss type, and for how to resume a precompute run, see the reference pages for
+[SMPO](../../agent-docs/training-methods/preference/smpo.md) ↗,
 [DPO](../../agent-docs/training-methods/preference/dpo.md) ↗ and
-[KTO](../../agent-docs/training-methods/preference/kto.md) ↗ describe every knob and loss type, and
-how to resume a precompute run.
+[KTO](../../agent-docs/training-methods/preference/kto.md) ↗.

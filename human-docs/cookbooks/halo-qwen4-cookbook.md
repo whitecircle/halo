@@ -80,10 +80,12 @@ CUDA_VISIBLE_DEVICES=0 halo launch sft qwen4-images.yaml \
   --output_dir=/data/checkpoints/qwen4-35b-a3b-images
 ```
 
-`max_pixels` caps an image at about 1,000 tokens; the release allows up to 16,384. A row longer than `max_length`
-stops the run, because image tokens can't be cut. The fused loss does not apply here, so a 4,096-token row takes
-about 10 GB for its logits. These LoRA targets adapt nothing in the vision tower. The 20-step run used rows of about
-90 tokens at most and peaked at 76 GiB. EP8 and full fine-tuning have not run on image rows.
+`max_pixels` caps an image at about 1,000 tokens, though the release allows up to 16,384. Because image tokens
+can't be cut, a row that is longer than `max_length` stops the run.
+
+The fused loss doesn't apply here, so a row of 4,096 tokens takes about 10 GB for its logits. These LoRA
+targets don't adapt anything in the vision tower. The 20-step run used rows of at most about 90 tokens, and it
+used 76 GiB at its peak. EP8 and full fine-tuning have not been run on image rows.
 
 ### GRPO
 
@@ -106,7 +108,8 @@ VLLM_CUDA_DEVICES=1 VLLM_TP=1 VLLM_GPU_MEM=0.5 VLLM_PORT=8000 \
   docker compose -p qwen4-rollout -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-Environment GRPO trains on exam questions. In the training container, once `curl localhost:8000/health` answers:
+Environment GRPO trains on exam questions. Once `curl localhost:8000/health` answers, launch it in the
+training container:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/environmental.py \
@@ -115,11 +118,11 @@ CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/environ
   --output_dir=/data/checkpoints/qwen4-35b-a3b-exam-grpo
 ```
 
-Use `torchrun` even for one GPU, as the runs behind these recipes did; `halo launch` starts plain Python there. In
-the 24-step run, 15 steps carried a gradient, and a step took about 50 seconds. Whether the reward rises over a long
-run is not measured.
+Use `torchrun` even for a single GPU. That is how the runs behind these recipes were launched, and
+`halo launch` starts plain Python in that case. In the 24-step run, 15 steps carried a gradient, and each step
+took about 50 seconds. Whether the reward goes up over a long run is not measured.
 
-Online GRPO trains on GSM8K against the same server:
+Online GRPO trains on GSM8K, using the same server:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/online.py \
@@ -128,21 +131,21 @@ CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/online.
   --output_dir=/data/checkpoints/qwen4-35b-a3b-gsm8k-grpo
 ```
 
-The release already scores 0.97 to 1 on GSM8K, so only 2 of the 4 steps in its run carried a gradient. Use this
-recipe to check your setup, then point `dataset` at harder problems.
+The release already scores 0.97 to 1 on GSM8K, so only 2 of the 4 steps in its run carried a gradient. Use
+this recipe to verify that your setup works and then point `dataset` at problems that are more difficult.
 
-On vLLM, you can add these to the environment command:
+You can add these to the environment command on vLLM:
 
-- `--routing_replay=recompute` scores the update under the expert picks of the trainer's own scoring pass. The server
-  needs no extra flag.
-- `--routing_replay=rollout` scores it under the server's picks. Start the server with `VLLM_ENABLE_R3=1` too; the
-  run that tested it also had `--max-logprobs 64` in `VLLM_EXTRA_ARGS`.
-- `--rollout_max_answer_tokens=1024` caps the thinking at 3,072 of the 4,096 tokens, which leaves room to answer.
-  The run that tested it also set `rollout_stop_tokens: ["<|im_start|>"]` in the recipe.
+- `--routing_replay=recompute` scores the update with the expert picks of the trainer's own scoring pass. No
+  extra flag is needed on the server.
+- `--routing_replay=rollout` scores the update with the expert picks of the server. You also need to start the
+  server with `VLLM_ENABLE_R3=1`. The run that tested this also had `--max-logprobs 64` in `VLLM_EXTRA_ARGS`.
+- `--rollout_max_answer_tokens=1024` limits the thinking to 3,072 of the 4,096 tokens, leaving room to answer.
+  The run that tested this also set `rollout_stop_tokens: ["<|im_start|>"]` in the recipe.
 
-For environment GRPO on SGLang, stop the vLLM server to free GPU 1 and build the image from your checkout. The SGLang
-image published with Halo 1.3.1 can reuse a wrong recurrent state from its prefix cache on this family, with no
-error. On the host:
+If you're doing environment GRPO on SGLang, stop the vLLM server so that it frees GPU 1, and build the image
+from your checkout. The SGLang image published with Halo 1.3.1 can reuse a wrong recurrent state from its
+prefix cache on this family, and it won't give you an error. On the host:
 
 ```bash
 make build-sglang
@@ -165,19 +168,22 @@ CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/environ
 
 ## Settings that matter
 
-- **`tokenizer_subfolder: tokenizer-compat`.** The release's root tokenizer is remote code and has no chat template.
-  This folder holds the one transformers can load. A save writes it at the checkpoint root.
-- **`text_only_model: true`.** Text SFT needs it for Liger's fused loss, and GRPO does not start without it.
-- **`eos_token`.** Leave it unset. The n-gram history restarts after the checkpoint's own `eos_token_id`, and Halo
-  refuses a run that would change that id.
-- **Chat template.** The compat template adds a "Reasoning effort is set to high." system turn and a think block
-  before every reply. In GRPO the model therefore thinks at length: with a 768-token cap, 14 of 16 episodes ran out
-  of tokens. The recipes allow 4,096.
-- **Exam answers.** Keep the recipe's system prompt, which asks for the final answer alone in `\boxed{}`. Under the
-  environment's own prompt Qwen4 writes out its working, and every reward was 0.
-- **Router balancing.** Set `moe_balancing` yourself. Under the fused loss, `auto` falls back to `none` with a
-  warning. The full recipe uses `bias_update_transient`, which only balances training. The LoRA recipes use `none`.
-- **LoRA targets.** List them, as the recipes do. An adapter on `index_qk_proj` never gets a gradient.
+- **`tokenizer_subfolder: tokenizer-compat`.** The tokenizer at the root of the release is remote code and has
+  no chat template. This subfolder contains the one that transformers can load. When you save a checkpoint,
+  this tokenizer is written to the root of the checkpoint.
+- **`text_only_model: true`.** You need this for Liger's fused loss in text SFT, and GRPO doesn't start
+  without it.
+- **`eos_token`.** Don't set this. The n-gram history restarts after the checkpoint's own `eos_token_id`, and
+  Halo refuses a run that would change this id.
+- **Chat template.** The compat template adds a system turn that says "Reasoning effort is set to high." and a
+  think block before every reply. In GRPO this makes the model think at length. With a 768-token cap, 14 of 16
+  episodes ran out of tokens. The recipes allow 4,096.
+- **Exam answers.** Keep the system prompt in the recipe. It asks for the final answer alone, in `\boxed{}`.
+  With the environment's own prompt, Qwen4 writes out its working, and every reward was 0.
+- **Router balancing.** You need to set `moe_balancing` yourself. With the fused loss, `auto` falls back to
+  `none` with a warning. The full recipe uses `bias_update_transient`, which only balances during training.
+  The recipes for LoRA use `none`.
+- **LoRA targets.** List them, as the recipes do. An adapter on `index_qk_proj` receives no gradient.
 
 ## Limits
 
@@ -211,9 +217,9 @@ halo run reattach-vision-tower --model_id Qwen/Qwen4-35B-A3B \
   --output_dir /data/checkpoints/qwen4-35b-a3b-sft-vl
 ```
 
-Then serve it from the [host](README.md#serve-from-the-host), on this repo's image. Stop a GRPO server first, since
-this one takes the same GPU and port 8000. The rebuilt checkpoint has the compat tokenizer at its root, so it needs
-no `--tokenizer`:
+Once you have it, you can serve it from the [host](README.md#serve-from-the-host), on this repo's image. If
+you have a GRPO server running, stop it first, because this one uses the same GPU and port 8000. The rebuilt
+checkpoint has the compat tokenizer at its root, so you don't need to pass `--tokenizer`:
 
 ```bash
 export VLLM_EXTRA_ARGS="--max-model-len 8192 --limit-mm-per-prompt '{\"image\":0,\"video\":0}'"
@@ -222,8 +228,8 @@ VLLM_TOOL_PARSER=qwen3_xml VLLM_REASONING_PARSER=qwen3 \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 
-This serves text only. No server has answered image requests from a trained Qwen4 checkpoint. An image run saves the
-whole model's adapter, so its merge needs no reattach.
+This serves text only. No server has answered image requests from a trained Qwen4 checkpoint. If you train on
+images, the run saves the whole model's adapter, so no reattach is needed for its merge.
 
 ## Reference
 

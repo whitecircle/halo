@@ -1,8 +1,8 @@
 # Online SDPG
 
-Self-Distilled Policy Gradient ([arXiv:2606.04036](https://arxiv.org/abs/2606.04036)) is [Online GRPO (RLVR)](../grpo/online.md) with a privileged-teacher distillation term added. At each step, the same policy is rerun under `no_grad` in eval mode with a hint that reveals the gold answer, and the student is distilled toward the next-token distribution of this teacher: `L = L_GRPO + beta(k)·L_OPD`. `DistributedSDPGTrainer` (`halo/trainers/distillation/sdpg.py`) subclasses the online trainer, so vLLM server rollouts, NCCL weight sync, EP/TP/ETP, the LoRA rules and `balance_rank_tokens` ([Rank balance](../async-grpo/performance.md#rank-balance)) all carry over.
+Self-Distilled Policy Gradient ([arXiv:2606.04036](https://arxiv.org/abs/2606.04036)) is [Online GRPO (RLVR)](../grpo/online.md) with a privileged-teacher distillation term added. At each step, the same policy is run again under `no_grad` in eval mode, with a hint that reveals the gold answer. The student is then distilled toward the next-token distribution of this teacher, so the loss is `L = L_GRPO + beta(k)·L_OPD`. `DistributedSDPGTrainer` (`halo/trainers/distillation/sdpg.py`) subclasses the online trainer, so vLLM server rollouts, NCCL weight sync, EP/TP/ETP, the LoRA rules and `balance_rank_tokens` ([Rank balance](../async-grpo/performance.md#rank-balance)) all carry over.
 
-Use it when you have a verifiable answer and the policy solves too few prompts for GRPO's group signal alone. At `sdpg_beta_base: 0` the trainer is plain online GRPO. For a fixed dataset rather than live rollouts, use [self-distillation](self-distillation.md). The engine, model families and parallelism axes are the same as [Online GRPO](../grpo/online.md): vLLM only, with CP and PP refused. `packed_microbatch_tokens` does not carry over ([Refusals](#refusals)).
+Use it when you have a verifiable answer and the policy solves too few prompts for GRPO's group signal alone. At `sdpg_beta_base: 0` you get plain online GRPO. If you have a fixed dataset instead of live rollouts, use [self-distillation](self-distillation.md). The engine, model families and parallelism axes are the same as [Online GRPO](../grpo/online.md): vLLM only, with CP and PP refused. `packed_microbatch_tokens` does not carry over ([Refusals](#refusals)).
 
 ## Configuration
 
@@ -22,8 +22,8 @@ On one RTX 5070 Ti, the chunked term adds 2.85 GiB at the peak of a loss step at
 
 ## Refusals
 
-- **`packed_microbatch_tokens`**: a packed slot cannot pair the student's per-row logits with the teacher pass ([Packed micro-batches](../async-grpo/performance.md#packed-micro-batches)).
-- **`moe_backend: mok`** with a non-zero `sdpg_beta_base` and a `sdpg_hint_template` that names `{answer}`, as the default does. MoK sizes its buffers once from the declared row length, and no field bounds the answer the template inserts into every teacher row ([Mixture-of-Kittens backend](../../parallelism/expert-parallelism.md#mixture-of-kittens-backend)).
+- **`packed_microbatch_tokens`**: the student's per-row logits can't be paired with the teacher pass on a packed slot ([Packed micro-batches](../async-grpo/performance.md#packed-micro-batches)).
+- **`moe_backend: mok`** with a non-zero `sdpg_beta_base` and a `sdpg_hint_template` that contains `{answer}`, like the default one. MoK sizes its buffers once, based on the declared row length, and there is no field that bounds the answer that the template inserts into every teacher row ([Mixture-of-Kittens backend](../../parallelism/expert-parallelism.md#mixture-of-kittens-backend)).
 
 ## Launch
 
@@ -58,13 +58,13 @@ Before the real run, run a three-step smoke against a live server: take one of t
 
 ## What to watch
 
-SDPG logs two additional keys on top of the online-GRPO ones: `opd_beta`, the live coefficient (prefixed `eval_` under evaluation), and `opd_loss`. A finite `opd_loss` and a non-zero `opd_beta` indicate a healthy run.
+On top of the online-GRPO keys, SDPG logs two extra ones: `opd_beta`, which is the live coefficient (and is prefixed `eval_` under evaluation), and `opd_loss`. The run looks healthy if `opd_loss` is finite and `opd_beta` is non-zero.
 
-Under evaluation, `opd_loss` uses only the split's own rows. The rest is TRL's online eval, which generates the last round's padding prompts and counts them as regular prompts for the GRPO term and its reward, length, KL and clamp metrics ([Online GRPO → What to watch](../grpo/online.md#what-to-watch)).
+Under evaluation, `opd_loss` is computed on the split's own rows only. The rest is TRL's online eval, which runs generation on the last round's padding prompts. It counts those as regular prompts for the GRPO term and its reward, length, KL and clamp metrics ([Online GRPO → What to watch](../grpo/online.md#what-to-watch)).
 
-- `opd_loss` is exactly 0 under `opd_positive_advantage_only: true` when no rollout in the batch earned a positive advantage, because the gate then masks every token. Expect this on easy or fully failed batches. If it is persistent, the verifier never separates a group.
-- If you get an OOM that the online trainer did not, the extra memory is the second logits plane. With `use_chunked_grpo_logprobs: false`, OPD reads the student's `[B, C, V]` completion logits off the GRPO loss forward, and the no-grad teacher forward on the prompt+hint+completion sequence builds a second `[B, C, V]` plane, so the step holds both. The divergence itself runs in chunks ([memory](README.md)). Construction accounts for the teacher's plane alongside GRPO's while `sdpg_beta_base` is non-zero ([the logits plane](../async-grpo/performance.md#the-logits-plane)). Set `use_chunked_grpo_logprobs: true` to avoid both planes ([Chunked OPD term](#chunked-opd-term)).
-- A missing-answer warning means a row has a blank answer, so it gets no hint and distills toward an unprivileged teacher. Fix the `answer_field` mapping.
+- `opd_loss` is exactly 0 when `opd_positive_advantage_only: true` and no rollout in the batch got a positive advantage, because the gate then masks out every token. This is normal for easy or fully failed batches. If it is persistent, the verifier never separates a group.
+- If you get an OOM that you do not get with the online trainer, the extra memory is the second logits plane. With `use_chunked_grpo_logprobs: false`, OPD reads the student's `[B, C, V]` completion logits off the GRPO loss forward, and the no-grad teacher forward on the prompt+hint+completion sequence creates a second `[B, C, V]` plane, so both are live during the step. The divergence computation itself is chunked ([memory](README.md)). Construction accounts for the teacher's plane in addition to the GRPO one while `sdpg_beta_base` is non-zero ([the logits plane](../async-grpo/performance.md#the-logits-plane)). Set `use_chunked_grpo_logprobs: true` to avoid both planes ([Chunked OPD term](#chunked-opd-term)).
+- If you see a missing-answer warning, there is a row with a blank answer. This row gets no hint, so it distills toward an unprivileged teacher. Fix the `answer_field` mapping.
 
 TRL's `use_liger_kernel` is off, as on every online GRPO run ([Forced and refused settings](../grpo/online.md#forced-and-refused-settings)).
 

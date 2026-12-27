@@ -27,10 +27,10 @@ SDPG's OPD term ([Chunked OPD term](online-sdpg.md#chunked-opd-term)).
 
 ## Dataset
 
-Teacher distillation and self-distillation both read the SFT conversation format under `conversation_field`, which defaults to `messages` for teacher distillation and `prompt` for self-distillation. Set it to match your data.
+Teacher distillation and self-distillation expect rows in the SFT conversation format. The column they read is set by `conversation_field`, which is `messages` by default for teacher distillation and `prompt` for self-distillation. Set it to match your data.
 
 ```jsonl
 {"messages": [{"role": "user", "content": "Explain gravity."}, {"role": "assistant", "content": "Gravity is a fundamental force..."}]}
 ```
 
-Self-distillation also reads a gold-answer column (`sdpg_answer_field`, default `answer`) to build the teacher's hint. Online SDPG reads the online-GRPO `{"prompt", "answer"}` format, where the answer feeds both the verifier reward and the hint.
+Self-distillation also reads a column with the gold answer (`sdpg_answer_field`, default `answer`), and it uses that to build the hint for the teacher. For online SDPG, the format is the same as for online GRPO, `{"prompt", "answer"}`. There the answer is used both for the verifier reward and for the hint.

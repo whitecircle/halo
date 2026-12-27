@@ -32,9 +32,9 @@ Measured at EP8 on eight B300s:
 | DPO | no recipe | no recipe | 3,004 |
 | Offline GRPO | not recorded | 169–179 GB | 1,004 on H200 |
 
-Lightning's full fine-tune reserves 55–60 GB. Its DPO run used the most memory of its recipes, up to 89 GiB on one GPU.
-More measurements: [Super VL](../../agent-docs/models/nemotron-h.md#memory) ↗,
-[Lightning](../../agent-docs/models/nemotron-h.md#lightning) ↗.
+Lightning's full fine-tune reserves 55–60 GB. DPO was the most memory-hungry of its recipes, and used up to 89
+GiB on one GPU. See [Super VL](../../agent-docs/models/nemotron-h.md#memory) ↗ and
+[Lightning](../../agent-docs/models/nemotron-h.md#lightning) ↗ for more measurements.
 
 ## Recipes
 
@@ -57,21 +57,22 @@ halo launch sft examples/sft/nemotron_h/nemotron-3.5-super-vl-ep8-full.yaml -n 8
   --output_dir=/data/checkpoints/nemotron-super-frozen-experts
 ```
 
-The run with frozen experts reserved 283 GB on its top GPU, and so did a full fine-tune at `--max_length=32000`. The
-driver reports 287.4 GB on a B300, so treat those lengths as the limit.
+A full fine-tune at `--max_length=32000` reserved 283 GB on its top GPU, and so did the run with frozen
+experts above. The driver reports 287.4 GB per B300, so treat those lengths as the limit.
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+Add one of these to your full fine-tune command. If it already sets a flag, the new value is used.
 
 - Pure ETP8, to shard every expert instead of placing whole experts:
   `--expert_parallel_size=1 --expert_tensor_parallel_size=8`
-- EP4 + ETP2, a 4-way expert split: `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
+- EP4 + ETP2, to do a 4-way split of the experts:
+  `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
 
-Both modes pass GPU tests on tiny models only. EP4 alone on eight GPUs is rejected at startup.
+These two modes have passed GPU tests on tiny models only. EP4 by itself on eight GPUs is rejected at startup.
 
-On two 8-GPU machines, pipeline parallelism puts half of Super VL's text model on each. Run this on both, changing
-only `NODE_RANK` ([Clusters](../clusters.md#the-launch-pattern)):
+On two 8-GPU machines, pipeline parallelism splits the text model of Super VL in half across the two machines.
+Run this on both machines, changing only `NODE_RANK` ([Clusters](../clusters.md#the-launch-pattern)):
 
 ```bash
 torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
@@ -82,9 +83,11 @@ torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
   --output_dir=/data/checkpoints/nemotron-super-pp2
 ```
 
-This layout ran 13 steps at 2,394 tok/s per GPU and peaked at 100.9 GiB, with gradient checkpointing on. With it off,
-the first step runs out of memory. If each machine writes to its own disk, merge the two directories before loading
-the save ([Checkpoints](../checkpoints.md#per-node-pp-saves)).
+With gradient checkpointing on, this layout ran 13 steps at 2,394 tok/s per GPU, and memory peaked at 100.9
+GiB. Without it, you run out of memory on the first step.
+
+If the machines write to their own disks, you have to merge the two directories before you can load the save
+([Checkpoints](../checkpoints.md#per-node-pp-saves)).
 
 ### LoRA
 
@@ -95,10 +98,13 @@ halo launch sft examples/sft/nemotron_h/nemotron-3.5-lightning-ep8-lora.yaml -n 
   --output_dir=/data/checkpoints/nemotron-lightning-lora
 ```
 
-The recipes' `lora_target_modules` cover attention, the Mamba projections and the experts. Every save is a full
-checkpoint with the adapters folded in, 251 GB on Super VL and about 59 GiB on Lightning, so raise `save_steps` if disk
-is tight. Keep `merge_expert_lora_on_save: true`. `merge-peft-adapters` refuses expert adapters on this family, so
-without the flag the run can't be exported.
+The `lora_target_modules` in the recipes cover attention, the Mamba projections and the experts.
+
+Every save is a full checkpoint with the LoRA adapters merged in. That's 251 GB on Super VL and about 59 GiB
+on Lightning. If you're running low on disk space, save less often with a larger `save_steps`.
+
+Keep `merge_expert_lora_on_save: true`. `merge-peft-adapters` refuses expert adapters on this family, so
+without this flag you can't export the run.
 
 ### MTP head
 
@@ -152,14 +158,15 @@ halo launch dpo examples/preference/nemotron_h/dpo-nemotron-3.5-lightning-tulu3-
   --output_dir=/data/checkpoints/nemotron-lightning-dpo
 ```
 
-DPO and KTO take text rows and need `precompute_ref_log_probs: true`, which the DPO recipe sets. Without it, every GPU
-would hold a whole frozen reference model. See [Preference](../training-methods/preference.md) for the methods.
+DPO and KTO work on text rows and require `precompute_ref_log_probs: true`, which the DPO recipe sets.
+Otherwise every GPU would need to hold a whole frozen reference model.
+[Preference](../training-methods/preference.md) describes the methods.
 
 ### GRPO
 
-Nemotron 3.5 can't train with online or async GRPO ([Limits](#limits)), so use
-[Offline GRPO](../training-methods/offline-grpo.md) instead, which trains on pre-generated, scored
-completions and doesn't need a server. Copy the recipe for your model:
+Nemotron 3.5 can't be trained with online or async GRPO ([Limits](#limits)), so use
+[Offline GRPO](../training-methods/offline-grpo.md) instead. It trains on pre-generated, scored
+completions and does not require a server. Copy the recipe for your model:
 
 ```bash
 cp examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml nemotron-super-grpo.yaml
@@ -183,36 +190,38 @@ Pick prompts the model gets wrong some of the time. Lightning answered most GSM8
 
 ## Settings that matter
 
-- **Gradient checkpointing.** Leave it on for Super VL. Without it, a token takes about 66 MB by arithmetic, so a GPU
-  holds about 1,650 tokens.
-- **Speed.** The Mamba scan is the bottleneck. Mamba layers account for 64.8% of Super VL's forward and backward and
-  58.0% of Lightning's. Throughput doesn't change with length, but rows of many short documents are slower to scan.
-- **Attention.** Leave `attn_implementation` unset. FA4 runs the text model and the vision tower on B300. On H200, SFT
-  takes FA3, and the preference and offline GRPO scripts take SDPA.
-- **Pad token.** The tokenizer's own pad is its EOS, so the recipes set `pad_token: <unk>` to keep the export's
-  config equal to the release's.
-- **Chat template.** The hub template renders an assistant turn with no reasoning as `<think></think>` and then
-  its text, so the empty block is part of the completion you train on.
-- **Router balancing.** `auto` selects `bias_update`, which trains the bias on the router itself and
-  saves it in every checkpoint.
-- **LoRA.** `lora_r` must be a multiple of 8 for the expert adapters. Leave `conv1d` out of the
-  targets, since the mixer reads its weight directly.
+- **Gradient checkpointing.** This should stay on for Super VL. By arithmetic, you need about 66 MB per token
+  without it, which means that a GPU can hold about 1,650 tokens.
+- **Speed.** The Mamba scan is the bottleneck. Mamba layers take up 64.8% of Super VL's forward and backward
+  and 58.0% of Lightning's. Throughput doesn't change with length, but rows of many short documents are slower
+  to scan.
+- **Attention.** Don't set `attn_implementation`. On B300, FA4 runs for the text model and the vision tower.
+  On H200, SFT uses FA3 and the preference and offline GRPO scripts use SDPA.
+- **Pad token.** The tokenizer's pad token is the same as its EOS token, so the recipes set `pad_token: <unk>`
+  to keep the exported config equal to the release's.
+- **Chat template.** The hub template renders an assistant turn that has no reasoning as `<think></think>`
+  followed by its text, so the empty block is part of the completion that you train on.
+- **Router balancing.** `auto` picks `bias_update`, which trains the bias on the router itself and saves it in
+  every checkpoint.
+- **LoRA.** The expert adapters need `lora_r` to be a multiple of 8. Don't target `conv1d`, because
+  the mixer reads its weight directly.
 
 ## Limits
 
-- There is no CP, TP or HSDP, since the Mamba scan runs along the sequence axis and attention is 0.24% of
-  Super VL's parameters.
-- Online RL is not supported. Both engines serve the releases, but no update into either is validated, so Halo
-  refuses weight sync at startup.
-- Pipeline parallelism takes the text model only, without adapters. ETP refuses expert adapters.
-- DPO and KTO refuse image rows. SMPO takes them, on tiny-model tests only.
-- On Super VL, `trust_remote_code: true` is refused at load, because the hub's modeling file ignores document
-  boundaries. Leave it unset.
-- `save_sharded_ep` and `merge-ep-shards` are refused. Gathered saves stream one layer at a time.
+- The Mamba scan runs along the sequence axis and attention is 0.24% of Super VL's parameters, so there is no
+  CP, TP or HSDP.
+- Online RL is not supported. Both engines can serve the releases, but Halo refuses weight sync at startup,
+  because no update into either has been validated.
+- Pipeline parallelism only works on the text model, and without adapters. ETP refuses expert adapters.
+- DPO and KTO refuse image rows. SMPO accepts them, but this has only been tested on tiny models.
+- On Super VL, don't set `trust_remote_code: true`. The modeling file on the hub ignores document boundaries,
+  so the setting is refused at load.
+- `save_sharded_ep` and `merge-ep-shards` are refused. Halo streams the gathered save one layer at a time.
 
 ## Export and serve
 
-Lightning serves as saved. To serve Super VL's text-only export, put its vision tower back first:
+Lightning can be served as it is saved. To serve Super VL's text-only export, put the vision tower
+back first:
 
 ```bash
 halo run reattach-vision-tower --input_dir /data/checkpoints/nemotron-super-sft/checkpoint-<step> \
@@ -220,12 +229,12 @@ halo run reattach-vision-tower --input_dir /data/checkpoints/nemotron-super-sft/
   --output_dir /data/checkpoints/nemotron-super-sft-vl
 ```
 
-The command also copies the release's MTP head, unless the run trained one. An image run's save already holds the
-tower, so skip this step for it. You can smoke-test the text-only and Lightning saves with `AutoModelForCausalLM`
-([snippet](README.md#smoke-test-a-checkpoint)).
+The command also copies the MTP head of the release, unless the run trained one. For an image run you can skip
+this step, since the save from the image run already contains the tower. You can use `AutoModelForCausalLM` to
+smoke-test the text-only and Lightning saves ([snippet](README.md#smoke-test-a-checkpoint)).
 
-Serve from the [host](README.md#serve-from-the-host) with vLLM on port 8000. For Lightning, set `VLLM_MODEL` to
-`/data/checkpoints/nemotron-lightning-sft/checkpoint-<step>`:
+Serve the model from the [host](README.md#serve-from-the-host) using vLLM on port 8000. If you're serving
+Lightning, set `VLLM_MODEL` to `/data/checkpoints/nemotron-lightning-sft/checkpoint-<step>`:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/nemotron-super-sft-vl VLLM_CUDA_DEVICES=0,1 VLLM_TP=2 VLLM_TRUST_REMOTE_CODE=1 \
@@ -241,12 +250,13 @@ SGLANG_TRUST_REMOTE_CODE=1 SGLANG_TOOL_PARSER=qwen3_coder SGLANG_REASONING_PARSE
   docker compose -f docker-compose.sglang.yml up -d sglang-server
 ```
 
-To draft with the MTP head on vLLM, set `VLLM_SPECULATIVE_CONFIG='{"method":"mtp","num_speculative_tokens":1}'`
-and `VLLM_PREFIX_CACHING_FLAG=--no-enable-prefix-caching` in its command. The checkpoint must hold a head, or vLLM
-exits at load. A Lightning save holds one only if its run trained it.
+To use the MTP head for drafting with vLLM, set
+`VLLM_SPECULATIVE_CONFIG='{"method":"mtp","num_speculative_tokens":1}'` and
+`VLLM_PREFIX_CACHING_FLAG=--no-enable-prefix-caching` in its command. The checkpoint must contain a head, or
+vLLM exits at load. A Lightning save only has one if its run trained it.
 
-Don't copy the model card's `--mamba-ssm-dtype` flags onto these images, because they are for the card's dedicated
-image.
+Don't copy the model card's `--mamba-ssm-dtype` flags over to these images. Those flags are for the card's
+dedicated image.
 
 ## Reference
 

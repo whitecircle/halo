@@ -33,13 +33,13 @@ environment_kwargs:
 | `tool_budgets` | `{}` | Per-tool episode caps, `{tool: cap}`; `0` disables a tool, an over-cap call is refused as a tool error |
 | `search_backend` | auto | `react_search` only: the `web_search` backend, named and validated as on [`qa_search`](../tasks/qa-benchmarks.md#configuration) |
 
-The [common knobs](../README.md#common-knobs) apply too. The native protocol's `no_tool_use_penalty`, `turn_overflow_penalty` and `length_cutoff_penalty` raise `TypeError` here.
+The [common knobs](../README.md#common-knobs) also apply here, but the native protocol's `no_tool_use_penalty`, `turn_overflow_penalty` and `length_cutoff_penalty` raise a `TypeError`.
 
 ## Tools
 
-- `calculate` evaluates one `expression` of restricted arithmetic and math functions.
-- `python` is the in-process restricted REPL, with imports blocked. With `HALO_SANDBOX_REPL=1`, which `--halo-rollout-backend modal` sets, it runs on the [sandbox](../sandbox.md#modal) backend instead.
-- `web_search` takes a `query` and an optional `max_results` (default 5).
+- `calculate` evaluates one `expression`, which can use restricted arithmetic and math functions.
+- `python` is the in-process restricted REPL (imports are blocked). If `HALO_SANDBOX_REPL=1` is set, as `--halo-rollout-backend modal` does, the python tool runs on the [sandbox](../sandbox.md#modal) backend instead.
+- `web_search` takes a `query` and an optional `max_results`, which defaults to 5.
 
 ## Reward
 
@@ -53,15 +53,15 @@ Per-turn shaping is logged as `reward/turn_shaping`. The Thought adds `+thought_
 
 ### Refused and unproductive turns
 
-- An `Action:` that names an unregistered tool is a tool error, and the observation lists the tools that do exist. The turn trains only on a negative advantage ([Untrainable turns](../../objective.md#untrainable-turns)).
-- An `Action:` whose arguments do not bind ([Argument binding](native-tool-use.md#argument-binding)), or whose tool is past its `tool_budgets` cap, is refused without running. It is charged `tool_error_penalty` and spends no budget, and the turn trains only on a negative advantage. A cap of `0` disables the tool, and its turn stays trainable.
-- A call that ends on a sandbox fault is charged by the fault's class and ends the episode ([Sandbox faults](../sandbox.md#sandbox-faults)).
-- A cut or empty turn is neither executed nor graded. It gets a nudge message and a retry ([Unproductive turns](../../episodes.md#unproductive-turns)), and trains only on a negative advantage.
-- Text with neither an Action nor a Final Answer gets the format hint and stays trainable.
+- If an `Action:` names a tool that is not registered, that is a tool error, and the observation lists the tools that do exist. The turn trains only on a negative advantage ([Untrainable turns](../../objective.md#untrainable-turns)).
+- If the arguments of an `Action:` do not bind ([Argument binding](native-tool-use.md#argument-binding)), or the tool is over its `tool_budgets` cap, the call is refused and nothing is run. It is charged `tool_error_penalty` and uses no budget. The turn trains only on a negative advantage. If you set a cap of `0`, the tool is disabled, but the turn is still trainable.
+- If a call ends on a sandbox fault, the charge is determined by the fault's class and the episode ends ([Sandbox faults](../sandbox.md#sandbox-faults)).
+- If a turn is cut or empty, it is not run or graded. It gets a nudge message and is retried ([Unproductive turns](../../episodes.md#unproductive-turns)). The turn trains only on a negative advantage.
+- If the text has neither an Action nor a Final Answer, it gets the format hint and the turn is still trainable.
 
 ## Dataset
 
-`{"prompt": str | list[dict], "answer": str | number}`; the `answer` column is required (`requires_answer`). Strip dataset markup from `answer` during preparation ([answer grading](../tasks/qa-benchmarks.md#reward)).
+`{"prompt": str | list[dict], "answer": str | number}` is the expected format, and the `answer` column is required (`requires_answer`). Strip any dataset markup from `answer` when you prepare the data ([answer grading](../tasks/qa-benchmarks.md#reward)).
 
 ## Evaluation
 
@@ -76,7 +76,7 @@ python scripts/environments/inference/eval_env.py \
 
 ## From Python
 
-`answer_validator` is a callable, so only the Python path sets it. A YAML string raises.
+`answer_validator` is a callable, so you can only set it from Python. A YAML string raises.
 
 ```python
 from halo.environments.protocols.react import build_react_math_environment

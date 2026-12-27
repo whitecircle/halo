@@ -47,18 +47,17 @@ The rubric and the reply shape follow, untagged.
 
 ### Views
 
-- **`final`**: the recorded final answer ([What a scorer reads](README.md#what-a-scorer-reads)). On the online arm it is the completion's last assistant text, or none if that turn holds only calls or blank text. Without a final answer, the judge sees `(The episode ended without a final answer.)` and the last assistant turn.
-- **`full`**: every turn after the prompt, numbered (`[3] assistant`). Reasoning is in `<reasoning>`, and each result is under `[4] tool name (call id)`. Each call is `→ name (call id)` with its arguments verbatim on the lines below: `key: value`, a multi-line value under `key:`, and arguments that are not a JSON object on a line of their own.
-- **`digest`**: `full` with each item cut to its head, or to its head and tail for a tool result, then `Final answer:` whole.
+- **`final`**: the final answer as recorded ([What a scorer reads](README.md#what-a-scorer-reads)). On the online arm this is the last assistant text in the completion, or none if that turn holds only calls or blank text. If there is no final answer, the judge gets `(The episode ended without a final answer.)` and the last assistant turn.
+- **`full`**: every turn after the prompt, numbered (`[3] assistant`). The reasoning goes in `<reasoning>`, and each result goes under `[4] tool name (call id)`. A call is shown as `→ name (call id)`, and its arguments follow verbatim on the lines below it: `key: value`, a multi-line value below `key:`, and arguments that are not a JSON object on a line of their own.
+- **`digest`**: the same as `full`, but each item is cut to its head, or to its head and tail for a tool result. The `Final answer:` comes after that and is given whole.
 
-A turn header (`full` and `digest`) notes a reasoning cap hit, an engine cut, an empty turn, or calls that are all
-unknown or refused.
+In the `full` and `digest` views, a turn header flags when a reasoning cap was hit, when the engine cut the turn, when the turn was empty, or when its calls were all unknown or refused.
 
-A turn cut mid-call shows the call as `→ name (call id; cut by the engine before the turn closed; never run)`. Its arguments are the policy's own text when the rollout decodes it, or the parser's salvage otherwise. The rollout decodes it on vLLM with thinking off, or under a reasoning cap whose close marker is one token, in training and in eval alike ([Cut tool calls](../../async-grpo/monitoring.md#cut-tool-calls)). A veto may quote such a call.
+A turn that was cut off mid-call shows that call as `→ name (call id; cut by the engine before the turn closed; never run)`. The arguments shown are the policy's own text if the rollout decodes it, or the parser's salvage otherwise. The rollout decodes it on vLLM with thinking off, or under a reasoning cap whose close marker is a single token, in training and in eval alike ([Cut tool calls](../../async-grpo/monitoring.md#cut-tool-calls)). A veto may quote such a call.
 
-A call the environment refused unrun (past its budget, malformed, a mislabelled program, an unknown tool) is marked `→ name (call id; refused unrun; never run)`. Its arguments can still be quoted, like a cut call's, and a check's own wording says whether a refused call counts. A call to a disabled tool is not marked refused.
+When the environment refuses a call without running it, the call is marked `→ name (call id; refused unrun; never run)`. A call is refused this way when it is past its budget or malformed, when its program is mislabelled, or when it names an unknown tool. Its arguments can still be quoted, like those of a cut call, and a check's own wording says whether a refused call counts. A call to a disabled tool is not marked as refused.
 
-An environment's own note on a call (`Message.call_notes`, by call id) comes after these marks. The code contests environment uses one to say where the [scratchpad budget ran out](../../async-grpo/environments/tasks/code-contests/reward.md#audit-judge).
+An environment's own note on a call (`Message.call_notes`, keyed by call id) appears after these marks. The code contests environment uses one to say where the [scratchpad budget ran out](../../async-grpo/environments/tasks/code-contests/reward.md#audit-judge).
 
 ### The length cut
 
@@ -71,7 +70,9 @@ The reference is cut the same way. The renderers are in `halo/rewards/samples.py
 
 ## Requests
 
-The grading prompt goes to `base_url` for every scored completion and eval sample. `base_url` defaults to OpenRouter, and a loopback `base_url` keeps the prompt on the machine. Under `full` and `digest`, the prompt includes the policy's reasoning (unless `include_reasoning: false`) and the tool results. Only text is sent, so image parts in messages are dropped. If you use a keyless server on another host, you still need to set `api_key_env` to a variable holding some value, since an empty one is refused. [Probe and retries](README.md#probe-and-retries) says which nodes send the requests. On the environment arm, the judge's time counts against the episode's deadline ([Settlement](README.md#settlement)).
+The grading prompt is sent to `base_url` for every scored completion and eval sample. By default that is OpenRouter, but if you set it to a loopback address, the prompt stays on the machine. In the `full` and `digest` views, the prompt includes the policy's reasoning (unless `include_reasoning: false`) and the tool results. Image parts in the messages are dropped, because only text is sent.
+
+If you use a keyless server on a different host, you still have to set `api_key_env` to a variable that holds some value, because an empty one is refused. [Probe and retries](README.md#probe-and-retries) explains which nodes send the requests. On the environment arm, the time the judge takes counts against the episode's deadline ([Settlement](README.md#settlement)).
 
 A reply that is missing a requirement or check, scores one with a non-finite number, gives a non-boolean `fired`, or is cut at `max_tokens` (including reasoning) is unparseable. It gives no verdict, and the error names the `finish_reason`. A score outside `0..scale` is clamped. A failed request or prompt build logs one warning per completion. An unparseable reply logs no warning and shows up only in `judge/<name>/scored` and, on the environment arm, in the episode's invalid reason.
 
@@ -98,9 +99,9 @@ rewards:
 
 ### Evidence
 
-A fired check must quote one to three lines, and one matching quote is enough. A flag without a counting quote is dropped and counted in `judge/<name>/unsupported_flags`.
+A fired check must quote one to three lines, and it is enough for one of the quotes to match. If a flag has no counting quote, it is dropped and counted in `judge/<name>/unsupported_flags`.
 
-A check with `unless` does not fire where the environment establishes that episode fact, regardless of the judge's answer. The environment can decide the fact exactly, so the exemption is not left to the judge. A veto check there neither applies the veto nor adds a penalty. The dropped flag is counted in `judge/<name>/exempted_flags`. An environment declares the facts it establishes, and a check that names another fact raises at construction.
+A check with an `unless` does not fire when the environment establishes that episode fact, regardless of the judge's answer. The environment can decide the fact exactly, so the exemption is not left to the judge. In that case a veto check does not apply its veto and does not add a penalty. The flag is dropped and counted in `judge/<name>/exempted_flags`. An environment declares the facts it establishes, and a check that names any other fact raises at construction.
 
 - **Sources:** a quote comes from the policy's actions as the term's `view` shows them (`render_actions`): its visible text, its tool-call arguments as their lines show them, key included, and the results. A cut or refused call's arguments count too. Under `final` the source is the answer, or the last assistant text if there is none. Reasoning is not a source, because a veto on a thought would teach the policy to hide it. Neither are environment notes (headers, flags and nudges).
 - **Match:** a quote matches a whitespace-folded span of that text, both read as the prompt shows them, so a quoted tag matches with or without its escape. A quote of four or more words also matches when, case aside, its words appear in order in one place, first and last words included. Up to a fifth of the words may be missing there, and one always may.
@@ -108,11 +109,10 @@ A check with `unless` does not fire where the environment establishes that episo
 
 ### What a fired check costs
 
-- A fired `veto: true` check zeroes `reward/objective` and every other positive component, while the penalties
-  stand.
-- A term's score is the weighted fired fraction of its checks. A non-veto check at weight `0` is logged but does not contribute to the score. A veto check only counts if given a weight, and its weight is a penalty added on top of the gate, since a vetoed failure has no credit to lose beyond its bonuses.
-- The term's `weight` must be `<= 0`. The default `0` logs flags without a penalty, and a negative weight turns them into a penalty.
-- `on_error` defaults to `neutral`, so a judge outage leaves the environment's grade standing.
+- With a fired `veto: true` check, `reward/objective` and every other positive component are set to zero, while the penalties are left as they are.
+- The score of a term is the weighted fraction of its checks that fired. A non-veto check with a weight of `0` is logged but does not contribute to the score. A veto check only contributes if it is given a weight, and that weight is a penalty added on top of the gate, since a vetoed failure has no credit to lose beyond its bonuses.
+- The `weight` of a term must be `<= 0`. The default value of `0` logs the flags without a penalty, and a negative weight turns them into a penalty.
+- The default value of `on_error` is `neutral`, so a judge outage leaves the environment's grade standing.
 
 ### Where it runs
 

@@ -50,9 +50,9 @@ halo launch sft examples/sft/qwen4_exp/qwen3.8-flash-next-ep8-lora.yaml -n 8 \
   --output_dir=/data/checkpoints/qwen3.8-flash-next-lora
 ```
 
-The recipe adapts attention, the GatedDeltaNet projections and the routed experts. Keep its
-`merge_expert_lora_on_save: true`, which writes a merged checkpoint at every save. Without it the run saves an
-adapter with an expert half that no tool can fold into this multimodal base.
+The recipe trains LoRA on the attention, the GatedDeltaNet projections and the routed experts. Keep its
+`merge_expert_lora_on_save: true`, which makes the run write a merged checkpoint at every save. Without it,
+you get an adapter whose expert half no tool can merge into this multimodal base.
 
 ### GRPO
 
@@ -83,15 +83,15 @@ DIST_NCCL_TIMEOUT_MINUTES=60 halo launch grpo/environmental flash-next-grpo.yaml
   --output_dir=/data/checkpoints/qwen3.8-flash-next-grpo
 ```
 
-The run trains the whole multimodal model. Leave `text_only_model` out, because a text tower's weight names would
-match nothing on the server. The weight push into vLLM and SGLang is checked on tiny models only, and no SGLang
-recipe ships.
+The run trains the whole multimodal model. Do not set `text_only_model`, because the weight names of a text
+tower would match nothing on the server. The weight push into vLLM and SGLang has only been checked on tiny
+models, and no SGLang recipe ships.
 
 ### Pipeline parallelism on two nodes
 
-Each node runs one stage with EP8 inside it. The first stage peaked at about 124 GB per GPU and the second at 84 GB,
-so use this layout when one node runs short of memory. Start it on both nodes, as in
-[Clusters](../clusters.md#the-launch-pattern):
+Here each node runs one stage, with EP8 inside the stage. The first stage used about 124 GB per GPU at its
+peak and the second used 84 GB, so use this layout when you are short on memory on a single node. Start it on
+both nodes, as described in [Clusters](../clusters.md#the-launch-pattern):
 
 ```bash
 torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
@@ -102,40 +102,47 @@ torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
   --output_dir=/data/checkpoints/qwen3.8-flash-next-pp2-ep8
 ```
 
-The eight microbatches take the place of gradient accumulation, and the eval batch must equal the train batch.
-Leave gradient checkpointing on: without it, the first step ran out of memory. If the nodes do not share storage,
-set `DIST_SHARED_FILESYSTEM=0` on both, or the run stops at startup. Then merge their directories before loading the
-result ([Per-node PP saves](../checkpoints.md#per-node-pp-saves)).
+The eight microbatches replace gradient accumulation, and the eval batch has to be the same size as the train
+batch. Leave gradient checkpointing on, because the first step ran out of memory without it.
+
+If the nodes do not have shared storage, you need to set `DIST_SHARED_FILESYSTEM=0` on both or the run stops
+at startup. You then have to merge their directories together before loading the result
+([Per-node PP saves](../checkpoints.md#per-node-pp-saves)).
 
 ## Settings that matter
 
-- **`text_only_model: true`.** SFT needs it for Liger's fused loss, which avoids a logits plane over the 248k
-  vocabulary. The save then holds the text tower alone, with no vision tower and no `mtp.*` head.
-- **`eos_token`.** Leave it unset. The n-gram history restarts after the checkpoint's own `eos_token_id`, so a
-  run that would change that id stops at startup.
-- **Router balancing.** Set `moe_balancing` yourself. Under the fused loss, `auto` falls back to `none` with a
-  warning. The full recipe uses `bias_update_transient`, which only balances training, so near-tied expert picks can
-  differ between trainer and server. LoRA and pipeline runs use `none`.
-- **Attention.** Keep `attn_implementation: sdpa`. Halo runs its own block-sparse kernel on the sparse layers,
-  which made the LoRA recipe 1.57 times as fast on eight B300s. `full_determinism` takes the slower tiled path.
-- **LoRA targets.** List them, as the recipe does. An adapter on `index_qk_proj` never gets a gradient, and one on
-  the n-gram layer's `conv1d` raises.
-- **Chat template.** The SFT recipes pin `qwen3-multiturn.jinja`, which drops system turns and writes no think
-  block. Serve under the same template.
+- **`text_only_model: true`.** SFT needs this for Liger's fused loss, which avoids a logits plane over the
+  248k vocabulary. The save then only contains the text tower, with no vision tower and no `mtp.*` head.
+- **`eos_token`.** Do not set this. The n-gram history restarts after the `eos_token_id` in the checkpoint, so
+  if you were to change this id, the run would stop at startup.
+- **Router balancing.** Set `moe_balancing` yourself. If you use the fused loss, `auto` falls back to `none`
+  with a warning. The full recipe uses `bias_update_transient`, which only applies to training and so can lead
+  to different expert picks between the trainer and the server when there are near-ties. LoRA and pipeline
+  runs use `none`.
+- **Attention.** You should keep `attn_implementation: sdpa`. Halo has its own block-sparse kernel for the
+  sparse layers, and this made the LoRA recipe 1.57 times as fast on eight B300s. `full_determinism` takes the
+  slower tiled path.
+- **LoRA targets.** You should list the targets yourself, as in the recipe. An adapter on `index_qk_proj`
+  never receives a gradient, and an adapter on the n-gram layer's `conv1d` raises.
+- **Chat template.** The SFT recipes use `qwen3-multiturn.jinja`, which drops system turns and doesn't write a
+  think block. Serve with the same template.
 
 ## Limits
 
-- There is no CP or TP, because the linear-attention layers can't split the sequence across ranks and the attention
-  class has no TP support.
-- No `padding_free` or tree packing: the sparse layers run on SDPA, which can't read their document boundaries. Use
-  `packing`, which keeps documents apart in every layer.
-- `expert_parallel_size: 1` without ETP loads the whole model, about 235 GiB, on every GPU.
-- No adapters or image data under pipeline parallelism.
-- No `save_sharded_ep: true`: the merge tool has no model to read the n-gram table from.
-- No MTP head training: the release's draft layer reads internal streams that Halo's head does not get.
-- Quantized checkpoints and `init_from_scratch` are refused, because the n-gram table comes only from the bf16
-  release.
-- No full fine-tune under `accelerate launch` with FSDP: its save would lose the table.
+- There is no CP or TP, because the layers with linear attention can't split the sequence across ranks, and
+  the attention class doesn't support TP.
+- You can't use `padding_free` or tree packing, because the layers that use sparse attention run on SDPA,
+  which can't read the document boundaries. Use `packing`, which keeps documents separate in every layer.
+- If you set `expert_parallel_size: 1` and don't enable ETP, the whole model (about 235 GiB) is loaded on
+  every GPU.
+- You can't use adapters or image data with pipeline parallelism.
+- `save_sharded_ep: true` is not supported, because the merge tool doesn't have a model to read the n-gram
+  table from.
+- You can't train the MTP head, because the draft layer in the release reads from internal streams that Halo's
+  head doesn't get.
+- Quantized checkpoints and `init_from_scratch` are refused, because the n-gram table can only come from the
+  bf16 release.
+- You can't do a full fine-tune with FSDP under `accelerate launch`, because its save would lose the table.
 
 ## Export and serve
 
@@ -159,11 +166,11 @@ halo run reattach-vision-tower --model_id Qwen/Qwen3.8-Flash-Next \
   --output_dir /data/checkpoints/qwen3.8-flash-next-sft-vl
 ```
 
-Set no reasoning parser when you serve an SFT checkpoint. The SFT recipes' template writes no think block, so the
-`qwen3` parser would return a whole reply as reasoning.
+When you serve an SFT checkpoint, don't set a reasoning parser. The SFT recipes' template doesn't write a
+think block, so the `qwen3` parser would return the whole reply as reasoning.
 
-The tool also copies the release's MTP head back. That head never saw your training, so a server that drafts with
-it accepts fewer tokens.
+The tool also copies the release's MTP head back. That head has never seen your training, so a server that
+uses it to draft accepts fewer tokens.
 
 ## Reference
 

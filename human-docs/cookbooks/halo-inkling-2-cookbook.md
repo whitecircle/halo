@@ -75,18 +75,22 @@ To adapt the experts as well, add `--lora_target_modules=o_proj.linear,gate_up_p
 
 ### GRPO
 
-Environment GRPO trains LoRA on Small and Mini. The server loads the release once, and after each step the trainer
-writes an adapter that the server picks up from disk. Both models use `halo:vllm-0.34.0rc1.dev1133`. The make
-targets start the containers themselves, so run them on the host from the repo root with `HALO_SCRATCH` exported
-and your `.env` in place.
+This is an environment GRPO run, which trains a LoRA on Small or Mini. The server loads the release once and, after
+each step, the trainer writes an adapter to disk that the server picks up.
+
+The server image is separate from the trainer image. Both models use `halo:vllm-0.34.0rc1.dev1133`. The make
+targets start the containers themselves, so you run them from the root of the repo, on the host, with
+`HALO_SCRATCH` exported and your `.env` in place:
 
 ```bash
 make build-vllm-inkling2   # build the shared server image
 ```
 
-Choose the pair for your model. Wait for the server to answer at `/health` before you start training.
-Small took about eight minutes to load. Both targets also use the training image, `halo:blackwell` by default.
-On a Hopper host, or if you pulled the image under its full name, pass `IMAGE=<your training image>`.
+Then use the two commands for your model. Wait for the server to answer at `/health` before you start
+training. Small took about eight minutes to load.
+
+Both commands also use the training image, `halo:blackwell` by default. If you're on a Hopper host, or you
+pulled the image under its full name, pass `IMAGE=<your training image>`.
 
 ```bash
 make up-vllm-inkling2-mini   # serve Mini on GPU 1
@@ -98,8 +102,8 @@ make up-vllm-inkling2      # serve Small on GPUs 2,3
 make train-inkling2 EXTRA="--output_dir=$HALO_SCRATCH/checkpoints/inkling-2-small-grpo"   # train on GPUs 0,1
 ```
 
-The recipes in `examples/grpo/environmental/inkling2/vllm/` use closed-book exam questions from WebInstruct-verified
-with up to two turns per episode.
+The recipes are in `examples/grpo/environmental/inkling2/vllm/`. They use closed-book exam questions from
+WebInstruct-verified, with up to two turns per episode:
 
 - `inkling2-mini-exam-qa-attention-lora.yaml` trains attention LoRA at EP1 with frozen bf16 experts.
 - `inkling2-small-exam-qa-attention-lora-ep2.yaml`, the default for Small, adapts the attention at rank 16. The
@@ -115,32 +119,37 @@ For a second server on the same host, see
 
 ## Settings that matter
 
-- **LoRA targets.** Keep the recipes' `lora_target_modules` pattern, which holds the adapters to the text tower. A
-  plain `q_proj` also matches the vision tower. To train the experts, give a list instead, since a pattern drops the
-  expert names.
-- **Expert LoRA needs attention LoRA.** Over packed experts, a list with only `gate_up_proj` and `down_proj` is
-  refused. Keep `o_proj.linear` in it.
-- **Balancing.** Keep `moe_balancing: none`, since the experts are frozen.
-- **Packing.** `packing: true` works with no extra flag, as Halo keeps each document's attention and convolutions
-  apart. `padding_free` is refused.
-- **GRPO row length on Small.** Keep `max_train_row_tokens` at half of `packed_microbatch_tokens`, or lower. A
-  trainer GPU holds 181.8 GiB before the first step at EP2, and the caps keep every micro-batch inside the rest.
-- **Thinking caps.** If you cap thinking tokens, keep `rollout_reasoning_end_token: "<|end_message|>"`. The default
-  marker means nothing to this tokenizer, and the run stops at startup.
-- **Adapter directory.** Never point two running trainers at one adapter directory, because a run's first sync
-  deletes the adapters it finds there. The default is one directory per server port.
+- **LoRA targets.** Keep the recipes' `lora_target_modules` pattern. It keeps the adapters on the text tower.
+  A plain `q_proj` would also match the vision tower. If you want to train the experts, you need to give a
+  list instead, because a pattern drops the expert names.
+- **Expert LoRA needs attention LoRA.** If you use packed experts, a list with only `gate_up_proj` and
+  `down_proj` is refused. You need to keep `o_proj.linear` in the list.
+- **Balancing.** Keep `moe_balancing: none`, because the experts are frozen.
+- **Packing.** You don't need any extra flag for `packing: true`, because Halo keeps each document's attention
+  and convolutions separate from the others'. `padding_free` is refused.
+- **GRPO row length on Small.** Keep `max_train_row_tokens` at half of `packed_microbatch_tokens`, or lower. A trainer
+  GPU holds 181.8 GiB before the first step at EP2. The caps ensure that all micro-batches fit in the
+  remaining memory.
+- **Thinking caps.** If you cap thinking tokens, keep `rollout_reasoning_end_token: "<|end_message|>"`.
+  Otherwise the run stops at startup, because the default marker is not one that this tokenizer knows.
+- **Adapter directory.** Never point two running trainers at the same adapter directory, because the first
+  sync of a run deletes the adapters it finds in that directory. The default is one directory per server port.
 
 ## Limits
 
-- Small has no full fine-tune, because it ships only with packed experts, which take no gradient.
-- Small doesn't run on one GPU, because the packed experts load only at `expert_parallel_size` 2 or more.
+- There is no full fine-tune for Small, because it only ships with packed experts, and packed experts take no
+  gradient.
+- Small does not run on a single GPU, because the packed experts only load at an `expert_parallel_size` of 2
+  or more.
 - Packed experts can't be used with ETP, because each GPU holds whole experts.
-- There is no CP, because the short convolutions run along the sequence and a CP shard would cut them.
-- There is no TP, because the attention heads differ by layer type and the sharding planner can't split them.
-- There is no pipeline parallelism, because each layer reads the outputs of all earlier blocks, which a stage
-  boundary doesn't carry.
-- There is no MTP head training. transformers doesn't build the release's draft layers, so `mtp_loss_weight` is
-  refused.
+- There is no CP (context parallelism), because the short convolutions run along the sequence and a CP shard
+  would cut them.
+- There is no TP (tensor parallelism), because the attention heads differ by layer type, and the sharding
+  planner can't split them.
+- There is no pipeline parallelism, because each layer has to read the outputs of all the earlier blocks, and
+  a stage boundary does not carry these.
+- There is no training of the MTP head. transformers does not build the draft layers of the release, so
+  `mtp_loss_weight` is refused.
 - Only adapter sync on vLLM has been validated, so online GRPO, full weight pushes and SGLang are refused.
 - Mini's vLLM server accepts attention adapters only.
 

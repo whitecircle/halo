@@ -43,72 +43,78 @@ fewer.
 - A row with no marker, or with the marker more than once, shares only with an exact duplicate.
 - A shared span under 16 tokens is repeated per row, not split off.
 
-The digest order replaces the dataset's row order, in both splits. The trainer still shuffles packed
-rows every epoch.
+The digest order replaces the dataset's row order, in both splits. The trainer still shuffles packed rows every epoch.
 
-These figures are from Halo 1.2.0. The gain is the share of tokens that sit in shared prefixes. A synthetic corpus where half the rows share a document of about 6k tokens packed into about 1.7× fewer rows at 64k tokens per row (116 to 69 on gpt-oss-20b, 130 to 77 on Qwen3.5-35B-A3B). A tree step costs the same as a flat step where sliding-window layers dominate (gpt-oss-20b at EP8 on FA4, 4.45 s against 4.48 s). Qwen3.5-35B-A3B on FA2 (`gather`) costs 1.41× per step (4.85 s against 3.45 s), which still gives about 1.2× more examples per second. Peak memory is unchanged (1.00×) on both. Building the trees adds dataset maps on top of tokenization.
+These numbers are from Halo 1.2.0. The gain is the fraction of tokens that are in shared prefixes. A synthetic dataset where half the rows share a document of about 6k tokens packed into about 1.7× fewer rows at 64k tokens per row (116 to 69 on gpt-oss-20b, 130 to 77 on Qwen3.5-35B-A3B). A tree step costs the same as a flat step where sliding-window layers dominate (gpt-oss-20b at EP8 on FA4, 4.45 s against 4.48 s). Qwen3.5-35B-A3B on FA2 (`gather`) costs 1.41× per step (4.85 s against 3.45 s), which still gives about 1.2× more examples per second. Peak memory is unchanged (1.00×) in both cases. Building the trees adds dataset maps on top of tokenization.
 
 ## Attention
 
-The collator (`halo/data/collators/tree_packing.py`) concatenates the packed rows in the batch, recovers
-every tree from two per-token columns (position along the token's own path, depth of its node) and writes the
-index tensors each layer needs under the `tree_attention` batch key (`halo/models/attention/tree_plan.py`).
+The collator (`halo/data/collators/tree_packing.py`) concatenates the packed rows in the batch. It then
+recovers every tree from two per-token columns, which hold the position of the token along its own path and
+the depth of its node. Finally, it writes the index tensors that each layer needs under the `tree_attention`
+batch key (`halo/models/attention/tree_plan.py`).
+
 `halo/models/attention/tree.py` installs the readers on the family's own modeling module, and nothing else in
-the model changes. A flash softmax layer runs the stock packed path when the batch has no branch.
+the model changes. If there is no branch in the batch, a flash softmax layer runs the stock packed path.
 
-- **Sliding-window layers** gather, per tree node, the last `sliding_window - 1` prefix tokens ahead
-  of the node's own. FlashAttention aligns the causal mask bottom-right when a sequence has more
+- **Sliding-window layers** gather the last `sliding_window - 1` prefix tokens for each tree node and put them
+  ahead of the node's own. FlashAttention aligns the causal mask to the bottom right when a sequence has more
   keys than queries, so each token attends to the gathered prefix and then to its own node causally.
-- **Full layers, `split`** (default): the stock packed call runs over every node, and one
-  rectangular pass per parent lets its children attend to the prefix. The two partial softmaxes are
-  merged through their log-sum-exps. No key is copied per branch, and tokens outside any branch are
-  bit-identical to flat packing. This form requires `flash_attention_4`, the only backend that
+- **Full layers, `split`** (default): the stock packed call is run over all the nodes, and then one
+  rectangular call is run for each parent. That way, its children can attend to the prefix. The two partial
+  softmaxes are merged using their log-sum-exps. No keys are copied per branch, and tokens that are not in any
+  branch are bit-identical to flat packing. This form requires `flash_attention_4`, the only backend that
   returns the log-sum-exp with a gradient.
-- **Full layers, `gather`**: each node gets one key sequence with the whole prefix ahead of it. This form also
-  runs on FA2. The gathered keys grow with fan-out × prefix length, so a layer whose row gathers more than 2^19
-  keys (`GATHER_KEYS_PER_CALL` in `halo/models/attention/tree_plan.py`) attends in several calls of whole nodes.
-  This bounds the GQA backward, which expands key and value gradients to every query head.
-- **GatedDeltaNet and KDA layers** (Qwen3.5/3.6, GLM-5 Next): the causal convolution runs each node
-  behind the last `linear_conv_kernel_dim - 1` tokens of its path, and the delta-rule recurrence runs
-  one tree depth at a time, with each node starting from its parent's final state. The scan inputs are
-  permuted into depth order once, and every depth reads a view of them, so the backward is one inverse
-  permutation per input instead of a gather's zero-filled, scattered gradient per depth. The plan also
-  carries each depth's varlen bounds as host integers, which reach fla as `cu_seqlens_cpu`, so
-  building its chunk indices costs no host sync per depth and layer.
-- **DeepSeek sparse attention layers** (GLM-5 Next) read the plan in their own forward
-  (`halo/models/attention/tree_sparse.py`), never at the attention interface:
-  - **Pools.** The indexer's pools of `index_kpool` tokens run along each token's own path, so a pool is
-    a token and its predecessors on that path. A pool that straddles a branch point becomes one pool per
+- **Full layers, `gather`**: each node gets its own key sequence, with the whole prefix ahead of it. This form
+  also runs on FA2. The number of gathered keys grows with fan-out × prefix length. To bound the GQA backward,
+  which expands key and value gradients to every query head, a layer whose row gathers more than 2^19 keys
+  (`GATHER_KEYS_PER_CALL` in `halo/models/attention/tree_plan.py`) attends in several calls of whole nodes.
+- **GatedDeltaNet and KDA layers** (Qwen3.5/3.6, GLM-5 Next): in the causal convolution, each node runs
+  behind the last `linear_conv_kernel_dim - 1` tokens of its path. The delta-rule recurrence is computed
+  one tree depth at a time, and a node starts from the final state of its parent. The scan inputs are
+  permuted into depth order once, and each depth works on a view of them, so the backward is one inverse
+  permutation per input. A gather would instead produce a zero-filled, scattered gradient for each
+  depth. The varlen bounds of each depth are available as host integers in the plan. They are passed to
+  fla as `cu_seqlens_cpu`, so that it can build its chunk indices without a host sync per depth and
+  layer.
+- **DeepSeek sparse attention layers** (GLM-5 Next) are never handled at the attention interface. Their
+  own forward (`halo/models/attention/tree_sparse.py`) reads the plan:
+  - **Pools.** The indexer pools `index_kpool` tokens along the path of each token, so a pool is a token
+    and its predecessors on that path. If a pool straddles a branch point, there is one pool for each
     branch.
-  - **Selection.** A query's candidates are the pools whose last token comes before it on its path, plus the
-    incomplete pool it is in. The indexer takes no gradient, so it is scored a chunk of queries at a time,
-    where the stock form holds `[T, heads, T / index_kpool]` fp32 scores. A tie at the cut goes to the
-    earlier pool on the path.
-  - **Attention.** It runs on the MLA latent, with the key projection folded into the query and the value
-    projection applied after, so a query reads only the latent rows it selects. Under autocast, it reads
-    the folded query and the latent in the autocast dtype and keeps its fp32 scores outside autocast. The
-    fold reads `kv_b_proj`'s weight and applies no dropout, so an adapter on `kv_b_proj`, a quantized
-    load and a training-time `attention_dropout` are refused before the model loads. The check reads the
-    config (including its `quantization_config`), the run's `load_in_4bit`/`load_in_8bit`, and whether
-    `lora_target_modules` names `kv_b_proj` (or `self_attn.kv_b_proj`) or is `all-linear`. The first tree
-    batch then checks the loaded layers again, which catches a regex target.
-  - **Plain documents.** The plan's `sparse` part (per token: path predecessor, subtree end, path
-    position, tree start) comes with every batch, so plain documents in one packed row stay apart in
-    these layers too.
+  - **Selection.** A query can select the pools that have their last token before it on its path, and the
+    incomplete pool that it is in. Because the indexer takes no gradient, the scores are computed for a
+    chunk of queries at a time, whereas the stock form holds `[T, heads, T / index_kpool]` fp32 scores. If
+    there is a tie at the cutoff between two pools, the one that is earlier on the path is selected.
+  - **Attention.** The attention works on the MLA latent. The key projection is folded into the query and
+    the value projection is applied afterwards, so the only latent rows a query reads are the ones it
+    selects. Under autocast, the folded query and the latent are read in the autocast dtype, but the scores
+    are kept in fp32, outside autocast. The fold uses the weight of `kv_b_proj`, and no dropout is applied.
+    For this reason, an adapter on `kv_b_proj`, a quantized load and a training-time `attention_dropout` are
+    refused before the model is loaded. The check looks at the config (including its `quantization_config`),
+    at the `load_in_4bit`/`load_in_8bit` of the run, and at whether `lora_target_modules` is `all-linear` or
+    names `kv_b_proj` (or `self_attn.kv_b_proj`). A regex target is caught later, when the first tree batch
+    re-checks the loaded layers.
+  - **Plain documents.** Every batch also carries the plan's `sparse` part (per token: path
+    predecessor, subtree end, path position, tree start), so these layers keep plain documents in
+    one packed row apart as well.
 
-`tree_full_attention` defaults to `split` where the model's backend runs it and to `gather` elsewhere, which means on
-`flash_attention_2` and on FA4's head_dim-256 kernel, which takes no log-sum-exp gradient. Qwen3.5/3.6 takes
-`gather`, because on Blackwell an unset `attn_implementation` resolves to `flash_attention_2`, its packed-row default
-([Qwen3.5](../models/qwen3_5.md#configs)). Its GatedDeltaNet layers need the `fla` and `causal_conv1d` kernels the
-images ship. On Hopper, pin `flash_attention_2`, because auto-selection picks FA3, which tree packing refuses.
+The default for `tree_full_attention` is `split` if the model's backend can run it. Everywhere else it is
+`gather`, which means on `flash_attention_2` and on FA4's head_dim-256 kernel, which takes no log-sum-exp
+gradient.
 
-The backend is checked before any weight loads, against the one the loader resolves for the config, dtype and GPU, and
-again on the loaded model. GLM-5 Next does not have to run on any of these backends, and it refuses
-`tree_full_attention`, because under a plan neither of its layer types reaches the attention interface. Its KDA layers
-need the same `fla` and `causal_conv1d` kernels.
+Qwen3.5/3.6 uses `gather`, because on Blackwell its packed-row default is `flash_attention_2`, and an unset
+`attn_implementation` resolves to it ([Qwen3.5](../models/qwen3_5.md#configs)). The images ship the `fla` and
+`causal_conv1d` kernels that its GatedDeltaNet layers need. On Hopper, set `flash_attention_2` explicitly,
+because auto-selection picks FA3 and tree packing refuses that.
+
+The backend that the loader resolves for the config, dtype and GPU is checked before any weights are loaded,
+and the loaded model is checked again. GLM-5 Next does not need any of these backends. It refuses
+`tree_full_attention`, since neither of its layer types reaches the attention interface under a plan. Like
+Qwen3.5/3.6, it needs the `fla` and `causal_conv1d` kernels, in its case for the KDA layers.
 
 The `split` form and the state-passing recurrence add kernel variants to the
-[warm-up](flash-attention.md), compiled on every rank at startup of a multi-rank run.
+[warm-up](flash-attention.md), and every rank of a multi-rank run compiles them at startup.
 
 ## Equivalence
 
@@ -151,26 +157,26 @@ softmax. `tests/gpu/kernels/test_tree_sparse_attention.py` checks its CUDA kerne
 tree row of every admitted family under gradient checkpointing, reentrant and not, and check it against the logits
 and gradients of the run without it.
 
-`tests/gpu/data/test_tree_packing_e2e.py` trains Qwen3-0.6B both ways through `scripts/training/sft.py` under FSDP2
-on two ranks, one whole epoch per step, and checks that the tree run's per-step loss and gradient norm match the
-flat run's.
+`tests/gpu/data/test_tree_packing_e2e.py` trains Qwen3-0.6B both ways, flat and tree, with
+`scripts/training/sft.py` under FSDP2 on two ranks, one whole epoch per step. It checks that the per-step loss
+and gradient norm of the tree run match those of the flat run.
 
 ## What differs from flat packing
 
-- **Steps per epoch.** A packed row holds more examples, so an epoch has fewer optimizer steps, each
-  step has more trained tokens, and the learning-rate schedule spans fewer steps.
-- **Counters.** `num_input_tokens_seen` and tokens/s count each stored token once. Throughput in
-  stored tokens/s is the same as for flat packing, and examples/s is higher by the sharing factor. The
-  MFU attention term charges each node its own tokens at its path's length, so a shared prefix is
-  charged once.
-- **`eval_loss`.** Each eval step's loss is token-weighted over that step's rows and the steps are
-  averaged, so the value depends on which rows share a step. A tree run and a flat run of one model
-  will report different numbers on a small eval split, even though the loss on every example is the
-  same.
-- **Router balancing.** `bias_update` counts a token once per example it belongs to, which is the load
-  flat packing sees. The `aux_loss` term is computed over stored tokens, so a shared token counts once
-  in that regularizer rather than once per example. The language-model loss is unaffected. The MoE
-  load metrics (`enable_moe_metrics`) also count stored tokens.
+- **Steps per epoch.** There are more examples in a packed row, so an epoch has fewer optimizer steps,
+  with more trained tokens in each. The learning-rate schedule spans fewer steps as well.
+- **Counters.** A stored token counts once in `num_input_tokens_seen` and in tokens/s. Measured in
+  stored tokens/s, throughput is the same as for flat packing, and examples/s is higher by the sharing
+  factor. The MFU attention term charges a node for its own tokens at its path's length, so it charges
+  a shared prefix once.
+- **`eval_loss`.** The loss of an eval step is token-weighted over the rows in that step, and then the
+  steps are averaged. The result depends on which rows share a step, so on a small eval split a tree
+  run and a flat run of one model report different numbers, even though every example has the same
+  loss.
+- **Router balancing.** In `bias_update`, a token counts once for each example it belongs to, and that
+  is the load flat packing sees. The `aux_loss` term works on stored tokens, so in that regularizer a
+  shared token counts once and not once per example. This does not affect the language-model loss.
+  Stored tokens are also what the MoE load metrics (`enable_moe_metrics`) count.
 - **Disk.** The token caches hold four columns, about 10 bytes per token against flat packing's 5.
 
 ## Limits

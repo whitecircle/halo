@@ -30,15 +30,17 @@ halo launch sft examples/sft/bailing/ling-mini-2-ultrachat-ep.yaml -n 8 \
 
 ### Other layouts
 
-Add one of these to the full fine-tune command; a flag it already sets takes the new value.
+Add one of these to the full fine-tune command. If the command already sets a flag, the new value
+replaces it.
 
-- EP2 on two B300s, 128 experts per GPU: `-n 2 --expert_parallel_size=2`
-- EP4 on four B300s, 64 experts per GPU: `-n 4 --expert_parallel_size=4`
-- EP8 + CP2, for rows near the model's 32,768-token limit:
-  `--context_parallel_size=2 --packing=false --max_length=32768`.
-  CP goes up to 4, because its size must divide the model's 4 key-value heads.
-- Pure ETP8, to shard every expert across all GPUs: `--expert_parallel_size=1 --expert_tensor_parallel_size=8`
-- A 4-way expert split on eight GPUs: `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
+- `-n 2 --expert_parallel_size=2`: EP2, two B300s, 128 experts per GPU
+- `-n 4 --expert_parallel_size=4`: EP4, four B300s, 64 experts per GPU
+- `--context_parallel_size=2 --packing=false --max_length=32768`: EP8 with CP2, for rows that come close to
+  the model's 32,768-token limit. CP can go up to 4, because its size has to divide the model's 4 key-value
+  heads.
+- `--expert_parallel_size=1 --expert_tensor_parallel_size=8`: pure ETP8, which shards every expert across all
+  of the GPUs
+- `--expert_parallel_size=4 --expert_tensor_parallel_size=2`: 4-way expert split across eight GPUs
 
 ### LoRA
 
@@ -49,10 +51,11 @@ halo launch sft examples/sft/bailing/ling-mini-2-ultrachat-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/ling-mini-2-lora
 ```
 
-Ling names its attention projections `query_key_value` and `dense`, so the usual `q_proj,v_proj` list matches nothing.
-The other three targets go to Halo's grouped expert LoRA. Drop them to adapt attention only.
+Ling's attention projections are named `query_key_value` and `dense`, so the usual `q_proj,v_proj` list
+matches nothing. The other three targets go to Halo's grouped expert LoRA. You can drop them if you only want
+to adapt the attention.
 
-PEFT can't load an adapter that holds expert LoRA, so merge it into the base:
+PEFT can't load an adapter with expert LoRA, so you have to merge it into the base model:
 
 ```bash
 halo run merge-peft-adapters --adapter_dir /data/checkpoints/ling-mini-2-lora/checkpoint-<step> \
@@ -61,8 +64,8 @@ halo run merge-peft-adapters --adapter_dir /data/checkpoints/ling-mini-2-lora/ch
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. This setup serves the SFT checkpoint from vLLM on GPU 0
-and trains at EP2 on GPUs 1 and 2. On the host:
+Before you start, read [Before a GRPO run](README.md#before-a-grpo-run). The following example starts a vLLM
+server on GPU 0 that serves the SFT checkpoint, and trains at EP2 on GPUs 1 and 2. On the host:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/ling-mini-2-sft/checkpoint-<step> VLLM_CUDA_DEVICES=0 VLLM_TP=1 \
@@ -88,11 +91,12 @@ CUDA_VISIBLE_DEVICES=1,2 halo launch grpo/environmental ling-grpo.yaml -n 2 \
   --output_dir=/data/checkpoints/ling-mini-2-grpo
 ```
 
-`--routing_replay=rollout` trains through the server's own expert choices. It is experimental: to train without it,
-drop that flag and `VLLM_ENABLE_R3=1`, or `SGLANG_ENABLE_R3=1`.
+With `--routing_replay=rollout`, the run trains through the expert choices made by the server itself. The
+feature is experimental. To train without it, drop the flag and also `VLLM_ENABLE_R3=1` or
+`SGLANG_ENABLE_R3=1`.
 
-For SGLang, start this server instead and add `--rollout_backend=sglang --rollout_server_url=http://localhost:30000`
-to the trainer:
+For SGLang, start the server like this instead, and add
+`--rollout_backend=sglang --rollout_server_url=http://localhost:30000` to the trainer:
 
 ```bash
 SGLANG_MODEL="$HALO_SCRATCH/checkpoints/ling-mini-2-sft/checkpoint-<step>" SGLANG_CUDA_DEVICES=0 SGLANG_ENABLE_R3=1 \
@@ -109,14 +113,18 @@ halo launch sft examples/sft/bailing/ling-mini-2-ultrachat-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/ring-mini-linear-2-sft
 ```
 
-Ring's linear attention carries its state from one packed document into the next, so the command turns `packing` off.
-To pack anyway and accept the mixing, replace that flag with `--allow_cross_document_linear_attention=true`.
-The recipe's chat template is Ling 2.0's and states `detailed thinking off`, while Ring is the reasoning model. To keep
-it reasoning, train on data that holds reasoning, with a template that renders it.
+The command turns `packing` off, because Ring's linear attention carries its state from one document to the
+next when you pack. If you want to pack anyway, and accept that it mixes documents, replace that flag with
+`--allow_cross_document_linear_attention=true`.
+
+Ring is the reasoning model, but the recipe uses Ling 2.0's chat template, which says `detailed thinking off`.
+If you want Ring to keep reasoning, you should train on data that has reasoning and use a template that
+renders it.
 
 ### Ling 3.0
 
-No recipe ships for Ling 3.0. Save this as `ling3.yaml` in the repo root and set `dataset`:
+Halo doesn't include a recipe for Ling 3.0, so create a file called `ling3.yaml` in the root of the
+repo with this content, and set `dataset`:
 
 ```yaml
 model_name_or_path: inclusionAI/Ling-3.0-tiny
@@ -146,45 +154,53 @@ remove_unused_columns: false
 halo launch sft ling3.yaml -n 8 --output_dir=/data/checkpoints/ling-3-tiny-sft
 ```
 
-- Ling 3.0 is tested on tiny models only, so this config has not run. Start with `--max_steps=5 --save_strategy=no`.
-- Copy `rope_scaling` exactly. The release ships it as null and its MLA layers then fail with a `KeyError`. An added
-  `rope_theta` or `partial_rotary_factor` halves the rotary dimension.
-- Ling-3.0-flash (about 122B, 512 experts) also builds an MTP tail as a live layer. Every forward runs it, no gradient
-  reaches it, and every save exports it untrained. Add `num_nextn_predict_layers: 0` to `model_init_kwargs` to leave it
-  out, or `mtp_loss_scaling_factor` with a weight to train it at batch size 1
-  ([MTP tail](../../agent-docs/models/bailing.md#mtp-tail) ↗). A gathered save is about 245 GB.
+- This config has not been run, because Ling 3.0 has only been tested on tiny models. Start with
+  `--max_steps=5 --save_strategy=no`.
+- Copy the `rope_scaling` exactly as it is here. It is null in the release, and with a null value the MLA
+  layers fail with a `KeyError`. If you add a `rope_theta` or `partial_rotary_factor`, you will halve the
+  rotary dimension.
+- Ling-3.0-flash (about 122B, 512 experts) also builds an MTP tail as a live layer. It is run on every forward
+  pass, receives no gradients and is exported untrained in every save. You can leave it out with
+  `num_nextn_predict_layers: 0` in `model_init_kwargs`, or train it, at batch size 1 only, by giving
+  `mtp_loss_scaling_factor` a weight there ([MTP tail](../../agent-docs/models/bailing.md#mtp-tail) ↗). A
+  gathered save is about 245 GB.
 
 ## Settings that matter
 
-- **Attention.** Leave `attn_implementation` unset for Ling 2.0 SFT. Packed documents stay apart only on the flash
-  kernel Halo picks, so `packing` fails at startup on SDPA and eager. GRPO trains on unpacked rows and sets `sdpa`.
-- **Router balancing.** The recipe sets `moe_balancing: bias_update`, which `auto` also selects. It updates the router's
-  own `expert_bias`, so the trained bias is saved in every checkpoint and the served model routes on it. The family has no
-  auxiliary loss to use instead. GRPO turns balancing off, because a weight push carries no bias that moves.
-- **Chat template.** SFT pins `ling-multiturn.jinja`, which renders no tools. GRPO needs `ling-reasoning-effort.jinja`
-  on both sides; without the override, the server uses the SFT template saved in the checkpoint.
-- **Parsers.** Ling writes hermes tool calls. SGLang's `auto` can't read this template and turns the parser off, and a
-  tool-using run then stops at startup. Ling 2.0 never reasons, so set no reasoning parser and leave
-  `rollout_thinking` at its default.
+- **Attention.** Leave `attn_implementation` unset for Ling 2.0 SFT. The model only keeps packed documents
+  separated on the flash kernel that Halo picks for it, so `packing` fails at startup on SDPA and eager. GRPO
+  trains on unpacked rows, and sets `sdpa`.
+- **Router balancing.** The recipe sets `moe_balancing: bias_update`, and `auto` picks the same thing. It
+  updates the router's own `expert_bias`, so the trained bias is saved in every checkpoint and the served
+  model routes on it. The family has no auxiliary loss to use instead. GRPO turns balancing off, because a
+  weight push doesn't carry a bias that moves.
+- **Chat template.** SFT pins `ling-multiturn.jinja`, which renders no tools. GRPO needs
+  `ling-reasoning-effort.jinja` on both the server and the trainer. Otherwise the server uses the SFT template
+  saved in the checkpoint.
+- **Parsers.** Ling writes hermes tool calls. SGLang's `auto` can't read this template, so it turns the parser
+  off. If you are using tools, the run then stops at startup. Ling 2.0 doesn't reason, so don't set a
+  reasoning parser and leave `rollout_thinking` at its default.
 
 ## Limits
 
-- CP covers Ling 2.0 only. Ring and Ling 3.0 are refused, because their linear attention scans the whole sequence and
-  each rank would scan only its shard.
-- There is no TP or pipeline parallelism, because Halo has no plan for splitting this family either way.
-- No `packing` or `padding_free` on Ling 3.0, which has no flash attention to keep documents apart.
-- Online RL is not supported on Ring, whose architecture name no engine registers, or on Ling 3.0, where no weight
-  update is validated. [Offline GRPO](../training-methods/offline-grpo.md) doesn't need a server.
-- LoRA on expert projections is refused under ETP.
+- Only Ling 2.0 supports CP. Ring and Ling 3.0 are refused, because their linear attention scans the full
+  sequence, and with CP that would mean each rank scanning only a shard of the sequence.
+- There is no TP or pipeline parallelism, because Halo has no plan for how to split this family either way.
+- Ling 3.0 does not support `packing` or `padding_free`, because it does not have flash attention to keep
+  documents apart.
+- Online RL is not supported on Ring, because its architecture name is not registered with any engine, or on
+  Ling 3.0, because no weight update has been validated. [Offline GRPO](../training-methods/offline-grpo.md)
+  doesn't need a server.
+- LoRA on the expert projections is refused under ETP.
 
 ## Export and serve
 
-Gathered saves write the hub's per-expert layout and carry the modeling files. Both engines load a Ling 2.0 save.
-Neither can load a Ring one, and serving Ling 3.0 is not verified.
+A gathered save is written in the hub's per-expert layout, with the modeling files included. Both engines can
+load a Ling 2.0 save. Neither can load a Ring save, and serving Ling 3.0 is not verified.
 
-You can smoke-test with `AutoModelForCausalLM`. In the [snippet](README.md#smoke-test-a-checkpoint), pass
-`trust_remote_code=True` to both `from_pretrained` calls and add these two. The modeling file imports a function
-transformers 5 removed, and the load leaves the rotary frequencies as uninitialized memory:
+You can smoke-test a save with `AutoModelForCausalLM`. In the [snippet](README.md#smoke-test-a-checkpoint),
+pass `trust_remote_code=True` to both `from_pretrained` calls and add these two. The modeling file imports a
+function transformers 5 removed, and the load leaves the rotary frequencies as uninitialized memory:
 
 ```python
 from halo.model_loading.finalization import finalize_loaded_model
