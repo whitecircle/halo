@@ -27,7 +27,7 @@ CALIBRATION_VERSION = 1
 INPUT_AMAX_SUFFIX = ".input_amax"
 INPUT_TOKENS_SUFFIX = ".input_tokens"
 # The statistics file's metadata key naming the pass that wrote it, matched against the manifest's ``generation``.
-_GENERATION_METADATA_KEY = "lowp_calibration_generation"
+GENERATION_METADATA_KEY = "lowp_calibration_generation"
 DENSE_SITE = "dense"
 EXPERTS_SITE = "experts"
 # The key compressed-tensors' W4A4 nvfp4 schemes load a module's static input scale from, beside its weight, and the
@@ -78,12 +78,14 @@ def write_calibration(
     manifest: dict,
     sites: list[CalibrationSite] | None,
     tensors: dict[str, torch.Tensor] | None = None,
+    generation: str | None = None,
 ) -> None:
     """``manifest`` and, for a pass that observed, the statistics of ``sites`` (``tensors`` if derived already); a
     scoring-only pass writes the manifest alone, with no ``sites`` entry. Every scale is derived before either file
     exists, so a refused site leaves no directory an export could read. Each file is published whole, and both carry
-    one ``generation``, so a reader refuses statistics beside the manifest of another pass."""
-    generation = uuid.uuid4().hex
+    one ``generation``, so a reader refuses statistics beside the manifest of another pass; a pass whose ranks wrote
+    GPTQ codes first passes the ``generation`` those carry."""
+    generation = generation or uuid.uuid4().hex
     record = {"version": CALIBRATION_VERSION, "generation": generation, **manifest}
     if sites is not None:
         if tensors is None:
@@ -93,7 +95,7 @@ def write_calibration(
     if tensors is not None:
         with staged_file(output_dir, CALIBRATION_STATISTICS_FILE) as staged:
             save_safetensors_file(
-                tensors, staged, metadata={**SAFETENSORS_METADATA, _GENERATION_METADATA_KEY: generation}
+                tensors, staged, metadata={**SAFETENSORS_METADATA, GENERATION_METADATA_KEY: generation}
             )
     with staged_file(output_dir, CALIBRATION_MANIFEST_FILE) as staged, open(staged, "w") as f:
         json.dump(record, f, indent=2)
@@ -127,7 +129,7 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
             f"holds a loss and no input statistics. Calibrate under lowp_precision: fp4."
         )
     with safe_open(path, framework="pt") as f:
-        generation = (f.metadata() or {}).get(_GENERATION_METADATA_KEY)
+        generation = (f.metadata() or {}).get(GENERATION_METADATA_KEY)
     if generation != manifest["generation"]:
         raise ValueError(
             f"{path} was written by another calibration pass than {CALIBRATION_MANIFEST_FILE} beside it (generation "
@@ -146,23 +148,97 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
     return manifest, tensors
 
 
-def _expert_site(module: str, sites: dict, loaded: str) -> tuple[str | None, int]:
-    """``(site, expert index)`` an expert's projection ``<layer>.<experts>.<i>.<proj>`` reads its input scale from: the
-    grouped projection at the same position of the per-expert layout, of the EP layer that holds the bank ``loaded``
-    names (the module's loaded name, ``<layer>.<experts>.<bank>``). None for any other module."""
+def expert_site_position(module: str, sites: dict, loaded: str) -> tuple[str | None, int, int]:
+    """``(site, expert index, position)`` of an expert's projection ``<layer>.<experts>.<i>.<proj>``: the grouped
+    projection at the same position of the per-expert layout (gate, up, down), which a fused ``gate_up_proj`` site holds
+    for gate and up both, of the EP layer that holds the bank ``loaded`` names (the module's loaded name,
+    ``<layer>.<experts>.<bank>``). ``(None, 0, 0)`` for any other module."""
     containers = "|".join(re.escape(attr) for attr in experts_container_attrs())
     match = re.fullmatch(rf"(?P<layer>.+)\.(?:{containers})\.(?P<index>\d+)\.(?P<proj>[^.]+)", module)
     if match is None:
-        return None, 0
+        return None, 0, 0
     layout = next((keys for keys in per_expert_layouts() if match["proj"] in keys), None)
     if layout is None:
-        return None, 0
+        return None, 0, 0
     bank = re.match(rf"(?P<layer>.+)\.(?:{containers})(?:\.|$)", loaded)
     layer = match["layer"] if bank is None else bank["layer"]
     position = layout.index(match["proj"])
     fused = f"{layer}.{_EP_FUSED_GLU}"
     site = fused if position < 2 and fused in sites else f"{layer}.{_EP_PROJECTIONS[position]}"
-    return site, int(match["index"])
+    return site, int(match["index"]), position
+
+
+@dataclass(frozen=True)
+class SiteRead:
+    """Where a module reads what a pass wrote for it: the ``site``, the expert ``index`` there (0 for a dense site), its
+    ``position`` in the per-expert layout (gate, up, down), and whether ``--include`` or ``--exclude`` left it out."""
+
+    site: str
+    index: int
+    position: int
+    left_out: bool
+
+
+def read_sites(
+    sites: Mapping[str, dict],
+    modules: Sequence[str],
+    *,
+    left_out: Sequence[str],
+    loaded_names: Mapping[str, str],
+    calibration_dir: str,
+    holds: str,
+    verb: str,
+) -> dict[str, SiteRead]:
+    """``{module: its SiteRead}`` for each of ``modules`` and ``left_out`` whose site the pass ``calibration_dir``
+    wrote, ``sites`` its manifest's sites, looked up under ``loaded_names`` (the name each module loads into, its own
+    where absent). A dense module reads the site of that name, an expert's projection the site of the EP layer its bank
+    loads into, at its expert index. A left-out module counts as reading its site; one no site of its kind covers is
+    skipped, and a left-out expert past its site's count still counts, so it reaches the miscount. Refused, naming what
+    the pass ``holds`` and how it ``verb`` them: a module of ``modules`` no site of its kind covers or past its site's
+    count, a site no module reads, and an expert site counting other experts than the checkpoint holds."""
+    reads: dict[str, SiteRead] = {}
+    uncovered: list[str] = []
+    read_by_site: dict[str, set[int]] = {}
+    skipped = set(left_out)
+    for module in [*modules, *left_out]:
+        loaded = loaded_names.get(module, module)
+        site, index, position = expert_site_position(module, sites, loaded)
+        kind = EXPERTS_SITE if site is not None else DENSE_SITE
+        site = loaded if site is None else site
+        if sites.get(site, {}).get("kind") != kind:
+            if module not in skipped:
+                uncovered.append(module)
+            continue
+        read_by_site.setdefault(site, set()).add(index)
+        if index >= sites[site]["groups"]:
+            if module not in skipped:
+                uncovered.append(module)
+            continue
+        reads[module] = SiteRead(site, index, position, module in skipped)
+    if uncovered:
+        raise ValueError(
+            f"{len(uncovered)} module(s) this export quantizes have no {holds} in {calibration_dir} (first few: "
+            f"{uncovered[:4]}). The pass {verb} other modules: calibrate the checkpoint this export reads, under its "
+            f"scope."
+        )
+    unread = sorted(set(sites) - set(read_by_site))
+    if unread:
+        raise ValueError(
+            f"{calibration_dir} holds {holds} for {len(unread)} site(s) no module of this export reads (first few: "
+            f"{unread[:4]}): the pass {verb} another model or another scope than this export quantizes."
+        )
+    miscounted = sorted(
+        site
+        for site, read in read_by_site.items()
+        if sites[site]["kind"] == EXPERTS_SITE and read != set(range(sites[site]["groups"]))
+    )
+    if miscounted:
+        site = miscounted[0]
+        raise ValueError(
+            f"{calibration_dir} counts {sites[site]['groups']} experts at {site!r}, and the checkpoint holds "
+            f"{len(read_by_site[site])} there: the {holds} come from another model."
+        )
+    return reads
 
 
 def calibrated_input_scales(
@@ -182,7 +258,8 @@ def calibrated_input_scales(
     same value when the layer observed them as one. ``left_out`` are modules the scope covers that ``--include`` or
     ``--exclude`` keep in high precision: the sites they would read count as read, and they get no scale. Refused before
     anything is written: a pass that observed another format or another ``lowp_*`` scope, a module no site of its kind
-    covers, a site no module reads, and an expert site counting other experts than the checkpoint holds."""
+    covers, a site no module reads, and an expert site counting other experts than the checkpoint holds
+    (:func:`read_sites`)."""
     manifest, tensors = read_calibration(calibration_dir)
     if manifest.get("format") != fmt:
         raise ValueError(
@@ -196,52 +273,20 @@ def calibrated_input_scales(
             f"{calibration_dir} was measured under the lowp_* scope {recorded}, and this export quantizes under "
             f"{restated}: the modules each one quantizes differ. Pass the scope the calibration pass ran with."
         )
-    sites = manifest["sites"]
-    scales: dict[str, torch.Tensor] = {}
-    uncovered: list[str] = []
-    read_by_site: dict[str, set[int]] = {}
-    loaded_names = loaded_names or {}
-    skipped = set(left_out)
-    for module in [*modules, *left_out]:
-        loaded = loaded_names.get(module, module)
-        site, index = _expert_site(module, sites, loaded)
-        kind = EXPERTS_SITE if site is not None else DENSE_SITE
-        site = loaded if site is None else site
-        if sites.get(site, {}).get("kind") != kind:
-            if module not in skipped:
-                uncovered.append(module)
-            continue
-        # Read before the count check, so a left-out expert past the site's count still reaches the miscount below.
-        read_by_site.setdefault(site, set()).add(index)
-        if index >= sites[site]["groups"]:
-            if module not in skipped:
-                uncovered.append(module)
-            continue
-        if module not in skipped:
-            scales[module] = tensors[f"{site}{INPUT_GLOBAL_SCALE_SUFFIX}"][index].reshape(1).float().clone()
-    if uncovered:
-        raise ValueError(
-            f"{len(uncovered)} module(s) this export quantizes have no input statistics in {calibration_dir} (first "
-            f"few: {uncovered[:4]}), so no static scale stands for their inputs. The pass observed other modules: "
-            f"calibrate the checkpoint this export reads, under its scope."
-        )
-    unread = sorted(set(sites) - set(read_by_site))
-    if unread:
-        raise ValueError(
-            f"{calibration_dir} holds input statistics for {len(unread)} site(s) no module of this export reads (first "
-            f"few: {unread[:4]}): the pass observed another model or another scope than this export quantizes."
-        )
-    miscounted = sorted(
-        site
-        for site, read in read_by_site.items()
-        if sites[site]["kind"] == EXPERTS_SITE and read != set(range(sites[site]["groups"]))
+    reads = read_sites(
+        manifest["sites"],
+        modules,
+        left_out=left_out,
+        loaded_names=loaded_names or {},
+        calibration_dir=calibration_dir,
+        holds="input statistics",
+        verb="observed",
     )
-    if miscounted:
-        site = miscounted[0]
-        raise ValueError(
-            f"{calibration_dir} counts {sites[site]['groups']} experts at {site!r}, and the checkpoint holds "
-            f"{len(read_by_site[site])} there: the statistics come from another model."
-        )
+    scales = {
+        module: tensors[f"{read.site}{INPUT_GLOBAL_SCALE_SUFFIX}"][read.index].reshape(1).float().clone()
+        for module, read in reads.items()
+        if not read.left_out
+    }
     rows = manifest["rows"]
     provenance = {
         "dir": calibration_dir,

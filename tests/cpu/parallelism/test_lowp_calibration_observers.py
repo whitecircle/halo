@@ -41,7 +41,6 @@ from halo.entrypoints import lowp_calibration
 from halo.entrypoints.lowp_calibration import (
     _LABEL_FIELDS,
     ObservedInputs,
-    expert_projection_attrs,
     observed_inputs,
     reject_unsupported_calibration,
     rows_fingerprint,
@@ -49,6 +48,7 @@ from halo.entrypoints.lowp_calibration import (
     scored_labels,
     select_calibration_rows,
 )
+from halo.kernels.lowp.calibration import expert_projection_attrs
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.parallel.lowp_compute import apply_lowp_compute
@@ -551,6 +551,7 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
                     "assistant_message_template": "<|reply|>",
                 },
                 "baseline_dir": "baseline",
+                "gptq": None,
             },
         ),
         ("cleanup",),
