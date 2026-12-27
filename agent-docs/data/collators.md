@@ -479,6 +479,10 @@ It also takes `extra_ignore_token_ids` (media tokens on the VLM path) and masks 
 refill copies from `input_ids` and masking them first would bring every extra id inside a completion span back as a
 trainable target.
 
+A VLM run keeps its processor's padding side, and some processors pad left (Gemma 4, Nemotron 3.5 Super VL). With
+`train_on_completions_only: false`, `VLMDataCollator` and its self-distillation subclass also mask the first token of
+each left-padded row, because the only logit that predicts it sits at a pad.
+
 The offline label bake (`prepare_dataset.py`, `_completion_only_labels`) calls `resolve_spans_or_warn` and
 `build_span_labels` directly on `list[int]` and applies the same `extra_ignore_token_ids` mask after the refill.
 
