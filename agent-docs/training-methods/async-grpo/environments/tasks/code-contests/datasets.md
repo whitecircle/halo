@@ -24,7 +24,7 @@ Adapters live in `halo/environments/tasks/coding/contest_datasets.py`:
 | Adapter | Source | Role | Notes |
 |---|---|---|---|
 | `codeforces` | `open-r1/codeforces` | RL pool | `verifiable` config; `generated_checker` judges; interactive rows dropped; generated tests join via `--tests_table`; marks [examples-only problems](#examples-only-problems) |
-| `hardtests` | `sigcp/hardtests_problems` + `_tests` | RL pool | Codeforces ratings kept; Luogu's 7 levels (also used by AtCoder, SPOJ and UVa) map to 800-2900, so every non-Codeforces problem of the 2600-3500 band sits at 2900; needs `--tests_table`; judging function becomes the checker |
+| `hardtests` | `sigcp/hardtests_problems` + `_tests` | RL pool | Codeforces ratings are kept, and Luogu's 7 levels (used by AtCoder, SPOJ and UVa as well) map to 800-2900, so every non-Codeforces problem of the 2600-3500 band sits at 2900. Needs `--tests_table`. The judging function becomes the checker |
 | `deepcoder` | `agentica-org/DeepCoder-Preview-Dataset` | RL pool | stdin/stdout tests; functional specs skipped; no report bucket |
 | `livecodebench` | `livecodebench/code_generation_lite` | benchmark | Functional rows skipped; [contest-date window and platform filter](evaluation.md#livecodebench-window) |
 | `icpc` | `RUC-AIBOX/ICPC-Eval` | benchmark | Streamed; `traditional` graded, `spj` skipped |
@@ -32,8 +32,9 @@ Adapters live in `halo/environments/tasks/coding/contest_datasets.py`:
 
 ## Building a pool
 
-`scripts/environments/preparation/prepare_code_dataset.py` builds a training pool from the three RL adapters. It
-composes the statement, packs the payload, and drops rows this environment cannot grade.
+`scripts/environments/preparation/prepare_code_dataset.py` builds a training pool from the three RL adapters.
+For each row it composes the statement and packs the payload, and it removes the rows that this environment
+cannot grade.
 
 ```bash
 python scripts/environments/preparation/prepare_code_dataset.py \
@@ -51,18 +52,22 @@ python scripts/environments/preparation/prepare_code_dataset.py \
 | `--push_bands` | Publishes `full` plus one config per rating band (`medium` 1500-1999, `hard` 2000-2599, `extra-hard` 2600-3500) over a shared test split. A curriculum stage selects its pool this way (`your-org/code-contests-hardtests-rl:hard`) |
 | `--config_name` | Pushes one named config instead. Stage 1 of the curriculum builds `your-org/code-contests-codeforces-verifiable-rl:r1500-2600` from `--adapter codeforces --dataset open-r1/codeforces --config verifiable --min_rating 1500 --max_rating 2600`: 3,538 `train` and 79 `test` problems with no `--tests_table` |
 | `--verify_checkers` | On by default. Drops a problem whose checker rejects a test's own reference output, or accepts garbage. Needs a sandbox backend on the preparation host |
-| `--reject_constant_answers` | On by default. Drops problems whose suite accepts one constant answer (`0`, `1`, `-1`, `YES`, `NO`, ...) on every test. A lax checker or a suite of identical answers would otherwise pay its reward to a program that never reads the input. |
+| `--reject_constant_answers` | On by default. Drops a problem if its suite accepts the same constant answer (`0`, `1`, `-1`, `YES`, `NO`, ...) for every test. Otherwise a lax checker, or a suite of identical answers, would pay the reward to a program that never reads the input. |
 | `--tests_table` | Joins a compacted test corpus by problem id. A table may cover some splits only; one matching no row of any split exits before any split is filtered |
 | `--include_examples_only` | Keeps the [examples-only problems](#examples-only-problems), dropped and counted per split by default; an adapter marking none refuses it |
 
-A bulky test corpus is first passed through `scripts/environments/preparation/compact_code_tests.py`, which reduces
-open-r1's generated tests or HardTests' encoded suites to one row per problem. A row keeps at most 40 tests of up to
-256 KB each, and two of them may reach 4 MB, so a maximum-size input will survive.
+First run `scripts/environments/preparation/compact_code_tests.py` on a bulky test corpus. It reduces
+open-r1's generated tests, or HardTests' encoded suites, to one row per problem. A row can contain at most 40
+tests, each up to 256 KB, and two of them may be larger, up to 4 MB. This way, an input at the maximum size
+survives.
 
 ### Examples-only problems
 
-A problem is examples-only when it is graded only on its statement's example inputs, which the prompt shows with their
-answers, so a program that prints those answers passes. The `codeforces` adapter marks a row that way when its
-official tests are the statement's samples and no joined suite covers it. In `open-r1/codeforces` `verifiable`, that
-is 219 of the 422 `test` problems and 1,303 of the 8,299 gradable `train` ones. The preparation script drops them and
-the [evaluation](evaluation.md#scoring) leaves them out. `--include_examples_only` keeps them in either.
+A problem is examples-only if it is graded only on the example inputs of its statement. The prompt shows those
+inputs with their answers, so a program that prints the answers passes.
+
+The `codeforces` adapter marks a row as examples-only when its official tests are the samples from the
+statement and no joined suite covers it. In `open-r1/codeforces` `verifiable`, this is 219 of the 422 `test`
+problems and 1,303 of the 8,299 gradable `train` ones. The preparation script drops examples-only problems,
+and the [evaluation](evaluation.md#scoring) leaves them out. You can use `--include_examples_only` to keep
+them in either.

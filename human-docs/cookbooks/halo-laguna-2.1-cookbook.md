@@ -32,10 +32,11 @@ halo launch sft examples/sft/laguna/laguna-s-2.1-ultrachat-ep.yaml -n 8 \
   --output_dir=/data/checkpoints/laguna-s-2.1-sft
 ```
 
-The recipe trains without gradient checkpointing. Its fit on a B300 is calculated, not measured: about 114 GB of
-activations, plus about 75 GB of state. On smaller GPUs, add `--gradient_checkpointing=true`.
+The recipe as-is doesn't use gradient checkpointing. Its fit on a B300 is calculated, not measured, and comes
+to about 114 GB of activations plus about 75 GB of state. On smaller GPUs, add
+`--gradient_checkpointing=true`.
 
-A full fine-tune of Laguna XS on a single GPU, using the `flash_adamw` optimizer to fit in one B300:
+A full fine-tune of Laguna XS on a single GPU, using the `flash_adamw` optimizer to make it fit on one B300:
 
 ```bash
 halo launch sft examples/sft/laguna/laguna-xs-2.1-ultrachat.yaml \
@@ -44,17 +45,19 @@ halo launch sft examples/sft/laguna/laguna-xs-2.1-ultrachat.yaml \
 
 ### Other layouts
 
-Add one of these to the Laguna S command; a flag it already sets takes the new value.
+Add one of these to the Laguna S command. If the command already sets a flag, the new value replaces
+it.
 
-- EP4 on four GPUs, with the same tokens per step:
+- Four GPUs at EP4, which keeps the same number of tokens per step:
   `-n 4 --expert_parallel_size=4 --max_length=2048 --gradient_accumulation_steps=8`
-- Pure ETP8, to shard every expert instead of placing whole experts:
+- Pure ETP8, which shards every expert instead of placing whole experts:
   `--expert_parallel_size=1 --expert_tensor_parallel_size=8`
-- EP4 + ETP2, a 4-way expert split on eight GPUs: `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
+- EP4 + ETP2, which splits the experts 4 ways across eight GPUs:
+  `--expert_parallel_size=4 --expert_tensor_parallel_size=2`
 
-EP4 alone on eight GPUs is rejected at startup. On two 8-GPU machines, pipeline parallelism puts half the layers on
-each. PP refuses `flash_adamw`, so the command changes the optimizer. Run it on both machines, changing only
-`NODE_RANK` ([Clusters](../clusters.md#the-launch-pattern)):
+EP4 alone on eight GPUs is rejected at startup. If you have two 8-GPU machines, pipeline parallelism puts half
+of the layers on each of them. PP refuses `flash_adamw`, so the command changes the optimizer. Run this on
+both machines, changing only `NODE_RANK` ([Clusters](../clusters.md#the-launch-pattern)):
 
 ```bash
 torchrun --nnodes=2 --node_rank=$NODE_RANK --nproc_per_node=8 \
@@ -87,8 +90,12 @@ To write a merged checkpoint at every save instead, train with `--merge_expert_l
 
 ### GRPO
 
-Read [Before a GRPO run](README.md#before-a-grpo-run) first. This setup trains Laguna XS at EP2 on GPUs 2 and 3
-against a server on one GPU, the layout that passed on the full checkpoint. On the host, serve the SFT checkpoint:
+Read [Before a GRPO run](README.md#before-a-grpo-run) first.
+
+This setup trains Laguna XS at EP2 on GPUs 2 and 3 against a server on one GPU, which is the layout that
+passed on the full checkpoint.
+
+On the host, start a server with the SFT checkpoint:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/laguna-xs-2.1-sft/checkpoint-<step> VLLM_CUDA_DEVICES=0 \
@@ -115,48 +122,51 @@ CUDA_VISIBLE_DEVICES=2,3 halo launch grpo/environmental laguna-grpo.yaml -n 2 \
   --output_dir=/data/checkpoints/laguna-xs-2.1-grpo
 ```
 
-The trainer and the server must read the same template file. Without a `reasoning_effort`, vLLM leaves the
-reasoning inside each reply. In that case, start the server with
+The trainer and the server must read the same template file. If you don't pass a `reasoning_effort`, vLLM
+leaves the reasoning inside each reply. In that case, start the server with
 `VLLM_EXTRA_ARGS="--default-chat-template-kwargs '{\"enable_thinking\": true}'"`.
 
-`beta: 0.0` drops the KL term, so no second copy of the model loads. Laguna S takes the same two commands with its
-own checkpoint, `VLLM_TP=4` on four GPUs and EP4 with `flash_adamw` on the other four. GRPO on S has not been run.
+With `beta: 0.0`, the KL term is dropped, so no second copy of the model is loaded. Laguna S takes the same
+two commands with its own checkpoint, `VLLM_TP=4` on four GPUs and EP4 with `flash_adamw` on the other four.
+GRPO on S has not been run.
 
-To replay the server's expert picks in the update, start the server with `VLLM_ENABLE_R3=1` and add
-`--routing_replay=rollout`. It is experimental and passed on Laguna XS at EP2.
+To have the update replay the expert picks that the server made, start the server with `VLLM_ENABLE_R3=1` and
+add `--routing_replay=rollout`. It is experimental, and it passed on Laguna XS at EP2.
 
 ## Settings that matter
 
-- **Attention.** Keep `attn_implementation: sdpa`. The pinned modeling code only passes the sliding window through
-  the attention mask, which flash attention ignores, so a flash kernel would run the sliding-window layers as full
-  attention. Halo refuses a flash label with the remote code. SDPA doesn't allow `padding_free`, so the recipes use
-  `packing`.
-- **Pad and EOS tokens.** `pad_token: "〈|PAD|〉"` and `eos_token: "〈|EOS|〉"` use the CJK angle brackets U+3008 and
-  U+3009, not ASCII `<` and `>`, which would add new tokens without an error.
+- **Attention.** Leave `attn_implementation: sdpa` as is. The modeling code that Halo pins only applies the
+  sliding window through the attention mask. Flash attention does not respect the mask, so it would run the
+  sliding-window layers as full attention. Halo refuses flash labels with the remote code. SDPA does not allow
+  `padding_free`, so the recipes use `packing`.
+- **Pad and EOS tokens.** `pad_token: "〈|PAD|〉"` and `eos_token: "〈|EOS|〉"` use the CJK angle brackets U+3008
+  and U+3009. If you used the ASCII `<` and `>`, you would be adding new tokens, without an error.
 - **Remote code.** The recipes set `trust_remote_code: true` and pin `model_revision` to the revisions Halo
-  validated against. With it off, transformers' own Laguna classes load and compute the same forward.
-- **Router balancing.** `auto` picks `aux_loss`, but the released checkpoints set `router_aux_loss_coef: 0.0`, so the
-  term stays off unless you set a coefficient in `model_init_kwargs`. `bias_update` trains the router's own
-  correction bias, which ships in the checkpoint.
-- **Tool parser.** Set `VLLM_TOOL_PARSER=poolside_v1` for vLLM. The default `hermes` leaves Laguna's tool calls as
-  text and the run stops by its second round.
+  was validated against. If you turn off remote code, transformers loads its own Laguna classes, which compute
+  the same forward.
+- **Router balancing.** `auto` gives you `aux_loss`, but the released checkpoints have
+  `router_aux_loss_coef: 0.0`, so you need to set a coefficient in `model_init_kwargs` to get the term.
+  `bias_update` trains the correction bias that the router itself uses, which ships in the checkpoint.
+- **Tool parser.** For vLLM, set `VLLM_TOOL_PARSER=poolside_v1`. The default `hermes` tool parser leaves
+  Laguna's tool calls as text and the run stops by its second round.
 
 ## Limits
 
-- Laguna attention can't be used with CP or TP, since it has no wrapper for either.
-- Pipeline parallelism cuts only on whole four-layer attention periods, so S takes up to 12 stages and XS up to 10.
-  It refuses adapters and a nonzero aux-loss coefficient.
+- Attention in Laguna cannot be used with CP or TP, because there is no wrapper for either.
+- Pipeline parallelism can only cut a model on whole four-layer attention periods, so S can be cut into up to
+  12 stages, and XS into up to 10. Pipeline parallelism also refuses to work with adapters, and with a
+  non-zero aux-loss coefficient.
 - Expert adapters are refused under ETP.
-- There is no SGLang weight sync. SGLang 0.5.22's Laguna loader expects every expert weight in every update, which a
-  chunked update can't provide, so online RL runs on vLLM.
-- vLLM 0.32.0 drops the exported correction bias, so a model trained with `bias_update` never serves on the trained
-  bias there. For GRPO on such a model, use `--routing_replay=rollout`.
+- There is no SGLang weight sync. SGLang 0.5.22 has a loader for Laguna that expects every expert weight in
+  every update, which is not possible with a chunked update, so online RL runs on vLLM.
+- vLLM 0.32.0 drops the correction bias that is exported, so if you train with `bias_update`, the model never
+  serves on the trained bias there. If you run GRPO on such a model, use `--routing_replay=rollout`.
 
 ## Export and serve
 
-Gathered saves use the hub's per-expert layout. You can smoke-test with `AutoModelForCausalLM`, passing
-`trust_remote_code=True` to both `from_pretrained` calls ([snippet](README.md#smoke-test-a-checkpoint)).
-To serve from the [host](README.md#serve-from-the-host), run vLLM on port 8000:
+You can smoke-test a gathered save with `AutoModelForCausalLM`, passing `trust_remote_code=True` to both
+`from_pretrained` calls ([snippet](README.md#smoke-test-a-checkpoint)). The gathered saves use the hub's
+per-expert layout. To serve from the [host](README.md#serve-from-the-host), start vLLM on port 8000:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/laguna-s-2.1-sft/checkpoint-<step> VLLM_CUDA_DEVICES=0,1 VLLM_TP=2 \

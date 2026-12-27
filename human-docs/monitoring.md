@@ -24,20 +24,19 @@ project_name: my-project  # the W&B or ClearML project
 run_name: qwen3-sft-lr1e5 # optional; defaults to <method>-<mode>-<output dir name>
 ```
 
-Use your `.env` for credentials: `WANDB_API_KEY` for W&B, and the usual `clearml.conf` or
-`CLEARML_API_*` setup for ClearML. Halo does not load `.env` itself, so pass it to the container
-with `--env-file .env`.
+You can set the credentials in your `.env` file: `WANDB_API_KEY` for W&B and the usual
+`clearml.conf` or `CLEARML_API_*` setup for ClearML. Halo doesn't load `.env` itself, so you need to
+pass it to the container with `--env-file .env`. Halo sets `WANDB_PROJECT` and `CLEARML_PROJECT`
+based on `project_name`, and `CLEARML_TASK` based on the run name, so you don't need to set them
+yourself.
 
-Halo sets `WANDB_PROJECT` and `CLEARML_PROJECT` from `project_name`, and
-`CLEARML_TASK` from the run name, so you do not set them yourself.
-
-A resumed run starts a new W&B run. To continue the same curves, export
+When you resume a run, it creates a new run on W&B. If you want to continue the same curves, export
 `WANDB_RUN_ID=<id>` and `WANDB_RESUME=allow` before relaunching.
 
 ## What gets logged
 
-The base trainer logs loss, learning rate and grad norm every `logging_steps`
-(most examples use `1`). Halo adds these metric groups:
+The base trainer logs its loss, learning rate and grad norm every `logging_steps` (most examples use
+`1`). Halo adds these metric groups:
 
 | Config field | Adds |
 | --- | --- |
@@ -53,14 +52,14 @@ Each field's default is in the
 
 ## RL health
 
-For async GRPO with environments, keep an eye on `sampling/logratio_mean` in a dashboard panel. A
-steady negative drift means one of two things:
+For async GRPO with environments, keep an eye on `sampling/logratio_mean` in a dashboard panel. If
+it drifts steadily negative, there are two possibilities:
 
-- the weight sync to the rollout server is broken;
-- a KL-free run is drifting, if `advantage/net_token_mass` stays negative and `entropy` climbs after
-  it. The [early stop](../agent-docs/training-methods/async-grpo/monitoring.md#early-stop) ↗ guards
-  against this. `balance_token_mass` cancels the net push, which has a small measured effect on
-  entropy.
+- The weight sync to the rollout server is broken.
+- A KL-free run is drifting. This is the case if `advantage/net_token_mass` stays negative and
+  `entropy` climbs after it. The
+  [early stop](../agent-docs/training-methods/async-grpo/monitoring.md#early-stop) ↗ guards against
+  this. `balance_token_mass` cancels the net push, which has a small measured effect on entropy.
 
 Online GRPO logs TRL's unsigned gap `sampling/sampling_logp_difference/mean`
 instead, with the importance-sampling correction on.

@@ -5,8 +5,8 @@ have a container yet, start with [Installation](installation.md).
 
 ## 1. Pick a recipe
 
-`examples/` has a config for each method and model family. The ones below are good first runs, but
-check the hardware column before you launch.
+The configs below are good first runs, but check the hardware column before you launch. The
+`examples/` directory has a config for each method and model family.
 
 | Recipe | Config | Hardware |
 | --- | --- | --- |
@@ -20,14 +20,15 @@ check the hardware column before you launch.
 | Online GRPO (RLVR) | `examples/grpo/online/qwen3/online-grpo-qwen3-4b-smoke.yaml` | trainer + vLLM server |
 | Async GRPO with environments | `examples/grpo/environmental/environmental-grpo-template.yaml` | trainer + vLLM + Ray |
 
-The offline GRPO and async GRPO configs ship with a placeholder `dataset`. Point
-it at your data first.
+If you pick an offline GRPO or async GRPO config, point its `dataset` at your own data first. It
+ships with a placeholder.
 
-[Choosing a method](choosing-a-method.md) helps you find the right trainer for your data, and each
-[training method](training-methods/README.md) page lists its data format and keys.
+If you're not sure which method to use, [Choosing a method](choosing-a-method.md) helps you find the
+right trainer for your data. Each [training method](training-methods/README.md) page lists its data
+format and keys.
 
-The online RL recipes also need a separate [rollout server](rollout-servers.md), but you can start
-with SFT and set that up later.
+The online RL recipes also require a separate [rollout server](rollout-servers.md), but you can
+start with SFT and set it up later.
 
 ## 2. Launch it
 
@@ -44,18 +45,20 @@ halo launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml -n 8
 halo launch sft examples/sft/qwen3_5/qwen3.5-35b-a3b-ultrachat-ep.yaml -n 8
 ```
 
-To change a field without editing the file, add it after the config path:
-`--learning_rate=1e-5 --max_length=32000`. A few container fields, such as
-`dataset` and `rewards`, can only be set in the YAML. `halo launch --list` prints
-every method. See [The `halo` CLI](cli.md) and
-[Writing a config](configuration.md).
+If you want to change a field without editing the file, add it after the path to the config, for
+example `--learning_rate=1e-5 --max_length=32000`.
 
-The three recipes above set `report_to: wandb`, so if you don't have a `WANDB_API_KEY` in your
-`.env`, add `--report_to=none`. For a quick test of one of them with `--max_steps`, also add
-`--eval_strategy=no`, or the run will end with a pass over the whole eval split.
+A few container fields, such as `dataset` and `rewards`, can only be set in the YAML. See
+[The `halo` CLI](cli.md) and [Writing a config](configuration.md) for more details. You can also see
+all the methods with `halo launch --list`.
 
-For a long run, detach the container. In the `docker run` command, replace `-it`
-with `-d --name myrun` and pass `bash -lc "halo launch ..."` as the command.
+All three of the recipes above set `report_to: wandb`. If you don't have a `WANDB_API_KEY` in your
+`.env`, add `--report_to=none` to the command. If you want to test one of these quickly with
+`--max_steps`, also add `--eval_strategy=no`, or else your run ends by doing a pass over the whole
+eval split.
+
+If you plan to run this for a long time, detach the container. Change `-it` to `-d --name myrun` in
+the `docker run` command, and pass `bash -lc "halo launch ..."` as the command.
 
 ## 3. Watch it
 

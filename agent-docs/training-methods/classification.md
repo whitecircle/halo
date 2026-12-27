@@ -6,17 +6,21 @@ EP, TP, ETP, EP+TP, EP+ETP, PP, PP+EP and PP+ETP run, as does plain FSDP2 data p
 
 ## Dataset
 
-Each row has a `prompt` conversation and a `label`, which is a string for single-label or a list for multi-label. Alternatively, `text_field` names a raw text column, wrapped as a single user turn. A dataset with neither is rejected right after loading. See [Dataset Formats](../data/dataset-formats.md#classification) for the row shapes.
+Each row has a `prompt`, which is a conversation, and a `label`, which is a string for single-label or a list for multi-label. Alternatively, you can set `text_field` to the name of a raw text column, which is wrapped as a single user turn. A dataset with neither is rejected right after loading. See [Dataset Formats](../data/dataset-formats.md#classification) for the shapes of the rows.
 
-Rows are chat-templated and truncated to `max_length`, since the label describes the whole document and a shortened document keeps a valid label. If you pass a dataset to `ClassificationTrainer` directly, without an `input_ids` column, it is tokenized without truncation and rows over `max_length` are dropped, with the fraction logged.
+The label describes the whole document, and a shortened document still has a valid label, so rows are chat-templated and truncated to `max_length`. It is different if you give a dataset to `ClassificationTrainer` directly, without an `input_ids` column. That dataset is tokenized without truncation, rows over `max_length` are dropped, and the fraction dropped is logged.
 
-The label set is built from the training split. It is stringified, sorted for deterministic ids, and unioned across ranks on a pre-sharded dataset so that every rank builds an identically shaped head. `num_labels`, `label2id` and `id2label` are derived from it, never set in YAML. The task is multi-label if `label` is a list, otherwise single-label. Labels present only in validation or test are added with a warning.
+The label set comes from the training split. It gets stringified, sorted for deterministic ids, and unioned across ranks (on a pre-sharded dataset) so that every rank builds an identically shaped head. You never set `num_labels`, `label2id` or `id2label` in your YAML, because they are derived from the label set.
+
+The task is multi-label if `label` is a list, and single-label otherwise. If there are labels in validation or test that don't appear in training, they are added to the label set with a warning.
 
 `ds["test"]` is the eval split. If the source has no `test` split, the run evaluates on `validation`. If it has both, `validation` only contributes labels.
 
-`-1` marks an unlabeled row. In a multi-label row it means absence, and the label set drops it. The run always reads the train split, and the eval split when it evaluates (`eval_strategy` other than `no`, or `eval_on_start`). If a single-label split the run reads contains a `-1`, the run raises before the model load, since the row has no class and the loss would read `-1` as an out-of-range index. A split the run reads that has no `label` column raises the same way, by name.
+A `-1` marks an unlabeled row. In a multi-label row it means absence, and the label set drops it. In a single-label row it means the row has no class, and the loss would read the `-1` as an out-of-range index. So if a split the run reads contains such a row, the run raises before the model is loaded. A split the run reads that does not have a `label` column raises the same way, by name.
 
-A split the run does not read adds no labels and is not tokenized. Filter unlabeled rows out of train. For an unlabeled eval split, such as a GLUE-style `test`, set `dataset: <id>@train` and cut the eval split with `test_size`, or set `eval_strategy: no` and leave `eval_on_start` off.
+A run always reads the train split, and also the eval split when it evaluates (`eval_strategy` other than `no`, or `eval_on_start`). It adds no labels from a split it does not read, and it does not tokenize that split.
+
+Filter the unlabeled rows out of train. For an unlabeled eval split, such as a GLUE-style `test`, you can set `dataset: <id>@train` and cut the eval split using `test_size`, or you can set `eval_strategy: no` and leave `eval_on_start` off.
 
 ## Configuration
 
@@ -35,11 +39,13 @@ gradient_checkpointing: true
 output_dir: checkpoints/clf-qwen3.5-9b-mage
 ```
 
-`loss_type` picks `cross_entropy`, `focal` or `label_smoothing_ce`, and raises on the other losses' knobs. [ClassificationConfig](../reference/configuration-reference.md#classificationconfig) lists every field's type and default, and which apply to single- or multi-label heads.
+`loss_type` picks `cross_entropy`, `focal` or `label_smoothing_ce`, and raises if any of the other losses' knobs are set. [ClassificationConfig](../reference/configuration-reference.md#classificationconfig) lists all of the fields with their types and defaults, and whether they apply to single- or multi-label heads. `class_weights` and `derive_class_weights` are mutually exclusive. If you set both, it raises.
 
-`class_weights` and `derive_class_weights` are mutually exclusive, and setting both raises. Every objective, including the default cross-entropy, uses the trainer's own `ClassificationLoss` (`halo/trainers/reward/classification_loss.py`), evaluated in fp32, while the head's built-in loss would run in the logits' bf16. A single-label head needs `num_labels >= 2`, because a single logit is transformers' regression convention, and raises at construction otherwise. HF's own `label_smoothing_factor` is rejected at construction too, since the trainer builds its own loss and never reaches HF's `label_smoother`.
+All of the objectives, including the default cross-entropy, use the trainer's own `ClassificationLoss` (`halo/trainers/reward/classification_loss.py`). It is evaluated in fp32, while the head's built-in loss would run in the bf16 of the logits.
 
-Since batches are right-padded, an unpinned `attn_implementation` gets the default of the padded scripts ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). Under `reset_sinks: false`, it requests nothing and the resolver auto-selects, which in that case accepts only a sink-carrying backend.
+A single-label head requires `num_labels >= 2`. A single logit is the transformers convention for regression, so anything less raises at construction. HF's own `label_smoothing_factor` is also rejected at construction, because the trainer builds its own loss and never reaches HF's `label_smoother`.
+
+If you don't pin `attn_implementation`, it gets the default of the padded scripts, because batches are right-padded ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). If you leave it unpinned and set `reset_sinks: false`, the script does not request an attention implementation, and the resolver auto-selects one. In that case it accepts only a sink-carrying backend.
 
 ## Launch
 
@@ -79,9 +85,8 @@ The tests are `pytest tests/cpu/trainers tests/cpu/config -m cpu` on CPU and `te
 
 Failure signatures:
 
-- `metric_for_best_model: auc_roc` raises if `compute_auc_roc` is off, or if an eval slice has no samples of one class and the metric is undefined there. Use `accuracy`, `f1` or `mcc` to rank instead.
-- `max_length` truncates documents and does not drop them, so they are silently shortened. Raise it if the label depends
-  on the tail.
+- `metric_for_best_model: auc_roc` raises if `compute_auc_roc` is off. It also raises if an eval slice has no samples of one class, because the metric is undefined for that slice. Use `accuracy`, `f1` or `mcc` instead to rank checkpoints.
+- `max_length` doesn't drop documents, it truncates them, so they are silently shortened. If the label depends on the end of the document, raise `max_length`.
 
 ## Related pages
 

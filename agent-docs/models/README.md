@@ -1,8 +1,16 @@
 # Supported Models
 
-Any HuggingFace `AutoModelForCausalLM` can be trained with standard FSDP, which loads the whole model onto every GPU first, so it must fit on one ([Data Parallelism](../parallelism/data-parallelism.md#fsdp2-strategy-by-mode)). Packed rows keep documents apart on the families listed in [Collators](../data/collators.md#document-isolation-under-packing). On other families a document can reach the next one, so train those without packing. The matrix below covers the parallelism Halo adds on top of FSDP: EP for MoE routing, ETP for expert FFN sharding, CP for long sequences, TP for weight sharding and PP for depth across NVLink domains. It is the one family table, and `tests/cpu/parallelism/test_docs_limitation_tables.py` derives every EP/ETP/CP/TP/PP cell from the code, keyed on the row's `model_type`.
+The standard FSDP path trains any `AutoModelForCausalLM` from HuggingFace, but it loads the full model onto each GPU before sharding, so the model must fit on a single GPU ([Data Parallelism](../parallelism/data-parallelism.md#fsdp2-strategy-by-mode)).
 
-The TP column tracks the Halo-side path. Dense models use HF-native `tp_plan="auto"`, and the cell is Yes when the config's `base_model_tp_plan` shards more than the embedding and head. A plan that shards no decoder parameter is refused at load. MoE models use selective TP, which shards attention only, replicates the embeddings and `lm_head` and leaves the experts to EP.
+Packed rows keep documents separate on the families listed in [Collators](../data/collators.md#document-isolation-under-packing). On other families, a document can reach the next one, so train those without packing.
+
+The matrix below shows the parallelism Halo adds on top of FSDP. EP is for MoE routing, ETP for sharding the expert FFN, CP for long sequences, TP for sharding weights and PP for depth across NVLink domains. This is the one family table, and `tests/cpu/parallelism/test_docs_limitation_tables.py` derives every EP/ETP/CP/TP/PP cell from the code, keyed on the row's `model_type`.
+
+The path that the TP column tracks is the one on the Halo side.
+
+For dense models, Halo uses the HF-native `tp_plan="auto"`. In this case, a cell is Yes if the config's `base_model_tp_plan` shards more than the embedding and head. A plan that shards no decoder parameter is refused at load.
+
+For MoE models, Halo uses selective TP, which shards attention only. Embeddings and `lm_head` are replicated, and experts are left to EP.
 
 These registries are behind the matrix:
 
@@ -44,13 +52,15 @@ These registries are behind the matrix:
 | [Muse Spark Open](muse-spark.md) | `muse_spark` | Yes ²¹ | No | No | No | No | `examples/sft/muse_spark/*`, `examples/grpo/offline/muse_spark/*` |
 | Any other HF model with a `tp_plan` (Llama, Mistral, Phi, …) | — | — | — | No | Yes | No | — |
 
-The combined modes follow from the columns. EP+CP runs where both EP and CP run, EP+TP where both EP and TP run, and EP+ETP where ETP runs. The topology rules for each are in [Supported combinations](../parallelism/README.md#supported-combinations). Each family's page explains why it drops an axis, and trainer support is in [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
+You can read the combined modes off the columns. EP+CP works wherever both EP and CP run, EP+TP wherever both EP and TP run, and EP+ETP wherever ETP runs. [Supported combinations](../parallelism/README.md#supported-combinations) has the topology rules for each. If a family drops an axis, its page explains why, and [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) covers trainer support.
 
-You can train LoRA adapters under FSDP/DP and on every axis a row runs, except EP+TP, PP and hybrid CP, which reject adapters. Under TP, only dense SFT with pure TP at DP=1 accepts them. Expert adapters are also refused at `expert_tp_size > 1` ([PEFT](../optimization/peft.md)). GPU rows train every MoE family's adapters under EP (`ep1` and `ep2`) and, where CP runs, EP+CP. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H and Qwen3-Next. Muse Spark does not support expert TP.
+LoRA adapters can be trained under FSDP/DP and on every axis a row runs, except that EP+TP, PP and hybrid CP reject adapters. TP accepts them only for dense SFT, with pure TP at DP=1. When `expert_tp_size > 1`, expert adapters are refused too ([PEFT](../optimization/peft.md)).
 
-LoRA has been run on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8), Inkling-2-Mini (on one GPU) and Inkling-2-Small (over its frozen quantized experts). It has also been run for 14 steps at a time on the Qwen3.8-Flash-Next release, for 30 steps at EP8 and 10 on one GPU on Qwen4-35B-A3B, and for one step on Step-3.7 Flash's experts. For the other families, LoRA has been run on tiny models.
+GPU rows train the adapters of every MoE family under EP (`ep1` and `ep2`), and under EP+CP where CP runs. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H and Qwen3-Next. Muse Spark does not support expert TP.
 
-¹ The tie gate refuses the tied 0.6B, 1.7B and 4B checkpoints, and 8B and up split.
+On release checkpoints, LoRA has been run for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8), Inkling-2-Mini (on one GPU) and Inkling-2-Small (over its frozen quantized experts). On the Qwen3.8-Flash-Next release it ran for 14 steps at a time. On Qwen4-35B-A3B it ran for 30 steps at EP8 and 10 on one GPU, and on Step-3.7 Flash's experts it ran for one step. The remaining families have run LoRA on tiny models.
+
+¹ The tied 0.6B, 1.7B and 4B checkpoints are refused by the tie gate. Checkpoints of 8B and up split.
 
 ² Only text rows run. SFT and SMPO refuse an image run under CP at startup, and the wrapper also raises on a batch carrying `pixel_values`.
 
@@ -75,21 +85,21 @@ tiny-model LoRA row.
 
 ¹² Experimental. EP, pure ETP and EP+ETP pass GPU tests on tiny models, and a GPU test trains, exactly resumes and exports the release cut to four layers under EP8. At full depth, only the EP8 LoRA and full fine-tuning recipes have run, 14 steps at a time, and `pp2 × ep8` full fine-tuning for 13 steps on the text tower. It trains on text rows. Halo's QSA forward keeps each document of a packed row separate, using the block-sparse kernel by default and the tiled path otherwise. The n-gram table stays in host memory, and every gathered save writes it ([Qwen3.8-Flash-Next](qwen4_exp.md#n-gram-table)).
 
-¹³ Tiny-model GPU tests cover PP on these rows. On release checkpoints, PP ran a 20-step Qwen3-30B-A3B correctness smoke at `pp2 × ep4` and 13 steps of `pp2 × ep8` full fine-tuning on the text towers of Qwen3.8-Flash-Next and Nemotron 3.5 Super VL. GLM-4 MoE Lite, Laguna and Inkling ran PP on tiny models only. [Measured throughput](../parallelism/pipeline-parallelism.md#measured-throughput) has the measured PP runs of the other rows, GLM-5.3-Flash's `pp2 × ep8` among them, and [Model support](../parallelism/pipeline-parallelism.md#model-support) gives each family's balancing under PP.
+¹³ Tiny-model GPU tests cover PP on these rows. On release checkpoints, PP has run a 20-step Qwen3-30B-A3B correctness smoke at `pp2 × ep4` and 13 steps of `pp2 × ep8` full fine-tuning on the text towers of Qwen3.8-Flash-Next and Nemotron 3.5 Super VL. GLM-4 MoE Lite, Laguna and Inkling have only been run with PP on tiny models. [Measured throughput](../parallelism/pipeline-parallelism.md#measured-throughput) has the measured PP runs of the other rows, including GLM-5.3-Flash's `pp2 × ep8`, and [Model support](../parallelism/pipeline-parallelism.md#model-support) gives the balancing of each family under PP.
 
-¹⁴ PP trains full fine-tunes with `moe_balancing: none`, because it refuses adapters, the split severs `aux_loss`, and the router has no bias slot ([Qwen3.8-Flash-Next](qwen4_exp.md#pipeline-parallelism)).
+¹⁴ PP refuses adapters, so it trains full fine-tunes. They run with `moe_balancing: none`, because the split severs `aux_loss` and the router has no bias slot ([Qwen3.8-Flash-Next](qwen4_exp.md#pipeline-parallelism)).
 
-¹⁵ On 8× B300, the `ep8` recipes, images included, ran 5–20 steps on Super VL, with an exact resume at a 9-layer cut. Lightning ran 20 steps at `ep8`, with an exact resume at a 9-layer cut and a byte-identical full export. Pure ETP and EP+ETP run on tiny models. Footnote ¹³ has the PP run ([Nemotron-H](nemotron-h.md#status)).
+¹⁵ On 8× B300, the `ep8` recipes were run for 5–20 steps on Super VL, including the images, with an exact resume at a 9-layer cut. Lightning was run for 20 steps at `ep8`, with an exact resume at a 9-layer cut and a byte-identical full export. Pure ETP and EP+ETP were run on tiny models. See footnote ¹³ for the PP run ([Nemotron-H](nemotron-h.md#status)).
 
-¹⁶ [Dense hybrid SFT](../parallelism/context-parallelism.md#dense-hybrid-sft) restrictions apply.
+¹⁶ The [Dense hybrid SFT](../parallelism/context-parallelism.md#dense-hybrid-sft) restrictions apply.
 
-¹⁷ The release ships its routed experts only as NVFP4/MXFP8, so it trains as LoRA (attention, alone or beside the experts) over frozen quantized experts at `expert_parallel_size` ≥ 2 ([Inkling 2](inkling2.md#frozen-quantized-experts)), where ETP is refused. Full fine-tuning and ETP run on tiny bf16 models only.
+¹⁷ The release only provides its routed experts as NVFP4/MXFP8, so training is LoRA on top of frozen quantized experts, on attention alone or beside the experts. It runs at `expert_parallel_size` ≥ 2 ([Inkling 2](inkling2.md#frozen-quantized-experts)), where ETP is refused. Full fine-tuning and ETP run on tiny bf16 models only.
 
-¹⁸ `from_pretrained` dequantizes the release's experts to bf16, so you can train LoRA at EP1 on a single card ([One card](inkling2.md#inkling-2-mini)), or over frozen quantized experts at `expert_parallel_size` ≥ 2, as Inkling-2-Small does. ETP runs on tiny bf16 models only.
+¹⁸ With `from_pretrained`, the release's experts are dequantized to bf16, so you can train LoRA at EP1 on a single card ([One card](inkling2.md#inkling-2-mini)), or over frozen quantized experts at `expert_parallel_size` ≥ 2, as Inkling-2-Small does. ETP runs on tiny bf16 models only.
 
-¹⁹ The cell comes from the text config's `base_model_tp_plan`. TP has not run on a Ministral 3 release, and its recipes train under FSDP2.
+¹⁹ The cell comes from the text config's `base_model_tp_plan`. TP has not been run on a Ministral 3 release, and its recipes train under FSDP2.
 
-²⁰ CP and TP stop at 2, the number of KV heads in the release. On GPU, CP=2, TP=2 and a pp2 split each match the unsplit tiny model. On the release, the cp2 and tp2 recipes each ran once for 20 steps. A pp2 split ran once for 10 steps on one B300 host as two agents of two GPUs, with its first step matching the unsplit model ([Muse Glimmer](muse-glimmer.md#parallelism)).
+²⁰ CP and TP stop at 2, the number of KV heads in the release. On GPU, CP=2, TP=2 and a pp2 split each match the unsplit tiny model. On the release, the cp2 and tp2 recipes each ran once for 20 steps. A pp2 split also ran once, for 10 steps on one B300 host as two agents of two GPUs, and its first step matched the unsplit model ([Muse Glimmer](muse-glimmer.md#parallelism)).
 
 ²¹ LoRA on the text tower's attention ran at `expert_parallel_size: 8` for SFT and offline GRPO, twice each on one 8× B300 node ([Measured on the release](muse-spark.md#measured-on-the-release)). ETP, image rows and online RL are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](muse-spark.md#what-is-refused)). The NVFP4 release only loads under `frozen_quantized_experts`, with attention adapters only. Its recipe trains at `expert_parallel_size: 4` as a four-GPU job, which was run once for 10 steps on four B300s ([NVFP4 release](muse-spark.md#nvfp4-release)).
 
@@ -107,42 +117,48 @@ Every MoE family shares three settings:
 - **Expert compute.** [Grouped GEMM](../optimization/grouped-gemm.md) (`use_grouped_gemm`, SM90+) batches the per-expert matmuls.
 - **Load balancing.** `moe_balancing` picks the router balancing mode, and `auto` resolves per family ([Callbacks → MoE balancing modes](../training-methods/callbacks.md#moe-balancing-modes)). The slot table under [BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback) lists the families that export an explicit `bias_update`.
 
-For a composite (multimodal) family (Qwen3.5/3.6-MoE, Gemma 4, Mistral-4 under its VLM wrapper), every expert and router config field lives on the text sub-config: the expert count, the top-k spelling, `router_aux_loss_coef` and `output_router_logits`. `PreTrainedConfig` does not delegate attribute reads, so Halo reads and writes these through `get_config_field` and `set_config_field` over both `config` and `config.get_text_config()`. If you read a field off the wrapper alone, balancing and the `moe/*` metrics silently disappear.
+For a composite (multimodal) family (Qwen3.5/3.6-MoE, Gemma 4, Mistral-4 under its VLM wrapper), all of the expert and router config fields live on the text sub-config, not on the wrapper. That includes the expert count, the top-k spelling, `router_aux_loss_coef` and `output_router_logits`.
 
-Families spell the count and the width differently (`num_experts`, `num_local_experts`, `num_routed_experts`, `num_moe_experts`, `moe_num_experts`; `num_experts_per_tok`, `top_k_experts`, `moe_router_topk`, …). `resolve_expert_count` and `resolve_router_topk` in `halo/models/moe/config_fields.py` read them for every caller. Under EP, `detect_num_experts` reads the count off the live expert container instead.
+`PreTrainedConfig` does not delegate attribute reads, so Halo reads and writes these fields through `get_config_field` and `set_config_field`, over both `config` and `config.get_text_config()`. If you read a field off the wrapper alone, you silently lose balancing and the `moe/*` metrics.
+
+The families also spell the count and the width differently. The count can be `num_experts`, `num_local_experts`, `num_routed_experts`, `num_moe_experts` or `moe_num_experts`, and the width `num_experts_per_tok`, `top_k_experts` or `moe_router_topk`, among others. `resolve_expert_count` and `resolve_router_topk` in `halo/models/moe/config_fields.py` are the functions that read these fields for every caller. Under EP, `detect_num_experts` reads the count from the live expert container instead.
 
 [MoEMetricsCallback](../training-methods/callbacks.md#moemetricscallback) logs per-layer expert load (`enable_moe_metrics`).
 
 ## Load precision
 
-The training and scoring loaders cast floating parameters to the run dtype after `from_pretrained` and before parallel wrappers (`cast_parameters_to_run_dtype` in `halo/model_loading/dtype.py`). The whole-model loads apply it through `load_whole_model`, and lazy loaders cast per tensor. This overrides transformers' FP32 module pins (DeepSeek-V4's norms and hyper-connections, GLM-5 Next's KDA state, Inkling's short convolutions), so FSDP2 sees one dtype within each shard group. Persistent buffers follow a separate policy: a family-pinned buffer stays FP32 on every loader, including the lazy EP loader's `e_score_correction_bias`, and Zaya's balancing biases are FP32 by design.
+The training and scoring loaders cast floating parameters to the run dtype after `from_pretrained`, but before the parallel wrappers are applied. This is done by `cast_parameters_to_run_dtype` in `halo/model_loading/dtype.py`. The whole-model loads call this through `load_whole_model`. The lazy loaders do it per tensor.
 
-The exception is configured FP32 parameter masters. The shared selector in
-`halo/model_loading/parallel/fp32_masters.py` keeps non-EP weights under `fp32_non_ep_params` and the
-EP layer's selected router/expert weights under their flags. Eager construction streams those
-checkpoint values back before wrapping, while lazy EP construction reads and fuses them at FP32
-directly. Native dense TP rebuilds its existing TP shards at FP32 before the DP wrap, preserving tied
-aliases and never moving a full FP32 matrix onto each GPU. This holds under every parallelism mode,
-for a new training run started from a checkpoint and for a resume alike. A full-fine-tune resume
-requires every configured master to be restored. See
-[Checkpoint precision](../reference/checkpoints.md#what-gets-saved) and the
-[eager EP memory/read cost](../parallelism/expert-parallelism.md#model-loading).
+This overrides the FP32 pins that transformers puts on some modules: the norms and hyper-connections in DeepSeek-V4, the KDA state in GLM-5 Next and the short convolutions in Inkling. This way, FSDP2 sees one dtype within each shard group.
 
-A quantized base stays in packed bnb `Params4bit` storage, including floating `bnb_4bit_quant_storage`, and it is never a parameter master. Any other quantized checkpoint is decoded to bf16 or refused before any weight is read. gpt-oss's MXFP4 and Inkling-2-Mini's ModelOpt experts decode, and any scheme without a route is refused with its remedy. Fine-grained FP8 under `"dequantize": true` decodes if every fp8 tensor is a matrix beside a scale transformers pairs with it, on a block grid that tiles it. A release that stores fp8 expert banks is refused and loads from its BF16 sibling ([Checkpoints → Quantized checkpoints](../reference/checkpoints.md#quantized-checkpoints)). Under `frozen_quantized_experts`, the lazy EP loader keeps a release's NVFP4/MXFP8 experts packed as frozen buffers, which no cast reaches ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)). Three loads skip the cast: the conversion tools keep the original pins, the deduplication embeddings tool loads at the checkpoint's dtype, and the dense TP loader loads straight into DTensors (no dense family pins a parameter). The reward-scoring tool casts the whole model, buffers included, to its `--rm_dtype`.
+Persistent buffers are handled separately. A buffer pinned by its family stays FP32 on every loader, including the `e_score_correction_bias` buffer in the lazy EP loader. Zaya's balancing biases are also FP32 by design.
 
-A MoE router would pick other experts than its release once its logits, its scores or its selection
-bias are rounded to bf16. The stock block (every frozen reference or teacher, and a run without EP
-under `use_grouped_gemm: false`) computes them as the release does, through `apply_family_patches`
-and, for Ling and Ring, the remote-class hook (`halo/models/router_precision.py`):
+The exception to the cast is configured FP32 parameter masters. The shared selector in `halo/model_loading/parallel/fp32_masters.py` keeps the non-EP weights under `fp32_non_ep_params` and the selected router/expert weights of the EP layer under their flags. Eager construction streams those checkpoint values back before the model is wrapped. Lazy EP construction reads and fuses them at FP32 directly. Native dense TP rebuilds its existing TP shards at FP32 before the DP wrap. It preserves tied aliases and never moves a full FP32 matrix onto each GPU.
 
-- fp32 logits off the bf16 weight where the release computes them so: DeepSeek-V4, Inkling, Inkling 2, Step-3.7.
-- fp32 scores over bf16 logits where the engines score so: LFM-2, Mistral 4.
-- Autocast off around a router that upcasts its own matmul: GLM-4.7 Lite, GLM-5 Next, Ling and Ring,
-  Muse Spark, Nemotron-H. SMPO, offline GRPO, teacher distillation and classification run a QLoRA
-  forward under bf16 autocast, which picks another expert set there for 6 to 43% of random inputs on
-  the releases' gate weights.
-- The bias pinned to FP32 where the release stores it so and transformers does not pin it: Ling and
-  Ring, LFM-2, Step-3.7. The conversion, merge and vocabulary tools load through the same pins.
+This applies under all parallelism modes, both for a new training run started from a checkpoint and for a resume. A full-fine-tune resume requires all configured masters to be restored. See [Checkpoint precision](../reference/checkpoints.md#what-gets-saved) and the [eager EP memory/read cost](../parallelism/expert-parallelism.md#model-loading).
+
+A quantized base is never a parameter master. It stays in its packed bnb `Params4bit` storage, including a floating `bnb_4bit_quant_storage`. Any other quantized checkpoint is dequantized to bf16 or refused before any weight is read.
+
+gpt-oss's MXFP4 and Inkling-2-Mini's ModelOpt experts are dequantized, and any scheme without a route is refused with its remedy. Fine-grained FP8 under `"dequantize": true` is dequantized if every fp8 tensor is a matrix that has a scale next to it that transformers pairs with it, and the scale is on a block grid that tiles the matrix. A release that stores fp8 expert banks is refused, and loads from its BF16 sibling ([Checkpoints → Quantized checkpoints](../reference/checkpoints.md#quantized-checkpoints)).
+
+Under `frozen_quantized_experts`, the lazy EP loader keeps a release's NVFP4 or MXFP8 experts packed as frozen buffers, which no cast reaches ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)).
+
+Three loads skip the cast: the conversion tools keep the original pins, the deduplication embeddings tool loads at the checkpoint's dtype, and the dense TP loader loads directly into DTensors (no dense family has a parameter pin). The reward-scoring tool casts the whole model, buffers included, to its `--rm_dtype`.
+
+A MoE router would pick different experts than its release once its logits, its scores or its selection bias
+are rounded to bf16. Every frozen reference or teacher runs the stock block, and so does a run without EP
+under `use_grouped_gemm: false`. The stock block computes these router values as the release does, through
+`apply_family_patches` and, for Ling and Ring, the remote-class hook (`halo/models/router_precision.py`):
+
+- The logits are computed in fp32 off the bf16 weight, where the release computes them so: DeepSeek-V4,
+  Inkling, Inkling 2, Step-3.7.
+- The scores are computed in fp32 over bf16 logits, where the engines score so: LFM-2, Mistral 4.
+- Autocast is turned off around a router that upcasts its own matmul: GLM-4.7 Lite, GLM-5 Next, Ling and Ring,
+  Muse Spark, Nemotron-H. SMPO, offline GRPO, teacher distillation and classification run a QLoRA forward
+  under bf16 autocast, which picks another expert set there for 6 to 43% of random inputs on the releases'
+  gate weights.
+- The bias is pinned to FP32, where the release stores it so and transformers does not pin it: Ling and Ring,
+  LFM-2, Step-3.7. The conversion, merge and vocabulary tools load through the same pins.
 
 Muse Spark's release stores the router weight in fp32 as well, and a run casts that weight to bf16, which
 picks another expert set for about 2% of random inputs unless an EP run sets `fp32_router`
@@ -150,21 +166,25 @@ picks another expert set for about 2% of random inputs unless an EP run sets `fp
 
 ## MTP heads
 
-Qwen3.5/3.6, Qwen3.8-27B, Qwen3-Next, GLM-4 MoE Lite and Nemotron-H train the head their release ships under `mtp_loss_weight` ([MTP heads](../optimization/mtp-heads.md)). Other tail-bearing families refuse by name. Without `mtp_loss_weight`, every family drops its tail at load, so exports carry none and vLLM's MTP drafting (`method=mtp` in `VLLM_SPECULATIVE_CONFIG`) refuses them. The exception is Ling-3.0-flash, whose remote class builds and re-exports its tail ([Bailing](bailing.md#mtp-tail)). `convert_to_bf16` and `patch_vocab` write a stored head back for the families that can train one. Any other family's tail is dropped, with a warning naming the config field its output keeps. `reattach_vision_tower.py` carries the base's head at its weights, or keeps the one a text-only export trained.
+Qwen3.5/3.6, Qwen3.8-27B, Qwen3-Next, GLM-4 MoE Lite and Nemotron-H train the head their release ships when you set `mtp_loss_weight` ([MTP heads](../optimization/mtp-heads.md)). Other tail-bearing families refuse by name.
+
+If you don't set `mtp_loss_weight`, every family drops its tail at load, so exports carry none, and vLLM's MTP drafting (`method=mtp` in `VLLM_SPECULATIVE_CONFIG`) refuses them. The one exception is Ling-3.0-flash, because its remote class builds and re-exports its tail ([Bailing](bailing.md#mtp-tail)).
+
+For the families that can train one, `convert_to_bf16` and `patch_vocab` write a stored head back. Any other family's tail is dropped, with a warning that names the config field its output keeps. `reattach_vision_tower.py` carries the base's head at its weights, or keeps the one a text-only export trained.
 
 ## Per-family pages
 
 Each family page covers its model-specific caveats (attention quirks, checkpoint variants, balancing) and why it drops an axis.
 
-- [Qwen3](qwen3.md): dense and MoE, the reference platform for trainers and tests.
-- [Qwen3.5 / Qwen3.6 MoE](qwen3_5.md): hybrid linear/full attention. The shipped EP config trains 35B-A3B. The dense Qwen3.8-27B uses the dense path, and Qwen3.8-2.4T-A95B uses the MoE path.
-- [Qwen3-Next](qwen3-next.md): Qwen3.5-MoE's block and hybrid attention under a router with a configurable renormalization, with per-expert hub checkpoints.
-- [Qwen3.8-Flash-Next](qwen4_exp.md): Qwen3-Next's router over hyper-connection streams, sparse QSA attention and a 95 GiB n-gram table held in host memory (experimental).
-- [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b): the Qwen4 release, trained on transformers' copy of the Flash-Next classes, text rows on its text tower and image rows on the composite (experimental).
-- [GPT-OSS](gpt-oss.md): 20B/120B, GLU experts and attention sinks.
-- [GLM-4 MoE Lite](glm4.md): LoRA-style attention compression, 64 routed + shared experts.
-- [Laguna](laguna.md): Poolside's MoE. Its EP layer subclasses GLM-4 MoE Lite's and differs in the default top-k weight and the key spellings between hub and module.
-- [Inkling-2-Mini](inkling2.md#inkling-2-mini): Inkling 2 at 24 layers and 128 experts with layers 6–17 looped three times per forward. Its EP layer, expert counts and FLOPs count every pass.
+- [Qwen3](qwen3.md) is the reference platform for trainers and tests. It covers both dense and MoE models.
+- [Qwen3.5 / Qwen3.6 MoE](qwen3_5.md) uses hybrid linear and full attention. The EP config that ships trains 35B-A3B. The dense model Qwen3.8-27B is trained with the dense path, and the MoE model Qwen3.8-2.4T-A95B is trained with the MoE path.
+- [Qwen3-Next](qwen3-next.md) is Qwen3.5-MoE's block and hybrid attention, with a router that supports configurable renormalization. It has per-expert hub checkpoints.
+- [Qwen3.8-Flash-Next](qwen4_exp.md) is Qwen3-Next's router over hyper-connection streams, with sparse QSA attention and a 95 GiB n-gram table that is kept in host memory (experimental).
+- [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) is the Qwen4 release, trained on the copy of the Flash-Next classes that is in transformers. Text rows are run on the text tower and image rows on the composite (experimental).
+- [GPT-OSS](gpt-oss.md) covers 20B and 120B. It has GLU experts and attention sinks.
+- [GLM-4 MoE Lite](glm4.md) has LoRA-style attention compression and 64 routed + shared experts.
+- [Laguna](laguna.md) is Poolside's MoE. Its EP layer is a subclass of GLM-4 MoE Lite's, and it differs in the default top-k weight and the key spellings between hub and module.
+- [Inkling-2-Mini](inkling2.md#inkling-2-mini) is Inkling 2 with 24 layers and 128 experts, with layers 6–17 looped three times per forward. Its EP layer, expert counts and FLOPs count every pass.
 - [Inkling](inkling.md): Thinking Machines multimodal MoE. It needs a standalone wrapper because of its joint routed+shared router normalization, and its shipped config runs multi-node EP16.
 - [Inkling 2](inkling2.md): Thinking Machines multimodal MoE, 384 sigmoid-routed experts, relative-logits attention on Halo's FlexAttention kernel. The quantized-only release trains as LoRA over frozen NVFP4/MXFP8 experts.
 - [Gemma 4 MoE](gemma4.md): router outside the EP-wrapped module.

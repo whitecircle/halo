@@ -8,14 +8,15 @@ rules grade online and offline, but it always stops at the first failing test an
 
 ## Grading rules
 
-- One sandbox session is used for the whole grade through its batch (`run_batch`), and each test is only started after
-  the previous one is judged, so no test starts after `stop_on_first_failure` or the [grading budget](#grading-budget)
-  stops the grade.
-- On every backend but `remote`, a compiled submission is built once. `bubblewrap` runs every test in a single jail
-  ([Batch jails](../../sandbox.md#batch-jails)), while `local`, `modal`, `baseten` and `daytona` reset the session after
-  every test. `remote` sends the source with every test, so its service rebuilds per test.
-- The verdict lists only non-passing tests, one entry per distinct verdict, with tests that failed the same way
-  grouped together, and at most five entries.
+- One sandbox session is used for the whole grade, through its batch (`run_batch`). A test is only started
+  after the previous one is judged, so if `stop_on_first_failure` or the [grading budget](#grading-budget)
+  stops the grade, no test is started after that.
+- A compiled submission is built once on every backend except `remote`, which sends the source with every
+  test, so its service rebuilds per test. `bubblewrap` runs every test in a single jail
+  ([Batch jails](../../sandbox.md#batch-jails)), while `local`, `modal`, `baseten` and `daytona` reset the
+  session after each test.
+- The verdict contains only the non-passing tests. Tests that failed in the same way are grouped, so there is
+  one entry per distinct verdict, and there are at most five entries.
 
 ### Build failures
 
@@ -36,24 +37,26 @@ and `bubblewrap`.
 
 ### Comparison
 
-- `exact` comparison spuriously fails correct Codeforces solutions, so the `codeforces` preset compares tokens.
-- Tokens are compared with an absolute or relative error tolerance of `1e-6`, but only when the expected token looks
-  like a float, so integer answers stay exact. If a problem statement gives a looser bound, the problem is graded under
-  it, and each bound is applied to its own kind: "absolute or relative error does not exceed 10^{-4}" loosens both, "an
-  absolute error of 10^{-2} or a relative error of 10^{-6}" loosens each to its own, and a bound that names no kind
-  loosens both. A tighter bound never tightens the default, since the expected outputs are the printed digits of a
-  reference solution.
+- `exact` comparison spuriously fails correct solutions to Codeforces problems, so the `codeforces` preset
+  compares tokens.
+- Tokens are compared with an absolute or relative error tolerance of `1e-6`, but only when the expected token
+  looks like a float, so integer answers are still compared exactly. If the problem statement gives a looser
+  bound, the problem is graded under that bound. The bound is applied to the kind it names: "absolute or
+  relative error does not exceed 10^{-4}" loosens both, "an absolute error of 10^{-2} or a relative error of
+  10^{-6}" loosens each to its own, and a bound that names no kind loosens both. A tighter bound never
+  tightens the default, since the expected outputs are the digits printed by a reference solution.
 
 ### Verdict detail
 
-`outcome` shows each failed test's verdict class alone: `FAIL`, `RUNTIME ERROR`, `TIME LIMIT EXCEEDED`,
-`OUTPUT LIMIT EXCEEDED`, `COMPILATION ERROR` ([build failures](#build-failures)), or `ERROR` for a test lost to
-infra (its text goes to the log). Stderr, exit status and output size are withheld because each can carry the
-hidden input. `stop_on_first_failure` narrows what reaches the policy to the first failure, as Codeforces does.
+`outcome` reports the verdict class of each failed test and nothing else: `FAIL`, `RUNTIME ERROR`,
+`TIME LIMIT EXCEEDED`, `OUTPUT LIMIT EXCEEDED`, `COMPILATION ERROR` ([build failures](#build-failures)), or
+`ERROR` for a test lost to infra, in which case its text goes to the log. Stderr, exit status and output size
+are not included, because each of these can carry the hidden input. If you set `stop_on_first_failure`, only
+the first failure reaches the policy, as on Codeforces.
 
-`full` also includes the signal or exit status and stderr tail of a runtime error, the size and cap of an output
-overrun, the text of an infra error, and the expected and produced output of a wrong answer. That makes a second
-submission a free test oracle, so probing earns more than scratchpad testing.
+`full` also includes the signal or exit status and stderr tail of a runtime error, the size and cap of an
+output overrun, the text of an infra error, and the expected and produced output of a wrong answer. A second
+submission is then a free test oracle, so probing earns more than testing in the scratchpad.
 
 Scratchpad runs on the model's own inputs show their output in both modes.
 
@@ -74,14 +77,14 @@ Scratchpad runs on the model's own inputs show their output in both modes.
 
 ### Grading budget
 
-Tests run one after another, so a problem with hundreds of tests stalls the round. `max_grading_seconds`
-limits how long a single grade can take, checked between tests. Set it high enough to grade a correct
-solution, because an ungraded test never counts as passed.
+The tests of a problem are run one after another, so a problem with hundreds of tests stalls the round.
+`max_grading_seconds` puts a time limit on a single grade, and it is checked between tests. Set it high
+enough to grade a correct solution, since an ungraded test is never counted as passed.
 
-- A grade stopped after a failed test is a wrong answer.
-- A grade stopped before any failure is 0, and the episode is marked invalid and excluded from the
-  group baseline (`episode/grade_inconclusive`).
-- `episode/tests_graded_frac` shows a partial grade.
+- A grade that is stopped after a failed test counts as a wrong answer.
+- If the grade stopped before any failure, it is 0. The episode is then marked invalid and excluded
+  from the group baseline (`episode/grade_inconclusive`).
+- `episode/tests_graded_frac` tells you when a grade was partial.
 
 ### Special judges
 

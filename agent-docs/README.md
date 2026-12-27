@@ -21,4 +21,6 @@ Start with the guides below, or jump to [Training Methods](training-methods/READ
 - [Choosing a method](../human-docs/choosing-a-method.md): match the data you have to a trainer.
 - [Configuration Reference](reference/configuration-reference.md): the YAML parser, CLI overrides, every field and environment variable.
 
-Read [GPU Training Theory](reference/gpu-training-theory.md) for the limits a training step hits on one GPU and across many, and the measurements behind each optimization lever, before you start tuning. For the design rationale and how Halo relates to TRL, Accelerate, Unsloth, Axolotl, MS-SWIFT, veRL, and Megatron-LM, see [Why this framework](reference/why-this-framework.md).
+Before you start tuning, read [GPU Training Theory](reference/gpu-training-theory.md). It explains the limits a training step hits on one GPU and across many, and it gives the measurements behind each optimization lever.
+
+[Why this framework](reference/why-this-framework.md) gives the design rationale and explains how Halo relates to TRL, Accelerate, Unsloth, Axolotl, MS-SWIFT, veRL, and Megatron-LM.

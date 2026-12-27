@@ -1,10 +1,10 @@
 # SWE Environment
 
-`SweEnvironment` (`halo/environments/tasks/coding/swe.py`, registry name `swe`) trains an edit-run-test loop over a workspace that persists across turns. It uses native tool calls, so the server needs the family's tool-call parser ([Tool calls](../../episodes.md#tool-calls)).
+`SweEnvironment` (`halo/environments/tasks/coding/swe.py`, registry name `swe`) trains an edit-run-test loop over a workspace that is kept across turns. It uses native tool calls, so the server must have the tool-call parser of the model family ([Tool calls](../../episodes.md#tool-calls)).
 
-- No third-party agent scaffold is wired in (SWE-agent, mini-SWE-agent, OpenHands, opencode), so the model gets only the tools below.
-- Each episode gets its own sandbox session, so one instance serves concurrent rollouts.
-- No shipped recipe targets `swe`; start from `examples/grpo/environmental/environmental-grpo-template.yaml`.
+- The model only gets the tools below, because no third-party agent scaffold is wired in (SWE-agent, mini-SWE-agent, OpenHands, opencode).
+- Each episode gets its own sandbox session, so a single instance can serve concurrent rollouts.
+- There is no shipped recipe that targets `swe`. Start from `examples/grpo/environmental/environmental-grpo-template.yaml`.
 
 ## Configuration
 
@@ -26,14 +26,13 @@ The class's own budget ([registry](../README.md#registry)) is the default for `m
 
 ## Tools
 
-- `run_code` compiles the program if needed and runs it in the workspace; stdout is the output.
-- `run_bash_command` runs one `bash` command in the workspace under the same `code_timeout`.
-    - A zero exit returns stdout only, or `Code executed successfully (no output)` if there is none. The command needs `2>&1` to capture diagnostics.
-    - A non-zero exit is reported as an ordinary observation, not a tool error. It starts with `Error:` and the killing signal or the tail of stderr, followed by stdout.
-- `write_file` writes a file that later turns and `run_code` see.
-- `read_file` reads one back, and a missing file returns a message and is counted as a successful
-  call.
-- `list_files` lists the workspace, optionally filtered by a path prefix.
+- `run_code` compiles the program if needed and runs it in the workspace. Its stdout is the output.
+- `run_bash_command` runs a single `bash` command in the workspace, under the same `code_timeout`.
+    - If the command exits with zero, only its stdout is returned, or `Code executed successfully (no output)` if there is none. The command needs to have `2>&1` in it to capture diagnostics.
+    - If it exits with a non-zero code, that is reported as an ordinary observation, not a tool error. It starts with `Error:`, followed by the signal that killed the command or the tail of stderr, and then stdout.
+- `write_file` writes a file that later turns and `run_code` can see.
+- `read_file` reads a file back. A missing file returns a message and is counted as a successful call.
+- `list_files` lists the files in the workspace, optionally filtered by a path prefix.
 
 A sandbox fault on any tool ends the episode ([Sandbox faults](../sandbox.md#sandbox-faults)).
 
@@ -50,23 +49,23 @@ Code runs in a `SandboxExecutor` subprocess with imports and the standard librar
 | `baseten` | rlimits in a microVM; outbound network open | Persist in the workspace while its sandbox lives |
 | `daytona` | Confined unless `network_block_all: false` | Persist in the workspace while its sandbox lives |
 
-`swe` [warns](../sandbox.md#confinement) when built on a backend that does not confine the program: `local`, `baseten`, `bubblewrap` with `allow_network`, or `daytona` with `network_block_all: false`. For untrusted code or shell, use `bubblewrap` without network, `remote`, `modal` or `daytona` with its network blocked.
+For untrusted code or shell, use `bubblewrap` without network, `remote`, `modal`, or `daytona` with its network blocked. The backends that do not confine the program are `local`, `baseten`, `bubblewrap` with `allow_network`, and `daytona` with `network_block_all: false`. `swe` [warns](../sandbox.md#confinement) when it is built on one of them.
 
 ## Reward
 
-An episode that never completed grades 0. A completed one is graded by the first that applies:
+An episode that never completed gets a grade of 0. For a completed one, the first of these that applies gives the grade:
 
-1. If you pass a `test_function` to the constructor, it returns the verdict, 1 or 0. If it raises, the episode is graded 0 and marked invalid, so it is excluded from the group baseline.
-2. Otherwise, the row's `validator` callable decides, or if there isn't one, the row's `answer` is matched against the final reply (exact match, then numeric). The workspace is never inspected. A null `answer` cell makes the episode invalid.
+1. If you passed a `test_function` to the constructor, it returns the verdict, either 1 or 0. If it raises, the episode is graded 0 and marked invalid, meaning that it is excluded from the group baseline.
+2. Otherwise, the `validator` callable from the row is used, or if there is none, the `answer` from the row is matched against the final reply (first by exact match, then by numeric match). The workspace is never inspected. If the `answer` cell is null, the episode is invalid.
 
 There is no completion fallback:
 
-- Without a `test_function`, `requires_answer` defaults on: the trainer and `eval_env.py` refuse a dataset with no `answer` column, and the playground refuses an empty Expected Answer box.
-- `requires_answer: false` without a `test_function` raises at construction.
-- A row with neither an `answer` nor a `validator` raises at grading.
-- A judge-only reward (no `environment` term) takes no grade from the environment, so it needs neither an `answer` nor a `test_function`, and a null `answer` or a raising `test_function` does not void anything.
+- If you do not provide a `test_function`, `requires_answer` is on by default. The trainer and `eval_env.py` then refuse a dataset that has no `answer` column, and the playground refuses an empty Expected Answer box.
+- If you set `requires_answer: false` without a `test_function`, construction raises.
+- If a row has no `answer` and no `validator`, it raises at grading.
+- If your reward is judge-only (no `environment` term), it takes no grade from the environment. You don't need an `answer` or a `test_function` then, and a null `answer` or a raising `test_function` does not void anything.
 
-The `environment` term weights the grade, logged as `reward/objective` ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)). The native protocol's shaping is added on top ([Native Tool-Use → Reward](../protocols/native-tool-use.md#reward)).
+The grade is weighted by the `environment` term of the reward and logged as `reward/objective` ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)). The shaping from the native protocol is added on top ([Native Tool-Use → Reward](../protocols/native-tool-use.md#reward)).
 
 ## Dataset
 

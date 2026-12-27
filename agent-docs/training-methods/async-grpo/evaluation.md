@@ -4,9 +4,11 @@ There are two ways to evaluate a run: eval rounds during training, and offline C
 
 ## During training
 
-Eval metrics are prefixed with `eval_`. Eval rounds run without prefetch, and a round waits for its slowest episode. An eval pushes the weights first, regardless of `sync_weights_every_n_steps`, so `outcome/success@N` and best-model selection reflect the weights being evaluated and saved. The next step's push is then skipped as redundant.
+Eval metrics are prefixed with `eval_`. Eval rounds run without prefetch, and a round waits for its slowest episode.
 
-`num_generations_eval` sets the eval group size, and `1` gives a fast pass@1 eval. `eval_rollout_batch_size` sets the number of rows, not prompts, per rank in one eval round. See [GRPOConfig](../../reference/configuration-reference.md#trl-trainer-configs) and [AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig) for types and defaults.
+An eval starts by pushing the weights, regardless of `sync_weights_every_n_steps`, so that `outcome/success@N` and best-model selection reflect the weights being evaluated and saved. The push of the next step is then skipped as redundant.
+
+`num_generations_eval` sets the eval group size, and setting it to `1` gives you a fast pass@1 eval. `eval_rollout_batch_size` sets the number of rows per rank in one eval round, which is not the number of prompts. For types and defaults, see [GRPOConfig](../../reference/configuration-reference.md#trl-trainer-configs) and [AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig).
 
 - `eval_rollout_batch_size` must be a multiple of `num_generations_eval` and at most `max_concurrent_rollouts`, and it requires `dataloader_drop_last: false`. Violating any of these raises at startup ([`eval_rollout_batch_size`](../../reference/configuration-reference.md#asyncrolloutconfig)). If it is unset, `per_device_eval_batch_size` must hold whole groups instead. Either way, the loss forward is chunked by `per_device_eval_batch_size`.
 - Under `reasoning_effort: random` ([Effort levels](reasoning.md#effort-levels)), each problem's level is drawn from its text, here and under the offline `--training_config`, so you can compare checkpoints level for level.
@@ -14,16 +16,18 @@ Eval metrics are prefixed with `eval_`. Eval rounds run without prefetch, and a 
 
 ### Padding and round means
 
-Every rank runs the same number of rounds, so a short last round is padded with repeats of the split's first rows. The repeats are never rolled out or counted. Two biases remain:
+Every rank runs the same number of rounds, so when the last round would be short, it is padded with repeats of the first rows in the split. The padding is never rolled out and never counted. There are still two biases:
 
-- TRL's loss-time eval metrics (`eval_entropy`, `eval_clip_ratio/*`, `eval_kl`) count a rank whose final round is all padding as 0.
-- Every logged eval metric weighs rounds equally, however full.
+- For TRL's loss-time eval metrics (`eval_entropy`, `eval_clip_ratio/*`, `eval_kl`), a rank whose final round is all padding counts as 0.
+- Every logged eval metric weights rounds equally, without regard to how full each round is.
 
-For exact means, make `len(split) × num_generations_eval` a multiple of `eval_rollout_batch_size × data_parallel_size`, or, for the rollout metrics, run the split in one round.
+If you want exact means, `len(split) × num_generations_eval` has to be a multiple of `eval_rollout_batch_size × data_parallel_size`. For the rollout metrics, you can also run the split in a single round.
 
 ## Running an evaluation
 
-Two CLIs drive the training episode loop (`play_episode`, through `halo/environments/rollouts/eval_runner.py`) against an OpenAI-compatible endpoint such as vLLM, SGLang or OpenRouter: `eval_env.py` for generic environments (`halo/entrypoints/generic_env_eval.py`) and `eval_code_contests.py` for code contests (`halo/entrypoints/code_contests_eval.py`). Replies are parsed by the training rollout's own parser (`turn_from_chat_completion`).
+Two CLIs run the training episode loop (`play_episode`, through `halo/environments/rollouts/eval_runner.py`) against an OpenAI-compatible endpoint, such as vLLM, SGLang or OpenRouter.
+
+`eval_env.py` (`halo/entrypoints/generic_env_eval.py`) is for generic environments, and `eval_code_contests.py` (`halo/entrypoints/code_contests_eval.py`) is for code contests. Replies are parsed with the same parser as the training rollouts (`turn_from_chat_completion`).
 
 ```bash
 python scripts/environments/inference/eval_env.py --env_type qa_search \
@@ -43,9 +47,9 @@ python scripts/environments/inference/eval_env.py --env_type qa_search \
 | `--temperature` / `--top_p` / `--max_tokens` / `--request_timeout` | 0.7 (0.2 coding) / 0.95 / 32768 (coding: [Generation budget](environments/tasks/code-contests/evaluation.md#generation-budget)) / 180 s | Sampling, HTTP timeout |
 | `--seed` | none | Seeds every request: request `n` of sample `s` of the eval's `r`-th row sends the first 31 bits of SHA-256 over `seed:r:s:n`, so a k-sample run draws the same samples again where the server's seeding is deterministic (batching can still shift a server's seeded output). SGLang honors a request's seed only under `--enable-deterministic-inference`. Refused beside a `seed` in `HALO_EVAL_EXTRA_BODY` |
 
-Every request also sends `top_k`, `min_p` and `repetition_penalty` (the run's `rollout_*` values under `--training_config`, else off), so a served model's `generation_config.json` never filters the eval. [`HALO_EVAL_EXTRA_BODY`](../../reference/configuration-reference.md#environment-variables) adds an endpoint's own options, such as OpenRouter's provider routing.
+Every request also carries `top_k`, `min_p` and `repetition_penalty`. Those come from the run's `rollout_*` values under `--training_config`, and are off without it. That way the `generation_config.json` of the served model never filters the eval. You can add an endpoint's own options with [`HALO_EVAL_EXTRA_BODY`](../../reference/configuration-reference.md#environment-variables), such as OpenRouter's provider routing.
 
-A message-list `prompt` is passed to the environment as its last `user` turn, the same way as in training. A row is refused before any episode runs if it has no `user` turn or if that turn has a non-text content part.
+A message-list `prompt` is passed to the environment as its last `user` turn, the same way it is done in training. A row that does not have a `user` turn, or that has a non-text content part in that turn, is refused before any episode runs.
 
 ### Script-specific flags
 
@@ -55,17 +59,17 @@ A message-list `prompt` is passed to the environment as its last `user` turn, th
 
 ### Grading under a training config
 
-`--training_config <yaml>` parses the YAML with the training script's config classes (`TrainingContract` in `halo/entrypoints/eval_contract.py`). The eval uses the run's `RolloutConfig` (backend, template variables, stop tokens, reasoning cap and episode output budget, sampling, request timeout) and its environment config (rewards, `max_turns`, `environment_kwargs` and `environment_type`). An explicit flag overrides the YAML, which overrides the default.
+`--training_config <yaml>` parses the YAML with the config classes the training script uses (`TrainingContract` in `halo/entrypoints/eval_contract.py`). It carries over the run's `RolloutConfig` (backend, template variables, stop tokens, reasoning cap and episode output budget, sampling, request timeout) and its environment config (rewards, `max_turns`, `environment_kwargs` and `environment_type`). You can override the YAML with an explicit flag, and the YAML overrides the default.
 
-- It reads stop tokens and the reasoning close with the run's own tokenizer, the `tokenizer_subfolder` of `model_name_or_path` at `model_revision` (`tokenizer-compat` for Qwen4).
-- It refuses what the trainer refuses, through the same resolvers, before any episode:
-  - a `rollout_stop_tokens` entry the config's tokenizer does not know (`resolve_rollout_stop_token_ids`);
-  - under vLLM, a reasoning cap the served model type cannot enforce, as on Mistral 4 (`reject_unenforceable_thinking_budget`);
-  - under `rollout_thinking: false`, an environment setting that needs [reasoning](reasoning.md#thinking-off) (`reject_settings_without_thinking`).
-- The YAML's dataset keys (`dataset`, `prompt_field`, `answer_field`, `context_fields`) are not read: pass the matching flags.
-- A relative path in the YAML, a judge's `context_file` included, resolves against the working directory, so run from the repo root, where `halo launch` runs training.
-- The eval doesn't join a process group, so a recipe whose `episode_timeout` needs a raised `DIST_NCCL_TIMEOUT_MINUTES` in training can be evaluated without it.
-- To compare a checkpoint with its base, serve each under the same `--served-model-name` and rerun the same command.
+- It reads the stop tokens and the reasoning close with the tokenizer that the run uses, which is the `tokenizer_subfolder` of `model_name_or_path`, at `model_revision` (`tokenizer-compat` for Qwen4).
+- It refuses the same things the trainer refuses, using the same resolvers, before any episode starts:
+  - A `rollout_stop_tokens` entry that the config's tokenizer does not know (`resolve_rollout_stop_token_ids`)
+  - Under vLLM, a reasoning cap that the served model type cannot enforce, as on Mistral 4 (`reject_unenforceable_thinking_budget`)
+  - Under `rollout_thinking: false`, an environment setting that requires [reasoning](reasoning.md#thinking-off) (`reject_settings_without_thinking`)
+- It does not read the dataset keys of the YAML (`dataset`, `prompt_field`, `answer_field`, `context_fields`). You need to pass the matching flags.
+- Any relative path in the YAML, including the `context_file` of a judge, is relative to the working directory, so run from the root of the repository, which is where `halo launch` runs training.
+- It does not join a process group, so if a recipe needs a raised `DIST_NCCL_TIMEOUT_MINUTES` for its `episode_timeout` in training, you can evaluate it without that.
+- If you are comparing a checkpoint to its base, serve each under the same `--served-model-name`, and rerun the same command.
 
 ### The report
 
@@ -78,24 +82,26 @@ Besides mean reward and aggregate telemetry, the report logs:
 | `invalid` | Samples scored 0 with no signal, each carrying `error`: an invalid grade (a grading or sandbox outage, an inconclusive code grade, a failed scorer under `on_error: invalid`, a null `answer`) or a raised episode. Unlike in training, they stay in the means |
 | `generation_errors` | Samples whose generation failed for a reason other than the episode's own length ([Failed generations](#failed-generations)) |
 
-Neither success score is a benchmark's mean-over-samples pass@1. Reasoning models need a large `--max_tokens`, or the chain of thought is cut before any answer, and they score 0.
+The two success scores are not the same as the mean-over-samples pass@1 of a benchmark. Reasoning models need a large `--max_tokens`, otherwise the chain of thought is cut off before any answer is produced, and they score 0.
 
-Where the environment reports its own verdict (the flag behind `outcome/solve_rate`), that verdict decides whether a sample counts as solved, whatever its shaped reward.
+If the environment reports its own verdict (the flag behind `outcome/solve_rate`), that is what is used to decide if a sample counts as solved, whatever its shaped reward is.
 
 ### Failed generations
 
-The OpenAI client retries transport failures on its own. Training's retry policy (`max_retries` and `retry_base_wait` from `--training_config`, else 3 and 1 s) covers what the client does not: it retries vLLM's `not JSON compliant` 400 and re-issues a generation the engine aborted. A generation that still fails ends the episode:
+The OpenAI client already retries transport failures by itself. The retry policy from training (`max_retries` and `retry_base_wait` from `--training_config`, else 3 and 1 s) covers what the client does not. It retries vLLM's `not JSON compliant` 400, and it re-issues a generation that the engine aborted. If a generation still fails, the episode ends:
 
 - **Its own length** (a conversation over the served context, or a turn that outran `--request_timeout` on every client retry): the sample is graded on what it earned, like a miss.
-- **Any other cause** (a rejected key, an unknown model or route, a malformed request): the sample is a generation error. `reward` and `success` are null, the sample leaves every score but the telemetry line, and `generation_errors` counts it.
+- **Any other cause** (a rejected key, an unknown model or route, a malformed request): the sample is a generation error. `reward` and `success` are null, the sample is excluded from every score except the telemetry line, and `generation_errors` counts it.
 
 A score left with no sample reads `nan`.
 
 ## Output files
 
-`--output_path <path.json>` dumps per-example results: `group`, `id`, and per sample `reward`, `success`, `stats`, `error` or `generation_error` where set, plus any recorded trajectory.
+`--output_path <path.json>` writes the per-example results. Each has a `group` and `id`, and per sample a `reward`, `success`, `stats`, and `error` or `generation_error` if set, plus the trajectory if one was recorded.
 
-`--save_trajectories <path.jsonl>` records the full run. `--trajectory_dir <folder>`, which cannot be combined with it, writes one file per run, named `<model>__<env_type>__<split>.jsonl`, or for the coding script `<model>__<adapter>__<split>__<language>.jsonl` plus `__<eval_protocol>` (other than `harness`) and any contest selection. Assistant turns are saved without their reasoning unless you pass `--save_reasoning`, which saves it under both `thinking` and `reasoning_content`. The meta line records whether it was kept. If you give either path flag an empty path, or `--save_reasoning` without a path flag, the run stops before its environment is built.
+`--save_trajectories <path.jsonl>` records the full run. `--trajectory_dir <folder>`, which can't be used together with it, writes one file per run, named `<model>__<env_type>__<split>.jsonl`, or for the coding script `<model>__<adapter>__<split>__<language>.jsonl` plus `__<eval_protocol>` (unless it is `harness`) and any contest selection.
+
+Assistant turns are saved without their reasoning by default. Pass `--save_reasoning` to save it under both `thinking` and `reasoning_content`. The meta line says whether it was kept. If you give either path flag an empty path, or `--save_reasoning` without a path flag, the run stops before its environment is built.
 
 Line 1 is a `meta` record of the run's contract: model, env type, dataset, config, split, effective `max_turns`, `rollout`, `training_config`, `seed`, `system_prompt`, tool schemas, and for coding the adapter, contest `selection`, language, `eval_protocol`, effort and `env_grading`.
 
@@ -108,30 +114,32 @@ Each later line is an `episode` addressed by `index` and `id`: `reward`, `succes
 
 ## Re-grading recorded trajectories
 
-Only `eval_code_contests.py` dumps carry the meta a re-grade needs, so an `eval_env.py` dump is refused. A wall-clock grade inflates under host load, so a high-concurrency sweep can mark a correct, fast solution TIME-LIMIT-EXCEEDED. Generate in parallel, then re-grade in one bounded process:
+Only `eval_code_contests.py` dumps carry the meta that a re-grade needs, so an `eval_env.py` dump is refused.
+
+A wall-clock grade is inflated by load on the host, so a high-concurrency sweep can cause a TIME-LIMIT-EXCEEDED for a correct, fast solution. Generate in parallel, and then re-grade in a single process with bounded concurrency:
 
 ```bash
 python scripts/environments/inference/regrade_trajectories.py \
     "$HALO_DATA_ROOT/eval/trajectories"/*.jsonl --max_workers 64 --output_path regraded.jsonl
 ```
 
-It rebuilds each problem's hidden tests by `index` under the meta line's contest `selection`. A refused call or a mislabeled language takes no submission slot, and a repeat of a graded program takes its slot and the earlier grade. Every admitted `submit_solution` is replayed under the recorded `env_grading`, the grading settings the meta line records:
+It rebuilds the hidden tests of each problem by `index` under the contest `selection` in the meta line. A refused call or a mislabeled language does not take a submission slot. A repeat of a program that has already been graded does, and it gets the earlier grade. Every `submit_solution` that was admitted is replayed under the recorded `env_grading`, which is the grading settings on the meta line:
 
-- up to the episode's own submission budget (the rebuilt environment's `max_submissions` for an episode that stamped none);
+- up to the submission budget of the episode itself (or the rebuilt environment's `max_submissions` if the episode did not stamp one);
 - stopping at the first failing test, without `max_grading_seconds`.
 
-A file is refused before any grade when:
+A file is refused before any grading happens if either of these is true:
 
-- an episode's `index` lies past the rebuilt problems: the dataset is not the one the run scored;
-- `env_grading` names a field the grading contract does not declare, or holds a value it refuses (an unknown `comparison` or `verdict_detail`, a non-positive time limit).
+- The `index` of an episode is out of range for the rebuilt problems, meaning that this is not the dataset that the run scored.
+- The `env_grading` in the file names a field that is not declared in the grading contract, or has a value that the contract refuses (an unknown `comparison` or `verdict_detail`, or a non-positive time limit).
 
-A `selection` that records no `include_examples_only` is read as including the examples-only problems.
+If a `selection` does not record `include_examples_only`, it is read as including the examples-only problems.
 
-Per file it reports the protocol and, over the `n` episodes with a verdict, `s@1` and `s@2`. `s@1` is the fraction of episodes whose first admitted submission passes every test, and `s@2` the fraction where any submission within the budget does. An episode with a `generation_error` is excluded from `n` and counted in `generation_errors`. Keep `--max_workers` at or below the core count.
+For each file, the tool reports the protocol and, over the `n` episodes that have a verdict, `s@1` and `s@2`. `s@1` is the fraction of episodes in which the first admitted submission passes every test, and `s@2` is the fraction in which any submission within the budget does. Episodes with a `generation_error` are excluded from `n` and counted in `generation_errors`. Keep `--max_workers` at or below the number of cores.
 
 ## Smoke-testing a config
 
-Point the eval at the training YAML and a few rows before a long run:
+Before a long run, point the eval at the training YAML with a few rows:
 
 ```bash
 python scripts/environments/inference/eval_env.py --training_config <config>.yaml \
@@ -139,4 +147,4 @@ python scripts/environments/inference/eval_env.py --training_config <config>.yam
     --num_examples 5 --max_workers 4 --save_trajectories /tmp/smoke.jsonl
 ```
 
-It checks what would otherwise cost a whole run to find out: the server's tool-call parser, `rollout_stop_tokens` against the tokenizer (an unresolved name raises), the chat template, the sandbox or judge backend, and the dataset columns.
+This catches the mistakes that would otherwise cost a full run to find. It checks the tool-call parser that the server uses, `rollout_stop_tokens` against the tokenizer (an unresolved name raises), the chat template, the sandbox or judge backend, and the dataset columns.

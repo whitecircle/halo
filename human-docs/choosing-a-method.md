@@ -1,8 +1,9 @@
 # Choosing a method
 
-Pick the method that fits the data you have and what you want the model to do. Every method uses the
-same YAML format and parallelism stack, so you can switch by changing the config. The last column is
-the name you pass to `halo launch` ([Quickstart](quickstart.md)).
+The right choice depends on the data you have and what you want the model to do. You can switch
+between methods by changing the config, because they all use the same YAML format and the same
+parallelism stack. The last column is the name you pass to `halo launch`
+([Quickstart](quickstart.md)).
 
 | Method | Use when | Data | `halo launch` |
 | --- | --- | --- | --- |
@@ -23,20 +24,20 @@ the name you pass to `halo launch` ([Quickstart](quickstart.md)).
 
 ## Similar methods compared
 
-- DPO, SMPO and KTO all train on preference data. DPO scores against a frozen reference model, which
-  means a second copy in memory unless you train LoRA or, under EP, ETP, TP or PP, precompute the
-  reference log-probs. SMPO needs no reference model: its bounded loss stops pushing a pair once it
-  is well separated, and an SFT term protects generation quality. KTO takes unpaired thumbs-up /
-  thumbs-down labels and keeps a reference model under the same rules as DPO.
-- Preference training and reward modeling both read the same pairs. DPO, SMPO and KTO change the
-  policy, while `reward/reward-model` trains a scorer you can use later, for rejection sampling or
-  as a GRPO reward.
-- Offline GRPO trains on pre-scored completions and generates nothing, while online GRPO (RLVR)
+- DPO, SMPO and KTO all use preference data. SMPO doesn't need a reference model. Its bounded loss
+  stops pushing on a pair once it's well separated, and an SFT term protects generation quality. DPO
+  needs a frozen reference model to score against, which means another copy in memory, unless you
+  train LoRA or, under EP, ETP, TP or PP, precompute the reference log-probs. KTO keeps a reference
+  model under the same rules as DPO, but it uses unpaired thumbs-up / thumbs-down labels.
+- Preference training is similar to reward modeling in that they both read the same pairs. DPO, SMPO
+  and KTO change the policy, while `reward/reward-model` trains a scorer. You can use that later,
+  for rejection sampling or as a reward for GRPO.
+- Offline GRPO uses pre-scored completions, and doesn't generate anything. Online GRPO (RLVR)
   generates single-turn completions and scores them with verifiable rewards. Async GRPO with
-  environments adds multi-turn tool use and can overlap rollouts with training. Each scores against
-  a reference only when its KL term is on: `kl_beta` for offline, `beta` for online and async.
-- `teacher-distill` learns from a separate, larger model, while self-distillation uses the same
-  model as its own teacher (given the answer as a hint), either offline (`self-distill`) or
+  environments adds multi-turn tool use, and can overlap rollouts with training. A reference is only
+  used when the KL term of the method is on: `kl_beta` for offline, `beta` for online and async.
+- `teacher-distill` uses a separate, larger model as the teacher. In self-distillation, the same
+  model is its own teacher (given the answer as a hint), either offline (`self-distill`) or
   on-policy (`grpo/online --use_sdpg=true`).
 
 The [Supported matrix](supported-matrix.md#training-methods) shows which trainer works in which
@@ -44,14 +45,14 @@ parallelism mode.
 
 ## Pretraining
 
-Pretraining is `sft` on raw text, which you need to tokenize offline first
-(`halo run prepare-dataset --mode text`). Set `init_from_scratch: true` to train from random
-weights.
+Pretraining is `sft` on raw text, but you need to tokenize your data offline first
+(`halo run prepare-dataset --mode text`). To train from random weights, set `init_from_scratch: true`.
 
-A from-scratch run starts from the same weights on every layout for a given `seed`. Some layouts build
-the whole model in each rank's host memory first, so if the model does not fit there, create the
-random-init checkpoint in a separate step and train from it.
-[Pretraining](../agent-docs/training-methods/pretraining.md#random-initialization) ↗ lists the layouts.
+For a given `seed`, a from-scratch run starts from the same weights on every layout. But some layouts
+first build the whole model in the host memory of each rank, so if the model doesn't fit there, create
+the random-init checkpoint in a separate step and then train from that. See
+[Pretraining](../agent-docs/training-methods/pretraining.md#random-initialization) ↗ for the list of
+layouts.
 
 ## Extra infrastructure
 

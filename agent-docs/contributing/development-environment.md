@@ -1,7 +1,7 @@
 # Development Environment
 
-The compiled GPU dependencies (PyTorch 2.11+cu130, Flash Attention, DeepEP/NVSHMEM) live only inside
-the images. Pick the variant by what you are doing:
+The compiled GPU dependencies (PyTorch 2.11+cu130, Flash Attention, DeepEP/NVSHMEM) are only
+available in the images. Choose the variant that fits your work:
 
 | Variant | Use it for | How | GPU deps (FA/DeepEP) | Runs GPU code |
 |---|---|---|---|---|
@@ -18,27 +18,32 @@ intelligence.
 uv sync                # creates .venv/ from uv.lock; installs halo editable
 ```
 
-Python is pinned to 3.12, the interpreter in the image (`requires-python = ">=3.12,<3.13"`). uv must be
-0.13 or newer (`required-version` in `[tool.uv]`): older uv refuses every project command, including
-`uv sync` and `uv lock`. `uv sync` resolves `torch 2.11.0+cu130`, `transformers`, `trl`, `accelerate`,
-`peft`, `datasets`, `ray`, and `halo` editable, which is enough for Pylance across the tree.
+Python is pinned to 3.12, the same as the interpreter in the image (`requires-python = ">=3.12,<3.13"`).
+You also need uv 0.13 or newer (`required-version` in `[tool.uv]`). Older uv refuses every project
+command, including `uv sync` and `uv lock`.
 
-It does not resolve `flash_attn`, `deep_ep`, `deep_gemm` or `mok`, which the `Dockerfile` installs outside
-`[project.dependencies]`. The Blackwell image gets FA2 from the NGC base and FA4 from a prebuilt wheel,
-and the Hopper image builds FA2 and FA3 from source. DeepEP is built from source in both, and DeepGEMM and
-Mixture-of-Kittens only in the Blackwell image. Navigation elsewhere is unaffected because they are
-imported behind optional-dependency guards. vLLM and SGLang are never imported into the training
-environment. They each run in their own container and are reached over HTTP and the weight-sync clients in
-`halo/weight_sync/`.
+With that, `uv sync` is enough to get Pylance working across the tree. It resolves `torch 2.11.0+cu130`,
+`transformers`, `trl`, `accelerate`, `peft`, `datasets`, `ray`, and `halo` editable.
 
-The `.venv` uses the cu130 torch wheel, which imports without a GPU but fails on CUDA operations.
-The `.venv` is git-ignored.
+It does not resolve `flash_attn`, `deep_ep`, `deep_gemm` or `mok`. The `Dockerfile` installs these outside
+`[project.dependencies]`. On the Blackwell image, FA2 comes from the NGC base and FA4 from a prebuilt
+wheel. On the Hopper image, FA2 and FA3 are built from source. DeepEP is built from source on both images,
+and DeepGEMM and Mixture-of-Kittens only on the Blackwell image. Navigation in the rest of the code is
+unaffected, because they are imported behind optional-dependency guards.
+
+vLLM and SGLang are never imported into the training environment. They each run in their own container and
+are reached over HTTP and the weight-sync clients in `halo/weight_sync/`.
+
+The `.venv` is git-ignored. It has the cu130 torch wheel, which imports without a GPU but fails on
+CUDA operations.
 
 ## VS Code / IDE setup
 
-Agent skills live in `skills/`. `.claude/skills` and `.agents/skills` are symlinks to it that are
-tracked in git, so Claude Code and Codex both discover them. `.vscode/` is git-ignored, so create
-your own `settings.json` with the values below.
+The agent skills live in `skills/`. Claude Code and Codex both discover them, because the
+`.claude/skills` and `.agents/skills` symlinks point to that folder and are tracked in git.
+
+The `.vscode/` directory is git-ignored, so you need to create your own `settings.json` with the
+values below.
 
 | Setting | Value | Why |
 |---|---|---|
@@ -52,39 +57,46 @@ those in the image.
 
 ## Dev Container
 
-`.devcontainer/devcontainer.json` runs the editor inside `halo:blackwell`, so Pylance can resolve
-`flash_attn` and `deep_ep`, and the integrated terminal can run `torchrun` and `pytest` without wrapping
-in `docker run`. It passes `--gpus all`, `--ipc=host`, `--ulimit`, `--shm-size=128g`,
+`.devcontainer/devcontainer.json` runs the editor inside `halo:blackwell`, so Pylance is able to resolve
+`flash_attn` and `deep_ep`, and the integrated terminal can run `torchrun` and `pytest` without you
+having to wrap them in a `docker run` command.
+
+The container is launched with `--gpus all`, `--ipc=host`, `--ulimit`, `--shm-size=128g`,
 `--cap-add=SYS_PTRACE` (so py-spy can attach), and `--env-file .env`. **Run `cp .env.example .env`
-before the first open**, otherwise Docker will refuse to start the container.
+before the first open.** Otherwise Docker will refuse to start the container.
 
-The host scratch volume is mounted at `/scratch` from `$HALO_SCRATCH` and the container will not start
-without it. Check that the target is a large device with `findmnt` or `df -h` and export it in your
-local shell. `make` and `docker-compose.vllm.yml` both read the same knob
-([HALO_SCRATCH](../reference/configuration-reference.md#environment-variables)), so one export points
-them at the same volume (`make` resolves it when unset).
+The host scratch volume is mounted at `/scratch` from `$HALO_SCRATCH`, and the container will not start
+without it. Check that the target is a large device (`findmnt` or `df -h`) and export the variable in
+your local shell. `make` and `docker-compose.vllm.yml` both read the same variable
+([HALO_SCRATCH](../reference/configuration-reference.md#environment-variables)), so you can point them
+at the same volume by exporting it once (`make` resolves it when it is not set).
 
-`containerEnv` then pins `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` under it, so HF
-caches, temp files, the S3 dataset cache and profiler traces all stay off the small in-container root FS.
+`containerEnv` then pins `HF_HOME`, `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` under the scratch
+volume, so the HF caches, temp files, S3 dataset cache and profiler traces all stay off the small root FS
+inside the container.
 
 Install the Dev Containers extension (`ms-vscode-remote.remote-containers`) in your local VS Code,
-since it is a UI extension and VS Code refuses to install it on an SSH remote. Then run "Dev
-Containers: Reopen in Container" from the command palette (Cmd/Ctrl+Shift+P). Pylance will bind to
-`/usr/bin/python` inside the image. "Reopen Folder Locally" returns you to the host `.venv`. For
-Hopper, change `"image"` to `halo:hopper`.
+because it is a UI extension and VS Code refuses to install it on an SSH remote. Then use the command
+palette (Cmd/Ctrl+Shift+P) to run "Dev Containers: Reopen in Container". Pylance then binds to
+`/usr/bin/python` in the image.
+
+"Reopen Folder Locally" gets you back to the `.venv` on the host.
+
+For Hopper, change `"image"` to `halo:hopper`.
 
 ## Environment variables
 
-The code does not read `.env` itself, so pass it with `docker run --env-file .env`. Only the GPU
-`make` targets do this for you, through `DOCKER_RUN`, and only when `ENV_FILE` is non-empty. The CPU
-targets pass no credentials: `check-lock`, `test-cpu`, `seed-hf-cache`, `verify-move`,
-`verify-artifacts`, `verify-efficiency`, `verify-ep` and `verify-cp` at `TIER=cpu`, and
-`make bench`'s band step. `lint`, `format`, `precommit`, `docs` and `diagrams` run on the host.
+The code does not read `.env` itself, so you have to pass it in with `docker run --env-file .env`.
+Only the GPU `make` targets do this for you, through `DOCKER_RUN`, and only when `ENV_FILE` is
+non-empty. The CPU targets pass no credentials. These are `check-lock`, `test-cpu`, `seed-hf-cache`,
+`verify-move`, `verify-artifacts`, `verify-efficiency`, `verify-ep` and `verify-cp` at `TIER=cpu`,
+and the band step of `make bench`. `lint`, `format`, `precommit`, `docs` and `diagrams` run on the
+host.
 
 Every CPU target except `check-lock` mounts `HF_CACHE` (default `$HALO_SCRATCH/hf`) read-write,
-because many CPU tests load a real tokenizer. A test that calls `from_pretrained` directly
-hard-fails when the cache is missing and the Hub is unreachable. A test that goes through
-`tests/common/tokenizers.py` skips instead, or fails under `HALO_TEST_REQUIRE_HUB_CACHE=1`.
+because many CPU tests load a real tokenizer. If a test calls `from_pretrained` directly, it
+hard-fails when the cache is missing and the Hub is unreachable. If a test goes through
+`tests/common/tokenizers.py`, it skips instead, or fails under `HALO_TEST_REQUIRE_HUB_CACHE=1`.
 `make seed-hf-cache` fills that cache ([what the seed holds](../infrastructure/ci.md#hub-seed)).
 
 The `.env` file at the repo root holds the secrets. See

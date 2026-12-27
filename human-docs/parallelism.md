@@ -62,40 +62,45 @@ trainer construction.
 
 ![Ulysses attention: each rank holds a sequence chunk, all-to-all swaps it for a head slice of the full sequence, then swaps back](../agent-docs/assets/diagrams/ulysses_attention_flow.png)
 
-CP splits the sequence across ranks and switches to a head split for the attention itself, so the
-result is exact. It adds two all-to-alls per attention layer. The head counts must be divisible by
-`cp_size`, and the collator pads the sequence length to fit.
+With CP, the sequence is split across ranks, and the attention is run with a head split instead, so
+the result is exact. The cost is two all-to-alls per attention layer.
+
+The head counts must be divisible by `cp_size`, and the collator pads the sequence length to fit.
 
 ## Pipeline parallelism
 
 ![Tokens/s/GPU with and without pipeline parallelism: on two 8-GPU machines over a fast link PP runs 4.0% below dp16 and 15.9% below ep8 with DP; forced onto plain TCP sockets it leads dp16 by 13.8×; on one machine it runs 8.5% below dp8 and 9.2% above ep8; on GLM-5.3-Flash it leads ep16 by 1.61×](../agent-docs/assets/benchmarks/pp_throughput.png)
 
-`pipeline_parallel_size` divides the decoder layers into stages, each a whole number of NVLink
-domains. With one domain per stage, only the boundary activations leave a domain; with more, the
-collectives inside a stage cross domains too. It needs at least two nodes, so `pp2` on a single
-8-GPU node under one `torchrun` is rejected. The one-host rows in the figure run two 4-GPU
-`torchrun` agents, which count as two nodes. Inside a stage, PP runs FSDP2, EP or pure ETP. The
-methods and families it covers, multimodal text towers and Qwen3.8-Flash-Next included, are in the
-[Supported matrix](supported-matrix.md#model-families). Any other model is refused by name before a
-weight loads.
+`pipeline_parallel_size` splits the decoder layers into stages, and each stage is a whole number of
+NVLink domains. With one domain per stage, only the activations at the stage boundary leave a
+domain. With more than one, the collectives inside a stage also cross domains.
 
-- **When it helps.** On a fast link between machines, PP does not speed up a model that fits on one
-  machine. It runs 4.0% below `dp16` and 15.9% below `ep8` with DP. It is faster on a slow link,
-  where it runs at 13.8× `dp16` forced onto plain TCP sockets, and it is faster than layouts that
-  cross the link with experts (3.82× over `ep16`). It also helps when the experts and optimizer
-  state do not fit on one machine: GLM-5.3-Flash runs 1.61× over `ep16` with PP, and `ep8` with DP
-  runs out of memory ([rows](../agent-docs/parallelism/pipeline-parallelism.md#measured-throughput)
-  ↗).
-- **Batches.** `pipeline_microbatches` replaces gradient accumulation and must
-  divide `per_device_train_batch_size`. Every batch pads to `max_length`, so use
-  `packing` with one packed row per microbatch. Inkling, GLM-5 Next and
-  DeepSeek-V4 refuse packing under PP and train on padded rows.
-- **Gradient checkpointing.** Turn it off where you can afford the memory. The shipped recipes do,
-  and run 19–23% faster than with it, at about twice the allocated peak. Reentrant checkpointing is
-  refused, so if you keep checkpointing on, set `use_reentrant: false`.
-- **Refusals.** PP refuses LoRA and any PEFT model, QLoRA, tied embeddings, `accelerate launch`,
-  `padding_free`, `torch_compile`, Muon and FlashAdamW, `save_sharded_ep`, image data and `aux_loss`
-  with a live coefficient. So a MoE without an exportable bias trains with `moe_balancing: none`
+PP requires at least two nodes, so `pp2` on one 8-GPU node under a single `torchrun` is rejected.
+The one-host rows in the figure use two 4-GPU `torchrun` agents, which count as two nodes.
+
+Inside a stage, PP runs FSDP2, EP or pure ETP. See the
+[Supported matrix](supported-matrix.md#model-families) for the methods and model families that PP
+supports, including multimodal text towers and Qwen3.8-Flash-Next. Any other model is refused by
+name before any weight is loaded.
+
+- **When it helps.** PP is not a speedup for a model that fits on a single machine, when the
+  machines are on a fast link. It runs 4.0% below `dp16` and 15.9% below `ep8` with DP. It is faster
+  on a slow link, where it runs at 13.8× `dp16` forced onto plain TCP sockets, and it is faster than
+  layouts that cross the link with experts (3.82× over `ep16`). It also helps when the experts and
+  optimizer state do not fit on a single machine. GLM-5.3-Flash runs 1.61× over `ep16` with PP, and
+  `ep8` with DP runs out of memory
+  ([rows](../agent-docs/parallelism/pipeline-parallelism.md#measured-throughput) ↗).
+- **Batches.** `pipeline_microbatches` replaces gradient accumulation and must divide
+  `per_device_train_batch_size`. Use `packing` and put a single packed row in each microbatch,
+  because every batch is padded to `max_length`. Inkling, GLM-5 Next and DeepSeek-V4 refuse packing
+  under PP and train on padded rows.
+- **Gradient checkpointing.** The shipped recipes turn this off, and they run 19–23% faster than
+  with it on, at about twice the allocated peak. Do the same where you can afford the memory. If you
+  keep checkpointing on, set `use_reentrant: false`, because reentrant checkpointing is refused.
+- **Refusals.** PP refuses `aux_loss` with a live coefficient, so a MoE without an exportable bias
+  trains with `moe_balancing: none`. PP also rejects LoRA and any PEFT model, QLoRA, tied embeddings,
+  `accelerate launch`, `padding_free`, `torch_compile`, Muon and FlashAdamW, `save_sharded_ep` and
+  image data
   ([every refusal and why](../agent-docs/parallelism/pipeline-parallelism.md#rejected-combinations) ↗).
 
 [Clusters](clusters.md#pipeline-parallelism-across-nodes) has the launch recipes
@@ -103,10 +108,10 @@ and the per-node merges.
 
 ## Picking a shape
 
-Sharding costs throughput, so use the least that fits
+Use the least amount of sharding that fits, because it costs throughput
 ([Performance](performance.md)).
 
-The reference has a page per mode and one for multi-node runs:
+The reference has a page for each mode, along with one that describes multi-node runs:
 [Expert](../agent-docs/parallelism/expert-parallelism.md) ↗ ·
 [Context](../agent-docs/parallelism/context-parallelism.md) ↗ ·
 [Tensor](../agent-docs/parallelism/tensor-parallelism.md) ↗ ·

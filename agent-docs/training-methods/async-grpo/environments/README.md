@@ -1,17 +1,18 @@
 # Environments
 
-An environment is the multi-turn task an [Async GRPO with Environments](../README.md) run trains against. Its
-protocol is `EnvironmentBase` (`halo/environments/environment_base.py`):
+An environment is the multi-turn task that an [Async GRPO with Environments](../README.md) run trains
+against. Its protocol is `EnvironmentBase` (`halo/environments/environment_base.py`), which has these
+methods:
 
 - `reset(prompts, contexts)` opens one episode per prompt.
-- `step(episode_ids, actions, contexts)` executes a model turn and returns the next observation.
+- `step(episode_ids, actions, contexts)` runs a model turn and returns the next observation.
 - `get_trajectories(episode_ids)` returns the messages and the final reward.
 
 An episode ends when the environment reports it done, or at `max_turns`.
 
 ## Registry
 
-`environment_type` is resolved through `build_environment` (`halo/environments/registry.py`). Use `get_registered_environments()` to see what's available, and `register_environment` to add your own ([Custom Environments](custom.md)).
+`environment_type` is resolved by `build_environment` in `halo/environments/registry.py`. Call `get_registered_environments()` to list what is available, and `register_environment` to add your own ([Custom Environments](custom.md)).
 
 | `environment_type` | Class | Tools | Default `max_turns` |
 |---|---|---|---|
@@ -27,13 +28,13 @@ An episode ends when the environment reports it done, or at `max_turns`.
 | `codeforces` | `CodeContestsEnvironment` | same, graded by token comparison | 15 |
 | `mcp` | `NativeMCPClientEnvironment` | whatever the server advertises | 10 |
 
-The last column is the class's own turn budget, which `max_turns: null` keeps.
+The last column is the turn budget the class itself uses, which `max_turns: null` keeps.
 
-The ReAct presets parse the action out of the text, but every other environment uses native tool calls, so the server needs the `--tool-call-parser` for the model family ([Tool calls](../episodes.md#tool-calls)).
+Every environment except for the ReAct presets uses native tool calls, so the server needs the `--tool-call-parser` for the model family ([Tool calls](../episodes.md#tool-calls)). The ReAct presets parse the action out of the text.
 
 ## Actor runtime
 
-Actors run environments on CPU and inherit the `ray start` daemon's environment, so export what they need before `ray start` on each node ([Ray Cluster](../../../infrastructure/ray.md#multi-node)).
+Actors run their environments on the CPU, and they get the environment that the `ray start` daemon runs with, so export what they need before you run `ray start` on each node ([Ray Cluster](../../../infrastructure/ray.md#multi-node)).
 
 | Environment | Actor nodes need |
 |---|---|
@@ -57,12 +58,8 @@ environment_kwargs:
   tool_error_penalty: 0.1
 ```
 
-- Any other constructor parameter of the resolved class that YAML can spell can be set in
-  `environment_kwargs`. This does not include parameters that take a Python object, nor `mcp`'s custom
-  `server_command`, `server_args`, or `server_env` ([From Python](protocols/mcp.md#from-python)). A key
-  that no constructor binds, such as a typo or an option for another `environment_type`, raises
-  `TypeError` when the environment is constructed.
-- A boolean knob takes YAML `true` or `false`; any other value, `no` and `off` included, raises at construction.
+- `environment_kwargs` can set any other constructor parameter of the resolved class, as long as YAML can spell it. This does not include parameters that take a Python object, nor `mcp`'s custom `server_command`, `server_args` or `server_env` ([From Python](protocols/mcp.md#from-python)). A key that no constructor takes, such as a typo or an option that belongs to a different `environment_type`, raises `TypeError` when the environment is constructed.
+- A boolean knob takes YAML `true` or `false`. Any other value raises at construction, including `no` and `off`.
 - The ReAct presets refuse `system_prompt` if you set it. `mcp` reads `mcp_server` in its factory, and `native_combined` reads `search_backend` in its own.
 - `rewards` reaches the constructor as `reward_terms` ([Reward Terms](../../grpo/rewards/README.md#environment-arm)).
 
@@ -81,7 +78,8 @@ Every environment accepts these `environment_kwargs`, in addition to the top-lev
 | `requires_answer` | `false`; `true` for code contests, `exam_qa`, `qa_search`, the ReAct presets and [`swe`](tasks/swe.md#reward) (unless judge-only) | The reward grades against the dataset's `answer` column, so a dataset without one is refused at trainer construction; code contests refuse `false` |
 
 Reward and penalty knobs are magnitudes, so they must be ≥ 0, and a negative value raises. A bare
-`environment_kwargs:` header parses as null and raises, so either comment it out or list its keys.
+`environment_kwargs:` header with no keys also raises, since it parses as null. Either comment it
+out, or list its keys.
 
 ## Pages
 

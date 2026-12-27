@@ -12,15 +12,16 @@ cut the head count that Ulysses redistributes.
 
 ## How Ulysses works
 
-Naive sequence chunking breaks cross-chunk attention, so Ulysses redistributes tensors around the
-attention kernel instead. Each GPU holds `S/cp_size` tokens and all heads. One all-to-all of Q, K and
-V swaps that to the full `S` tokens and `H/cp_size` heads for the attention compute, and a second
-swaps the output back. The backward runs the same two in reverse. This is exact because multi-head
-attention is independent across heads.
+If you naively split the sequence into chunks, you would lose the attention across chunks. Ulysses instead
+redistributes the tensors around the attention kernel. Each GPU holds `S/cp_size` tokens and all the heads.
+For the attention compute, one all-to-all of Q, K and V exchanges this for the full `S` tokens and `H/cp_size`
+heads. A second all-to-all exchanges the output back. The backward pass does the same two all-to-alls in
+reverse. This is exact because multi-head attention is independent across heads.
 
-Packing Q, K and V into one exchange takes two collectives per layer each way, against four with one exchange per
-tensor. On 8× B300 (1.2.0, three rounds), Qwen3-8B CP2 at s4096 runs 4.4% faster with it and gpt-oss-20b ep8 × cp2
-runs 3.7% faster. Long sequences stay flat (cp4 at s16384 −0.4%, ep8 × cp8 at s32768 −0.1%).
+Packing Q, K and V into a single exchange takes two collectives per layer in each direction, instead of four
+with a separate exchange for each. On 8× B300 (1.2.0, three rounds), Qwen3-8B CP2 at s4096 is 4.4% faster with
+this, and gpt-oss-20b ep8 × cp2 is 3.7% faster. At long sequence lengths it is flat (cp4 at s16384 −0.4%, ep8
+× cp8 at s32768 −0.1%).
 
 ![Ulysses attention: RoPE runs on the local chunk, one all-to-all on Q, K and V scatters heads and gathers the sequence so each rank attends over the full sequence with 16 of 64 heads, and an all-to-all on the output restores the per-rank chunk layout](../assets/diagrams/ulysses_attention_flow.png)
 
@@ -45,122 +46,144 @@ before the all-to-all, so no position gather is needed, then runs Flash Attentio
 
 ### Loss computation
 
-CP computes loss per chunk with two corrections:
+CP needs to make two corrections to how it computes the loss for each chunk:
 
-1. The causal label shift (`logits[:-1]` predicts `labels[1:]`) loses one prediction at each chunk
-   boundary, so a non-final rank uses its last logit to predict the first token of the next chunk.
-2. The loss is a globally normalized sum. Completion-only training distributes tokens unevenly across chunks, so a per-rank `reduction='mean'` would bias the gradients. Each rank computes `loss_i = cp_size * local_sum / global_tokens`, where `global_tokens` is the all-reduced count of non-masked tokens. FSDP2's gradient average over the CP ranks cancels the `cp_size` factor, so every token of a CP group's rows has the same weight. The fp32 `local_sum` is computed over checkpointed chunks of the rank's logits (`chunked_token_sum`, as the pipeline's last stage scores them), so no fp32 copy of the chunk's logits plane is built.
+1. In the causal label shift, `logits[:-1]` are used to predict `labels[1:]`, which means that one prediction is lost at each chunk boundary. To recover it, the last logit of each non-final rank is used to predict the first token of the next chunk.
+2. The loss is computed as a globally normalized sum. In completion-only training, the tokens are not evenly distributed across chunks. If each rank used `reduction='mean'`, this would bias the gradients. Instead, each rank computes `loss_i = cp_size * local_sum / global_tokens`, where `global_tokens` is the all-reduced number of non-masked tokens. FSDP2 averages the gradients over the CP ranks, which cancels the `cp_size` factor. This way, all the tokens in the rows of a CP group have the same weight. The `local_sum` is computed in fp32 over checkpointed chunks of the rank's logits (this is the same `chunked_token_sum` used by the pipeline's last stage to score its logits), so no fp32 copy of the chunk's logits plane is created.
 
-This form is rank-varying and is used for the gradient path only. Under `torch.no_grad()` (the eval
-loop), the wrapper all-reduces the CE sum and the aux term over the CP group and returns that
-rank-uniform value. HF's DP-scoped metric gather keeps a single CP sibling's copy as `eval_loss`, so a
-chunk-partial copy would bias it by that chunk's share of loss tokens.
+The form above is only used for the gradient path. Its value varies by rank. Under `torch.no_grad()`,
+which is what the eval loop uses, the wrapper instead all-reduces the CE sum and the aux term over the
+CP group and returns that (now rank-uniform) value. HF's DP-scoped metric gather then keeps the copy
+of a single CP sibling as `eval_loss`. That copy is not chunk-partial. If it were, it would be biased
+by the chunk's share of loss tokens.
 
-The MoE router aux loss takes no `cp_size` factor. Each rank's `load_balancing_loss_func` sees only
-its chunk's router logits, so the term is chunk-local: the load and the mean router probability of
-that chunk. The FSDP average over CP ranks then trains the mean of the per-chunk terms at
-`router_aux_loss_coef`. This is not the whole-sequence term, because a product of means does not
-split across chunks, and a `cp_size` factor would only scale it `cp_size`×.
+There is no `cp_size` factor on the MoE router aux loss. The `load_balancing_loss_func` on each rank
+only sees the router logits from its own chunk, so it computes a chunk-local term, which is the load
+and the mean router probability of that chunk. The FSDP average over the CP ranks then trains the mean
+of the per-chunk terms with weight `router_aux_loss_coef`. It is different from the whole-sequence
+term, because a product of means does not split over chunks. A `cp_size` factor would only scale up
+the term by `cp_size`×.
 
-The GRPO scoring path calls `forward_hidden_states` on the CP wrapper, which returns this rank's backbone hidden
-states without constructing vocabulary-wide logits. `cp_shift_against_full_labels` then pairs them with the full
-row's next-token labels, and the vocabulary-chunked output head scores those targets. Offline GRPO's objective sum
-(per row under `loss_type: grpo`) and SMPO's per-sequence sums reduce through `cp_sum_rows` in
-`halo/distributed/context_parallel/sequence_chunks.py`, an autograd-aware SUM whose backward supplies the CP factor
-canceled by world-wide mean gradient synchronization. They must not also apply the SFT loss's explicit `cp_size`
-multiplier. Offline GRPO uses this path for training, evaluation and reference scoring, while online and
-environmental GRPO do not declare CP. See [Offline GRPO](../training-methods/grpo/offline.md#reference-model) for
-the reference and resume contract.
+For GRPO scoring, `forward_hidden_states` is called on the CP wrapper. It returns the backbone hidden states
+for this rank, without constructing vocabulary-wide logits. `cp_shift_against_full_labels` then pairs those
+with the next-token labels of the full row, and the vocabulary-chunked output head scores those targets.
+
+Offline GRPO's objective sum (per row under `loss_type: grpo`) and SMPO's per-sequence sums are reduced with
+`cp_sum_rows`, in `halo/distributed/context_parallel/sequence_chunks.py`. It is an autograd-aware SUM, and its
+backward supplies the CP factor that world-wide mean gradient synchronization cancels. These sums must not
+also get the explicit `cp_size` multiplier of the SFT loss.
+
+Offline GRPO uses this path for training, evaluation and reference scoring. Online and environmental GRPO do
+not declare CP. See [Offline GRPO](../training-methods/grpo/offline.md#reference-model) for the reference and
+resume contract.
 
 ### Fused head loss
 
-Without the fused head loss, each rank scores its chunk from the model's bf16 logits plane, cast to fp32 one
-checkpointed chunk at a time ([Loss computation](#loss-computation)), so the plane and its gradient stay in bf16.
-The fused loss is used when the run resolves Liger's `fused_linear_cross_entropy` on for the family, either because
-it is requested in `liger_kernel_config` or because it is the family default (GLM-4.7-Flash). A training forward
-then keeps one position's logits (`logits_to_keep=1`), takes the backbone's final hidden states, and scores them
-through Liger's fused linear cross-entropy under the family's verified head transform. `fused_head_ce_sum` in
-`halo/model_loading/liger/cross_entropy.py` folds the hidden and logit scale onto the hidden states, runs the
-softcap in the kernel and cuts the vocabulary on the weight.
+Without the fused head loss, each rank scores its own chunk from the model's bf16 logits plane, casting it to
+fp32 one checkpointed chunk at a time ([Loss computation](#loss-computation)), so the plane and its gradient
+stay in bf16.
 
-The fused loss builds no logits plane and accumulates the weight gradient in fp32. It uses the same boundary
-pairing, token normalization and aux term as the logits loss. The forward returns `logits=None` and the chunk's
-`token_accuracy`, so SFT logs accuracy but no entropy, as FLCE does without CP. On GLM-4.7-Flash at ep8 × cp4 and
-65,536 tokens (1.2.0), the peak falls from 53.30 to 46.99 GiB (−11.8%) and the step-1 loss agrees within 7e-8
-relative.
+The fused loss is used when Liger's `fused_linear_cross_entropy` resolves to on for the family. That can be
+because you requested it in `liger_kernel_config`, or because it is the default for that family
+(GLM-4.7-Flash). A training forward then runs with `logits_to_keep=1`, so it keeps the logits of one position.
+It gets the final hidden states from the backbone and scores them with Liger's fused linear cross-entropy,
+using the family's verified head transform. The logic is in `fused_head_ce_sum` in
+`halo/model_loading/liger/cross_entropy.py`, which folds the hidden and logit scale onto the hidden states,
+runs the softcap in the kernel, and cuts the vocabulary on the weight.
 
-Eval forwards keep the logits loss. A training forward without labels returns the full logits, with one warning,
-because only a labeled forward (SFT) runs the fused loss and SMPO scores its pairs from those logits. A forward
-also keeps the logits loss, with one warning, when it cannot take the fused path: the model has no `logits_to_keep`
-parameter (Bailing's remote code), a PEFT tuner or a non-`nn.Linear` module sits on the output embedding, the
-transform probe cannot verify the head path, or a logit scale sits over a biased head. The model's own head stays
-unpatched under CP, since the wrapper never passes it labels.
+The fused loss does not materialize the logits plane, and it accumulates the weight gradient in fp32. The
+boundary pairing, token normalization and aux term are the same as in the logits loss. The forward returns
+`logits=None` and the chunk's `token_accuracy`, so SFT still logs accuracy, but not entropy, which is the same
+as FLCE without CP. On GLM-4.7-Flash at ep8 × cp4 and 65,536 tokens (1.2.0), the peak drops from 53.30 GiB to
+46.99 GiB (−11.8%) and the step-1 loss agrees within 7e-8 relative.
 
-If a model returns an `aux_loss` but its config declares no `router_aux_loss_coef`, Halo raises, because
-a stand-in weight would train a different objective than the same config without CP. Set the field
-through `model_init_kwargs`, or turn the aux loss off for that family with `moe_balancing`.
+Eval forwards use the logits loss. A training forward without labels returns the full logits, with one
+warning, because only a labeled forward (SFT) uses the fused loss, and SMPO scores its pairs from those
+logits. A forward also uses the logits loss, with one warning, when it cannot take the fused path: the model
+has no `logits_to_keep` parameter (as is the case for Bailing's remote code), a PEFT tuner or a
+non-`nn.Linear` module sits on the output embedding, the transform probe cannot verify the head path, or a
+logit scale is applied on top of a biased head. The model's own head is left unpatched under CP, since the
+wrapper never passes labels to it.
+
+If a model returns an `aux_loss` and its config does not declare a `router_aux_loss_coef`, Halo raises.
+It does not use a stand-in weight, because that would train a different objective than the same config
+would without CP.
+
+You can set the field through `model_init_kwargs`, or turn off the aux loss for that family with
+`moe_balancing`.
 
 ## Requirements
 
-`cp_size` must divide the NVLink domain (`gpus_per_node` on a standard node, the rack on NVL72), so
-that Ulysses' all-to-alls per attention layer stay on NVLink. `cp_size=3` on an 8-GPU domain is
-rejected at config time, before the model loads (`_reject_cp_locality`).
+`cp_size` has to divide the NVLink domain, which is `gpus_per_node` on a standard node and the rack on
+NVL72, so that the all-to-alls Ulysses does in each attention layer stay on NVLink. An incompatible
+value, like `cp_size=3` on an 8-GPU domain, is rejected at config time, before the model loads
+(`_reject_cp_locality`).
 
-CP requires Flash Attention. `reject_unsupported_ulysses_model` raises `CPConfigError` for any
-`_attn_implementation` outside `SUPPORTED_ATTN_IMPLEMENTATIONS` (FA2, FA3, FA4), so `eager`, `sdpa` and
-a hub kernel label are rejected. When CP is active, `load_distributed_model` switches `flex_attention`
-to the architecture's flash kernel (FA4 on Blackwell, FA3 on Hopper, else FA2;
-[Flash Attention → Context Parallelism](../optimization/flash-attention.md#model-specific-handling)). A
-wrapper can declare `REQUIRES_FLASH_ATTN_LABEL = False` to waive the check (Bailing; see
+CP also requires Flash Attention. `reject_unsupported_ulysses_model` raises `CPConfigError` for any
+`_attn_implementation` that isn't in `SUPPORTED_ATTN_IMPLEMENTATIONS` (FA2, FA3, FA4), so `eager`,
+`sdpa` and a hub kernel label are all rejected. When CP is active, `load_distributed_model` switches
+`flex_attention` to the flash kernel of the architecture, which is FA4 on Blackwell, FA3 on Hopper and
+FA2 otherwise (see
+[Flash Attention → Context Parallelism](../optimization/flash-attention.md#model-specific-handling)).
+
+A wrapper can declare `REQUIRES_FLASH_ATTN_LABEL = False` to waive the check, as Bailing's does (see
 [bailing.md](../models/bailing.md#cp-wrapper)).
 
-The check reads the declared implementation. The kernel that CP calls is the one that matches the
-architecture, except that FA4 is refused where `supports_fa4_backward` refuses it: for GLM-4 MoE Lite's
-latent attention in every run, as a precaution, and for head_dim-256 attention in a deterministic one
-([Flash Attention → Supported backends](../optimization/flash-attention.md#supported-backends)). Where a
-deterministic run would otherwise fall back to SDPA for such a model, the loader under CP labels it with the
-kernel that CP calls (FA2 on Blackwell), so the auto-detected default passes the check. Leave
+The check reads the declared implementation, but that is not necessarily the kernel that CP uses. CP uses
+the kernel that matches the architecture, except that FA4 is not used where `supports_fa4_backward` refuses
+it: for GLM-4 MoE Lite's latent attention in all runs, as a precaution, and for head_dim-256 attention in
+deterministic runs
+([Flash Attention → Supported backends](../optimization/flash-attention.md#supported-backends)).
+
+If a deterministic run would otherwise fall back to SDPA for such a model, the loader under CP labels the
+model with the kernel that CP uses (FA2 on Blackwell), so the auto-detected default passes the check. Leave
 `attn_implementation` at that default.
 
-The Ulysses call passes the same `deterministic` flag transformers gives its own flash calls
-(`FLASH_ATTENTION_DETERMINISTIC`, set by `full_determinism` before the load) to that kernel, so a
-deterministic run gets the kernel's deterministic backward under CP too.
+The Ulysses call passes that kernel the same `deterministic` flag that transformers gives to its own
+flash calls (`FLASH_ATTENTION_DETERMINISTIC`, set by `full_determinism` before the load). So a
+deterministic run gets the deterministic backward of the kernel under CP too.
 
-`cp_size` must divide both the Q and the KV head count. GPT-OSS (64 Q and 8 KV heads) runs CP8 at
-8 Q and 1 KV head per rank and CP4 at 16 Q and 2 KV heads, and rejects CP3.
+`cp_size` must divide the number of Q heads and the number of KV heads. GPT-OSS has 64 Q heads and 8 KV
+heads, so CP8 gives 8 Q heads and 1 KV head per rank, CP4 gives 16 Q heads and 2 KV heads, and CP3 is
+rejected.
 
-These model checks, including the sequence-axis refusals below, run on a meta-device shell of the model
-before any weight is read (`reject_unsupported_structure`) and again on the loaded model at the CP wrap.
+These checks on the model, including the sequence-axis refusals below, happen in two places. One is on a
+meta-device shell of the model before any weight is read, in `reject_unsupported_structure`. The other
+is on the loaded model at the CP wrap.
 
-The sequence length must be a multiple of `cp_size`. `scripts/training/sft.py` sets
-`pad_to_multiple_of=cp_size`, and the collator factory picks a padding collator that rounds each batch up, so
-you do not need to build one by hand. If a ragged batch still reaches SFT's `compute_loss`, it is right-padded
-there. That padding needs the tokenizer's `pad_token_id`, so a `processing_class` without one raises rather
-than padding with vocabulary token 0.
+The sequence length has to be a multiple of `cp_size`. `scripts/training/sft.py` sets
+`pad_to_multiple_of=cp_size`, so you don't need to write your own padding collator. The collator factory picks
+one that pads each batch up to that multiple.
 
-CP only supports right-padded batches. The Ulysses path ignores `attention_mask`: it calls dense
-flash attention with `causal=` and has no varlen path, so it only tolerates padding that a causal
-mask would already ignore. Left-padded batches are rejected, because every real token would attend
-to the leading pads and the loss would silently differ from the same batch without CP.
+If a ragged batch still gets to SFT's `compute_loss`, it is right-padded there. That requires the tokenizer's
+`pad_token_id`, so a `processing_class` without one raises, instead of padding with token 0 of the vocabulary.
 
-Every loader of a CP trainer collates through `LeftPaddingGuard`, which checks each batch's
-`attention_mask` on the host before it moves to the device, so the CP forward does not need to read
-anything back from the GPU to check it. The wrapped model receives the chunk's mask only where its router
-aux loss reads it (`output_router_logits`, which keeps padding out of the aux statistics). Elsewhere it
-gets no mask, and transformers' flash mask construction reads nothing back.
+CP only supports right-padded batches. The Ulysses path ignores `attention_mask`. It calls dense flash
+attention with `causal=`, and has no varlen path, so it only tolerates padding that a causal mask would ignore
+anyway. Batches padded on the left are rejected, because all the real tokens would attend to the leading
+padding and the loss would silently be different from the same batch without CP.
 
-SMPO's collator left-pads prompts and emits no `attention_mask`, so the guard has nothing to check.
-SMPO builds the forward's rows by concatenating chosen and rejected on the device and flushes every
-row left, so every pad trails the completion and any batch size works.
+All the batch loaders of a CP trainer wrap their collators in `LeftPaddingGuard`, which checks the
+`attention_mask` of each batch on the host before the batch is moved to the device, so the CP forward
+does not have to read anything back from the GPU to check it. The wrapped model only receives the mask of
+its chunk where its router aux loss reads it (`output_router_logits`, which excludes padding from the aux
+statistics). Everywhere else, it gets no mask at all, and the flash mask construction in transformers
+doesn't read anything back.
+
+SMPO's collator left-pads the prompts and does not emit an `attention_mask`, so the guard has nothing to
+check. SMPO builds the rows of the forward by concatenating chosen and rejected on the device, and
+flushes all the rows to the left. That way, all of the padding is after the completion, and any batch
+size works.
 
 Offline GRPO's CP collator right-pads each joined prompt+completion row
 ([Offline GRPO](../training-methods/grpo/offline.md)).
 
 ### Supported model architectures
 
-The validator and patcher share two class-claim maps, `ULYSSES_ATTENTION_MAP` for `UlyssesAttention`
-subclasses and `ULYSSES_GATED_DELTA_MAP` for `UlyssesSequenceLayerBase` subclasses. Both are built
-from the `HF_MODULE_NAMES` of registered wrappers, and a duplicate HF name raises.
+The validator and the patcher both use two class-claim maps, `ULYSSES_ATTENTION_MAP` for subclasses
+of `UlyssesAttention` and `ULYSSES_GATED_DELTA_MAP` for subclasses of `UlyssesSequenceLayerBase`.
+The maps are built from the `HF_MODULE_NAMES` of the registered wrappers, and if two wrappers claim
+the same HF name, that raises.
 
 | Layer class | Wrapper | Family specifics | Page |
 |---|---|---|---|
@@ -176,10 +199,11 @@ from the `HF_MODULE_NAMES` of registered wrappers, and a duplicate HF name raise
 | `Cohere2MoeAttention` | `Cohere2MoeUlyssesAttention` | interleaved fp32 rotary on sliding layers only; full-attention layers are NoPE | [cohere2-moe.md](../models/cohere2-moe.md) |
 | `MuseGlimmerTextAttention` | `MuseGlimmerUlyssesAttention` | weightless Q/K RMSNorm, Q scaled by `qk_scale_factor`, sigmoid output gate; RoPE only where the decoder hands position embeddings (`ROTATES_ONLY_GIVEN_POSITIONS`); `cp_size` ≤ 2 | [muse-glimmer.md](../models/muse-glimmer.md#parallelism) |
 
-Every other attention class raises `CPConfigError`, and a model carrying state along the sequence axis (linear
-attention, sequence-axis convolutions, window pooling) is refused by class name unless its sequence layer has a
-CP implementation. The [Compatibility matrix](../models/README.md#compatibility-matrix) gives the verdict per
-family, and each family's page explains why.
+Every other attention class raises `CPConfigError`. In addition, a model that carries state along the sequence
+axis (linear attention, sequence-axis convolutions, window pooling) is refused by class name, unless its
+sequence layer has a CP implementation. See the
+[Compatibility matrix](../models/README.md#compatibility-matrix) for the verdict per family, and the page of
+each family for the reason.
 
 ### Dense hybrid SFT
 
@@ -223,69 +247,75 @@ torchrun --nproc_per_node=8 scripts/training/sft.py \
     --expert_parallel_size=8 --ep_scope=node --use_grouped_gemm=true --context_parallel_size=2 --packing=false
 ```
 
-Both example configs set `packing: true`, which is refused under CP, and the gpt-oss one sets `ep_scope: global`, which
-is also refused under CP, so the commands override them. The gpt-oss one also pins the per-expert loop for its ep16, so
-its command turns grouped GEMM back on.
+The two commands above override two fields that are refused when CP is active. Both example configs set
+`packing: true`, and the gpt-oss one also sets `ep_scope: global`. The gpt-oss config also pins the per-expert
+loop for its ep16, so its command re-enables grouped GEMM.
 
-From Python, pass `parallelism_config=ParallelismConfig(ep_size=8, cp_size=8)`.
+From Python, you can pass `parallelism_config=ParallelismConfig(ep_size=8, cp_size=8)`.
 
 ### Checkpoint saving
 
-`save_cp_checkpoint` is for CP runs with no EP layers. A MoE has EP layers at the default
-`use_grouped_gemm: true`, and the saver ladder checks for EP layers first, so EP+CP and an
-`ep_size=1` MoE take the EP save, which strips the `.original_attention.` prefix itself.
+`save_cp_checkpoint` is for CP runs that have no EP layers. A MoE has EP layers by default, because
+`use_grouped_gemm: true` is the default, and the saver ladder checks for EP layers first, so both
+EP+CP and a MoE with `ep_size=1` go through the EP saver, which strips the `.original_attention.`
+prefix itself.
 
-`trainer.save_model(output_dir)` gathers on every rank and the FS-aware save rank writes.
-`_find_cp_wrapper()` finds the wrapper on the compile-unwrapped model, either directly or under
-PEFT. The wrapper's `state_dict()` remaps `.original_attention.` keys to standard paths and drops
-the duplicate dense `.mlp.{gate,up,down}_proj` keys, but only for layers with routed experts, so
-dense layers keep their MLP weights.
+`trainer.save_model(output_dir)` gathers the model on every rank and the FS-aware save rank writes
+the files. The `_find_cp_wrapper()` helper locates the wrapper on the compile-unwrapped model,
+either directly or under PEFT. Calling `state_dict()` on the wrapper remaps the
+`.original_attention.` keys to their standard paths. It also removes the duplicate dense
+`.mlp.{gate,up,down}_proj` keys, but only for layers which have routed experts, so dense layers keep
+their MLP weights.
 
-On resume, CP is a Path B mode, so the trainer skips the checkpoint weight-reload (the CP wrapper
-changes the module tree). The training scripts point `model_name_or_path` at the checkpoint instead,
-so `load_distributed_model` loads the trained weights at construction. A model not constructed from
-the checkpoint raises rather than silently continuing on its current weights.
+On resume, CP is a Path B mode. The CP wrapper changes the module tree, so the trainer skips the
+checkpoint weight-reload. The training scripts therefore set `model_name_or_path` to the checkpoint,
+and `load_distributed_model` loads the trained weights from there at construction. If the model was
+not constructed from the checkpoint, the run raises an error, so you don't silently keep training on
+the current weights.
 
-Configured FP32 masters are restored before the CP wrapper is installed
-([Load precision](../models/README.md#load-precision)).
+Any FP32 masters that you configured are restored before the CP wrapper is installed (see
+[Load precision](../models/README.md#load-precision)).
 
-Trainer state is restored, and so are LoRA adapters. Their saved CP-normalized keys are remapped
-back onto the live wrapped names, and a wholesale key miss raises.
+The trainer state is restored as well, and so are LoRA adapters. The CP-normalized keys that were
+saved for them are mapped back onto the live wrapped names, and a wholesale key miss raises an
+error.
 
-`load_best_model_at_end` is refused at construction for CP full fine-tunes, because base weights
-only load at construction and the best checkpoint cannot be reloaded in place. See
-[Checkpoints & Resume](../reference/checkpoints.md).
+You can't set `load_best_model_at_end` on a CP full fine-tune. It is refused at construction,
+because the base weights are only loaded at construction and the best checkpoint can't be reloaded
+in place. See [Checkpoints & Resume](../reference/checkpoints.md).
 
 ## Optimizations
 
-With native GQA, K and V are kept at their own head count (no `repeat_kv`), and the `[B, S, H, D]`
-layout avoids the transposes. The all-to-alls run in native BFloat16, with Q, K and V in one buffer.
+Native GQA avoids the `repeat_kv` step, since K and V are kept at their own head count. The
+`[B, S, H, D]` layout avoids the transposes. The all-to-alls run in native BFloat16, and Q, K and V
+are in the same buffer.
 
-`torch.compile` traces the exchange without a graph break, though the reentrant checkpointing CP
-forces still breaks the graph. Its throughput effect under CP is not measured. Use Liger (on by
-default).
+`torch.compile` is able to trace through the exchange without a graph break, but the reentrant
+checkpointing that CP forces still causes a graph break. The throughput impact of compiling under CP
+is not measured. Use Liger (on by default).
 
 ## Limitations
 
-**Trainers.** CP is declare-to-enable (`SUPPORTS_CP`, default `False`). Offline GRPO
-under CP requires full fine-tuning: it rejects PEFT and native expert LoRA at any `kl_beta`, and an
-explicit `ref_model`, since it scores the run-start reference through the distributed policy
-(`reject_offline_cp_options`). A trainer that does not declare CP raises at construction, and its entry script
-rejects `--context_parallel_size > 1` earlier through
-`parallelism_config_from_args(..., trainer_cls=...)`, which reads the same flag.
-[Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) has the full matrix. Nothing
-inspects a trainer's loss for CP-safety, so a new trainer must verify its own objective before
-declaring the flag.
+**Trainers.** A trainer opts into CP by declaring it, through `SUPPORTS_CP` (default `False`). One that does
+not declare it raises at construction, and its entry script rejects `--context_parallel_size > 1` earlier,
+through `parallelism_config_from_args(..., trainer_cls=...)`, which reads the same flag. Nothing inspects a
+trainer's loss for CP-safety, so a new trainer must verify its own objective before it sets the flag.
+[Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) has the full matrix.
 
-**Models.** CP takes only the wrappers in the [table above](#supported-model-architectures), and anything
-else raises `CPConfigError`. Unregistered linear-attention, sequence-axis convolution and window-pooling
-blocks are rejected even when the surrounding attention is wrapped.
+Offline GRPO under CP requires full fine-tuning, so it rejects PEFT and native expert LoRA at any `kl_beta`.
+It also rejects an explicit `ref_model`, because it scores the reference from the start of the run through the
+distributed policy (`reject_offline_cp_options`).
 
-**Generation.** `UlyssesModel.generate()` raises, because each rank holds one sequence chunk and the
-Ulysses attention has no KV-cache path. Generate from a saved checkpoint without CP.
+**Models.** Only the wrappers in the [table above](#supported-model-architectures) can be used with CP.
+Anything else raises `CPConfigError`. This includes any unregistered blocks with linear attention,
+sequence-axis convolution or window pooling, even when the surrounding attention is wrapped.
+
+**Generation.** `UlyssesModel.generate()` raises, because each rank only has a chunk of the sequence and
+Ulysses attention doesn't have a KV-cache path. You can generate from a saved checkpoint without CP.
 
 **Axis combinations.** CP can only be combined with EP ([allowlist](README.md#supported-combinations)).
-EP alone shards experts but not activations, so it runs out of memory at the long sequences CP is for.
+EP alone shards the experts but not the activations, and so it runs out of memory at the long sequences
+CP is designed for.
 
 **Knobs.** Everything below raises unless the verdict says otherwise.
 
@@ -313,17 +343,18 @@ EP alone shards experts but not activations, so it runs out of memory at the lon
 ## Adding a new model
 
 1. Subclass `UlyssesAttention` in `families.py`. The default `_project_qkv` reads plain
-   `q_proj`/`k_proj`/`v_proj` into `[B, S, H, D]`, the default `_apply_rotary` is rotate-half
-   (`apply_rope`) and the output projection is `OUTPUT_PROJECTION = "o_proj"`. Override only what the
-   family does differently (GptOss split-halves rotary, Cohere2 interleaved fp32, Bailing's fused
-   projection and `dense`). A layer handed `position_embeddings=None` raises, unless the wrapper declares
-   `ROTATES_ONLY_GIVEN_POSITIONS = True` for a decoder that runs a NoPE layer that way (Muse Glimmer).
+   `q_proj`/`k_proj`/`v_proj` into `[B, S, H, D]`, the default `_apply_rotary` does a rotate-half
+   rotation (`apply_rope`) and the output projection is `OUTPUT_PROJECTION = "o_proj"`. Override only
+   what is different for the family (GptOss's split-halves rotary, Cohere2's interleaved fp32 rotary,
+   Bailing's fused projection and `dense`). If a layer is passed `position_embeddings=None`, it raises,
+   unless the wrapper declares `ROTATES_ONLY_GIVEN_POSITIONS = True`, which is for a decoder that runs a
+   NoPE layer that way (Muse Glimmer).
 
     For an MLA family, subclass `MLAUlyssesAttention` instead, which provides the geometry, the
     rope-half `_apply_rotary` and the V-padding `_attend`.
 
-2. Declare the HF attention class name in the wrapper's `HF_MODULE_NAMES`. `ULYSSES_ATTENTION_MAP`
-   is read off the subclass tree, so defining the class registers it.
+2. Add the HF attention class name to the wrapper's `HF_MODULE_NAMES`. Defining the class registers
+   it, because `ULYSSES_ATTENTION_MAP` is read off the subclass tree.
 3. Test:
 
 ```bash
@@ -334,8 +365,9 @@ torchrun --nproc_per_node=2 \
     tests/gpu/parallelism/combined/test_ep_cp_correctness.py
 ```
 
-Further CP tests live in `tests/gpu/parallelism/cp/`. Add the family to `FAMILIES` in
-`tests/common/equivalence/cp_equivalence.py` and set `ulysses_cp=True` on its `TinyFamily`, because
-`tests/cpu/conventions/test_tiny_family_roster.py` fails on a wrapper no roster family builds.
+More CP tests live in `tests/gpu/parallelism/cp/`. Add the family to `FAMILIES` in
+`tests/common/equivalence/cp_equivalence.py`, and set `ulysses_cp=True` on its `TinyFamily`.
+Otherwise `tests/cpu/conventions/test_tiny_family_roster.py` fails, because no family in the roster
+builds the wrapper.
 
 For background, see [DeepSpeed-Ulysses](https://arxiv.org/abs/2309.14509).

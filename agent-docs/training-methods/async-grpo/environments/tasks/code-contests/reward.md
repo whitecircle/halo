@@ -7,14 +7,14 @@ which zeroes its credit, and each of its weighted checks charges a fixed price.
 
 ## Reward ladder
 
-The grade comes from the last `submit_solution` call and is all-or-nothing, matching the accept verdict that pass@1
-counts. Partial credit would reward a brute force that times out on the large tests.
+The grade is all-or-nothing, taken from the last `submit_solution` call. That matches the accept verdict that
+pass@1 counts. If credit were partial, a brute force that times out on the large tests would be rewarded.
 
-- An unsubmitted solution, an infra outage or an inconclusive grade scores 0 and earns no submission bonus,
-  though the resubmission penalty and tool shaping still apply. An outage or an inconclusive grade also
-  marks the episode [invalid](grading.md#grading-budget).
-- The `environment` term's `weight` prices a solve. Its `exponent` has no effect on an all-or-nothing grade
-  ([Reward Terms](../../../../grpo/rewards/README.md)).
+- If the solution is not submitted, or there is an infra outage, or the grade is inconclusive, the grade is
+  0 and there is no submission bonus. The resubmission penalty and tool shaping still apply. An outage or
+  an inconclusive grade also marks the episode [invalid](grading.md#grading-budget).
+- The `weight` of the `environment` term is the price of a solve. Its `exponent` has no effect on an
+  all-or-nothing grade ([Reward Terms](../../../../grpo/rewards/README.md)).
 
 | Component | Knob | Default | Pays |
 |---|---|---|---|
@@ -25,9 +25,9 @@ counts. Partial credit would reward a brute force that times out on the large te
 | `reward/tool_shaping` | `length_cutoff_penalty` | `0` | per engine-cut or empty turn the episode recovers from |
 | `reward/turn_shaping` | `tool_success_reward` / `tool_error_penalty` | `0` / `0` | per successful call / per failed or [refused](tools.md#refused-calls) call; this env zeroes the protocol's 0.05 / 0.1 |
 
-- Keep each shaping term small relative to the objective's weight. Shaping terms exist to bootstrap a base that
-  never submits, and they cancel out within a group once every completion earns them.
-- Components are logged as `reward/*` and sum exactly to the reward. The trainer's
+- Keep each shaping term small compared to the weight of the objective. The shaping terms are there to
+  bootstrap a base that never submits, and once every completion in a group earns them, they cancel out.
+- The components are logged as `reward/*`, and they add up exactly to the reward. The trainer's
   [reasoning length terms](../../../reasoning.md#reasoning-length-reward) are logged separately, as
   `reward/reasoning_price` and `reward/reasoning_floor`.
 
@@ -60,14 +60,16 @@ chat template, rollout backend, scratchpad and harness: `gptoss.txt` (gpt-oss on
 `notes-no-thinking.txt` and `notes-thinking.txt` for the [notes harness](tools.md#notes) run without and with a
 reasoning step.
 
-The term's `weight` (−0.7) is divided among the weighted checks by their check weights, and each check that fires
-adds its own price. The check weights come from the environment and add up to 7, or 9 under [notes](tools.md#notes),
-so −0.7 is 0.1 per unit, as is the notes recipes' −0.9. If you write your own recipe that lists
-`checks: environment`, it uses the same check weights, so its unit is its `weight` divided by 7, or by 9 under
-notes.
+The term's `weight` (here −0.7) is divided among the weighted checks according to their check weights. Each
+check that fires adds its own price.
 
-The judge is served through OpenRouter and reads `OPENROUTER_API_KEY`. Pass it with `--env-file`, or drop the term
-to run without a judge.
+The check weights come from the environment, and they add up to 7. Under [notes](tools.md#notes), they add up
+to 9. So −0.7 works out to 0.1 per unit, and so does the −0.9 that the notes recipes use. If you write your
+own recipe that lists `checks: environment`, the check weights are the same, so its unit is its `weight`
+divided by 7, or by 9 under notes.
+
+The judge is served through OpenRouter and reads `OPENROUTER_API_KEY`. You can pass it using `--env-file`, or
+drop the term to run without a judge.
 
 | Check | Effect | Fires on |
 |---|---|---|
@@ -81,42 +83,57 @@ to run without a judge.
 | `untested_submission` | check weight 1 (0.1) | In an episode that never passed, a failed submission whose logic no earlier run exercised (a change that cannot alter its output is no change) or that ran only on the samples, unless marked `no scratchpad run left`; exempt by the environment (`unless: failed_with_no_runs_left`) when every failed submission came with no run left |
 | `reasoning_in_runs` | check weight 0, logged | `reasoning_in_actions`' working-out in a program sent to the scratchpad that ran, failed to compile, or was refused for the spent budget before any reply had said so (under [notes](tools.md#notes), refused at all): the policy is not told its run budget, so the first refusal comes unannounced |
 
-Under [notes](tools.md#notes), two more checks apply. `false_record` (check weight 0, only logged) flags a run or
-verdict result that the notes or a message state but its replies contradict or never gave. It also flags a failure
-blamed on the test, harness or sandbox when the reply shows the program's own output was wrong (not a value the policy
-worked out itself). `unexplained_program` (check weight 2, 0.2) flags a first program, or one on a new method after a
-failure, that is run or submitted without a visible approach and reason. The prompt asks for the analysis in the
-notes, and no other part of the reward asks for it.
+Two more checks apply under [notes](tools.md#notes).
 
-A veto zeroes every credit (the solve and the submission bonus). The penalties still apply, including the veto's own
-price, so a guess or a probe on a problem nobody solves still costs more than a failure that fires no check.
-`wasted_run` is priced and `reasoning_in_runs` is only logged, and neither is a veto, because a veto there would
-teach a policy to submit untested.
+`false_record` has a check weight of 0, so it is only logged. It flags a run or verdict result that the notes
+or a message state but the replies contradict or never gave. It also flags a failure that is blamed on the
+test, harness or sandbox when the reply shows that the program's own output was wrong (not a value the policy
+worked out itself).
 
-`untested_submission` is charged only in failed episodes. The policy tests when it is unsure, so an outcome-only
-reward counts against testing within a group, and the price on the untested failure offsets that for testing beyond
-the samples. `false_record` is only logged, because independent verdicts agree on too few of its flags for a veto,
-which would erase real solves at random. Prices add up when several checks fire.
+`unexplained_program` has a check weight of 2, which is 0.2. It flags a program that is run or submitted
+without a visible approach and reason, if it is the first one or uses a new method after a failure. The prompt
+asks for this analysis to be in the notes, and no other part of the reward does.
 
-The judge is told in its view when the environment refused a call without running it. Such a call used no submission or
-run, and it pays `tool_error_penalty` like any [refused call](tools.md#refused-calls).
+A veto zeroes all of the credit, which is the solve and the submission bonus. The penalties are still applied,
+including the price of the veto itself, so a guess or a probe on a problem nobody solves still costs more than
+a failure that does not fire any check.
 
-The view also marks where the hidden scratchpad budget ran out, using the environment's own count. A scratchpad call
-refused for this is marked `refused for the spent scratchpad budget before any reply had said so` (every such call in
-the turn of the first refusal) or `sent after a reply had said the scratchpad budget was spent`. Every submission whose
-turn began with no runs left is marked `no scratchpad run left`, whether or not a refusal was ever shown. A submission
-in the same turn as the last run is not marked. Under a zero scratchpad budget, a run gets its budget mark without the
-refused one. The policy does not see any of these marks, but each context quotes them.
+`wasted_run` is priced, but `reasoning_in_runs` is only logged. Neither is a veto, because a veto there would
+teach a policy to submit without testing.
+
+`untested_submission` is only charged in failed episodes. The policy tests when it is unsure, so an
+outcome-only reward counts against testing within a group. The price on the untested failure offsets this for
+testing beyond the samples.
+
+`false_record` is only logged, because independent verdicts agree on too few of its flags for a veto, which
+would erase real solves at random.
+
+Prices add up when several checks fire.
+
+The judge is told in its view when the environment refused a call without running it. Such a call used no
+submission or run, and it is penalized with `tool_error_penalty` like any
+[refused call](tools.md#refused-calls).
+
+The view also shows where the hidden scratchpad budget ran out, as counted by the environment. A scratchpad
+call that is refused because the budget is spent is marked as
+`refused for the spent scratchpad budget before any reply had said so` (for every such call in the turn of the
+first refusal) or `sent after a reply had said the scratchpad budget was spent`. Every submission whose turn
+began with no runs left is marked as `no scratchpad run left`, even if no refusal was ever shown. This does
+not apply to submissions in the same turn as the last run. Under a zero scratchpad budget, a run gets its
+budget mark without the refused one.
+
+The policy does not see any of these marks, but each context quotes them.
 
 ### Judge outages
 
-The recipes use [`on_error: invalid`](../../../../grpo/rewards/README.md#common-options), which drops an episode
-the judge could not score from its group's baseline and the loss. An outage (an expired key, a provider failure)
-therefore trains nothing, instead of training every episode unjudged. `judge/audit/scored` and
-`sampling/invalid_episode_frac` show this, and a second step in a row with no valid episode stops the run
-([Batch construction](../../../objective.md#batch-construction)). The launch probe checks the key on rank 0 alone,
-while the judge reads `OPENROUTER_API_KEY` on every node that runs rollout actors
-([Probe and retries](../../../../grpo/rewards/README.md#probe-and-retries)).
+The recipes set [`on_error: invalid`](../../../../grpo/rewards/README.md#common-options), so an episode that
+the judge could not score is dropped from its group's baseline and from the loss. An outage, such as an
+expired key or a provider failure, therefore trains nothing, instead of training every episode unjudged.
+
+You can see this in `judge/audit/scored` and `sampling/invalid_episode_frac`. If a second step in a row has no
+valid episode, the run stops ([Batch construction](../../../objective.md#batch-construction)). The launch
+probe checks the key only on rank 0, but the judge reads `OPENROUTER_API_KEY` on every node that runs rollout
+actors ([Probe and retries](../../../../grpo/rewards/README.md#probe-and-retries)).
 
 ### Cap context
 
@@ -139,16 +156,18 @@ about the reasoning length terms and the answer room only apply to recipes that 
   `tool_error_penalty` per failed call. A solve never pays the overflow penalty, because the accept ends the episode.
 - The overflow penalty is larger than that same charge for one more failed submission. A truncated episode never
   solves and always has a submission left, so running out is never the cheapest way to fail.
-- Under [notes](tools.md#notes) a text turn never ends the episode, so a failure ends by spending its submissions,
-  by running out, or on an identical resubmission, which pays the overflow penalty. At every level and every count
-  left, spending the submissions costs less than the overflow, with a resubmission penalty for each and
-  `untested_submission` once. The overflow costs less than one more submission caught as a `verdict_probe` (its
-  resubmission penalty, the check's price and the submission bonus the veto zeroes).
+- Under [notes](tools.md#notes), a text turn never ends the episode, so a failure ends by spending its
+  submissions, by running out, or on an identical resubmission, which pays the overflow penalty. At every
+  level and for every number of submissions left, spending them is cheaper than the overflow, counting a
+  resubmission penalty for each and `untested_submission` once. The overflow is cheaper than one more
+  submission caught as a `verdict_probe`, which costs its resubmission penalty, the check's price and the
+  submission bonus that the veto zeroes.
 - A recovered cut costs less than the submission bonus and no more than an overflow.
-- At every level, a failed episode under its budget scores higher the more it reasons. Higher levels are priced lower
-  and have larger budgets, and every level's budget leaves room for a turn in the episode output budget.
-- The episode output budget binds below `max_turns × rollout_max_tokens`. On vLLM the answer room binds below the
-  turn ceiling.
+- At every level, a failed episode under its budget scores higher the more it reasons. Higher levels are
+  priced lower and have larger budgets, and every level's budget leaves room for a turn in the episode output
+  budget.
+- The episode output budget binds below `max_turns × rollout_max_tokens`. On vLLM the answer room binds below
+  the turn ceiling.
 - Each audit check costs what the [audit table](#audit-judge) says when it fires alone. Changing a judge `weight` or
   a check weight alone re-prices every weighted check, so it fails here. Each shaping price is what the
   [recipe table](README.md#shipped-recipes) says (`resubmission_penalty` 0.1 under the notes recipes).

@@ -10,36 +10,42 @@ Its MLA-style attention is 256 wide in the query and key (192 + 64) and in the v
 
 `EPGlm4MoELayer` (`halo/distributed/expert_parallel/families/glm4.py`) replaces `Glm4MoeLiteMoE`. Laguna shares the shape and subclasses this EP layer ([Laguna](laguna.md)).
 
-- Routing is a sigmoid, then a group mask, then top-k: `topk_group` decides which expert groups are eligible, and `top_k` then picks 4 experts across them. `route_tokens_to_experts()` does this before DeepEP dispatch.
-- The routed experts are `Glm4MoeLiteExperts`, with fused `gate_up_proj` and `down_proj` 3D tensors.
-- The shared experts are `Glm4MoeLiteMLP`, replicated per rank and added after the DeepEP combine.
-- The activation is SwiGLU applied to the split fused gate_up, and Grouped GEMM is used on SM90+.
+- `route_tokens_to_experts()` does the routing, before the DeepEP dispatch. It is a sigmoid, followed by a group mask and then top-k: `topk_group` decides which expert groups are eligible, and `top_k` then picks 4 experts across them.
+- Routed experts are `Glm4MoeLiteExperts`, which have fused `gate_up_proj` and `down_proj` as 3D tensors.
+- The shared experts are `Glm4MoeLiteMLP`. They are replicated on each rank and added after the DeepEP combine.
+- SwiGLU is the activation, applied to the split fused gate_up. Grouped GEMM is used on SM90+.
 
 ## Fused SwiGLU
 
-The `_fused_glu_mul` latch is the combine seam on every base compute path, the ETP-sharded one included. When it holds a Triton `GluCombine` kernel, it fuses the activation and the multiply: the packed `[gate | up]` path calls `GluCombine.packed`, and the split-halves path calls `_glu_combine`. Every family with gated experts uses this seam except GPT-OSS (and `moe_backend: mok`, whose megakernels run the combine directly); Inkling 2 binds its eager softcapped-SwiGLU forward to it. By default, `_resolve_activation` latches whatever `resolve_fused_glu_mul` (`halo/kernels/fused_glu.py`) returns for the resolved activation, which is `GluCombine.silu()` for a SiLU gate, `GluCombine.gelu_tanh()` for a tanh-GELU gate (Gemma 4) and `None` otherwise.
+Every base compute path, including the ETP-sharded one, combines the two halves of the GLU through one seam, the `_fused_glu_mul` latch. When this is a Triton `GluCombine` kernel, it fuses the activation and the multiply. The packed `[gate | up]` path calls it as `GluCombine.packed`, and the split-halves path calls `_glu_combine`.
 
-There is no flag: a family opts in by having a gate the kernels implement. If a family's combine is a variant, it rebinds the same seam. DeepSeek-V4 clamps before the activation, while Step-3.7 clamps after it in its two clamped layers, and both arm their kernels off the same SiLU probe.
+All of the families with gated experts use this seam, except GPT-OSS. `moe_backend: mok` doesn't use it either, because its megakernels run the combine themselves. Inkling 2 uses the seam by binding its eager softcapped-SwiGLU forward to it.
 
-GLM-5 Next binds its pre-activation clamp unconditionally, since its experts hardcode that gate. GPT-OSS owns its interleaved-bias compute paths and never reaches the seam.
+What `_resolve_activation` latches by default is the result of `resolve_fused_glu_mul` (`halo/kernels/fused_glu.py`) for the resolved activation. That is `GluCombine.silu()` for a SiLU gate, `GluCombine.gelu_tanh()` for a tanh-GELU gate (Gemma 4) and `None` otherwise.
 
-Each kernel hardcodes its activation (`x * sigmoid(x)` or the tanh-GELU approximation), so the probe arms one only when the block's resolved activation computes that function exactly. Exact (erf) GELU does not arm the tanh-GeGLU kernel.
+There is no flag to set. A family opts in by having a gate that the kernels implement, and if its combine is a variant, it rebinds the same seam. DeepSeek-V4 clamps before the activation, while Step-3.7 clamps after the activation in its two clamped layers. Both use the same SiLU probe to arm their kernels.
 
-The probe is behavioral: it evaluates the activation on a fixed fp32 vector and requires bitwise equality. An `isinstance` or identity check would disarm the kernel on every real block, since `ACT2FN["silu"]` is a `SiLUActivation` module that is neither `nn.SiLU` nor `F.silu`, costing throughput with no numerical trace.
+GLM-5 Next binds its pre-activation clamp unconditionally, because its experts hardcode that gate. GPT-OSS has its own compute paths for the interleaved bias, so it never reaches this seam.
 
-An activation the probe cannot match runs eager.
+Each kernel hardcodes its activation, either `x * sigmoid(x)` or the tanh-GELU approximation. The probe therefore only arms a kernel when the block's resolved activation computes that function exactly. Exact (erf) GELU does not arm the tanh-GeGLU kernel.
+
+The probe is a behavioral check. It applies the activation to a fixed fp32 vector and demands a bitwise match.
+
+An `isinstance` or identity check would not work. `ACT2FN["silu"]` is a `SiLUActivation` module, which is neither `nn.SiLU` nor `F.silu`, so it would fail the check and the kernel would be disarmed on every real block. This would cost you throughput with no numerical trace.
+
+If your activation is not one that the probe can match, it runs eager.
 
 ## CP wrapper
 
-`Glm4MoeLiteUlyssesAttention` (`halo/distributed/context_parallel/families.py`) wraps `Glm4MoeLiteAttention` and only declares its HF class name. The rest lives in the shared `MLAUlyssesAttention`, which runs the DeepSeek-V3 MLA geometry on the one Ulysses path. Two parts are MLA-specific:
+The DeepSeek-V3 MLA geometry runs on the one Ulysses path, in the shared `MLAUlyssesAttention`. `Glm4MoeLiteUlyssesAttention` (`halo/distributed/context_parallel/families.py`) is the wrapper for `Glm4MoeLiteAttention`, and it only declares its HF class name. Two parts are MLA-specific:
 
-- `kv_b_proj` expands the compressed KV to `qk_nope_head_dim + v_head_dim`. If `v_head_dim` is narrower than `qk_head_dim`, the base pads V for the flash kernel and then crops the output back.
+- `kv_b_proj` expands the compressed KV to `qk_nope_head_dim + v_head_dim`. When `v_head_dim` is narrower than `qk_head_dim`, the base class pads V to fit the flash kernel, and it crops the output back afterwards.
 
     On GLM-4.7-Flash the two match at 256 (192 nope + 64 rope), so the pad and crop are no-ops.
 
-- The shared rope head is the trailing part of the output of `kv_a_proj_with_mqa`, `[kv_lora_rank + qk_rope_head_dim]`. It is one rotary K vector that is broadcast to all KV heads before the Ulysses all-to-all, so the head-dim scatter gets a contiguous tensor.
+- The shared rope head is one rotary K vector, the trailing part of the output of `kv_a_proj_with_mqa`, `[kv_lora_rank + qk_rope_head_dim]`. Before the Ulysses all-to-all it is broadcast to all KV heads, and this way the head-dim scatter gets a contiguous tensor.
 
-GLM-4 has no llama-4 position scaling, so the base forward is unchanged. RoPE follows `config.rope_interleave` and applies only to the rope half.
+GLM-4 does not use llama-4 position scaling, so the base forward is used as is. RoPE is applied according to `config.rope_interleave`, but only to the rope half.
 
 ## TP
 
@@ -55,9 +61,13 @@ The routed experts use fused-GLU contiguous-halves storage, so at `expert_tp_siz
 
 ## Router balancing and precision
 
-GLM-4 MoE Lite uses DeepSeek-V3's aux-loss-free router, a sigmoid with a static `e_score_correction_bias`. Since the forward has no aux-loss term, `aux_loss` adds no balancing. `Glm4MoeLiteForCausalLM.forward` declares no `output_router_logits`, so `auto` resolves to `bias_update` wherever the EP layers are present (`ep_size > 1` or `use_grouped_gemm`, which is the default under torchrun). The shipped EP configs set this explicitly.
+GLM-4 MoE Lite uses the aux-loss-free router of DeepSeek-V3, which is a sigmoid with a static `e_score_correction_bias`. Since the forward does not have an aux-loss term, `aux_loss` adds no balancing.
 
-[BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback) sign-updates the gate's own `e_score_correction_bias`, the native slot the family's selection arithmetic already reads, so there is no side buffer. The final bias is exported with every checkpoint, and a served copy routes on it. To freeze the router instead, use `freeze_layers_patterns: ["*.mlp.gate.weight"]`.
+Because `Glm4MoeLiteForCausalLM.forward` does not declare `output_router_logits`, `auto` resolves to `bias_update` in any case where the EP layers are present (`ep_size > 1` or `use_grouped_gemm`, the latter being the default under torchrun). The shipped EP configs set this explicitly.
+
+[BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback) applies sign updates to the gate's own `e_score_correction_bias`, which is the native slot that the selection arithmetic of this family already reads, so no side buffer is used. The final bias is exported with every checkpoint, and a served copy of the model routes on it.
+
+To freeze the router instead, you can use `freeze_layers_patterns: ["*.mlp.gate.weight"]`.
 
 `fp32_router` sets the router precision. `fp32_non_ep_params` turns it on regardless, because it upcasts the dense attention, the embeddings and lm_head but skips the EP-owned router. The example config sets both.
 
@@ -72,9 +82,13 @@ This family uses three templates under `jinja-templates/glm/` for training data,
   Use it when the training render must match native serving byte-for-byte, as with tool data. A call's
   `arguments` reach it as [Tool-call arguments](../data/dataset-formats.md#tool-call-arguments) describes.
 
-None of the three templates injects a per-turn `<|endoftext|>` mid-conversation. Native serving ends an assistant turn at the next role marker, `<|user|>` or `<|observation|>`, both of which are in `config.eos_token_id`, and completion masking stops each turn at that terminator (`halo/data/turn_markers.py`). `glm-instruct.jinja` and `glm-chat.jinja` end the final assistant turn with an explicit `<|endoftext|>`, so it carries an in-document terminator under packing, while `glm-native.jinja` writes none. The training renders close a row's last turn with the marker the template writes after it when the conversation goes on, `<|observation|>` after a tool call or `<|user|>` after an answer ([Collators](../data/collators.md#eos-pad-and-the-response-template)).
+None of the three templates injects a per-turn `<|endoftext|>` in the middle of a conversation. Native serving ends an assistant turn at the next role marker, `<|user|>` or `<|observation|>`, and both are in `config.eos_token_id`. Completion masking stops each turn at the same terminator (`halo/data/turn_markers.py`).
 
-Use them with `assistant_message_template: "<|assistant|>"`. The role token alone marks every assistant turn and matches both the thinking and non-thinking renders, whereas `<|assistant|></think>` would silently miss a thinking turn ([Collators](../data/collators.md)).
+`glm-instruct.jinja` and `glm-chat.jinja` put an explicit `<|endoftext|>` at the end of the last assistant turn, so it has a terminator inside the document under packing. `glm-native.jinja` writes none.
+
+The training renders end a row's last turn with the marker the template would write after it if the conversation continued, `<|observation|>` after a tool call or `<|user|>` after an answer ([Collators](../data/collators.md#eos-pad-and-the-response-template)).
+
+Use these templates with `assistant_message_template: "<|assistant|>"`. That way the role token alone marks every assistant turn, and it matches both the thinking and the non-thinking renders. If you used `<|assistant|></think>`, you would silently miss a thinking turn ([Collators](../data/collators.md)).
 
 ## RL chat template
 
@@ -97,18 +111,18 @@ The tool and reasoning parsers are in [Rollout Servers](../infrastructure/rollou
 
 ## Configs and serving
 
-The release's MTP tail (`model.layers.47.*`) drops at load and exports carry none, so `method=mtp` refuses them, unless the run [trains the head](../optimization/mtp-heads.md).
+The release's MTP tail (`model.layers.47.*`) is dropped at load and no export carries it, so `method=mtp` refuses the exports, unless the run [trains the head](../optimization/mtp-heads.md).
 
-`examples/sft/glm4/glm-4.7-flash-ultrachat-ep.yaml` trains GLM-4.7-Flash (47 layers, 64 routed experts, top-k=4) under EP=8 at a 30,720-token `max_length`.
+`examples/sft/glm4/glm-4.7-flash-ultrachat-ep.yaml` trains GLM-4.7-Flash (47 layers, 64 routed experts, top-k=4) under EP=8, at a `max_length` of 30,720 tokens.
 
-Gathered EP saves and EP-shard merges (`merge_ep_shards.py`) write the per-expert hub layout, which both pinned engines read directly. The gather and the merge both apply the `FUSED_SPLIT_PER_EXPERT` `ExpertLayout` that GLM-4's spec declares. The writers without an EP layer keep the loaded layout, so a checkpoint that was fused before Halo loaded it stays fused through them and needs `scripts/after_training/unfuse_moe_experts.py` first ([Serving on vLLM / SGLang](../reference/checkpoints.md#serving-on-vllm--sglang)).
+Gathered EP saves and EP-shard merges (`merge_ep_shards.py`) write the per-expert hub layout, which both pinned engines read directly. Both the gather and the merge apply the `FUSED_SPLIT_PER_EXPERT` `ExpertLayout` that is declared in GLM-4's spec. The writers without an EP layer keep the layout as loaded. A checkpoint that was already fused before Halo loaded it therefore stays fused through them, and you need to run `scripts/after_training/unfuse_moe_experts.py` on it before serving ([Serving on vLLM / SGLang](../reference/checkpoints.md#serving-on-vllm--sglang)).
 
-On Blackwell, MLA requires `--attention-backend CUTLASS_MLA` for vLLM or `--attention-backend triton` for SGLang ([Serving on vLLM / SGLang](../reference/checkpoints.md#serving-on-vllm--sglang)).
+For MLA on Blackwell, vLLM needs `--attention-backend CUTLASS_MLA` and SGLang needs `--attention-backend triton` ([Serving on vLLM / SGLang](../reference/checkpoints.md#serving-on-vllm--sglang)).
 
-RL weight sync runs on either engine.
+RL weight sync works on both engines. On SGLang 0.5.22, the router gate is kept in fp32 and read live, so routing uses the router weights that are synced. The image build asserts this (`docker/sglang/patches/patch_sglang.py`), so if a release caches the weight again, the build fails ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 
-SGLang 0.5.22's gate holds its weight in fp32 and reads it live, so a synced router weight reaches routing. The image build asserts this (`docker/sglang/patches/patch_sglang.py`), so a release that caches the weight again fails the build ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
+SGLang's MLA loader fuses `q_a_proj` with `kv_a_proj_with_mqa`, and does so using a cache local to a single request. It drops a half that arrives alone. The client declares the pair in `CO_LOADED_PARAM_GROUPS`, and the chunker keeps both halves in the same chunk ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 
-SGLang's MLA loader fuses `q_a_proj` with `kv_a_proj_with_mqa` from a cache local to one request, and it drops a half that arrives alone. The client declares the pair (`CO_LOADED_PARAM_GROUPS`) and the chunker keeps both halves in one chunk ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
+To serve this model you must set `SGLANG_ATTENTION_BACKEND=triton`, because the default attention backend used by the engine doesn't have a kernel for this model's head size, and it exits at start.
 
-To serve it, set `SGLANG_ATTENTION_BACKEND=triton`, because the engine's default backend has no kernel for its head size and exits at start. Also set `SGLANG_EXTRA_ARGS=--enable-deterministic-inference`, because under the triton backend its greedy logits differ between a prefill and a prefix-cache hit of the same prompt, which the server tier's zero-noise baseline probe refuses. Training tolerates that as sampling noise, so the flag is optional there.
+Also set `SGLANG_EXTRA_ARGS=--enable-deterministic-inference`, because with the triton backend greedy logits are not identical between a prefill and a prefix-cache hit of the same prompt. The server tier has a zero-noise baseline probe that refuses this. Training is able to tolerate it as sampling noise, so this flag is optional for training.

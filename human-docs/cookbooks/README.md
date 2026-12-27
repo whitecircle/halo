@@ -48,8 +48,8 @@ more GPUs or a shorter `max_length` there.
 
 ## Find a feature
 
-Each link is a worked command. You can carry it over to any other family whose
-[matrix row](../supported-matrix.md#model-families) allows the feature.
+Every link below shows a worked command that you can adapt to any other family with a
+[matrix row](../supported-matrix.md#model-families) that allows the feature.
 
 | To do this | Start from |
 | --- | --- |
@@ -78,32 +78,41 @@ Each link is a worked command. You can carry it over to any other family whose
 
 ## Start the training container
 
-All training, inference and conversion commands run inside the training container. Start one as in
-[Installation → Start a container](../installation.md#5-start-a-container), with two changes. Set
-`HALO_SCRATCH` to the large volume that step calls `D` and mount it at `/data` instead of `-v "$D:$D"`
-(`-v "$HALO_SCRATCH":/data`, with `HF_HOME=/data/hf`, `HF_DATASETS_CACHE=/data/hf/datasets`,
-`TMPDIR=/data/tmp` and `HALO_DATA_ROOT=/data`). Add `--network host` so the trainer can reach the
-rollout servers. `/mnt` is not always large, so check with `df -h` first.
-[Docker](../../agent-docs/infrastructure/docker.md#standard-training-launch) ↗ explains each flag.
+All training, inference and conversion commands run inside the training container. Start one the same
+way as in [Installation → Start a container](../installation.md#5-start-a-container), but with two
+changes.
 
-Inside the container, `/data` is `$HALO_SCRATCH`, so a run that writes `/data/checkpoints/<run>` leaves
-its output in `$HALO_SCRATCH/checkpoints/<run>` on the host. A run saves its model in step directories
-under `output_dir`, so a checkpoint path ends in `checkpoint-<step>`.
+First, set `HALO_SCRATCH` to the large volume that step calls `D`, and mount it at `/data` instead of
+`-v "$D:$D"`. So use `-v "$HALO_SCRATCH":/data`, and set `HF_HOME=/data/hf`,
+`HF_DATASETS_CACHE=/data/hf/datasets`, `TMPDIR=/data/tmp` and `HALO_DATA_ROOT=/data`. `/mnt` is not
+always large, so check with `df -h` first. Second, add `--network host`, so the trainer can reach the
+rollout servers. [Docker](../../agent-docs/infrastructure/docker.md#standard-training-launch) ↗
+explains each of the flags.
 
-The recipes override config fields on the command line, so the shipped YAML files stay untouched. Write
-each override as `--field=value`, and separate list items with commas
-(`--lora_target_modules=q_proj,v_proj`). Some fields, like `dataset` and `rewards`, can't be set this
-way, so copy the YAML and edit them there. Edit the existing line instead of adding a second one, because
-a repeated key fails to parse.
+Inside the container, `/data` is `$HALO_SCRATCH`, so if you run something that writes
+`/data/checkpoints/<run>`, the output is at `$HALO_SCRATCH/checkpoints/<run>` on the host. A run saves
+its model in step directories under `output_dir`, so the path to a checkpoint ends in
+`checkpoint-<step>`.
 
-Every layout in these cookbooks passes Halo's startup checks at the GPU count shown. The rule people hit most
-often is EP on a single eight-GPU node, which is covered in
+The recipes override config fields with command line arguments, so you don't have to modify the YAML files
+that Halo ships. You pass each one as a `--field=value` argument. If a field takes a list of items, you pass
+them comma-separated, as in `--lora_target_modules=q_proj,v_proj`.
+
+There are some fields that you can't set in this way, like `dataset` and `rewards`. For those, you'll have to
+copy the YAML file and edit it.
+
+When you do edit a YAML file, modify the line that's already there and don't add another one, because having
+the same key twice in the YAML causes a parse error.
+
+All of the layouts in these cookbooks pass Halo's startup checks for the number of GPUs given. The rule that
+trips people up most often is EP on a single node with eight GPUs, which is covered in
 [Parallelism](../parallelism.md#rules-that-save-you-a-wasted-run).
 
 ## Smoke-test a checkpoint
 
-A gathered save (`save_sharded_ep: false`, the default) is a standard Hugging Face checkpoint, and
-each cookbook names the model class to load it with. The rest is the same for every family:
+A gathered save (`save_sharded_ep: false`, the default) is a normal Hugging Face checkpoint. Each
+cookbook tells you which model class to load it with, and the rest is the same for every model
+family:
 
 ```python
 import torch
@@ -121,24 +130,25 @@ output = model.generate(**inputs, max_new_tokens=256)
 print(tokenizer.decode(output[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True))
 ```
 
-A LoRA run saves an adapter, not a full checkpoint. To use it, either merge it into its base with
+An adapter saved by a LoRA run is not a full checkpoint. You can either merge it into its base with
 `halo run merge-peft-adapters` (a GPT-OSS expert adapter needs a BF16 base), or load it with
-`PeftModel.from_pretrained(base, path)`. Merge these three instead of loading them
-([PEFT](../../agent-docs/optimization/peft.md#checkpoint-saving) ↗):
+`PeftModel.from_pretrained(base, path)`. There are three cases where you should merge the adapter instead of
+loading it ([PEFT](../../agent-docs/optimization/peft.md#checkpoint-saving) ↗):
 
-- a directory holding expert adapters, which PEFT refuses;
-- a Nemotron-H adapter on `out_proj`, which PEFT refuses too;
-- an adapter on Laguna's shared experts or on Inkling 2's `weight_proj`: PEFT loads it without those tensors
-  and only warns.
+- A directory that holds expert adapters, which PEFT refuses to load.
+- A Nemotron-H adapter on `out_proj`, which PEFT also refuses to load.
+- An adapter on Laguna's shared experts, or on Inkling 2's `weight_proj`. PEFT loads it without those
+  tensors and only warns.
 
-You can also load an adapter directory with `AutoModelForCausalLM.from_pretrained`, which goes through
-the same PEFT code. A run with `merge_expert_lora_on_save: true` saves the merged checkpoint instead.
+You can also use `AutoModelForCausalLM.from_pretrained` to load an adapter directory. It goes through
+the same PEFT code. If a run has `merge_expert_lora_on_save: true`, it saves the merged checkpoint
+instead.
 
 ## Serve from the host
 
-Start the rollout and serving containers on the host from the repo root, not inside the training
-container, and give them GPUs the trainer doesn't use. Run this setup once in each host shell that
-starts a server:
+The rollout and serving containers run on the host, not in the training container, and you start
+them from the repo root. Give them GPUs that the trainer is not using. Run this setup once in each
+host shell that will start a server:
 
 ```bash
 cd halo
@@ -151,43 +161,43 @@ export SGLANG_MODEL_DIR="$HALO_SCRATCH"   # SGLang mounts it read-only at the sa
 export HF_HOME="$HALO_SCRATCH/hf"         # both servers share the training container's hub cache
 ```
 
-Both servers mount `jinja-templates/` at `/jinja-templates`, which is the path a chat template takes. SGLang takes host
-paths for checkpoints (`$HALO_SCRATCH/checkpoints/<run>/checkpoint-<step>`). The vLLM service also mounts
-`$HALO_SCRATCH` at its host path, but the trainer names a checkpoint by its `/data` path, so you need to add
-`- ${HALO_SCRATCH}:/data:ro` under the `vllm-server` service's `volumes:` in `docker-compose.vllm.yml` and give vLLM the
-same `/data` paths the trainer uses. vLLM returns a 404 for requests to any other model name, so the served path must
-match the trainer's `model_name`, which defaults to its `model_name_or_path`.
+Both servers mount `jinja-templates/` at `/jinja-templates`, which is the path you give for a chat template.
+SGLang takes host paths for checkpoints (`$HALO_SCRATCH/checkpoints/<run>/checkpoint-<step>`).
 
-The compose files already pass the MoE backend that weight sync needs (`--moe-backend triton` and
-`--moe-runner-backend triton`), so leave it alone. If you run with `routing_replay: rollout` (experimental), also
-set `VLLM_ENABLE_R3=1` or `SGLANG_ENABLE_R3=1` where you run compose. The upstream SGLang 0.5.22 image works for
-plain serving, but weight sync needs this repo's server images. See [Rollout Servers](../rollout-servers.md) for
-parsers, ports and the other variables.
+The vLLM service also mounts `$HALO_SCRATCH` at its host path, but the trainer names a checkpoint by its
+`/data` path. The served path must match the trainer's `model_name`, which defaults to its
+`model_name_or_path`, because vLLM returns a 404 for requests to any other model name. So you need to add
+`- ${HALO_SCRATCH}:/data:ro` under the `vllm-server` service's `volumes:` in `docker-compose.vllm.yml`, and
+give vLLM the same `/data` paths the trainer uses.
+
+The compose files already set `--moe-backend triton` and `--moe-runner-backend triton`, which is the MoE
+backend that weight sync needs, so don't change it. If you are using `routing_replay: rollout` (experimental),
+you also need to set `VLLM_ENABLE_R3=1` or `SGLANG_ENABLE_R3=1` where you run compose. The upstream
+SGLang 0.5.22 image works for plain serving, but for weight sync you need to use the server images from this
+repo. See [Rollout Servers](../rollout-servers.md) for parsers, ports and the other variables.
 
 ## Before a GRPO run
 
-Most GRPO recipes in these cookbooks are async GRPO with environments, where Ray actors run episodes against a
-rollout server. [Online GRPO](../training-methods/online-grpo.md) scores single answers from one vLLM server and
-uses no Ray. In both, the trainer pushes new weights into the server as it trains. Start the server from a host
-shell set up as in [Serve from the host](#serve-from-the-host), because the vLLM commands in these cookbooks use
-`/data` paths, which need the mount from that section.
+In these cookbooks, most GRPO recipes use async GRPO with environments, which runs episodes in Ray actors
+against a rollout server. [Online GRPO](../training-methods/online-grpo.md) is different. It scores single
+answers from one vLLM server, and it does not use Ray.
 
-- **Split the GPUs.** The server and the trainer can't share a GPU, so fence the trainer off with
-  `CUDA_VISIBLE_DEVICES` and give the server the remaining ones.
-- **Match the NCCL transport.** Both ends must use the same transport, or the weight sync hangs at its first
-  collective. If your host has no RDMA fabric, add
-  `-e NCCL_IB_DISABLE=1 -e NCCL_NET=Socket -e NCCL_SOCKET_IFNAME=^docker,veth` to the training container,
-  matching the compose defaults. If you're on an EFA host, put both ends on the EFA overlay instead, because a
-  trainer left at `Socket` sends every collective over TCP and breaks DeepEP
-  ([Servers on other nodes](../../agent-docs/infrastructure/rollout-servers.md#servers-on-other-nodes-efa) ↗).
-- **Code-contests recipes.** The `dataset` is a placeholder under `your-org/`, so build the problem pool first ([Building a pool](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/datasets.md#building-a-pool) ↗). The `audit` judge vetoes or prices hacks and tool misuse ([Rewards](../training-methods/async-grpo-environments.md#rewards)). It calls OpenRouter with `OPENROUTER_API_KEY` from `.env`, and if the judge is down, nothing trains. Remove that reward term to train without a judge.
-- **Sandbox.** Code environments run programs that the policy writes, and the default `local` sandbox
+In both cases, the trainer pushes new weights to the server as it trains.
+
+The vLLM commands in these cookbooks use `/data` paths, so you need to set up the mount from
+[Serve from the host](#serve-from-the-host). Start the server from a host shell that you have set up as in
+that section.
+
+- **Split the GPUs.** The server and the trainer can't share a GPU. Use `CUDA_VISIBLE_DEVICES` to restrict the trainer to its GPUs, and give the server the remaining ones.
+- **Match the NCCL transport.** The server and the trainer must use the same transport, otherwise the weight sync hangs on its first collective. If your host does not have an RDMA fabric, add `-e NCCL_IB_DISABLE=1 -e NCCL_NET=Socket -e NCCL_SOCKET_IFNAME=^docker,veth` to the training container, to match the compose defaults. If you are on an EFA host, put both ends on the EFA overlay instead. Leaving the trainer on `Socket` sends every collective over TCP, which breaks DeepEP ([Servers on other nodes](../../agent-docs/infrastructure/rollout-servers.md#servers-on-other-nodes-efa) ↗).
+- **Code-contests recipes.** The `dataset` is a placeholder under `your-org/`, so you need to build the problem pool first ([Building a pool](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/datasets.md#building-a-pool) ↗). The `audit` reward term uses a judge to veto or price hacks and tool misuse ([Rewards](../training-methods/async-grpo-environments.md#rewards)). The judge calls OpenRouter using `OPENROUTER_API_KEY` from `.env`, and if the judge is down, nothing trains. You can remove this reward term to train without a judge.
+- **Sandbox.** Code environments execute programs that the policy generates. The default `local` sandbox
   lets them read the container's environment, including `.env` secrets. Set `sandbox_backend` under
-  `environment_kwargs` to `remote` (which also needs a server URL in `sandbox_url` or `HALO_SANDBOX_URL`)
-  or to `bubblewrap` (which needs extra container rights). See
+  `environment_kwargs` to `remote` (which also requires a server URL in `sandbox_url` or
+  `HALO_SANDBOX_URL`) or to `bubblewrap` (which requires additional container privileges). See
   [Async GRPO with Environments](../training-methods/async-grpo-environments.md).
 
-For families without a shipped GRPO recipe, copy
+If your model family does not ship with a GRPO recipe, copy
 `examples/grpo/environmental/environmental-grpo-template.yaml`, set `dataset`, `environment_type` and
-`rewards` for your task, and pass the rest as overrides. Each cookbook has the exact server and trainer
-commands.
+`rewards` for your task, and pass the rest as overrides. Each cookbook has the exact commands for the
+server and the trainer.
