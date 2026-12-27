@@ -411,6 +411,7 @@ def restore_adapters(checkpoint: str, model, *, is_cp_mode: bool) -> str | None:
     """COLLECTIVE. Restore LoRA adapters onto a model whose base weights stay as built (an EP/CP rebuild, or a PEFT
     run's adapter-only checkpoint). Refuses on every rank, before any copy, another LoRA scaling and a key or shape
     mismatch. Returns the adapter file restored from, or ``None`` when no rank holds one; rank-uniform either way."""
+    reshard_fsdp2_modules(model)
     unwrapped = unwrap_framework_wrappers(model)
     peft_model = find_peft_model(unwrapped)
     expert_spec = next(
