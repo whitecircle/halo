@@ -33,8 +33,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention
 
 from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import tokenize_training_conversation
-from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels, resolve_span_bounds
+from halo.data.completion_spans import resolve_span_bounds
 from halo.data.conversation import reject_unsupported_media_parts
 from halo.data.vlm_render import (
     extract_conversation_images,
@@ -71,6 +70,7 @@ from halo.models.peft_targets import lora_target_paths
 from halo.models.segment_markers import packing_isolation_is_measured
 from halo.models.upstream.seq_cls_heads import MuseGlimmerForSequenceClassification
 from halo.trainers.parallelism.pipeline_rules import reject_pp_vlm
+from tests.common.cp_model import one_rank_cp
 from tests.common.equivalence.cp_equivalence import reference_flash_attn
 from tests.common.gloo import run_gloo_ranks
 from tests.common.liger_appliers import liger_applier
@@ -79,6 +79,7 @@ from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, build_tiny_family_checkpoint, tiny_family_model
 from tests.common.tiny_processors import tiny_processor
 from tests.common.tokenizers import TemplateTokenizer, load_cached_tokenizer, resolve_cached_eos_token_ids
+from tests.common.trained_spans import trained_text
 
 FAMILY = TINY_DENSE_FAMILIES["muse_glimmer"]
 RELEASE_CONFIG = MuseGlimmerConfig(
@@ -393,7 +394,7 @@ def test_the_hub_path_pattern_is_refused_under_cp():
     """Ministral 3's form of the regex, which names no wrapper level: under CP PEFT would adapt the MLP alone."""
     model = _model()
     model.config._attn_implementation = model.config.text_config._attn_implementation = "flash_attention_2"
-    wrapper = UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(model)
     hub_form = (
         r".*language_model\.layers\.\d+\."
         r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
@@ -465,24 +466,6 @@ def release_tokenizer():
     return tokenizer, resolve_cached_eos_token_ids(MUSE_GLIMMER_30B, tokenizer, revision=revision)
 
 
-def _trained_text(tokenizer, eos, conversation, marker: str = MARKER, tools=None) -> str:
-    """The tokens the padded collator's labels train, its span bounds read off the template as the collator reads them."""
-    encoded, _ = tokenize_training_conversation(
-        tokenizer, conversation, {"tools": tools} if tools else {}, eos, conversation_field="messages"
-    )
-    ids = torch.tensor([encoded["input_ids"]])
-    labels = build_training_labels(
-        ids,
-        tokenizer,
-        marker,
-        True,
-        eos_token_ids=eos,
-        span_policy=PADDED_SPAN_POLICY,
-        span_bounds=resolve_span_bounds(tokenizer, marker, eos),
-    )
-    return tokenizer.decode(ids[labels != -100])
-
-
 @pytest.mark.parametrize("recipe", MARKED_RECIPES, ids=lambda path: path.name)
 def test_every_recipe_marker_is_the_generation_prompt(recipe):
     """What follows a conversation once the template adds the generation prompt: no recipient, which the model writes."""
@@ -503,7 +486,7 @@ def test_labels_run_from_the_marker_through_the_turns_own_terminator(release_tok
     conversation = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]
     prompt = tokenizer.apply_chat_template(conversation[:1], tokenize=False, add_generation_prompt=True)
     assert tokenizer.apply_chat_template(conversation, tokenize=False).startswith(prompt)
-    assert _trained_text(tokenizer, eos, conversation, marker) == "<|start|>assistant to=user<|message|>Hello!<|eot|>"
+    assert trained_text(tokenizer, eos, conversation, marker) == "<|start|>assistant to=user<|message|>Hello!<|eot|>"
 
 
 def test_the_reasoning_and_every_call_train(release_tokenizer):
@@ -515,7 +498,7 @@ def test_the_reasoning_and_every_call_train(release_tokenizer):
         {"role": "user", "content": "Hi"},
         {"role": "assistant", "content": "Hello!", "reasoning_content": "Greet back."},
     ]
-    assert _trained_text(tokenizer, eos, reasoning) == (
+    assert trained_text(tokenizer, eos, reasoning, MARKER) == (
         "<|start|>assistant to=self<|message|>Greet back.<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>"
     )
     call = {"type": "function", "function": {"name": "add", "arguments": {"a": 1, "b": 2}}}
@@ -528,7 +511,7 @@ def test_the_reasoning_and_every_call_train(release_tokenizer):
         {"role": "tool", "tool_call_id": "c1", "content": "3"},
         {"role": "assistant", "content": "3 and 3."},
     ]
-    trained = _trained_text(tokenizer, eos, two_calls, tools=tools)
+    trained = trained_text(tokenizer, eos, two_calls, MARKER, tools=tools)
     assert trained.count('<atem:invoke name="add">') == 2 and trained.count("<|eom|>") == 1, trained
     assert trained.endswith("<|start|>assistant to=user<|message|>3 and 3.<|eot|>")
 

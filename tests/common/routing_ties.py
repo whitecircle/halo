@@ -19,6 +19,24 @@ def init_at_release_router_scale(block: nn.Module, seed: int) -> None:
             param.copy_(torch.randn(param.shape, generator=generator).to(param) * std)
 
 
+def partner_noise(index: int, noise: dict[int, torch.Tensor], adds: bool, *, scale: float, seed: int):
+    """A decoder pre-hook adding, where ``adds``, the same seeded noise to the layer's hidden states at every call: the
+    forward, the recompute and the eval pass. ``noise`` keeps each layer's draw."""
+
+    def add_noise(module, args, kwargs):
+        if not adds:
+            return None
+        hidden = args[0] if args else kwargs["hidden_states"]
+        if index not in noise:
+            draw = torch.randn(hidden.shape, generator=torch.Generator().manual_seed(seed + index))
+            noise[index] = scale * hidden.detach().std() * draw.to(hidden)
+        if args:
+            return (hidden + noise[index], *args[1:]), kwargs
+        return args, {**kwargs, "hidden_states": hidden + noise[index]}
+
+    return add_noise
+
+
 def topk_picks(router: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """``router``'s top-k set per token (its last output), sorted; through ``forward``, past any hook."""
     return router.forward(x)[-1].sort(dim=-1).values

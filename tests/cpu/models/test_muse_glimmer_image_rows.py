@@ -10,8 +10,7 @@ import itertools
 import pytest
 import torch
 import yaml
-from datasets import Dataset, DatasetDict, Sequence
-from datasets import Image as HFImage
+from datasets import DatasetDict
 from peft import get_peft_model
 from trl import SFTConfig
 
@@ -23,7 +22,7 @@ from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel.peft_setup import build_peft_config
 from halo.models.introspection.module_tree import media_module_names
-from tests.common.composite_rows import noise_picture, row_losses
+from tests.common.composite_rows import image_row_split, row_losses
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 from tests.common.tiny_processors import tiny_processor
@@ -47,22 +46,6 @@ ROWS = {
 }
 # Merged patches per image of "one" then "two": a 4x4 patch grid merges to 4, a 6x8 one to 12.
 MERGED = [4, 4, 12]
-
-
-def _split(names) -> Dataset:
-    rows = []
-    for index, name in enumerate(names):
-        user, reply, sizes = ROWS[name]
-        rows.append(
-            {
-                "messages": [
-                    {"role": "user", "content": user},
-                    {"role": "assistant", "content": [{"type": "text", "text": reply}]},
-                ],
-                "images": [noise_picture(10 * index + part, *size) for part, size in enumerate(sizes)],
-            }
-        )
-    return Dataset.from_list(rows).cast_column("images", Sequence(HFImage()))
 
 
 @pytest.fixture(scope="module")
@@ -98,7 +81,7 @@ def _collated(processor, stock, tmp_path, names, *, completions_only=False, max_
     config = SFTConfig(
         output_dir=str(tmp_path), max_length=max_length, use_cpu=True, bf16=False, report_to="none", dataset_num_proc=1
     )
-    split = _split(names)
+    split = image_row_split(ROWS, names)
     if not with_images:
         split = split.map(lambda row: {"images": []})
     train, _, collator = prepare_raw_vlm_split(

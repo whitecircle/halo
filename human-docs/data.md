@@ -1,8 +1,7 @@
 # Datasets
 
-A dataset is a list of records. Conversation columns hold lists of
-`{"role": "system"|"user"|"assistant", "content": "..."}` messages. One SFT
-record:
+A dataset is a list of records, with conversation columns holding lists of
+`{"role": "system"|"user"|"assistant", "content": "..."}` messages. An SFT record looks like this:
 
 ```jsonl
 {"prompt": [{"role": "user", "content": "What is machine learning?"}, {"role": "assistant", "content": "Machine learning is ..."}]}
@@ -32,10 +31,9 @@ You can rename these columns in the config:
 - Teacher and self-distillation: `conversation_field`, plus `sdpg_answer_field`
   for self-distillation's answer
 
-The preference and reward columns (`prompt`, `chosen`, `rejected`) and the
-offline GRPO ones are fixed. A
-preference pair without a `prompt` column gets the turns both sides share
-extracted as the prompt.
+The preference and reward columns (`prompt`, `chosen`, `rejected`), and the offline GRPO columns,
+are fixed. If a preference pair has no `prompt` column, Halo derives it from the turns that both
+sides share.
 
 ## Where data can come from
 
@@ -45,12 +43,12 @@ extracted as the prompt.
 - a local path: JSON/JSONL, Parquet, Arrow, CSV, or a `save_to_disk` directory;
 - an S3 path (`s3://my-bucket/key`), with your own AWS credentials.
 
-A bare `org/name` is read as a Hub ID, so write a local directory as
-`./data/corpus` or an absolute path; an `org/name` that also names a local
-directory is refused as ambiguous
+A bare `org/name` is read as a Hub ID. If you want to use a local directory, write it as
+`./data/corpus` or an absolute path. An `org/name` that is also the name of a local directory is
+refused as ambiguous
 ([Dataset path formats](../agent-docs/data/s3-utilities.md#dataset-path-formats) ↗).
 
-Pass a list to mix sources. `dataset_ratio` is the fraction of each source to
+You can pass a list to mix sources. Note that `dataset_ratio` is the fraction of each source to
 keep, not a mixing weight:
 
 ```yaml
@@ -62,52 +60,50 @@ dataset_ratio: [1.0, 0.5]
 
 Mixing sources has side effects:
 
-- Only columns common to every source survive. Every source must carry the
-  conversation column your config names, or the load raises naming the source.
-  The tools and reasoning-effort columns it names are null-filled where a source
-  lacks them or holds only nulls.
-- A column the sources type differently is kept where one type holds every
-  source's values exactly: a message key that is always null in one source takes
-  the others' type, and messages whose keys differ between sources each keep
-  their own. With no such type the column is dropped: a string in one source and
-  a list in another, messages whose keys differ where a field holds a float, or
-  a whole column that one source holds only as nulls. The conversation, tools or
-  reasoning-effort column your config names is refused instead
+- Loading keeps only columns present in every source. Every source must have the conversation column
+  your config names, or the load raises and names the source. The tools and reasoning-effort columns
+  your config names are filled with nulls where a source lacks them or has only nulls.
+- A column whose sources disagree on its type is kept if one type holds every source's values
+  exactly. So a message key that is always null in one source takes the type of the others, and
+  messages whose keys differ between sources each keep their own. If there is no such type, the
+  column is dropped. This happens when a column is a string in one source and a list in another,
+  when messages have different keys in different sources and a field holds a float, or when a whole
+  column is only nulls in one source. The conversation, tools or reasoning-effort column your config
+  names is refused instead
   ([Splits and combining](../agent-docs/data/dataset-formats.md#splits-and-combining) ↗).
-- Every entry of a list loads whole on every rank, a sharded one included, and
-  a pre-processed dataset is detected only at a single path. Point `dataset` at
-  a single path to use either.
+- Every entry of a list is loaded in full on every rank, even if it is sharded, and a pre-processed
+  dataset is detected only at a single path. Point `dataset` at a single path to use either.
 
 ## Preprocess large corpora once
 
-Tokenizing and packing a large corpus on the fly costs startup time on every
-run. Do it once, offline:
+Tokenizing and packing a large corpus on the fly adds startup time to every run, so do it once
+offline:
 
 ```bash
 halo run prepare-dataset -- --help
 ```
 
-The tool tokenizes, optionally packs (`--pack_sequences`), and shards the
-corpus, and can push the result to the Hub or S3. `--mode text` tokenizes raw
-text for pre-training; the default `chat` renders the conversation through the
-chat template. Four rules decide whether the output trains:
+The tool tokenizes, optionally packs (`--pack_sequences`), and shards the corpus, and can push the
+result to the Hub or S3. Use `--mode text` to tokenize raw text for pre-training, or the default
+`chat` to render the conversation through the chat template. Four rules decide whether you can train
+on the output:
 
-- `--max_length` is stored with the data and must equal the training config's
-  `max_length`, or the load raises, since rows are never re-truncated.
-- `--num_shards` above 1 must be at least your data-parallel size. The default
-  `1` trains at any size.
-- The training run must end with the template the rows were rendered with, since
-  the checkpoint exports the run's: after a `--chat_template` bake, set the same
-  `chat_template` plus `force_chat_template: true`, or the load raises.
-- The training tokenizer must have as many tokens as the one that baked the rows,
-  or the load raises: with another vocabulary the ids mean other text. A run that
-  adds tokens bakes from a checkpoint that already holds them (`patch_vocab.py`).
+- `--max_length` is stored with the data and must match the training config's `max_length`, or the
+  load raises, because rows are never re-truncated.
+- `--num_shards` must be at least your data-parallel size when you set it above 1. The default, `1`,
+  works at any size.
+- The training run must end with the same template the rows were rendered with, because the
+  checkpoint exports the run's template. After baking with `--chat_template`, set the same
+  `chat_template` and `force_chat_template: true`, or the load raises.
+- The training tokenizer must have as many tokens as the one that baked the rows, otherwise the load
+  raises, because with a different vocabulary the ids would mean different text. If your run adds
+  tokens, bake from a checkpoint that already has them (`patch_vocab.py`).
 
-`--tokenizer_backend gigatoken` swaps in a Rust encoder, which tokenized
-UltraChat 200K about 6× faster with Qwen3-0.6B. Its IDs are checked against the
-HF tokenizer at startup, and training configs take the same choice through
-`tokenizer_backend`. Every flag and the packing strategies:
-[Pre-Processing](../agent-docs/data/dataset-preparation.md#parameters) ↗.
+`--tokenizer_backend gigatoken` uses a Rust encoder instead, which tokenized UltraChat 200K about 6×
+faster with Qwen3-0.6B. Its IDs are checked against the HF tokenizer at startup. Training configs
+choose the same backend through `tokenizer_backend`.
+[Pre-Processing](../agent-docs/data/dataset-preparation.md#parameters) ↗ covers every flag and the
+packing strategies.
 
 ## Train on datatrove token folders
 
@@ -124,36 +120,34 @@ train_sampling_strategy: sequential
 train_on_completions_only: false
 ```
 
-Halo reads the files and never runs datatrove, so you tokenize in your own
-environment with `DocumentTokenizer`. Use the model's tokenizer for every
-folder, and pass `DocumentTokenizer` an `eos_token` and a `seed`. Without the
-seed, a second tokenizer run writes the documents in another order, and a
-resume onto that folder stops as a changed mix.
+Halo reads the files and never runs datatrove, so you tokenize in your own environment with
+`DocumentTokenizer`. Use the model's tokenizer for every folder, and pass `DocumentTokenizer` an
+`eos_token` and a `seed`. Without the seed, a second tokenizer run writes the documents in a
+different order, and resuming onto that folder stops as a changed mix.
 
-Every 4,096 samples hold the weights exactly, and a single step stays within
-about two samples of them. A source weighted past its size is read again in a
-new order. Every token after a document's first trains, the end-of-document
-token included. Each checkpoint records the mix and the rows per step, so a
-resume with other sources, weights, files, `max_length`, seed or global batch
-stops and names what changed. The recipe, the rules and what is refused:
-[Pre-training](../agent-docs/training-methods/pretraining.md#training-from-datatrove-token-folders) ↗.
+The weights are held exactly over every 4,096 samples, and a single step stays within about two
+samples of them. If a source is weighted beyond its size, it is read again in a new order. Every
+token after the first of a document is trained on, including the end-of-document token. Each
+checkpoint records the mix and the number of rows per step, so if you resume with different sources,
+weights, files, `max_length`, seed or global batch, the run stops and names what changed.
+[Pre-training](../agent-docs/training-methods/pretraining.md#training-from-datatrove-token-folders) ↗
+has the recipe, the rules and what is refused.
 
 ## Data for the RL environments
 
-The code-contests environment reads a prepared pool, not a plain dataset. You
-build the pool in two steps:
+The code-contests environment expects a prepared pool, not a plain dataset. You build it in two
+steps:
 
-1. `halo run compact-code-tests` compacts a test corpus into one row per
-   problem, capping the tests in each suite.
-2. `halo run prepare-code-dataset` builds the pool. With `--push_bands` it also
-   pushes one config per rating band: the `<repo>:<band>` most shipped examples
-   name in `dataset:`. `--config_name` pushes one named config instead, which is
-   how stage 1 of the curriculum builds its pool.
+1. `halo run compact-code-tests` reduces a test corpus to one row per problem, capping the number of
+   tests in each suite.
+2. `halo run prepare-code-dataset` builds the pool. With `--push_bands`, it also pushes one config
+   per rating band, which is what most shipped examples use (`<repo>:<band>` in `dataset:`).
+   `--config_name` pushes a single named config instead, which is how stage 1 of the curriculum
+   builds its pool.
 
-Pool format, build flags and bands:
-[Code Contests datasets](../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/datasets.md) ↗.
+[Code Contests datasets](../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/datasets.md) ↗
+describes the pool format, the build flags and the bands.
 
-Full schema (multimodal content included), collators and the S3 utilities:
-[Dataset Formats](../agent-docs/data/dataset-formats.md) ↗ ·
-[Collators](../agent-docs/data/collators.md) ↗ ·
-[S3 Utilities](../agent-docs/data/s3-utilities.md) ↗.
+See [Dataset Formats](../agent-docs/data/dataset-formats.md) ↗ for the full schema, including
+multimodal content, and [Collators](../agent-docs/data/collators.md) ↗ and
+[S3 Utilities](../agent-docs/data/s3-utilities.md) ↗ for the collators and S3 helpers.

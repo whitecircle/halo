@@ -26,13 +26,17 @@ _LETTER_LABEL = re.compile(rf"\(?({_CHOICE_LETTER})[).:]\s")
 # next letter, "the answer is a tie", "the answer is definitely C" and "e.g." would each name a choice. After an
 # "Answer:" label, markdown included, only a letter that ends its line counts: "Answer: A close look", "Answer: I, II
 # and III" and "Answer: H2O" lead with a word, a list or a number. A boxed, bracketed or bare letter is a choice in
-# either case.
+# either case. "The answer is", its letter boxed or not, outranks every other form and is read at its last match,
+# because a reply that names a letter and reasons on to another settles on the later one.
+_BOXED_CHOICE = rf"\\boxed\{{\s*(?:\\[A-Za-z]+\{{\s*)?\(?((?i:{_CHOICE_LETTER}))\)?\s*\}}"
+_ANSWER_IS_PATTERN = re.compile(
+    rf"(?i:answer\s+is)(?:[\s:*$\\(\[]*{_BOXED_CHOICE}|\s*:?\s*[(*]*({_CHOICE_LETTER})(?![A-Za-z]))"
+)
 _MULTIPLE_CHOICE_PATTERNS = [
     re.compile(pattern)
     for pattern in (
-        rf"(?i:answer\s+is)\s*:?\s*[(*]*({_CHOICE_LETTER})(?![A-Za-z])",
         rf"(?i:answer)[\s*]*:[\s(*]*({_CHOICE_LETTER})[)*.]*[^\S\n]*(?:\n|$)",
-        rf"\\boxed\{{\s*(?:\\[A-Za-z]+\{{\s*)?\(?((?i:{_CHOICE_LETTER}))\)?\s*\}}",
+        _BOXED_CHOICE,
         rf"[\(\[]((?i:{_CHOICE_LETTER}))[\)\]]",
         rf"(?:^|\s)({_CHOICE_LETTER})[.):](?![A-Za-z])",
         rf"(?i:option|choice)\s+({_CHOICE_LETTER})(?![A-Za-z])",
@@ -71,6 +75,10 @@ def multiple_choice_match(predicted: str, expected: str) -> bool:
 
     if len(exp) != 1 or exp not in MULTIPLE_CHOICE_LETTERS:
         return False
+
+    stated = list(_ANSWER_IS_PATTERN.finditer(pred))
+    if stated:
+        return stated[-1][stated[-1].lastindex].upper() == exp
 
     for pattern in _MULTIPLE_CHOICE_PATTERNS:
         match = pattern.search(pred)

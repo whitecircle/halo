@@ -97,6 +97,10 @@ different collective (a **collective mismatch**), raised, or is still compiling 
   [Expert Parallelism](../../agent-docs/parallelism/expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs).
 - Import, GIN, OOM-masquerading-as-launch-failure and EFA payload faults:
   [Troubleshooting → DeepEP](../../agent-docs/reference/troubleshooting.md#deepep-build--runtime-faults).
+- Under `moe_backend: mok` no DeepEP runs. [Troubleshooting](../../agent-docs/reference/troubleshooting.md)
+  has rows for its config-time refusal, the `mok` package or SM103 check at load and a forward past the
+  buffers MoK sized; every refusal is listed under
+  [Mixture-of-Kittens backend](../../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend).
 
 ### NCCL timeout (watchdog fires after a stall)
 
@@ -110,9 +114,9 @@ different collective (a **collective mismatch**), raised, or is still compiling 
    different branch — confirm with the stack dump (hang branch) which subgroup is stuck.
 4. Transport/topology (RDMA not engaging): `NCCL_DEBUG=INFO`, `NCCL_DEBUG_SUBSYS=INIT,NET`.
 5. Marginal NVLink fabric (intermittent stalls, Xid 145 flood in `dmesg`): preflight-gate with
-   `python scripts/profiling/nvlink_health.py` (`--per_link` / `--json`) — flags hard link errors
-   / deep FEC bins and down links, exits non-zero when a link is unhealthy or down or a GPU has fewer
-   active links than its peers; `nvidia-smi`-only, safe alongside a live job.
+   `python scripts/profiling/nvlink_health.py` (`--per_link` / `--json`). It flags hard errors, deep
+   FEC bins and down links. It exits non-zero if it finds no links, a link is unhealthy or down, or
+   a GPU has fewer active links than its peers. It only calls `nvidia-smi` and is safe alongside a live job.
 
 ### Slow but not stuck (throughput / straggler)
 
@@ -121,8 +125,8 @@ different collective (a **collective mismatch**), raised, or is still compiling 
 - CPU stalls (dataloader/tokenize): `python scripts/profiling/py_spy_diag.py record --duration 30`
   → per-rank flame SVGs (in-script equivalent: `record_flamegraphs`).
 - Operator/kernel picture: `enable_torch_profiler: true` (`TorchProfilerCallback`) → Chrome trace;
-  the EP phases are labeled ranges (`ep.dispatch` / `ep.expert_compute` / `ep.combine`, plus
-  `grad_sync.reduce_bucketed`), so each phase reads directly off the Perfetto timeline. `ep.combine`
+  the EP phases are labeled ranges (`ep.dispatch` / `ep.expert_compute` / `ep.combine`, one `ep.mok` under
+  `moe_backend: mok`, plus `grad_sync.reduce_bucketed`), so each phase reads directly off the Perfetto timeline. `ep.combine`
   includes the wait for the rank with the most rows, which is most of it at ep8 on uniform token ids
   ([Throughput Benchmarks → Where the EP step's time goes](../../agent-docs/optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)).
   `trace_report.py` turns the trace into TraceLens workbooks (gpu_timeline compute/comm/idle split,

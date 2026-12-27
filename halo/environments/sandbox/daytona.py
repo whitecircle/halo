@@ -30,7 +30,8 @@ from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Reply, Request, encode
 from halo.environments.sandbox.runner_session import (
     SESSION_UIDS,
-    RunnerSession,
+    OwnSandboxSession,
+    SandboxGone,
     decode_reply,
 )
 
@@ -64,10 +65,6 @@ def close_live_executors() -> None:
         # A forked child inherits the registry, but the sandboxes in it are its parent's, which still uses them.
         if executor.pid == os.getpid():
             executor.close(at_exit=True)
-
-
-class SandboxGone(SandboxInfraError):
-    """The sandbox no longer exists: its auto-stop, which deletes it, or a delete removed it."""
 
 
 @dataclass(frozen=True)
@@ -366,78 +363,23 @@ class DaytonaSandbox(SandboxExecutor):
             )
 
 
-class DaytonaSession(RunnerSession):
-    """One sandbox, created on first use. If Daytona removed it, the next call creates another: a session that only
-    ran programs continues with an empty directory, and one that had written files raises from then on."""
-
+class DaytonaSession(OwnSandboxSession):
     def __init__(self, executor: DaytonaSandbox):
         # A sandbox holds one session, so every session can use the same user.
-        super().__init__(SESSION_DIR, uid=SESSION_UIDS[0], limits=executor.limits, interpreter=executor.interpreter)
-        self.executor = executor
-        self._sandbox: Sandbox | None = None
-        self._holds_slot = False
+        super().__init__(executor, SESSION_DIR, uid=SESSION_UIDS[0])
 
-    def exchange(self, request: Request, *, deadline: float) -> Reply:
+    def call_runner(self, sandbox: Sandbox, request: Request, *, deadline: float) -> Reply:
         api = self.executor.api
-        sandbox = self._current_sandbox()
-        try:
-            api.upload(sandbox, REQUEST_PATH, encode(request))
-            answer = api.execute(
-                sandbox,
-                runner_command(self.interpreter),
-                deadline=deadline,
-                timeout=deadline + self.executor.request_overhead,
+        api.upload(sandbox, REQUEST_PATH, encode(request))
+        answer = api.execute(
+            sandbox,
+            runner_command(self.interpreter),
+            deadline=deadline,
+            timeout=deadline + self.executor.request_overhead,
+        )
+        if answer.get("exitCode") != 0:
+            lines = str(answer["result"]).strip().splitlines()
+            raise SandboxInfraError(
+                f"daytona sandbox runner exited {answer.get('exitCode')}: {lines[-1] if lines else 'no stderr'}"
             )
-            if answer.get("exitCode") != 0:
-                lines = str(answer["result"]).strip().splitlines()
-                raise SandboxInfraError(
-                    f"daytona sandbox runner exited {answer.get('exitCode')}: {lines[-1] if lines else 'no stderr'}"
-                )
-            return decode_reply(answer["result"])
-        except SandboxGone:
-            self.executor.forget_sandbox(sandbox)
-            self._sandbox = None
-            self.directory_lost()
-            raise
-        except SandboxInfraError:
-            # The sandbox may still hold the program: the next call gets a new one.
-            self.executor.delete_sandbox(sandbox)
-            self._sandbox = None
-            self.directory_lost()
-            raise
-
-    def read_file(self, path: str) -> str | None:
-        self.reject_unsafe_path(path)
-        self.raise_if_files_lost()
-        if self._sandbox is None:
-            return None
-        return super().read_file(path)
-
-    def list_files(self) -> list[str]:
-        self.raise_if_files_lost()
-        if self._sandbox is None:
-            return []
-        return super().list_files()
-
-    def close(self) -> None:
-        """Delete the sandbox and free its slot. Idempotent; never raises."""
-        if self._sandbox is not None:
-            self.executor.delete_sandbox(self._sandbox)
-            self._sandbox = None
-        if self._holds_slot:
-            self._holds_slot = False
-            self.executor.slots.release()
-
-    def _current_sandbox(self) -> Sandbox:
-        if self._sandbox is not None:
-            return self._sandbox
-        if not self._holds_slot:
-            self.executor.take_slot()
-            self._holds_slot = True
-        try:
-            self._sandbox = self.executor.create_sandbox()
-        except BaseException:
-            self._holds_slot = False
-            self.executor.slots.release()
-            raise
-        return self._sandbox
+        return decode_reply(answer["result"])

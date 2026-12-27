@@ -8,6 +8,7 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.kernels.fused_glu import resolve_clamped_glu_mul
 from halo.models.moe.family_specs import DEEPSEEK_V4
+from halo.models.router_precision import fp32_router_logits
 
 
 class EPDeepseekV4MoELayer(EPSharedExpertsMoELayerBase):
@@ -57,7 +58,8 @@ class EPDeepseekV4MoELayer(EPSharedExpertsMoELayerBase):
         self, flat: torch.Tensor, input_ids: torch.Tensor | None = None, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select by hash lookup or biased top-k; gate on the unbiased scores, always renormalized."""
-        scores = self.score_fn(self._linear_router_logits(flat).float())
+        # ``_router_input`` unshards a router in its own FSDP2 group, which a checkpoint recompute can reach resharded.
+        scores = self.score_fn(fp32_router_logits(self.gate, self._router_input(flat)))
         if not self.is_hash:
             indices = self._select_topk_on_scores(scores)
         elif input_ids is None:

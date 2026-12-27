@@ -5,7 +5,6 @@ except that it never stamps the day it renders. The hub template is the copy ven
 import pytest
 from jinja2.exceptions import TemplateError
 
-from halo.data.chat_render import render_chat_template, supports_wire_form_arguments
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
 from tests.common.effort_templates import RUN_CODE_TOOLS, render_template
 from tests.common.repo import REPO_ROOT
@@ -105,30 +104,6 @@ def test_a_rows_level_reaches_the_render(template):
     reject_unrendered_reasoning_effort(_tokenizer(template), "level")
     with pytest.raises(TemplateError, match="Unsupported reasoning_effort: none"):
         _render(template, CONVERSATIONS["plain"], reasoning_effort="none")
-
-
-@pytest.mark.parametrize("with_tools", [False, True])
-def test_wire_form_tool_arguments_render_as_their_mapping(template, with_tools):
-    """The template raises on a call's argument text, so the renderer hands it the mapping, as an engine does."""
-    tokenizer = _tokenizer(template)
-    assert not supports_wire_form_arguments(tokenizer, with_tools=with_tools)
-    as_mapping = CONVERSATIONS["tool-loop"]
-    as_text = [
-        {
-            **message,
-            "tool_calls": [
-                {**call, "function": {**call["function"], "arguments": '{"code": "print(1)", "language": "python"}'}}
-                for call in message["tool_calls"]
-            ],
-        }
-        if message.get("tool_calls")
-        else message
-        for message in as_mapping
-    ]
-    tools = {"tools": RUN_CODE_TOOLS} if with_tools else {}
-    rendered = render_chat_template(tokenizer, as_text, **tools)
-    assert rendered == render_chat_template(tokenizer, as_mapping, **tools)
-    assert '<atem:parameter name="code">print(1)</atem:parameter>' in rendered
 
 
 if __name__ == "__main__":

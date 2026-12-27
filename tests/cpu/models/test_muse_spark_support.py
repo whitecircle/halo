@@ -32,8 +32,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
 )
 from trl.trainer.utils import selective_log_softmax
 
-from halo.data.chat_render import tokenize_training_conversation
-from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels, resolve_span_bounds
+from halo.data.completion_spans import resolve_span_bounds
 from halo.data.conversation import reject_unsupported_media_parts
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
@@ -95,6 +94,7 @@ from tests.common.tiny_models import (
 )
 from tests.common.tokenizers import TemplateTokenizer, load_cached_tokenizer, resolve_cached_eos_token_ids
 from tests.common.tolerances import TOL
+from tests.common.trained_spans import trained_text
 from tests.cpu.kernels.test_grouped_mm_backward import _reference_grouped_mm
 from tests.cpu.models.test_flex_sliding_masked_layers import _loss_and_grads, _packed, _uncompiled_kernel
 
@@ -941,24 +941,6 @@ def release_tokenizer():
     return tokenizer, resolve_cached_eos_token_ids(MUSE_SPARK_OPEN, tokenizer, revision=revision)
 
 
-def _trained_text(tokenizer, eos, conversation, tools=None) -> str:
-    """The tokens the padded collator's labels train, its span bounds read off the template as the collator reads them."""
-    encoded, _ = tokenize_training_conversation(
-        tokenizer, conversation, {"tools": tools} if tools else {}, eos, conversation_field="messages"
-    )
-    ids = torch.tensor([encoded["input_ids"]])
-    labels = build_training_labels(
-        ids,
-        tokenizer,
-        _MARKER,
-        True,
-        eos_token_ids=eos,
-        span_policy=PADDED_SPAN_POLICY,
-        span_bounds=resolve_span_bounds(tokenizer, _MARKER, eos),
-    )
-    return tokenizer.decode(ids[labels != -100])
-
-
 def test_labels_run_from_the_marker_through_the_turns_own_terminator(release_tokenizer):
     """A turn trains the marker and what the model writes after it: its recipient, the message and ``<|eot|>``."""
     tokenizer, eos = release_tokenizer
@@ -966,7 +948,7 @@ def test_labels_run_from_the_marker_through_the_turns_own_terminator(release_tok
     conversation = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]
     prompt = tokenizer.apply_chat_template(conversation[:1], tokenize=False, add_generation_prompt=True)
     assert tokenizer.apply_chat_template(conversation, tokenize=False).startswith(prompt)
-    assert _trained_text(tokenizer, eos, conversation) == "<|start|>assistant to=user<|message|>Hello!<|eot|>"
+    assert trained_text(tokenizer, eos, conversation, _MARKER) == "<|start|>assistant to=user<|message|>Hello!<|eot|>"
 
 
 def test_the_reasoning_the_commentary_and_every_call_train(release_tokenizer):
@@ -978,7 +960,7 @@ def test_the_reasoning_the_commentary_and_every_call_train(release_tokenizer):
         {"role": "user", "content": "Hi"},
         {"role": "assistant", "content": "Hello!", "reasoning_content": "Greet back."},
     ]
-    assert _trained_text(tokenizer, eos, reasoning) == (
+    assert trained_text(tokenizer, eos, reasoning, _MARKER) == (
         "<|start|>assistant to=self<|message|>Greet back.<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>"
     )
     call = {"type": "function", "function": {"name": "add", "arguments": {"a": 1, "b": 2}}}
@@ -991,7 +973,7 @@ def test_the_reasoning_the_commentary_and_every_call_train(release_tokenizer):
         {"role": "tool", "tool_call_id": "c1", "content": "3"},
         {"role": "assistant", "content": "3 and 3."},
     ]
-    trained = _trained_text(tokenizer, eos, two_calls, tools=tools)
+    trained = trained_text(tokenizer, eos, two_calls, _MARKER, tools=tools)
     assert trained.startswith("<|start|>assistant to=commentary<|message|>Adding.<|eom|>"), trained
     assert trained.count('<atem:invoke name="add">') == 2 and trained.count("<|eom|>") == 2, trained
     assert trained.endswith("<|start|>assistant to=user<|message|>3 and 3.<|eot|>")

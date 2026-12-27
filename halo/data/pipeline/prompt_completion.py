@@ -61,13 +61,14 @@ def render_prompt_completions(
 def _split_jointly(
     prompt: str, completions: Sequence[str], tokenizer: PreTrainedTokenizerBase
 ) -> tuple[list[int], int, list[list[int]]]:
-    """Each ``prompt + completion`` tokenized whole and split at one prompt length, one token earlier when a token
-    merged across the boundary, so a pair conditions on one prompt. Returns prompt ids, moved count, completion ids."""
+    """Each ``prompt + completion`` tokenized whole and split at the longest common prompt prefix, backing up past
+    tokens that merged across the boundary, so a pair conditions on one prompt. Returns prompt ids, moved count,
+    completion ids."""
     prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
     full_ids = [tokenizer(prompt + text, add_special_tokens=False)["input_ids"] for text in completions]
     split = len(prompt_ids)
-    if any(ids[:split] != prompt_ids for ids in full_ids):
-        split -= 1  # a non-merging side still matches the prompt up to here
+    while split > 0 and any(ids[:split] != prompt_ids[:split] for ids in full_ids):
+        split -= 1
     return prompt_ids[:split], len(prompt_ids) - split, [ids[split:] for ids in full_ids]
 
 

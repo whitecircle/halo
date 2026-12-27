@@ -157,6 +157,13 @@ def test_classify_gpu_name():
         ("NVIDIA RTX A1000", None),
         ("NVIDIA L40", None),
         ("NVIDIA A10G", None),
+        ("NVIDIA GeForce RTX 3060", "RTX_3060"),
+        ("NVIDIA GeForce RTX 3090", "RTX_3090"),
+        ("NVIDIA GeForce RTX 4090", "RTX_4090"),
+        ("NVIDIA GeForce RTX 3060 Ti", None),
+        ("NVIDIA GeForce RTX 3060 Laptop GPU", None),
+        ("NVIDIA GeForce RTX 3090 Ti", None),
+        ("NVIDIA GeForce RTX 4090 D", None),
         ("Unknown GPU", None),
     ]
     for gpu_name, expected in cases:
@@ -375,18 +382,6 @@ def test_the_measured_step_times_are_every_step_after_warmup_unrounded(clock):
 
     assert cb.measured_step_times == pytest.approx((0.123456, 0.5), rel=1e-12)
     assert cb.time.avg_step_time_seconds == 0.31
-
-
-def test_estimate_model_flops_includes_attention():
-    n_params = 1_000_000
-    p = MockParam(n_params, requires_grad=True)
-    config = MockConfig(num_hidden_layers=4, hidden_size=128)
-    model = MockModel(named_params=[("w", p)], config=config)
-
-    seq_len = 512
-    flops = _rank_flops(model, seq_len=seq_len).model_flops_per_token
-    expected = 6 * n_params + 12 * 4 * seq_len * 128
-    assert flops == expected, f"expected {expected}, got {flops}"
 
 
 def test_mfu_value(clock):

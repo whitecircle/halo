@@ -30,7 +30,8 @@ from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Reply, Request, encode
 from halo.environments.sandbox.runner_session import (
     SESSION_UIDS,
-    RunnerSession,
+    OwnSandboxSession,
+    SandboxGone,
     decode_reply,
 )
 
@@ -58,11 +59,9 @@ live_executors: "weakref.WeakSet[BasetenSandbox]" = weakref.WeakSet()
 @atexit.register
 def close_live_executors() -> None:
     for executor in list(live_executors):
-        executor.close(at_exit=True)
-
-
-class SandboxGone(SandboxInfraError):
-    """The sandbox no longer exists: its idle expiration or a delete removed it."""
+        # A forked child inherits the registry, but the sandboxes in it are its parent's, which still uses them.
+        if executor.pid == os.getpid():
+            executor.close(at_exit=True)
 
 
 @dataclass(frozen=True)
@@ -324,6 +323,7 @@ class BasetenSandbox(SandboxExecutor):
         self.slots = threading.BoundedSemaphore(max_concurrency)
         self._live_sandboxes: set[Sandbox] = set()
         self._lock = threading.Lock()
+        self.pid = os.getpid()
         live_executors.add(self)
 
     def close(self, *, at_exit: bool = False) -> None:
@@ -373,78 +373,23 @@ class BasetenSandbox(SandboxExecutor):
             logger.debug("baseten sandbox %s was not deleted: %s", sandbox.name, error)
 
 
-class BasetenSession(RunnerSession):
-    """One sandbox, created on first use. If Baseten removed it, the next call creates another: a session that only
-    ran programs continues with an empty directory, and one that had written files raises from then on."""
-
+class BasetenSession(OwnSandboxSession):
     def __init__(self, executor: BasetenSandbox):
         # A sandbox holds one session, so every session can use the same user.
-        super().__init__(SESSION_DIR, uid=SESSION_UIDS[0], limits=executor.limits, interpreter=executor.interpreter)
-        self.executor = executor
-        self._sandbox: Sandbox | None = None
-        self._holds_slot = False
+        super().__init__(executor, SESSION_DIR, uid=SESSION_UIDS[0])
 
-    def exchange(self, request: Request, *, deadline: float) -> Reply:
+    def call_runner(self, sandbox: Sandbox, request: Request, *, deadline: float) -> Reply:
         api = self.executor.api
-        sandbox = self._current_sandbox()
-        try:
-            api.write_file(sandbox, REQUEST_PATH, encode(request))
-            process = api.run(
-                sandbox,
-                f"{self.interpreter} -I {RUNNER_PATH} {REQUEST_PATH}",
-                deadline=deadline,
-                timeout=deadline + self.executor.request_overhead,
+        api.write_file(sandbox, REQUEST_PATH, encode(request))
+        process = api.run(
+            sandbox,
+            f"{self.interpreter} -I {RUNNER_PATH} {REQUEST_PATH}",
+            deadline=deadline,
+            timeout=deadline + self.executor.request_overhead,
+        )
+        if not process.completed:
+            raise SandboxInfraError(
+                f"baseten sandbox runner {process.status} with exit code {process.exit_code}: "
+                f"{process.last_error_line}"
             )
-            if not process.completed:
-                raise SandboxInfraError(
-                    f"baseten sandbox runner {process.status} with exit code {process.exit_code}: "
-                    f"{process.last_error_line}"
-                )
-            return decode_reply(process.stdout)
-        except SandboxGone:
-            self.executor.forget_sandbox(sandbox)
-            self._sandbox = None
-            self.directory_lost()
-            raise
-        except SandboxInfraError:
-            # The sandbox may still hold the program: the next call gets a new one.
-            self.executor.delete_sandbox(sandbox)
-            self._sandbox = None
-            self.directory_lost()
-            raise
-
-    def read_file(self, path: str) -> str | None:
-        self.reject_unsafe_path(path)
-        self.raise_if_files_lost()
-        if self._sandbox is None:
-            return None
-        return super().read_file(path)
-
-    def list_files(self) -> list[str]:
-        self.raise_if_files_lost()
-        if self._sandbox is None:
-            return []
-        return super().list_files()
-
-    def close(self) -> None:
-        """Delete the sandbox and free its slot. Idempotent; never raises."""
-        if self._sandbox is not None:
-            self.executor.delete_sandbox(self._sandbox)
-            self._sandbox = None
-        if self._holds_slot:
-            self._holds_slot = False
-            self.executor.slots.release()
-
-    def _current_sandbox(self) -> Sandbox:
-        if self._sandbox is not None:
-            return self._sandbox
-        if not self._holds_slot:
-            self.executor.take_slot()
-            self._holds_slot = True
-        try:
-            self._sandbox = self.executor.create_sandbox()
-        except BaseException:
-            self._holds_slot = False
-            self.executor.slots.release()
-            raise
-        return self._sandbox
+        return decode_reply(process.stdout)

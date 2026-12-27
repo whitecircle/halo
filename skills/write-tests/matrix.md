@@ -55,7 +55,7 @@ Every MoE family runs EP=2 against the stock model it was copied from, on its ti
 MoE-block gradient in direction and scale, the experts through the export's own gather. A new family
 gets its row by joining `TINY_MOE_FAMILIES`; checks of its own go in the script's `FAMILY_CHECKS`. The
 real checkpoints (gpt-oss, Qwen3-MoE) run EP, EP+TP and ETP against the undistributed forward in
-`test_ep_modes_vs_reference.py`, and gpt-oss also against its no-EP load in `test_ep_vs_no_ep.py`.
+`test_ep_modes_vs_reference.py`, and gpt-oss also against its no-EP load in the `--logits` row.
 
 ## Tier / marker checklist for a new GPU test
 

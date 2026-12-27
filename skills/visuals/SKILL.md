@@ -148,6 +148,9 @@ data does not make.
   coral close to red, so use them only when three colours are not enough.
 - Check that neighbouring colours stay apart for colour-blind readers (a CVD ΔE of at least 8 in
   OKLab). The `dataviz` skill's `validate_palette.js` computes it. Blue and violet pass.
+- Violet and indigo do not pass together, at 1.2 under protanopia and 5.4 under deuteranopia. A figure
+  that uses both gives each category a second cue: a shape, a stack order the figure states or a name at
+  every mark.
 - **Colour never identifies on its own.** The name of each category sits beside its colour.
 - In the light theme, keep each colour's OKLCH hue and chroma feel and darken it until it reads on
   white.

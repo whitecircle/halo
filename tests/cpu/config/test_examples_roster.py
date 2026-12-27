@@ -17,8 +17,8 @@ from transformers import Trainer
 from transformers.trainer_pt_utils import BatchRebalanceSampler
 
 from halo.cli import training_methods
-from halo.configs.parallelism_arguments import parallelism_config_from_args
-from halo.data.collators.collator_rules import evaluation_batch_size
+from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
+from halo.data.collators.collator_rules import evaluation_batch_size, reject_context_parallel_packing
 from halo.distributed.expert_parallel.deepep.capacity import (
     ep_dispatch_capacity,
     reject_oversized_dispatch,
@@ -43,8 +43,10 @@ from halo.models.introspection.context_window import bounded_row_length, is_boun
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import wraps_experts
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.loop.dataloaders import uses_dp_sharded_loader
-from halo.trainers.sft_rules import reject_unsupported_mtp_options
+from halo.trainers.parallelism.pipeline_rules import reject_unsupported_pp_training_args
+from halo.trainers.sft_rules import reject_unsupported_mtp_options, reject_unsupported_sft_data_options
 from tests.common.hub_seed import is_hub_repo
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, build_tiny_family_checkpoint, word_level_tokenizer
@@ -197,14 +199,10 @@ def training_arguments(parsed: tuple):
     return next(obj for obj in parsed if hasattr(obj, "per_device_train_batch_size"))
 
 
-def build_parallelism_config(config: Path, *, train_batch: int | None = None):
-    """The ``ParallelismConfig`` this example builds on its declared topology, through
+def build_parallelism_config_at(script: str, parsed: tuple, *, world_size: int, gpus_per_node: int):
+    """The ``ParallelismConfig`` ``script`` builds from ``parsed`` on that topology, through
     ``parallelism_config_from_args``, its training arguments declaring the token budget. The world-size seams are the
-    three ``halo.runtime.ranks`` readers, since a CPU tier has no launcher. ``train_batch`` overrides the batch."""
-    script = script_for(config)
-    parsed = parser_for(script).parse_yaml_file(str(config))
-    if train_batch is not None:
-        training_arguments(parsed).per_device_train_batch_size = train_batch
+    three ``halo.runtime.ranks`` readers, since a CPU tier has no launcher."""
     dist_args = next(obj for obj in parsed if type(obj).__name__ == "ParallelismArguments")
     model_config = next(obj for obj in parsed if type(obj).__name__ == "ModelArguments")
     flags = script_call_kwargs(script, "init_training_script", ("supports_init_from_scratch",))
@@ -215,7 +213,6 @@ def build_parallelism_config(config: Path, *, train_batch: int | None = None):
         if try_cached_config(model_config.model_name_or_path, trust_remote_code=True) is not None
         else None
     )
-    world_size, gpus_per_node = launch_topology(config)
     with pytest.MonkeyPatch.context() as patcher:
         for name, value in (
             ("get_global_world_size", world_size),
@@ -233,7 +230,18 @@ def build_parallelism_config(config: Path, *, train_batch: int | None = None):
             )
             for trainer_cls in script_trainer_classes(script)
         ]
-        return parsed, built[0]
+        return built[0]
+
+
+def build_parallelism_config(config: Path, *, train_batch: int | None = None):
+    """The example parsed, and the ``ParallelismConfig`` it builds on its declared topology. ``train_batch`` overrides
+    the batch."""
+    script = script_for(config)
+    parsed = parser_for(script).parse_yaml_file(str(config))
+    if train_batch is not None:
+        training_arguments(parsed).per_device_train_batch_size = train_batch
+    world_size, gpus_per_node = launch_topology(config)
+    return parsed, build_parallelism_config_at(script, parsed, world_size=world_size, gpus_per_node=gpus_per_node)
 
 
 def model_config_for(config: Path, parsed: tuple):
@@ -674,19 +682,48 @@ def test_example_max_length_fits_the_model_context_window(subtests):
                     assert value <= window, f"{name}={value} exceeds the model's context window ({window})"
 
 
+def check_training_options(script: str, parsed: tuple, parallelism) -> None:
+    """The refusals of a run's own options, raised before it reads the model."""
+    arguments = training_arguments(parsed)
+    if parallelism.is_pp_mode:
+        reject_unsupported_pp_training_args(
+            arguments,
+            save_sharded_ep=parsed_field(parsed, "save_sharded_ep"),
+            evaluates=uses_evaluation(arguments),
+        )
+    if script == "sft.py":
+        reject_unsupported_sft_data_options(
+            arguments, next(obj for obj in parsed if isinstance(obj, ParallelismArguments))
+        )
+        reject_context_parallel_packing(packing=arguments.packing, use_context_parallel=parallelism.is_cp_mode)
+
+
+def test_example_training_options_are_accepted(subtests):
+    for config in _EXAMPLES:
+        with subtests.test(example_id(config)):
+            parsed, parallelism = build_parallelism_config(config)
+            check_training_options(script_for(config), parsed, parallelism)
+
+
+def check_model_shape(parsed: tuple, parallelism, model_config) -> None:
+    """The refusals a load raises for ``model_config`` under ``parallelism`` and the sink flags of ``parsed``."""
+    reject_unsupported_model(
+        parallelism,
+        model_config,
+        sinks_policy=SinksPolicy.from_flags(
+            reset_sinks=parsed_field(parsed, "reset_sinks"), train_sinks=parsed_field(parsed, "train_sinks")
+        ),
+        wraps_experts=wraps_experts(model_config, ep_layers_requested=parallelism.needs_ep_layers),
+    )
+
+
 def test_example_parallelism_fits_the_model_shape(subtests):
     """Model-dependent, so the production path defers it to the load, after a multi-GPU job is booked and every rank
     has begun materializing weights."""
     for config in _EXAMPLES:
         with subtests.test(example_id(config)):
             parsed, parallelism = build_parallelism_config(config)
-            model_config = model_config_for(config, parsed)
-            reject_unsupported_model(
-                parallelism,
-                model_config,
-                sinks_policy=SinksPolicy.NEUTRALIZED,
-                wraps_experts=wraps_experts(model_config, ep_layers_requested=parallelism.needs_ep_layers),
-            )
+            check_model_shape(parsed, parallelism, model_config_for(config, parsed))
 
 
 # Knobs the VLM data path refuses outright (sft_rules.reject_unsupported_vlm_sft_options, prepare_vlm_dataset).

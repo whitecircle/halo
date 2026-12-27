@@ -341,6 +341,48 @@ def test_zero_clone_example_mounts_checkpoints_and_rewrites_output_dir_override(
     assert not any(m.host_path == tmp_path.resolve() for m in plan_override.mounts)
 
 
+@pytest.mark.parametrize(
+    ("use_scratch", "explicit"), [(False, None), (True, None), (False, "output_dir"), (False, "output-dir")]
+)
+def test_zero_clone_yaml_output_through_a_host_symlink_uses_the_mounted_path(
+    tmp_path: Path, use_scratch: bool, explicit: str | None
+) -> None:
+    disk = tmp_path.resolve() / "disk"
+    disk.mkdir()
+    alias = tmp_path / "fast"
+    alias.symlink_to(disk, target_is_directory=True)
+    cfg = tmp_path / "train.yaml"
+    cfg.write_text(f"model_name_or_path: test\noutput_dir: {alias}/run\n", encoding="utf-8")
+    req = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=ConfigFile(path=cfg),
+        container=ContainerOptions(repo=ImageWorkspace()),
+        overrides=(override(explicit, "other"),) if explicit else (),
+    )
+    scratch = (
+        ScratchVolume(mount_point=disk, available_bytes=100_000_000_000, filesystem_type="xfs")
+        if use_scratch
+        else None
+    )
+    plan = plan_launch(
+        req,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell"),
+        scratch=scratch,
+        cwd=tmp_path,
+        host_env={},
+    )
+
+    target = tmp_path.resolve() / "other" if explicit else disk / "run"
+    mounted = disk if use_scratch else target
+    assert BindMount(host_path=mounted, container_path=mounted) in plan.mounts
+    if use_scratch or explicit:
+        assert all(m.container_path != disk / "run" for m in plan.mounts)
+    assert [arg for arg in plan.argv if arg.startswith("--output_dir=")] == [f"--output_dir={target.as_posix()}"]
+    assert not any(arg.startswith("--output-dir=") for arg in plan.argv)
+    assert not target.exists()
+
+
 def test_rootless_podman_launch_uses_cdi_and_selinux_label_disable(tmp_path: Path) -> None:
     req = LaunchRequest(
         method=TrainingMethod.SFT,
@@ -439,15 +481,15 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         info=info_x86,
         images={
             "halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=()),
-            "halo:blackwell-1.3.1": InspectedImage(image_id="new", size_bytes=1, version_label="1.3.1", repo_tags=()),
+            "halo:blackwell-1.3.2": InspectedImage(image_id="new", size_bytes=1, version_label="1.3.2", repo_tags=()),
         },
         remote=True,
     )
     with HaloClient(mode=ExecutionMode.DOCKER, docker_client=fake_pinned, cwd=tmp_path) as client:
         report = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
         assert report.ok is True
-        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.1"
-        assert report.image_version == "1.3.1"
+        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.2"
+        assert report.image_version == "1.3.2"
         assert any(c.name == "gpu_hardware" and c.status is CheckStatus.SKIP for c in report.checks)
 
     # 2. ARM64 host fails host_architecture check deterministically
@@ -478,7 +520,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
     fake_arm_custom = _FakeEngineClient(
         info=info_arm,
         images={
-            custom_arm_ref.full_name: InspectedImage(image_id="arm", size_bytes=1, version_label="1.3.1", repo_tags=())
+            custom_arm_ref.full_name: InspectedImage(image_id="arm", size_bytes=1, version_label="1.3.2", repo_tags=())
         },
         remote=True,
     )
@@ -487,7 +529,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         assert report_custom.ok is True
         assert any(c.name == "host_architecture" and c.status is CheckStatus.WARN for c in report_custom.checks)
 
-    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.1)
+    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.2)
     fake_stale = _FakeEngineClient(
         info=info_x86,
         images={"halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=())},
@@ -518,7 +560,7 @@ def test_explicit_ro_mount_overrides_writable_repo_mount_and_config_yaml_output_
     assert len(ws_mounts) == 1 and ws_mounts[0].read_only is True
 
     # Zero-clone ConfigFile with absolute output_dir inside YAML mounts that output_dir automatically
-    abs_out = tmp_path / "trained_out"
+    abs_out = tmp_path.resolve() / "trained_out"
     cfg = tmp_path / "run.yaml"
     cfg.write_text(f"model_name_or_path: test\noutput_dir: {abs_out.as_posix()}\n", encoding="utf-8")
     req_abs = LaunchRequest(
@@ -535,6 +577,7 @@ def test_explicit_ro_mount_overrides_writable_repo_mount_and_config_yaml_output_
         host_env={},
     )
     assert any(m.host_path == abs_out.resolve() and m.container_path == abs_out.resolve() for m in plan_abs.mounts)
+    assert not any(arg.startswith("--output_dir=") for arg in plan_abs.argv)
 
     # Remote daemon rejects client-local InlineConfig staging
     with pytest.raises(InvalidRequestError, match="remote container daemon"):

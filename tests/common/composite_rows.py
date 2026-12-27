@@ -6,6 +6,8 @@ import inspect
 
 import numpy as np
 import torch
+from datasets import Dataset, Sequence
+from datasets import Image as HFImage
 from PIL import Image
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -157,3 +159,20 @@ def row_losses(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         logits[:, :-1].transpose(1, 2), labels[:, 1:], ignore_index=LABEL_IGNORE_INDEX, reduction="none"
     )
     return per_token.sum(-1) / (labels[:, 1:] != LABEL_IGNORE_INDEX).sum(-1)
+
+
+def image_row_split(specs: dict[str, tuple], names) -> Dataset:
+    """One conversation per name, ``specs`` giving its user turn, its reply and its images' sizes."""
+    rows = []
+    for index, name in enumerate(names):
+        user, reply, sizes = specs[name]
+        rows.append(
+            {
+                "messages": [
+                    {"role": "user", "content": user},
+                    {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+                ],
+                "images": [noise_picture(10 * index + part, *size) for part, size in enumerate(sizes)],
+            }
+        )
+    return Dataset.from_list(rows).cast_column("images", Sequence(HFImage()))

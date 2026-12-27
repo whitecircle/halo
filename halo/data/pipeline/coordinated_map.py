@@ -41,10 +41,10 @@ from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_exampl
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
-from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks
 from halo.runtime.consensus import store_join_recorded_failure
-from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank, is_input_shared_filesystem
+from halo.runtime.ranks import get_global_rank, get_local_world_size, get_node_rank, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -386,6 +386,18 @@ def run_load_rank_first(work: Callable[[], Any], operation_name: str) -> Any:
         result, failure = _run_or_record(work, f"[{operation_name}] Rank {global_rank} from the main rank's output")
     _reject_operation_failure(failure, operation_name)
     return result
+
+
+def share_from_load_rank(payload: Any, what: str) -> Any:
+    """COLLECTIVE: on every rank, the ``payload`` its input scope's load rank passed; any other rank's is ignored. It
+    waits under the NCCL watchdog, so join long work behind the payload on the store first."""
+    scope = None if is_input_shared_filesystem() else get_node_rank()
+    by_scope = combine_across_ranks(
+        (scope, payload) if is_fs_load_rank() else None,
+        lambda gathered: dict(entry for entry in gathered if entry is not None),
+        what=what,
+    )
+    return by_scope[scope]
 
 
 def coordinated_dataset_operation(

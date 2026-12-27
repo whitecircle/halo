@@ -18,7 +18,7 @@ test_size: 0.01
 # prompt_field: prompt    # DeepMath ships chat-form prompts (role/content list) — consumed natively
 answer_field: solution    # DeepMath's ground-truth column is `solution` (there is no `answer` column)
 # system_prompt: null       # prepended to every conversation
-# reasoning_effort: null    # chat-template reasoning-effort steer (low/medium/high), random (sampled per prompt), or null; needs a template that reads it
+# reasoning_effort: null    # chat-template reasoning-effort steer (low/medium/high), random (drawn from each prompt's text), or null; needs a template that reads it
 
 # --- Rewards (agent-docs/training-methods/grpo/rewards/README.md) ---
 # A sum of terms, each weight x score^exponent over a score in [0, 1]; one TRL reward function per term,

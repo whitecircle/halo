@@ -2,20 +2,29 @@
 
 `mistralai/Ministral-3-{3B,8B,14B}-Instruct-2512-BF16` are dense vision-language models: a `mistral3` composite holding a Pixtral vision tower, a projector and a `ministral3` text tower. The text tower runs GQA, SwiGLU and YaRN RoPE with the llama-4 logarithmic query scale (`llama_4_scaling_beta` 0.1 from 16,384 positions). The 8B release holds 8.92B parameters, 8.49B of them in the language model and head. The 14B release holds 13.27B and ties its embedding and head.
 
-Per-axis support: the Ministral 3 row of the [compatibility matrix](README.md#compatibility-matrix). The wrapper facts these releases share with Mistral Small 4 (the `AutoModelForImageTextToText` class and where the text tower sits) are on [Mistral4 → Model loading](mistral4.md#model-loading).
+The [compatibility matrix](README.md#compatibility-matrix) lists per-axis support, in its Ministral 3 row. For
+the wrapper facts these releases share with Mistral Small 4 (the `AutoModelForImageTextToText` class and where
+the text tower sits), see [Mistral4 → Model loading](mistral4.md#model-loading).
 
 ## Loading
 
-The releases load whole as `Mistral3ForConditionalGeneration` and train on the generic dense path under FSDP2. `text_only_model: true` is refused for `mistral3`, so every recipe loads the vision tower too. Text rows never reach it: its parameters keep `grad is None`, and a full fine-tune saves the tower and projector as they shipped ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
+The releases load whole as `Mistral3ForConditionalGeneration` and train on the generic dense path under FSDP2. `text_only_model: true` is refused for `mistral3`, so every recipe loads the vision tower as well. Text rows never reach the tower, so its parameters keep `grad is None`, and a full fine-tune saves the tower and projector as they shipped ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
 
-Online and environmental GRPO take a full-weight sync of these releases on both engines and refuse `rollout_adapter_sync` ([Rollout Servers → Dense mistral3 towers](../infrastructure/rollout-servers.md#dense-mistral3-towers)). How the Mistral 4 family's `mistral3` spelling resolves for a dense tower is on [Mistral4](mistral4.md).
+Online and environmental GRPO do a full-weight sync of these releases on both engines and refuse `rollout_adapter_sync` ([Rollout Servers → Dense mistral3 towers](../infrastructure/rollout-servers.md#dense-mistral3-towers)). For how the Mistral 4 family's `mistral3` spelling resolves for a dense tower, see [Mistral4](mistral4.md).
 
 ## Recipe settings
 
-- The LoRA recipe targets the language model by regex. A name list (`q_proj`, …, `down_proj`) also matches Pixtral's attention and feed-forward, 168 more modules on both releases, and `all-linear` reaches the tower and the projector too. The LoRA recipe matches `.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))`.
+- The LoRA recipe targets the language model through a regex. A name list such as `q_proj`, …, `down_proj` also matches Pixtral's attention and feed-forward layers, 168 more modules on both releases, and `all-linear` reaches the tower and the projector too. The recipe uses `.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))`.
 - The recipes keep `packing: false`, as they were measured. Packed documents stay apart on a `ministral3` tower (`tests/gpu/data/test_family_packing_isolation.py --family ministral3`), so a text run can turn packing on.
-- The recipes set `use_liger_kernel: false`, as Liger has no applier for this class; a run with it on only warns.
-- The completion marker (`assistant_message_template`) is `[/INST]`, which immediately precedes the assistant content; the span ends at `</s>`. The hub template adds its default system prompt to every conversation that has none, UltraChat's and Tulu-3's included, and that prompt states the day's date, so the same row renders differently on another day. The template refuses an empty assistant turn, and the preference trainers drop a pair with an empty reply before any template maps it ([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so the preference recipes read the Tulu-3 mixture as published.
+- The recipes set `use_liger_kernel: false` because Liger has no applier for this class. A run with it on only
+  warns.
+- The completion marker (`assistant_message_template`) is `[/INST]`, which immediately precedes the assistant
+  content, and the span ends at `</s>`. The hub template adds its default system prompt to every conversation
+  that has none, including those from UltraChat and Tulu-3, and that prompt contains the day's date, so the
+  same row renders differently on another day. The template also refuses an empty assistant turn, but the
+  preference trainers drop a pair with an empty reply before any template is applied
+  ([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so the preference recipes
+  use the Tulu-3 mixture as published.
 
 ## Configs
 
@@ -29,7 +38,12 @@ Online and environmental GRPO take a full-weight sync of these releases on both 
 
 ## Status
 
-On 8× H200 (the 1.3.0rc2 Hopper image), the SFT, SMPO and DPO recipes each ran 20 steps under FSDP2. SFT resolves to FA3, and the preference scripts to SDPA, where cuDNN SDPA is off on this cuDNN and no step was skipped. The SFT runs read the first 4,000 UltraChat rows, and SMPO and DPO the first 2,048 Tulu-3 rows less the 7 with an empty reply. Peak allocated and reserved are rank 0's (`enable_efficiency_metrics`), and the last column is what `nvidia-smi` showed in use across the eight GPUs:
+On 8× H200 (the 1.3.0rc2 Hopper image), the SFT, SMPO and DPO recipes each ran 20 steps under FSDP2. SFT
+resolves to FA3 and the preference scripts to SDPA, with cuDNN SDPA off because of this image's cuDNN
+version. No step was skipped. The SFT runs used the first 4,000 UltraChat rows, and the SMPO and DPO runs
+the first 2,048 Tulu-3 rows less the 7 with an empty reply. The peak allocated and reserved figures are rank
+0's (`enable_efficiency_metrics`), and the last column is what `nvidia-smi` showed in use across the eight
+GPUs:
 
 | Recipe | Attention | Loss, first → last | tok/s per rank | Peak allocated | Reserved | In use |
 |---|---|---|---|---|---|---|
@@ -38,7 +52,11 @@ On 8× H200 (the 1.3.0rc2 Hopper image), the SFT, SMPO and DPO recipes each ran 
 | SMPO, 8B | SDPA | 2.041 → 1.404 | 1,481 | 32.0 GiB | 35.4 GiB | 36–38 GiB |
 | DPO, 8B | SDPA | 0.690 → 0.491 | 1,855 | 49.2 GiB | 52.6 GiB | 54–55 GiB |
 
-Every grad norm was finite. After the full fine-tune, all 222 vision-tower and projector tensors of the save equal the release's bit for bit. The save loads in stock transformers as `Mistral3ForConditionalGeneration` with no missing or unexpected key and generates, at an NLL of 1.555 on 32 UltraChat test rows where the release reads 1.959. The LoRA adapter holds 560 keys over the seven projections of all 40 language-model layers and none in the tower or the projector.
+Every grad norm was finite. After the full fine-tune, all 222 vision-tower and projector tensors in the save
+match the release bit for bit. The save loads in stock transformers as `Mistral3ForConditionalGeneration`
+with no missing or unexpected key, and it generates. On 32 UltraChat test rows its NLL is 1.555, against
+1.959 for the release. The LoRA adapter has 560 keys over the seven projections of all 40 language-model
+layers, and none in the tower or the projector.
 
 On 8× B300, measured with transformers 5.24.1 on the 1.3.0rc2 Blackwell image, the two SFT recipes each ran 20 steps on the same rows, and both resolve to FA4. Every grad norm was finite.
 

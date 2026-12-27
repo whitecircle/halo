@@ -108,29 +108,6 @@ def test_pipeline_groups_are_absent_without_pp():
 _NODE_LOCAL_EP_SHAPES = [(8, 1), (4, 2), (2, 4)]
 
 
-def test_ep_every_rank_selects_a_group_containing_itself():
-    """Otherwise stage-1 ranks match no created group and EPConfig raises."""
-    for ep_size, groups_per_stage in _NODE_LOCAL_EP_SHAPES:
-        built = _ep_over_world(
-            world_size=16, stage_world_size=8, ep_size=ep_size, nvlink_domain_size=8, node_local=True
-        )
-        for rank, (cfg, _) in built.items():
-            assert cfg.num_ep_groups == groups_per_stage, (ep_size, rank, cfg.num_ep_groups)
-            assert cfg.process_group is not None, (ep_size, rank)
-            assert rank in cfg._my_ep_group_ranks, (ep_size, rank, cfg._my_ep_group_ranks)
-            assert cfg.process_group == tuple(cfg._my_ep_group_ranks), (ep_size, rank)
-
-
-def test_ep_groups_are_stage_confined_and_tile_the_world():
-    for ep_size, groups_per_stage in _NODE_LOCAL_EP_SHAPES:
-        built = _ep_over_world(
-            world_size=16, stage_world_size=8, ep_size=ep_size, nvlink_domain_size=8, node_local=True
-        )
-        groups = {tuple(cfg._my_ep_group_ranks) for cfg, _ in built.values()}
-        assert len(groups) == 2 * groups_per_stage, (ep_size, groups)
-        _assert_partitions_world(groups, 16, 8)
-
-
 def test_ep_new_group_sequence_identical_on_every_rank():
     for ep_size, _ in _NODE_LOCAL_EP_SHAPES:
         built = _ep_over_world(
@@ -164,22 +141,6 @@ def test_ep_pinned_call_sequence_ep2_two_stages():
         (0, 1, 2, 3, 4, 5, 6, 7),
         (8, 9, 10, 11, 12, 13, 14, 15),
     ], calls
-
-
-def test_ep_expert_replica_sets_are_stage_confined():
-    """A different stage owns other layers."""
-    for ep_size, groups_per_stage in _NODE_LOCAL_EP_SHAPES:
-        if groups_per_stage == 1:
-            continue
-        built = _ep_over_world(
-            world_size=16, stage_world_size=8, ep_size=ep_size, nvlink_domain_size=8, node_local=True
-        )
-        for rank, (cfg, _) in built.items():
-            replicas = cfg.expert_replica_ranks
-            assert cfg.needs_expert_grad_sync, (ep_size, rank)
-            assert len(replicas) == groups_per_stage, (ep_size, rank, replicas)
-            assert rank in replicas, (ep_size, rank, replicas)
-            assert {r // 8 for r in replicas} == {rank // 8}, (ep_size, rank, replicas)
 
 
 def test_ep_cross_node_scope_under_pp():

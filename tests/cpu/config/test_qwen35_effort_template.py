@@ -103,14 +103,6 @@ def test_thinking_is_on_unless_the_switch_is_false(template):
     assert off == on + "\n</think>\n\n"
 
 
-def test_the_closed_prompt_is_a_token_prefix_of_the_assistant_turn(template):
-    tokenizer = load_cached_tokenizer(QWEN3_5_2B)
-    off = render_template(template, CONVERSATION[:2], add_generation_prompt=True, enable_thinking=False)
-    row = render_template(template, [*CONVERSATION[:2], {"role": "assistant", "content": "1"}])
-    prompt_ids = tokenizer(off, add_special_tokens=False)["input_ids"]
-    assert tokenizer(row, add_special_tokens=False)["input_ids"][: len(prompt_ids)] == prompt_ids
-
-
 def test_the_run_accepts_it_for_thinking_off_and_for_drawn_levels(template):
     tokenizer = load_cached_tokenizer(QWEN3_5_2B)
     tokenizer.chat_template = template

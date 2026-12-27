@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import copy
 import functools
-import json
 from dataclasses import dataclass
 
 import pytest
@@ -29,7 +28,7 @@ from halo.model_loading.parallel import lowp_compute
 from halo.model_loading.parallel import tp as tp_loading
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from tests.common.distributed import fake_process_group, fake_process_group_mesh
-from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo import gloo_rank_results
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -287,7 +286,7 @@ def _load_hf(checkpoint: str, load_class, mesh, tp_mesh):
     return model
 
 
-def _hf_worker(rank: int, checkpoint: str, load_class, variant: Variant, out_path: str) -> None:
+def _hf_worker(rank: int, checkpoint: str, load_class, variant: Variant) -> dict:
     mesh = build_dp_tp_mesh(TP, variant.dp, device_type="cpu")
     tp_mesh = tp_submesh(mesh)
     reference = _load_hf(checkpoint, load_class, mesh, tp_mesh)
@@ -314,8 +313,7 @@ def _hf_worker(rank: int, checkpoint: str, load_class, variant: Variant, out_pat
     dp_rank = mesh["dp"].get_local_rank() if variant.dp > 1 else 0
     result = _compare_counting(reference, local, styles, tp_mesh, bitwise=bitwise, dp_rank=dp_rank)
     result |= {"styles": sorted(set(styles.values())), "planned": len(styles), **localized}
-    with open(f"{out_path}.{rank}", "w") as fh:
-        json.dump(result, fh)
+    return result
 
 
 def _dtensor_shard(linear: nn.Linear, style_name: str, tp_mesh, *, name: str) -> None:
@@ -323,7 +321,7 @@ def _dtensor_shard(linear: nn.Linear, style_name: str, tp_mesh, *, name: str) ->
     parallelize_module(linear, tp_mesh, style)
 
 
-def _selective_worker(rank: int, model_type: str, variant: Variant, out_path: str) -> None:
+def _selective_worker(rank: int, model_type: str, variant: Variant) -> dict:
     torch.manual_seed(0)
     reference = tiny_family_model(TINY_MOE_FAMILIES[model_type])
     _randomize_biases(reference)
@@ -358,16 +356,7 @@ def _selective_worker(rank: int, model_type: str, variant: Variant, out_path: st
         "planned": len(styles),
         "reference_localized": len(_localized(reference, styles)),
     }
-    with open(f"{out_path}.{rank}", "w") as fh:
-        json.dump(result, fh)
-
-
-def _results(out_path: str, world: int = TP) -> list[dict]:
-    results = []
-    for rank in range(world):
-        with open(f"{out_path}.{rank}") as fh:
-            results.append(json.load(fh))
-    return results
+    return result
 
 
 def _assert_matches(results: list[dict], expected: dict, *, checkpointed: bool = False) -> None:
@@ -397,37 +386,34 @@ def hf_checkpoints(tmp_path_factory):
 
 
 @pytest.mark.parametrize("case", HF_CASES)
-def test_hf_native_plan_matches_dtensor_dispatch(case, hf_checkpoints, tmp_path):
+def test_hf_native_plan_matches_dtensor_dispatch(case, hf_checkpoints):
     family_key = HF_OVERRIDES.get(case, (case,))[0]
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_hf_worker, TP, hf_checkpoints(case), HF_FAMILIES[family_key].load_class, PLAIN, out)
-    _assert_matches(_results(out), _hf_expected(case))
+    results = gloo_rank_results(_hf_worker, TP, hf_checkpoints(case), HF_FAMILIES[family_key].load_class, PLAIN)
+    _assert_matches(results, _hf_expected(case))
 
 
 @pytest.mark.parametrize("case", ["qwen3", "qwen3_tied"])
-def test_hf_native_plan_under_fsdp2_matches_dtensor_dispatch(case, hf_checkpoints, tmp_path):
+def test_hf_native_plan_under_fsdp2_matches_dtensor_dispatch(case, hf_checkpoints):
     """FSDP2 hands the forward its unsharded TP DTensors and reduce-scatters the grads over dp."""
     family_key = HF_OVERRIDES.get(case, (case,))[0]
-    out = str(tmp_path / "result")
     variant = Variant(dp=DP)
-    run_gloo_ranks(_hf_worker, DP * TP, hf_checkpoints(case), HF_FAMILIES[family_key].load_class, variant, out)
-    _assert_matches(_results(out, DP * TP), _hf_expected(case))
+    results = gloo_rank_results(_hf_worker, DP * TP, hf_checkpoints(case), HF_FAMILIES[family_key].load_class, variant)
+    _assert_matches(results, _hf_expected(case))
 
 
 @pytest.mark.parametrize("gc", ["reentrant", "non_reentrant"])
-def test_hf_native_plan_under_checkpointing_matches_dtensor_dispatch(gc, hf_checkpoints, tmp_path):
+def test_hf_native_plan_under_checkpointing_matches_dtensor_dispatch(gc, hf_checkpoints):
     """The recompute reruns the in-place output SUM inside backward."""
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_hf_worker, TP, hf_checkpoints("qwen3"), HF_FAMILIES["qwen3"].load_class, Variant(gc=gc), out)
-    _assert_matches(_results(out), _hf_expected("qwen3"), checkpointed=True)
+    results = gloo_rank_results(
+        _hf_worker, TP, hf_checkpoints("qwen3"), HF_FAMILIES["qwen3"].load_class, Variant(gc=gc)
+    )
+    _assert_matches(results, _hf_expected("qwen3"), checkpointed=True)
 
 
 @pytest.mark.parametrize("precision", sorted(LOWP_RECIPES))
-def test_hf_native_plan_with_lowp_mlps_matches_dtensor_dispatch(precision, hf_checkpoints, tmp_path):
-    out = str(tmp_path / "result")
+def test_hf_native_plan_with_lowp_mlps_matches_dtensor_dispatch(precision, hf_checkpoints):
     variant = Variant(lowp=precision)
-    run_gloo_ranks(_hf_worker, TP, hf_checkpoints("qwen3"), HF_FAMILIES["qwen3"].load_class, variant, out)
-    results = _results(out)
+    results = gloo_rank_results(_hf_worker, TP, hf_checkpoints("qwen3"), HF_FAMILIES["qwen3"].load_class, variant)
     _assert_matches(results, _hf_expected("qwen3"))
     for rank, result in enumerate(results):
         assert result["lowp_converted"] > 0, "premise: the MLP projections are retyped"
@@ -436,25 +422,22 @@ def test_hf_native_plan_with_lowp_mlps_matches_dtensor_dispatch(precision, hf_ch
 
 
 @pytest.mark.parametrize("model_type", SELECTIVE_CASES)
-def test_selective_attention_plan_matches_dtensor_dispatch(model_type, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_selective_worker, TP, model_type, PLAIN, out)
-    _assert_matches(_results(out), _selective_expected(model_type))
+def test_selective_attention_plan_matches_dtensor_dispatch(model_type):
+    results = gloo_rank_results(_selective_worker, TP, model_type, PLAIN)
+    _assert_matches(results, _selective_expected(model_type))
 
 
 @pytest.mark.parametrize("model_type", ["gpt_oss", "qwen3_moe"])
-def test_selective_attention_plan_under_fsdp2_matches_dtensor_dispatch(model_type, tmp_path):
+def test_selective_attention_plan_under_fsdp2_matches_dtensor_dispatch(model_type):
     """The EP+TP layout: FSDP2 shards the projections over dp beside the replicated experts."""
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_selective_worker, DP * TP, model_type, Variant(dp=DP), out)
-    _assert_matches(_results(out, DP * TP), _selective_expected(model_type))
+    results = gloo_rank_results(_selective_worker, DP * TP, model_type, Variant(dp=DP))
+    _assert_matches(results, _selective_expected(model_type))
 
 
 @pytest.mark.parametrize("gc", ["reentrant", "non_reentrant"])
-def test_selective_attention_plan_under_checkpointing_matches_dtensor_dispatch(gc, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_selective_worker, TP, "qwen3_moe", Variant(gc=gc), out)
-    _assert_matches(_results(out), _selective_expected("qwen3_moe"), checkpointed=True)
+def test_selective_attention_plan_under_checkpointing_matches_dtensor_dispatch(gc):
+    results = gloo_rank_results(_selective_worker, TP, "qwen3_moe", Variant(gc=gc))
+    _assert_matches(results, _selective_expected("qwen3_moe"), checkpointed=True)
 
 
 def test_the_roster_covers_every_style_and_a_rowwise_bias():
@@ -469,18 +452,18 @@ def test_the_roster_covers_every_style_and_a_rowwise_bias():
 @pytest.mark.parametrize(
     ("case", "broken"), [("qwen3", "input_grad_sum"), ("qwen3", "output_sum"), ("olmo3", "neighbour_shard")]
 )
-def test_negative_control_hf_breaks_are_caught(case, broken, hf_checkpoints, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_hf_worker, TP, hf_checkpoints(case), HF_FAMILIES[case].load_class, Variant(broken=broken), out)
-    for result in _results(out):
+def test_negative_control_hf_breaks_are_caught(case, broken, hf_checkpoints):
+    results = gloo_rank_results(
+        _hf_worker, TP, hf_checkpoints(case), HF_FAMILIES[case].load_class, Variant(broken=broken)
+    )
+    for result in results:
         assert result["mismatches"], f"{broken} went unnoticed"
 
 
 @pytest.mark.parametrize("broken", ["input_grad_sum", "output_sum", "own_values"])
-def test_negative_control_selective_breaks_are_caught(broken, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_selective_worker, TP, "qwen3_moe", Variant(broken=broken), out)
-    for result in _results(out):
+def test_negative_control_selective_breaks_are_caught(broken):
+    results = gloo_rank_results(_selective_worker, TP, "qwen3_moe", Variant(broken=broken))
+    for result in results:
         assert result["mismatches"], f"{broken} went unnoticed"
 
 

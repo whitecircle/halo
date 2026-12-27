@@ -37,7 +37,7 @@ from halo.models.families.nemotron_h import (
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
-from tests.common.packed_flash_varlen import padding_tokenizer
+from tests.common.padding_tokenizer import padding_tokenizer
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, word_level_tokenizer
 
 _SEED = 1234

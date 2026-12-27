@@ -18,11 +18,6 @@ ROW_TIMEOUT_SECONDS=1800
 DENSE=tests/gpu/profiling/benchmark_sft_dense.py
 MOE=tests/gpu/profiling/benchmark_sft_ep.py
 
-# One home for master ports (tests/common/ports.py): a fixed literal races the previous launch, whose
-# rendezvous socket is still in TIME_WAIT. Assigned on its own line at every call site — a command
-# substitution inside an argument list does not trip `set -e`.
-alloc_port() { python -c 'from tests.common.ports import free_port; print(free_port())'; }
-
 visible=$(python -c 'import torch; print(torch.cuda.device_count())')
 if [ "$visible" -lt "$GPUS" ]; then
     echo "make bench measures on $GPUS GPUs; $visible are visible"
@@ -35,9 +30,7 @@ run_row() {
     shift
     echo ""
     echo "=== $name ==="
-    local port
-    port=$(alloc_port)
-    if timeout "$ROW_TIMEOUT_SECONDS" torchrun --nproc_per_node="$GPUS" --master_port="$port" \
+    if timeout "$ROW_TIMEOUT_SECONDS" torchrun --standalone --nproc_per_node="$GPUS" \
         "$@" "${SHARED_ARGS[@]}"; then
         echo "PASS: $name"
     else

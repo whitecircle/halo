@@ -16,10 +16,10 @@ system never wired reads as down too wherever nvidia-smi still lists it, so the 
 wired NVLink nodes. A GPU with fewer active links than its peers is short of links, which catches a
 link absent from both listings. Either takes NVLink bandwidth from DeepEP and NCCL.
 
-Exits non-zero when any link is unhealthy or down, or a GPU is short of links, so it works as a
+Exits non-zero when no links are found, any link is unhealthy or down, or a GPU is short of links. Use it as a
 preflight gate before a long run:
 
-    python scripts/profiling/nvlink_health.py                 # summary, exit 1 if unhealthy or down
+    python scripts/profiling/nvlink_health.py                 # summary, exit 1 if the check fails
     python scripts/profiling/nvlink_health.py --per_link      # every link, not just flagged ones
     python scripts/profiling/nvlink_health.py --json          # machine-readable
 
@@ -84,7 +84,7 @@ def link_counters(gpu: int) -> dict[int, dict[str, int]]:
 
 
 def link_speeds(gpu: int) -> dict[int, str]:
-    """``{link_index: "53.125 GB/s"}`` for the links that are up."""
+    """Speed or inactive marker for each link listed by ``nvlink -s``."""
     speeds = {}
     for line in _nvidia_smi("nvlink", "-s", "-i", str(gpu)).splitlines():
         match = re.search(r"Link (\d+):\s*(.+)", line)
@@ -128,10 +128,30 @@ def collect() -> dict[int, dict[int, dict]]:
     report: dict[int, dict[int, dict]] = {}
     for gpu in range(gpu_count()):
         speeds = link_speeds(gpu)
+        counters = link_counters(gpu)
         report[gpu] = {}
-        for link, counters in link_counters(gpu).items():
+        for link in sorted(speeds.keys() | counters.keys()):
             speed = speeds.get(link, "down")
-            report[gpu][link] = {**assess_link(counters), "speed": speed, "active": is_active_speed(speed)}
+            active = is_active_speed(speed)
+            if link in counters:
+                try:
+                    assessment = assess_link(counters[link])
+                except RuntimeError as exc:
+                    raise RuntimeError(f"GPU {gpu} link {link}: {exc}") from exc
+            elif active:
+                raise RuntimeError(
+                    f"GPU {gpu} link {link} is active but has no readable counters. Check nvidia-smi nvlink -e -i {gpu}."
+                )
+            else:
+                assessment = {
+                    "hard_errors": {},
+                    "deep_fec_bins": {},
+                    "correction_rate": None,
+                    "corrected_codewords": None,
+                    "unhealthy": False,
+                    "marginal": False,
+                }
+            report[gpu][link] = {**assessment, "speed": speed, "active": active}
     return report
 
 
@@ -159,6 +179,12 @@ def main() -> int:
         return 1
     if args.json:
         print(json.dumps(report, indent=2))
+    if not any(report.values()):
+        print(
+            "No links found. Check GPU visibility and whether all links are inactive or this host has no NVLink.",
+            file=sys.stderr,
+        )
+        return 1
 
     unhealthy = [(g, ln) for g, links in report.items() for ln, r in links.items() if r["unhealthy"]]
     marginal = [(g, ln) for g, links in report.items() for ln, r in links.items() if r["marginal"]]
@@ -177,10 +203,10 @@ def main() -> int:
                     status = "DOWN"
                 else:
                     status = "marginal" if result["marginal"] else "ok"
-                print(
-                    f"GPU {gpu} link {link:>2}: {status:<9} {result['speed']:>12}  "
-                    f"corrected={result['corrected_codewords']:>12,} rate={result['correction_rate']:.2e}"
-                )
+                metrics = "counters unavailable"
+                if result["corrected_codewords"] is not None:
+                    metrics = f"corrected={result['corrected_codewords']:>12,} rate={result['correction_rate']:.2e}"
+                print(f"GPU {gpu} link {link:>2}: {status:<9} {result['speed']:>12}  {metrics}")
                 if result["hard_errors"]:
                     print(f"    hard errors: {result['hard_errors']}")
                 if result["deep_fec_bins"]:

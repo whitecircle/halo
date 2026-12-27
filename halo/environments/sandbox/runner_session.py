@@ -216,3 +216,75 @@ class RunnerSession(SandboxSession):
         if build.returncode != 0:
             return compile_failure_verdict(build.stderr, build.stdout, build.returncode)
         return None
+
+
+class SandboxGone(SandboxInfraError):
+    """The service no longer has the sandbox: it expired while idle, or a delete removed it."""
+
+
+class OwnSandboxSession(RunnerSession):
+    """One sandbox, created on first use. If the service removed it, the next call creates another: a session that only
+    ran programs continues with an empty directory, and one that had written files raises from then on."""
+
+    def __init__(self, executor, workdir: str, *, uid: int):
+        super().__init__(workdir, uid=uid, limits=executor.limits, interpreter=executor.interpreter)
+        self.executor = executor
+        self._sandbox = None
+        self._holds_slot = False
+
+    @abstractmethod
+    def call_runner(self, sandbox, request: Request, *, deadline: float) -> Reply:
+        """Run the runner on ``request`` in ``sandbox``. Raises :class:`SandboxGone` when the service no longer has it,
+        :class:`SandboxInfraError` on any other failure."""
+
+    def exchange(self, request: Request, *, deadline: float) -> Reply:
+        sandbox = self._current_sandbox()
+        try:
+            return self.call_runner(sandbox, request, deadline=deadline)
+        except SandboxGone:
+            self.executor.forget_sandbox(sandbox)
+            self._sandbox = None
+            self.directory_lost()
+            raise
+        except SandboxInfraError:
+            # The sandbox may still hold the program: the next call gets a new one.
+            self.executor.delete_sandbox(sandbox)
+            self._sandbox = None
+            self.directory_lost()
+            raise
+
+    def read_file(self, path: str) -> str | None:
+        self.reject_unsafe_path(path)
+        self.raise_if_files_lost()
+        if self._sandbox is None:
+            return None
+        return super().read_file(path)
+
+    def list_files(self) -> list[str]:
+        self.raise_if_files_lost()
+        if self._sandbox is None:
+            return []
+        return super().list_files()
+
+    def close(self) -> None:
+        """Delete the sandbox and free its slot. Idempotent; never raises."""
+        if self._sandbox is not None:
+            self.executor.delete_sandbox(self._sandbox)
+            self._sandbox = None
+        if self._holds_slot:
+            self._holds_slot = False
+            self.executor.slots.release()
+
+    def _current_sandbox(self):
+        if self._sandbox is not None:
+            return self._sandbox
+        if not self._holds_slot:
+            self.executor.take_slot()
+            self._holds_slot = True
+        try:
+            self._sandbox = self.executor.create_sandbox()
+        except BaseException:
+            self._holds_slot = False
+            self.executor.slots.release()
+            raise
+        return self._sandbox

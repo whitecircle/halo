@@ -21,7 +21,6 @@ import torch
 import torch.distributed as dist
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForImageTextToText, AutoTokenizer
-from trl import SFTConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.lazy_plan import is_lazy_loadable
@@ -31,6 +30,7 @@ from tests.common.checkpoint_io import fixed_batch_loss
 from tests.common.datasets import create_sft_dataset
 from tests.common.distributed import ensure_model_downloaded, shared_output_dir, world_all
 from tests.common.ep_reference import random_token_batch
+from tests.common.ep_sft_roundtrip import resume_sft_config
 from tests.common.harness import gpu_test_main
 from tests.common.memory import cleanup_memory
 from tests.common.models import QWEN3_0_6B
@@ -43,31 +43,6 @@ from tests.common.training_checks import step_losses
 SEED = 42
 SAVE_AT_STEP = 2
 TOTAL_STEPS = 4
-MAX_SEQ_LENGTH = 256
-
-
-def _sft_config(output_dir: str, max_steps: int, save_at: int | None) -> SFTConfig:
-    return SFTConfig(
-        output_dir=output_dir,
-        max_steps=max_steps,
-        per_device_train_batch_size=1,
-        gradient_accumulation_steps=2,
-        learning_rate=1e-5,
-        lr_scheduler_type="constant",
-        max_length=MAX_SEQ_LENGTH,
-        bf16=True,
-        gradient_checkpointing=False,
-        logging_steps=1,
-        eval_strategy="no",
-        save_strategy="steps" if save_at else "no",
-        save_steps=save_at or 0,
-        report_to=[],
-        logging_nan_inf_filter=False,
-        dataloader_num_workers=0,
-        dataloader_drop_last=True,
-        remove_unused_columns=False,
-        seed=SEED,
-    )
 
 
 # The quantization guard's refusal of a static-FP8 release outside the lazy EP loader
@@ -163,7 +138,7 @@ def run(ctx) -> dict:
     dataset = create_sft_dataset(32, tokenizer, seed=SEED)
 
     log(f"--- train {SAVE_AT_STEP} steps from the static-FP8 source, checkpoint at step {SAVE_AT_STEP} ---")
-    trainer = _trainer(source, pc, tokenizer, dataset, _sft_config(train_out, SAVE_AT_STEP, SAVE_AT_STEP))
+    trainer = _trainer(source, pc, tokenizer, dataset, resume_sft_config(train_out, SAVE_AT_STEP, SAVE_AT_STEP))
     ctx.on_teardown(trainer.cleanup_ep)
     checks["loaded_config_does_not_claim_fp8"] = getattr(trainer.model.config, "quantization_config", None) is None
     trainer.train()
@@ -180,7 +155,7 @@ def run(ctx) -> dict:
         pc,
         tokenizer,
         dataset,
-        _sft_config(train_out, TOTAL_STEPS, None),
+        resume_sft_config(train_out, TOTAL_STEPS, None),
         preserve_checkpoint_precision=True,
     )
     ctx.on_teardown(trainer.cleanup_ep)

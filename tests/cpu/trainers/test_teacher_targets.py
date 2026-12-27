@@ -6,11 +6,12 @@ places each row's targets at its supervised positions, and the cache attaches on
 import dataclasses
 import json
 import types
+from unittest import mock
 
 import numpy as np
 import pytest
 import torch
-from datasets import Dataset
+from datasets import Dataset, arrow_dataset, load_from_disk
 from torch.nn.functional import log_softmax, softmax
 
 from halo.configs.distillation import (
@@ -20,6 +21,8 @@ from halo.configs.distillation import (
     TeacherTargetScoringArguments,
 )
 from halo.data.collators.teacher_targets import TeacherTargetsCollator
+from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
+from halo.data.pipeline.map_cache_key import dataset_identity_key
 from halo.entrypoints import teacher_target_scoring
 from halo.entrypoints.distillation_teacher import build_text_distill_collator
 from halo.entrypoints.teacher_target_scoring import (
@@ -55,6 +58,7 @@ from halo.trainers.distillation.teacher_targets import (
     write_teacher_targets_manifest,
 )
 from halo.trainers.reference_logps import token_digest
+from tests.common.gloo import gloo_rank_results
 from tests.common.tiny_models import word_level_tokenizer
 
 VOCAB = 7
@@ -482,8 +486,9 @@ def test_the_cache_attaches_by_row_order_to_the_rows_it_was_drawn_for(tmp_path):
     assert attached["teacher_target_positions"] == [[0]] * 5
 
 
-def test_filtered_rows_attach_in_order_without_copying_the_cache(tmp_path):
+def test_filtered_rows_attach_in_order_without_copying_the_cache(tmp_path, monkeypatch):
     """A filter leaves an indices mapping, and concatenating an indexed dataset would flatten the cache too."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets"))
     dataset = _rows(7).filter(lambda row: row["input_ids"][0] % 3 != 0)
     attached = attach_teacher_targets(dataset, "train", _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS), SETTINGS)
     assert attached["input_ids"] == dataset["input_ids"]
@@ -492,6 +497,100 @@ def test_filtered_rows_attach_in_order_without_copying_the_cache(tmp_path):
         "shard-00000-of-00002.arrow",
         "shard-00001-of-00002.arrow",
     ]
+
+
+def _token_row(row: dict) -> dict:
+    """Rows 2k and 2k + 1 hold the same tokens and differ in ``twin``; every tenth row is a rejection row."""
+    if row["i"] % 10 == 9:
+        return {"input_ids": [0], "attention_mask": [0], "twin": 0}
+    ids = [row["i"] // 2 % VOCAB, 1, 2]
+    return {"input_ids": ids, "attention_mask": [1] * len(ids), "twin": row["i"] % 2}
+
+
+def _token_rows(source: str, num_proc: int) -> Dataset:
+    """COLLECTIVE: the rows as the training script maps them, an indices mapping over the map's files."""
+    rows = coordinated_map_and_filter(load_from_disk(source), _token_row, num_proc=num_proc, remove_columns=["i"])
+    assert rows._indices is not None, "control: rows without an indices mapping are never flattened"
+    return rows
+
+
+def _attach_on_a_shared_cache(_rank: int, directory: str, source: str) -> list[dict]:
+    """Attach twice, as two launches at other worker counts would; returns what this rank saw and wrote."""
+    launches = []
+    for num_proc in (4, 2):
+        rows = _token_rows(source, num_proc)
+        with mock.patch.object(arrow_dataset, "ArrowWriter", wraps=arrow_dataset.ArrowWriter) as writer:
+            attached = attach_teacher_targets(rows, "train", load_teacher_targets(directory), SETTINGS)
+        launches.append(
+            {"fingerprint": rows._fingerprint, "files_written": writer.call_count, "rows": attached.to_dict()}
+        )
+    return launches
+
+
+def test_the_load_rank_alone_writes_the_flattened_rows(tmp_path):
+    """The fingerprint ``datasets`` names a flattened file by differs between the rank that ran the map and those that
+    loaded it, so under that name every other rank writes the whole split again."""
+    source = str(tmp_path / "source")
+    Dataset.from_dict({"i": list(range(40))}).save_to_disk(source)
+    expected = Dataset.from_list([_token_row({"i": i}) for i in range(40) if i % 10 != 9])
+    _cache(tmp_path, expected, SETTINGS, tokens=TOKENS)
+    datasets_cache = tmp_path / "datasets"
+    env = {"HF_DATASETS_CACHE": str(datasets_cache)}
+    first, second = zip(*gloo_rank_results(_attach_on_a_shared_cache, 3, str(tmp_path), source, env=env), strict=True)
+    assert len({launch["fingerprint"] for launch in first}) > 1, "control: the ranks must hold other fingerprints"
+    assert [launch["files_written"] for launch in first] == [1, 0, 0]
+    assert [launch["files_written"] for launch in second] == [0, 0, 0]
+    assert len(list(datasets_cache.glob("flattened-*"))) == 1
+    targets = {
+        "teacher_target_ids": [[[row % VOCAB]] for row in range(len(expected))],
+        "teacher_target_counts": [[[7]]] * len(expected),
+        "teacher_target_positions": [[0]] * len(expected),
+    }
+    assert all(launch["rows"] == expected.to_dict() | targets for launch in first + second)
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        lambda rows, twin: rows.filter(lambda row: row["twin"] == twin),
+        lambda rows, twin: rows.select([row for row, value in enumerate(rows["twin"]) if value == twin]),
+    ],
+    ids=["filter", "select"],
+)
+def test_equal_length_selections_of_one_split_never_share_a_flattened_file(tmp_path, monkeypatch, select):
+    """Both selections hold the same tokens under the same cache key, so only the content of ``twin`` tells them
+    apart, and a shared file would hand the second the first one's rows."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets"))
+    source = str(tmp_path / "source")
+    Dataset.from_dict({"i": [i for i in range(40) if i % 10 < 8]}).save_to_disk(source)
+    rows = _token_rows(source, 4)
+    selections = [select(rows, twin) for twin in (0, 1)]
+    assert len({dataset_identity_key(selection) for selection in selections}) == 1, "control: one cache key"
+    assert selections[0]["input_ids"] == selections[1]["input_ids"], "control: the same tokens"
+    for twin, selection in enumerate(selections):
+        cache = _cache(tmp_path / f"targets{twin}", selection, SETTINGS, tokens=TOKENS)
+        assert attach_teacher_targets(selection, "train", cache, SETTINGS)["twin"] == [twin] * 16
+    assert len(list((tmp_path / "datasets").glob("flattened-*"))) == 2
+
+
+@pytest.mark.parametrize("difference", ["tokens", "a column's name"])
+def test_rows_that_differ_only_in_one_part_of_the_file_name_never_share_a_flattened_file(
+    tmp_path, monkeypatch, difference
+):
+    """A shared file would hand the second rows the first one's tokens or column."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets"))
+    source = Dataset.from_dict(
+        {"input_ids": [[i % VOCAB, 1, 2] for i in range(20)], "attention_mask": [[1, 1, 1]] * 20, "kind": [0] * 20}
+    )
+    first = source.select(range(0, 20, 2))
+    second = source.select(range(1, 20, 2)) if difference == "tokens" else first.rename_column("kind", "sort")
+    for name, rows in (("first", first), ("second", second)):
+        assert rows._indices is not None, "control: rows without an indices mapping are never flattened"
+        attached = attach_teacher_targets(
+            rows, "train", _cache(tmp_path / name, rows, SETTINGS, tokens=TOKENS), SETTINGS
+        )
+        assert attached.select_columns(rows.column_names).to_dict() == rows.to_dict()
+    assert len(list((tmp_path / "datasets").glob("flattened-*"))) == 2
 
 
 @pytest.mark.parametrize(

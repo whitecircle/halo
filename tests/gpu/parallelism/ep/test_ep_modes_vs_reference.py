@@ -328,12 +328,12 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=sorted(CHECKPOINTS), required=True)
     parser.add_argument("--mode", choices=sorted(MODES), required=True)
+    parser.add_argument("--logits", action="store_true", help="also compare against the model loaded without EP")
     return parser
 
 
 if __name__ == "__main__":
-    # Parsed here, not at import: test_ep_vs_no_ep.py imports run_mode and launches with no arguments.
     ARGS = _parser().parse_args()
     gpu_test_main(exact_world_size=MODES[ARGS.mode].world_size, prefix="ep_modes_vs_reference")(
-        partial(run_mode, checkpoint_key=ARGS.model, mode_key=ARGS.mode)
+        partial(run_mode, checkpoint_key=ARGS.model, mode_key=ARGS.mode, logits=ARGS.logits)
     )()

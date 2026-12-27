@@ -314,7 +314,8 @@
 
   drawRows(document.getElementById("rows"), {
     columns: [
-      { id: "time", name: "Step time", of: "Milliseconds" },
+      // The phases in bar order, so a segment's place in its bar names it.
+      { id: "time", name: "Step time", of: `${PHASES.map((phase, i) => (i === 0 ? phase.name : phase.name.toLowerCase())).join(", ")}, in ms` },
       { id: "memory", name: "Peak memory", of: "GiB" },
     ],
     groups: [{

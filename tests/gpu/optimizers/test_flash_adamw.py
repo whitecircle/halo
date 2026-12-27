@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
+from tests.common.ffn_models import FFNModel
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
 
@@ -17,19 +18,6 @@ HIDDEN = 256
 BATCH = 32
 SEQ = 64
 NUM_STEPS = 50
-
-
-class FFNModel(nn.Module):
-    def __init__(self, hidden=HIDDEN, layers=3):
-        super().__init__()
-        blocks = []
-        for _ in range(layers):
-            blocks.extend([nn.Linear(hidden, hidden), nn.LayerNorm(hidden), nn.GELU()])
-        blocks.append(nn.Linear(hidden, hidden))
-        self.net = nn.Sequential(*blocks)
-
-    def forward(self, x):
-        return self.net(x)
 
 
 def run_training(model, optimizer, num_steps=NUM_STEPS, hidden=HIDDEN):

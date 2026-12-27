@@ -446,7 +446,7 @@ class GenerationEvalArguments(ValidatedConfig):
 
 @dataclass
 class DatasetNumProcArguments(ValidatedConfig):
-    """Worker count of trainer configs that map their own data, read through ``resolve_map_num_proc``."""
+    """Worker count of trainer and script configs that map their own data, read through ``resolve_map_num_proc``."""
 
     dataset_num_proc: int | None = field(
         default=None,

@@ -53,6 +53,7 @@ class _PerSplitEvaluate(_HFEvaluationLoop):
     def evaluate(self, eval_dataset=None):
         if isinstance(eval_dataset, dict):
             return {name: self.evaluate(eval_dataset=split) for name, split in eval_dataset.items()}
+        self.token_averaging_used.append(self.args.average_tokens_across_devices)
         return self.evaluation_loop()
 
 
@@ -62,7 +63,8 @@ class _PerSplitTrainer(DistributedTrainerMixin, _PerSplitEvaluate):
     def __init__(self, hatch_verdicts):
         self.accelerator = types.SimpleNamespace(gather_for_metrics=lambda data, **kwargs: data)
         self.gather_function = self.accelerator.gather_for_metrics
-        self.args = types.SimpleNamespace(top_entropy_quantile=1.0)
+        self.args = types.SimpleNamespace(top_entropy_quantile=1.0, average_tokens_across_devices=True)
+        self.token_averaging_used = []
         self.gathers_used = []
         self.measured = []
         self.hatch_verdicts = list(hatch_verdicts)
@@ -77,8 +79,7 @@ class _PerSplitTrainer(DistributedTrainerMixin, _PerSplitEvaluate):
 
 
 def test_each_split_of_a_dict_takes_its_own_escape_hatch_verdict(monkeypatch):
-    """The dict itself is never measured, so an even split's metrics stay global beside a ragged one's rank-0 metrics,
-    and the ragged split's hatch is lifted before the next split runs."""
+    """The ragged split must not leave gathering or token averaging disabled for the even split."""
     monkeypatch.setattr("halo.trainers.loop.evaluation.has_process_group", lambda: True)
     monkeypatch.setattr("halo.trainers.loop.evaluation.barrier", lambda *args, **kwargs: None)
     trainer = _PerSplitTrainer([True, False])
@@ -86,6 +87,7 @@ def test_each_split_of_a_dict_takes_its_own_escape_hatch_verdict(monkeypatch):
     trainer.evaluate({"ragged": "ragged split", "even": "even split"})
 
     assert trainer.measured == ["ragged split", "even split"]
+    assert trainer.token_averaging_used == [False, True]
     ragged_gather, even_gather = trainer.gathers_used
     assert ragged_gather != trainer._dp_gather_for_metrics, "the ragged split lost the hatch's identity gather"
     assert even_gather == trainer._dp_gather_for_metrics, "the even split stayed on the ragged split's hatch"

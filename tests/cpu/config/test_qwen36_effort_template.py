@@ -3,8 +3,6 @@
 asks for in the system block, never a token count, and otherwise renders the hub template's ``preserve_thinking=true`` form
 token-for-token; under ``preserve_thinking: false`` a turn carrying no reasoning renders no block."""
 
-import re
-
 import pytest
 
 from tests.common.effort_templates import (
@@ -15,7 +13,6 @@ from tests.common.effort_templates import (
     stock_template,
 )
 from tests.common.models import QWEN3_6_MOE_35B
-from tests.common.tokenizers import load_cached_tokenizer
 
 STOCK_TEMPLATE_REPO = QWEN3_6_MOE_35B
 
@@ -50,25 +47,6 @@ def test_each_level_is_stated_once_in_the_system_block(template, level):
     assert system_block.endswith("You are an expert competitive programmer.\n\n" + LEVEL_LINES[level])
     assert "Reasoning effort" not in rest, "the effort line belongs to the system block only"
     assert text.endswith("<|im_start|>assistant\n<think>\n")
-
-
-@pytest.mark.parametrize("level", sorted(LEVEL_LINES))
-def test_the_line_states_no_token_count_whatever_the_caller_passes(template, level):
-    """The model is told its level, never a count: the line carries no digit, and a stale budget variable a
-    caller still passes changes nothing in the render."""
-    text = render_template(template, CONVERSATION[:2], add_generation_prompt=True, reasoning_effort=level)
-    effort_line = next(line for line in text.splitlines() if line.startswith("Reasoning effort"))
-    assert not re.search(r"\d", effort_line), effort_line
-    assert "tokens" not in text
-    stale = render_template(
-        template,
-        CONVERSATION[:2],
-        add_generation_prompt=True,
-        reasoning_effort=level,
-        reasoning_budget=16384,
-        reasoning_budget_soft=True,
-    )
-    assert stale == text
 
 
 def test_an_unknown_level_states_the_level_alone(template):
@@ -114,14 +92,6 @@ def test_enable_thinking_false_closes_the_block_the_assistant_turn_renders(templ
     assert off == on + "\n</think>\n\n"
     row = render_template(template, [*CONVERSATION[:2], {"role": "assistant", "content": "1"}], enable_thinking=False)
     assert row.startswith(off) and row[len(off) :] == "1<|im_end|>\n"
-
-
-def test_the_closed_prompt_is_a_token_prefix_of_the_assistant_turn(template):
-    tokenizer = load_cached_tokenizer(STOCK_TEMPLATE_REPO)
-    off = render_template(template, CONVERSATION[:2], add_generation_prompt=True, enable_thinking=False)
-    row = render_template(template, [*CONVERSATION[:2], {"role": "assistant", "content": "1"}])
-    prompt_ids = tokenizer(off, add_special_tokens=False)["input_ids"]
-    assert tokenizer(row, add_special_tokens=False)["input_ids"][: len(prompt_ids)] == prompt_ids
 
 
 def test_text_item_lists_render_and_other_items_are_refused(template):

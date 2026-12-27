@@ -34,7 +34,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.trainers.sft import DistributedSFTTrainer
-from tests.common.checkpoint_io import save_schedule
+from tests.common.checkpoint_io import restore_tiny_token_ids, save_schedule
 from tests.common.distributed import shared_output_dir, world_all
 from tests.common.harness import gpu_test_main
 from tests.common.memory import finish_phase
@@ -194,21 +194,6 @@ def _delivered(tally: _Tally, config: ParallelismConfig) -> list[list[int]]:
     return (delivered // config.router_token_replicas).tolist()
 
 
-def _restore_tiny_token_ids(ctx, checkpoint: str) -> None:
-    """COLLECTIVE. TRL copies the full-size tokenizer's special-token ids into the tiny config, which fails a reload's
-    padding_idx assert; put back ids inside the tiny vocab."""
-    if ctx.rank == 0:
-        for name in ("config.json", "generation_config.json"):
-            path = os.path.join(checkpoint, name)
-            if os.path.isfile(path):
-                with open(path) as handle:
-                    saved = json.load(handle)
-                saved["pad_token_id"], saved["eos_token_id"] = 0, 1
-                with open(path, "w") as handle:
-                    json.dump(saved, handle)
-    dist.barrier()
-
-
 def _read(checkpoint: str) -> dict | None:
     path = os.path.join(checkpoint, MOE_EXPERT_TOKEN_COUNTS_FILE)
     if not os.path.isfile(path):
@@ -269,7 +254,7 @@ def run(ctx):
 
     # Resumed at step 2 into a fresh output dir: the count continues from checkpoint-2's file.
     checkpoint = f"{root}/unbroken/checkpoint-2"
-    _restore_tiny_token_ids(ctx, checkpoint)
+    restore_tiny_token_ids(ctx, checkpoint)
     resumed = _build_trainer(ctx, config, checkpoint, f"{root}/resumed", tokenizer, rows, resume=True)
     resumed_tally = _Tally(resumed, num_layers, num_experts)
     resumed.train(resume_from_checkpoint=checkpoint)

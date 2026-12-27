@@ -73,7 +73,10 @@ def _assert_names_knobs(message: str, knobs) -> None:
             ("tensor_parallel_size=2",),
             id="zero3_with_tp_and_dp",
         ),
-        pytest.param({"ep_size": 0}, ("expert_parallel_size must be >= 1",), id="size_below_one"),
+        pytest.param({"ep_size": 0}, ("expert_parallel_size must be >= 1",), id="ep_size_below_one"),
+        pytest.param({"tp_size": 0}, ("tensor_parallel_size must be >= 1",), id="tp_size_below_one"),
+        pytest.param({"cp_size": 0}, ("context_parallel_size must be >= 1",), id="cp_size_below_one"),
+        pytest.param({"expert_tp_size": 0}, ("expert_tensor_parallel_size must be >= 1",), id="etp_size_below_one"),
         pytest.param(
             {"cp_size": 16, "world_size": 8, "gpus_per_node": 8},
             ("context_parallel_size (16) cannot exceed the NVLink domain",),
