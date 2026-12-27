@@ -6,7 +6,7 @@ Async GRPO metrics are namespaced by the question they answer. The rollout, `sam
 
 | Namespace | Answers | Keys to watch |
 |---|---|---|
-| `async/*` | rollout throughput | `mean_rollout_latency`; job totals `total_rollouts`, `cumulative_mean_rollout_latency`, `total_generation_tokens`; `prefetch_hit_rate`, `prefetch_hits` / `prefetch_misses` (prefetching runs only); `requests_expired_in_sync` |
+| `async/*` | rollout throughput | `mean_rollout_latency`; job totals `total_rollouts`, `cumulative_mean_rollout_latency`, `total_generation_tokens`; `prefetch_hit_rate`, `prefetch_hits` / `prefetch_misses` (prefetching runs only); `requests_expired_in_sync`; `staleness_mean` / `staleness_max`, `crossed_push_rate` |
 | `episode/*` | agent behavior | `turns`, `generation_tokens` (+`_max`, `_p90`), `natural_termination_rate`, `truncation_rate`, `truncation_alarm`, `error_rate`, `length_cutoff_turns`, `length_cutoff_in_call_turns`, `empty_turns`, `context_overflow`, `thinking_cap_turns`, `output_budget_exhausted`, `reasoning_cjk_rate`, `tool_calls`, `sandbox_infra_fault`, `sandbox_agent_fault`, `reward_scored` |
 | `outcome/*` | task success | `solve_rate`, `all_pass_group_frac` / `all_fail_group_frac`, eval `success@k`, plus per-env keys such as `test_pass_frac` |
 | `reward/*` | reward and decomposition | bare `reward` / `reward_std`; `within_group_std`; the components and `composition_residue` ([Reward decomposition](#reward-decomposition)) |
@@ -16,6 +16,7 @@ Async GRPO metrics are namespaced by the question they answer. The rollout, `sam
 | `sampling/*` | engine/trainer agreement | `is_correction_active`, `is_weights_from_loss_forward`, `logratio_mean`, `is_ratio_mean` / `is_ratio_max`, `is_ratio_extreme_frac`, `is_ess_frac`, `is_correction_coverage`, `is_masked_frac`, `sampler_certain_frac`, `update_skipped`, `degenerate_group_frac`, `maxrl_zero_mean_group_frac`, `invalid_episode_frac`, `rows_over_cap_frac`, `forced_close_frac`, `untrainable_rows_frac`, `untrainable_rows_trained_frac`, `untrainable_turns_rowless_frac`, `zero_gradient_round` |
 | `score_centering/*` | the centered gradient under `score_centering_top_k` | `active_frac`, `sampler_head_mass_mean`, `tail_ratio_mean`, `weight_zero_frac`, `correction_mean` ([Score centering](objective.md#score-centering)) |
 | `routing/*` | MoE [routing replay](objective.md#routing-replay) | `replay_flip_rate`; under R3 ([rollout replay](objective.md#routing-replay)), the capture shape classes `rollout_full_frac`, `rollout_engine_omits_last_frac`, `rollout_completion_only_frac`, `rollout_unresolved_frac`, plus `rollout_prompt_len_mismatch_frac` |
+| `rollout/*` | speculative decoding, on servers that draft | `spec_acceptance`, `spec_draft_tokens` ([below](#rollout)) |
 | unnamespaced | TRL loss internals | `clip_ratio/*`, `cispo_clip_ratio` (under `loss_type: cispo`), `step_time` |
 
 Environments add task-specific `outcome/*` and `reward/*` keys through their `rollout_metrics` hook.
@@ -27,6 +28,8 @@ Environments add task-specific `outcome/*` and `reward/*` keys through their `ro
 | `prefetch_hits` / `prefetch_misses` | Training rounds, summed over the world's ranks, whose prefetched round was ready when the round started, versus rounds that had to wait for it, found it failed, or ran cold (the first `prefetch_depth` rounds of a run) |
 | `prefetch_input_skips` | Logged once non-zero: prefetch submissions (each a round's prompts) skipped because a wedged worker's input queue stayed full; those prompts never train |
 | `requests_expired_in_sync` | Per-round world count of request deadlines that expired across a weight sync (pause credited), each discarding a started turn. Nonzero: raise `request_timeout` |
+| `staleness_mean` / `staleness_max` | Per round, the weight pushes between the count each episode was tagged with when it took its `max_concurrent_rollouts` slot and the trainer's count when the round trains. 0 without prefetch. With prefetch on, a push every step and one optimizer step per round (the default), the cold rounds read 0, then it settles at `prefetch_depth`, or below where episodes waited past a push for their slot. A push count, not a policy gap: the trainer's steps between pushes (`sync_weights_every_n_steps` above 1) do not show, and an episode that leases an adapter while a push is publishing it is tagged one push older than that adapter. The sampling-logprob gap is what `vllm_importance_sampling_correction` corrects |
+| `crossed_push_rate` | Share of the round's episodes a push landed on while they ran, from the slot to the manager's receipt. Such an episode's tokens can come from more than one policy, but need not: a push between its slot and its first request, or after its final token, counts too. What a push does to the running requests is in [Streaming and quiesce](../../infrastructure/rollout-servers.md#streaming-and-quiesce). An adapter episode leases one version for its whole length and never crosses |
 
 ### `episode/*`
 
@@ -68,6 +71,27 @@ Environments add task-specific `outcome/*` and `reward/*` keys through their `ro
 |---|---|
 | `rollout_unresolved_frac` | The R3 shape class that says replay is degrading; a rank whose routed rows are all unresolved fails the step |
 | `rollout_prompt_len_mismatch_frac` | Rows whose engine prompt length differs from the trainer's: their completion still replays, their prompt routes naturally. A subset of `full` and `engine_omits_last`, not a class of its own |
+
+### `rollout/*`
+
+Logged while a vLLM server runs [speculative decoding](../../infrastructure/rollout-servers.md#throughput), by online GRPO too. A server that reports no draft counters adds nothing, and with none that does, neither key is logged.
+
+| Metric | Meaning |
+|---|---|
+| `spec_acceptance` | Drafted tokens the target accepted over those drafted, across every server. A fall as the policy trains away from its drafter takes the speedup with it. It also falls when the policy itself grows less certain, so read it beside `entropy` |
+| `spec_draft_tokens` | Tokens drafted, across every server |
+
+The main process reads the servers' counters once per round, after every rank has collected its episodes, and logs the change since its last reading. The counters are per server, not per request, so a reading covers everything the servers drafted in between:
+
+- **Without prefetch**, that is the round itself, drafted on one set of weights.
+- **Under prefetch**, it is what the servers drafted during one step, for every round then in flight (up to `prefetch_depth`), mostly later rounds than the one the step trains on. A weight push lands inside the interval, so its effect shows in part at its own step and in full at the next. `spec_draft_tokens` swings from step to step, as rounds that generate side by side finish together.
+- **An eval round** logs under `eval_`. Under prefetch it also counts the training rounds generating beside it.
+
+With `logging_steps` above 1, both keys are plain means over the rounds, not weighted by the tokens each drafted.
+
+A server that does not answer is left out of that reading with a warning, and its next one covers both. If its very first reading fails, the next only sets the baseline, so that round leaves the server out too.
+
+A server that restarted is counted from zero. The restart shows only as a change no running server can make: a total that fell, or more tokens accepted than drafted. One that has already caught up to a possible change goes unnoticed, and that reading is wrong.
 
 ### Slices
 

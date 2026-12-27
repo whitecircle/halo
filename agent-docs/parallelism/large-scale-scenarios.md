@@ -546,9 +546,9 @@ All `ep16` rows use cross-node EP, so they inherit its
 
     Rank 0 holds about 20 GB more for the replicated half.
 
-- Check the hardware on every node. Run `scripts/profiling/nvlink_health.py`, where a non-zero exit
-  indicates a degraded lane that silently caps or hangs the EP all-to-all. Then run `nvidia-smi` and check
-  that you have 8 GPUs, near-zero used memory and no ECC/Xid. Finally, run the fabric check for your
+- Check the hardware on every node. Run `scripts/profiling/nvlink_health.py`, where a non-zero exit means
+  that it found no links, or a fault that can silently cap or hang the EP all-to-all. Then run `nvidia-smi`
+  and check that you have 8 GPUs, near-zero used memory and no ECC/Xid. Finally, run the fabric check for your
   interconnect ([RDMA fabrics](multi-node.md#rdma-fabrics)).
 
 - Shard the dataset to `num_shards >= data_parallel_size`, which is `stage_world_size / max(tp, cp, etp)`,

@@ -59,6 +59,11 @@ On 8× B300, Halo 1.2.0 trains Qwen3.6-35B-A3B on packed 64k and 128k rows at 1.
 Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
+- **2026-12-27 — Halo 1.3.2.** SFT trains Gemma 4 12B on [audio rows](agent-docs/models/gemma4.md#audio-rows) and
+  dense models with LoRA under tensor parallelism. Teacher distillation compares two tokenizers entry by entry where
+  they agree, the nvfp4 export can carry calibrated input scales, and Mistral Small 4 trains from its FP8 release
+  without a conversion. Environment GRPO no longer loses episodes to an HTTP 400 on Mistral templates
+  ([release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.2)).
 - **2026-12-20 — Halo Competition.** The competition ran Dec 1–13 across 24 tracks and offered $250k in cash prizes,
   with more than 1,500 submissions ([see the winners](https://whitecircle.com/halo/competition/submissions?winners=1)).
   The [`competition`](https://github.com/whitecircle/halo/tree/competition) branch contains the code participants
@@ -111,9 +116,9 @@ docker pull public.ecr.aws/whitecircle/halo:blackwell
 docker pull public.ecr.aws/whitecircle/halo:hopper
 ```
 
-You can pin the release with the versioned tags (`:blackwell-1.3.1`, `:hopper-1.3.1`). There is no `latest` tag
+You can pin the release with the versioned tags (`:blackwell-1.3.2`, `:hopper-1.3.2`). There is no `latest` tag
 since the images are architecture specific. The RL inference images are published alongside them (`:vllm-0.32.0`,
-`:sglang-0.5.22`) and are pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`. Inkling 2 is served from its
+`:sglang-0.5.22`) and are pinned as `:vllm-0.32.0-1.3.2` and `:sglang-0.5.22-1.3.2`. Inkling 2 is served from its
 own vLLM image. The [Registry](agent-docs/infrastructure/docker.md#registry) page has the image tag and pin and the
 [Inkling 2](agent-docs/models/inkling2.md#rollouts) page has the commands to serve and train with it.
 

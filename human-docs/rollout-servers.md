@@ -18,7 +18,7 @@ its 120 s deadline, because NCCL requires a different device for every member of
 Build the image from `Dockerfile.vllm`, or pull it:
 
 ```bash
-make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1 and set VLLM_IMAGE to it
+make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.2 and set VLLM_IMAGE to it
 
 VLLM_MODEL=Qwen/Qwen3-30B-A3B VLLM_CUDA_DEVICES=6,7 VLLM_TP=2 \
     docker compose -f docker-compose.vllm.yml up -d vllm-server
@@ -106,7 +106,7 @@ Async GRPO can use SGLang with `rollout_backend: sglang`. Online GRPO is
 vLLM-only.
 
 ```bash
-make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22-1.3.1 and set SGLANG_IMAGE to it
+make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22-1.3.2 and set SGLANG_IMAGE to it
 SGLANG_MODEL=Qwen/Qwen3-30B-A3B SGLANG_MODEL_DIR=/path/to/checkpoints SGLANG_CUDA_DEVICES=7 \
     docker compose -f docker-compose.sglang.yml up -d
 ```
@@ -216,8 +216,9 @@ If you're running LoRA on SGLang, you can choose to sync only the adapter. Set
 loads the small adapter after each step without pausing the server. You must set `SGLANG_LORA_MAX_RANK`
 to at least `lora_r` when launching the server.
 
-On vLLM, only Inkling 2 (not Inkling-2-Mini) can be served this way, and only from
-`halo:vllm-0.34.0rc1.dev1133`. You must also set `rollout_adapter_dir`, and there is no base push.
+On vLLM, only Inkling-2-Small and Inkling-2-Mini can be served this way, and only from
+`halo:vllm-0.34.0rc1.dev1133`. You must also set `rollout_adapter_dir`. Both models keep their launch
+weights, so there is no base push. Mini takes attention adapters only.
 
 If you have several live runs at the same time, you must use separate servers and a separate
 `rollout_adapter_dir` for each, because the first sync of a run unloads all `halo-adapter-*` versions

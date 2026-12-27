@@ -141,7 +141,8 @@ rollout_server_configs:
   field, because it talks to one server.
 - If you set `rollout_adapter_sync: true` (LoRA), only the adapter is sent, and nothing is paused. A round in
   flight finishes with the adapter version it started with, but rounds drawn later use the newest version.
-  SGLang takes one base push first. vLLM serves it for Inkling 2 with `rollout_adapter_dir` and takes no push
+  SGLang takes one base push first. For Inkling-2-Small and Inkling-2-Mini, vLLM keeps the base it was
+  launched with and loads each adapter from `rollout_adapter_dir`
   ([Adapter sync](../../infrastructure/rollout-servers.md#adapter-sync)).
 - Every push pauses all servers at the same time. Rounds in flight wait for the push to complete, and then
   resume under the new weights with the tokens they already have (vLLM freezes them, SGLang requeues them).
@@ -170,10 +171,18 @@ A checkpoint stores the submitted-but-untrained rounds of each rank, oldest firs
 
 The same file also stores the run's halting counters, so if you resume at a different world size, or from a checkpoint that has no such file, their patience starts over from zero, and the log says so.
 
-- By default, every save is on a generation boundary, since `steps_per_generation` equals the accumulation steps. Such a save resumes on the batches that an uninterrupted run would train on. A save inside a round that feeds several optimizer steps resumes on the same micro-step of it, on the first round that the resumed run collects. Without prefetch, this is a new rollout of the same prompts, and with prefetch, it is the oldest resubmitted round ([Data loading](../../parallelism/data-loading.md#per-trainer-sampling)). With prefetch, the resumed run also submits the batch it starts on, and this batch's prompts are already in the newest resubmitted round, so those prompts are trained on twice.
+By default, every save is on the boundary of a generation round, since `steps_per_generation` equals `gradient_accumulation_steps` and `num_iterations` is 1.
+
+A save inside a round also stores the scored micro-batches of each rank in training order, even if prefetch is off. The micro-batches keep their old log-probabilities, importance ratios, replay routing and optimizer skip decision. The resumed run finishes that round before it takes a pending one. The servers still sample the pending prompts again, so later completions can differ. Saves at a round boundary don't store these micro-batches.
+
+Routing replay adds 2 bytes per recorded token per layer per selected expert. For 16 rows with 32,768 recorded tokens each, 48 layers and 8 experts per token, the routing data alone adds 384 MiB per rank.
+
+- With `ignore_data_skip`, the loader starts the epoch over. Halo discards the stored micro-batches of the active round, but keeps the pending prompts.
+- All ranks drop the stored micro-batches, with a warning, if one rank lacks them, or if their [position](../../parallelism/data-loading.md#per-trainer-sampling) or optimizer step differs. To reuse them, keep `steps_per_generation`, `num_iterations`, `gradient_accumulation_steps`, `beta`, `routing_replay` and `skip_update_masked_frac` unchanged.
+- If you resume inside a round without stored micro-batches, the offset inside the round is applied to the first round that the resumed run collects. With prefetch, this can skip rows and repeat prompts.
 - If you resume with a smaller `prefetch_depth`, the oldest rounds that fit in the new depth are resubmitted, and a warning is logged. The newer rounds are not trained on. If you resume with a larger `prefetch_depth`, the run starts with cold rounds until the pipeline is full.
 - The resumed run starts with cold rounds if there is no file for this world size, or if the file was drawn for a different group size, round size or DP slice. Those batches are skipped, and the next batches are trained on twice.
-- Under TP or ETP, only the leader of each group does the prefetching. A follower's file has no rounds in it, and on resume it is given none to resubmit, even if the file in the checkpoint had some.
+- Under TP or ETP, only the leader of each group submits prompts. The followers still restore their own scored micro-batches.
 - The resume raises if a file is present on only some ranks (a non-shared filesystem under a different rank-to-node placement, or a torn copy). Resume with the same placement you saved with, or delete the `prefetch_pending-*` files for cold rounds. That also resets the halting counters in the files.
 
 ![One rollout server (compose default, prefetch unset): the push pauses the engine, so step time is sync + round + update](../../assets/diagrams/environmental_grpo_single_server.png)

@@ -45,7 +45,10 @@ restores the weights, so resume through it, not through a model you built yourse
 | Situation | What happens |
 | --- | --- |
 | Same topology fingerprint: world size, every parallel size, the layout knobs, the optimizer class | exact resume: weights, optimizer state, LR schedule and step |
-| A different fingerprint, or a save with `save_only_model: true` | warm restart: weights and LR schedule, fresh optimizer moments |
+| Another world size, HSDP, TP or CP layout, without EP, ETP or PP in either run | the optimizer state is remapped: weights, optimizer state, LR schedule and step |
+| The same change from a checkpoint of an earlier release | warm restart, since that save did not record what each shard holds. A save too old to carry a topology fingerprint raises unless the world size changed |
+| A sharded checkpoint on one GPU without FSDP2, or under DDP | raises: that run cannot read per-rank optimizer shards |
+| Any other difference in the fingerprint, or a save with `save_only_model: true` | warm restart: weights and LR schedule, fresh optimizer moments |
 | The optimizer restore fails (a truncated shard, a CUDA OOM, the optimizer half of an interrupted save) | every rank stops, naming the cause; `allow_optimizer_warm_restart: true` accepts fresh moments |
 | `resume_from_checkpoint: true` and a step directory lacks `trainer_state.json` (written last) | that save never completed: it moves to `output_dir/_incomplete_checkpoints/` and the newest complete one resumes |
 | An explicit path to an incomplete directory, or an `output_dir` whose step directories are all incomplete | raises |
@@ -205,14 +208,17 @@ Upload the checkpoint directory (or a converted copy), not the whole `output_dir
 training state, because it would be public with the weights:
 
 - `trainer_state.json` and `scheduler.pt`;
+- `training_args.bin` (a full fine-tune on one GPU, or a run under `accelerate launch`): the pickled
+  training arguments, with your paths and any `hub_token` you set;
 - `optimizer*` and `rng_state*`, unless the run set `save_only_model: true`;
 - `router_balancing_biases.pt` (bias balancing);
 - `moe_expert_token_counts.json` (MoE runs that log expert load or balance
   with a bias);
 - `reference_logps.pt` (DPO/KTO `precompute_ref_log_probs`, or offline GRPO full
   fine-tuning at `kl_beta > 0`);
-- `prefetch_pending-*.pt` (async GRPO, on every rank): with prefetch on, the
-  drawn but untrained prompts, answers included;
+- `prefetch_pending-*.pt` (async GRPO, on every rank): a mid-round save includes the scored prompts
+  and completions even with prefetch off. With prefetch on, the file also holds pending prompts and
+  their answers;
 - `resume_adapter/` and `resume_adapter.json` (`merge_expert_lora_on_save` or
   embedding LoRA).
 

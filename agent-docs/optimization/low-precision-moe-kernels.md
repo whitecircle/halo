@@ -139,6 +139,65 @@ Simulated mxfp4 is 0.99× bf16 for a whole step on gpt-oss-20b at batch 4, 0.94�
 
 The simulated path is for checking that a run converges, not for production runs. Run a few hundred steps to confirm that the loss tracks bf16. If it is bf16 throughput you want, leave low precision off (`lowp_precision: bf16`).
 
+## Activation precision
+
+`lowp_activation_precision` picks the simulated GEMMs' activation operand, beside the weight format `lowp_precision`
+picks. The weight path, its cache and the export do not change with it.
+
+| `lowp_activation_precision` | Activations | `fp8` | `fp4` | `mxfp4` |
+|---|---|---|---|---|
+| `match` (default) | the weight's own format | W8A8 | W4A4 | W4A4 |
+| `bf16` | unquantized | W8A16 | W4A16 | W4A16 |
+| `fp8` | e4m3, one power-of-two scale per 1×128 block along K | refused | W4A8 | W4A8 |
+
+Train the numerics the model is served with. On Hopper, vLLM serves both fp4 compressed-tensors exports weight-only
+(nvfp4 as `NVFP4A16`, mxfp4 through Marlin), so `bf16` trains exactly the served forward, while `match` spends capacity
+on activation noise the server never applies. `fp8` trains what native DeepGEMM's mxfp4 kernel computes, an fp8
+activation against the fp4 weight.
+
+Measured on LFM2.5-8B-A1B: SFT at EP2 to 16.5M tokens (504 steps), three seeds per arm, 8× H200, each run exported as
+compressed-tensors and scored through vLLM 0.32.0 (weight-only on Hopper) on 256 held-out UltraChat rows. The served
+gap to the same seed's bf16 run, in mnat per assistant token, mean of the three seeds:
+
+| Training | nvfp4 | mxfp4 |
+|---|---|---|
+| bf16, then the export (PTQ) | +5.26 | +8.31 |
+| `match` (W4A4) | +4.25 | +7.08 |
+| `bf16` (W4A16) | +3.85 | +5.51 |
+| `fp8` (W4A8), served weight-only | | +5.65 |
+
+`bf16` serves better than `match` on every seed, by 0.1 to 0.7 mnat in nvfp4 and 1.4 to 1.8 mnat in mxfp4, with a paired
+standard error of about 0.3 mnat per gap. The bf16 runs themselves spread 1.4 mnat across seeds, and only the mxfp4 gain
+reaches that, on two seeds of three. In each run's own forward the `bf16` runs sit 3.7 (nvfp4) and 5.7 (mxfp4) mnat above
+bf16, against 9.3 and 21.1 for `match`: the served gap of a `bf16` run is the gap it trained at.
+
+The `fp8` cast is DeepGEMM's: each 1×128 block scales by `2^ceil(log2(max(amax, 1e-4) / 448))`, built from the exponent
+bits of the rounded quotient as the native path's `cast_rows_to_fp8` builds it (`halo/kernels/lowp/activation.py`). It
+is not mxfp8's cast: mxfp8 blocks by 32 and floors a block's amax at the smallest fp32 normal, so the two differ on
+every near-zero block. `tests/gpu/kernels/test_lowp_activation_precision.py` holds it bit for bit to
+`cast_rows_to_fp8`, and to DeepGEMM's own `per_token_cast_to_fp8` where `deep_gemm` imports. Under `fp8` every
+converted contraction must split into 128s, checked at load beside the weight's own block check.
+
+`fp8` beside `lowp_precision: fp8` is refused, since it would only move mxfp8's activation blocks from 1×32 to 1×128.
+`bf16` under `lowp_backend: native` is refused, since the native kernels cast the activations themselves. On DeepGEMM
+(`moe_backend: deepep`) the native path takes `match` or `fp8`, which run the same 1×128 fp8 cast, `match` alone under
+`lowp_precision: fp8`. Under `moe_backend: mok` the native path runs MoK's MXFP8 kernels, 1×32 blocks on both operands,
+and MoK takes no other low precision on the experts, so `match` is the only mode there and means that MXFP8 cast.
+
+Every save of a low-precision run writes `lowp_training.json` with every `lowp_*` setting: `lowp_precision`,
+`lowp_backend`, `lowp_backward_precision`, `lowp_activation_precision`, `lowp_apply_dense_mlp`, `lowp_apply_moe_experts`,
+`lowp_keep_first_blocks` and `lowp_keep_last_blocks`, and the run's `moe_backend`, which picks DeepGEMM's or MoK's
+native kernels. A resume under other values is refused before the model loads
+(the training scripts check as they resolve the resume), and the trainer checks again before it
+restores the checkpoint, since the resume would go on training a different function under the restored optimizer
+state. A change of `moe_backend` is refused only between two native runs, as a simulated run computes the same function
+on either. A checkpoint without the file (a bf16 run, or one
+saved before the record existed) resumes as it is. `quantize_to_lowp.py` refuses an export whose scope flags
+disagree with the record, and copies its `activation_precision`, `backend` and `moe_backend` into the manifest's `scope`
+([QAT → low-precision inference](#qat--low-precision-inference)). A model merge, an adapter merge
+(`merge_peft_adapters.py`) and a vocabulary patch drop the record with the resume state, as their output is not the
+weights it describes.
+
 ## DeepGEMM: the native fp8/fp4 path
 
 Native fp8/mxfp4 uses the Blackwell grouped block-scaled kernels from **DeepGEMM** ([deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM)), DeepSeek's GEMM library, through `halo/kernels/lowp/deepgemm.py`. A fixed-layout grouped kernel rebuilds the per-expert layout on the host every call. DeepGEMM instead resolves the expert for each row on the device, using a single int32 `m_indices[M]` in the tile scheduler, and launches one JIT-compiled kernel, which is cached to disk.
@@ -299,10 +358,20 @@ python scripts/after_training/quantize_to_lowp.py \
     --format mxfp8            # or mxfp4 / nvfp4
 ```
 
-The **scope** of the run must be passed in again, since the weights do not carry it. The flags
-`--lowp_apply_dense_mlp`, `--lowp_apply_moe_experts`, `--lowp_keep_first_blocks` and
-`--lowp_keep_last_blocks` are the four config fields verbatim, at the config's default values, and the
-boolean flags can be disabled with their `--no-` form. A negative window is refused, as in training.
+Pass the **scope** of the run in again. The flags `--lowp_apply_dense_mlp`, `--lowp_apply_moe_experts`,
+`--lowp_keep_first_blocks` and `--lowp_keep_last_blocks` are the four config fields verbatim, at the config's
+default values, and the boolean flags can be disabled with their `--no-` form. A negative window is refused, as
+in training.
+
+A run that trained in low precision saves its precision, scope and backend in `lowp_training.json`, beside its
+weights. If any of the four flags disagrees with that record, the export is refused before anything is written,
+because it would quantize other layers than training did. A checkpoint without the record is exported at the flags
+you give. That is the case for a bf16 run, for a run from before the record existed, and for the output of a merge
+or a vocabulary patch, which drops the record.
+
+The `scope` in the manifest carries the record's `activation_precision`, `backend` and `moe_backend`. The last one
+tells you whose kernel cast the activations under native `match`: DeepGEMM's fp8 1×128 under `deepep`, or MoK's
+MXFP8 1×32 under `mok`.
 
 Pass the precision flags of the run too, either `--bf16` or, if the run computed in fp32, `--no-bf16`. `--fp16` is refused, because training refuses `fp16: true` with a low `lowp_precision`.
 
@@ -372,7 +441,7 @@ For each quantized weight `<name>`, the export writes:
 - `<name>.weight_packed`, which is `float8_e4m3fn` for mxfp8 and `uint8` holding two `e2m1` nibbles per byte for fp4. Beside it are `<name>.weight_scale`, one scale per block, and `<name>.weight_shape`, the original shape, which is needed because packing the fp4 data halves the contraction axis.
 - `<name>.weight_global_scale`, only for nvfp4. It follows the compressed-tensors convention. It has shape `[1]` and holds `E4M3_MAX × E2M1_MAX / amax` rounded to a power of two, so that an element in the tensor is `code × weight_scale / weight_global_scale`. If a loader drops it, the tensor is read rescaled by up to `E4M3_MAX × E2M1_MAX`. If the weight is all zero, the file contains `1.0`, which is what compressed-tensors itself writes for such a tensor, and never the `+inf` that its amax would imply, which vLLM would propagate to every partition of a fused layer by taking the max. If a nonzero weight is too small for the scale to fit in fp32, the export refuses it.
 - The contraction axis is per weight. It is taken from the `weight_axes` map in `quantization_config.json`, because fused 3-D experts are different depending on the model family (gpt-oss contracts on axis 1, the others on the last axis). The single `contraction_axis` in the manifest is used only as a fallback for weights that are not in that map.
-- `quantization_config.json` carries a `scope` block recording what this export reproduced: `apply_dense_mlp`, `apply_moe_experts`, `keep_first_blocks` and `keep_last_blocks` (the `lowp_` prefix removed), and the resolved `kept_blocks` indices. Next to it are `compute_dtype` and `merged_adapter`. For `block_scaled`, the entire manifest is also written into the exported `config.json` under `quantization_config`. For compressed-tensors, `config.json` has compressed-tensors' own config and the manifest only lives in the sidecar file.
+- `quantization_config.json` carries a `scope` block recording what this export reproduced: `apply_dense_mlp`, `apply_moe_experts`, `keep_first_blocks` and `keep_last_blocks` (the `lowp_` prefix removed), and the resolved `kept_blocks` indices. The block also takes `activation_precision`, `backend` and `moe_backend` from the run's `lowp_training.json`, and each is `null` if there is no such file. Next to the block are `compute_dtype` and `merged_adapter`. For `block_scaled`, the entire manifest is also written into the exported `config.json` under `quantization_config`. For compressed-tensors, `config.json` has compressed-tensors' own config and the manifest only lives in the sidecar file.
 
 The dequantized weight is bit-for-bit the weight the simulated QAT forward used. You can read it with `halo.kernels.lowp.quantization.dequantize`, which is the reference reader (its nvfp4 `global_scale` is the reciprocal of the one stored in the export).
 
@@ -401,7 +470,7 @@ The default remains `block_scaled`, so that a checkpoint with such banks doesn't
 - vLLM applies a single quantization scheme to each fused layer, which is either a dense MLP's `gate_proj` and `up_proj`, or all three projections of an expert. If your `--include` or `--exclude` quantizes only part of a fused layer, the export refuses before it writes anything. A dense `down_proj` is not fused with anything.
 - vLLM merges `gate_proj` and `up_proj` (an expert's `w1` and `w3`) into a single layer, and can decode nvfp4 under one global scale for the merged layer. A dense `gate_up_proj` uses the largest stored divisor, and most MoE backends use the gate's. QAT quantizes each projection with its own power-of-two global scale, so it is possible that they differ. The export writes each pair under the larger of the two global scales, and steps down the `e4m3` block scales of the other projection by the same power of two. This is exact, unless a scale that has been stepped down falls below the smallest normal `e4m3` value (2^-6) and is rounded to a subnormal. In that case, a served weight moves by at most half a subnormal step times the `e2m1` max, or about 2e-6 of the largest weight in the layer, which is far inside nvfp4's own error. Those scales are written rounded, the largest change is logged before the write, and the export refuses only if that change passes the `--verify` tolerance.
 
-The layout targets vLLM 0.32.0, the release in `halo:vllm-0.32.0`. On Hopper its kernels for these formats run weight-only, so served logprobs track the quantized weights, not the QAT forward, whose activations are fake-quantized too. The CPU tier holds the written `quantization_config` to what that release's compressed-tensors serializes for each preset, recorded by `tests/common/compressed_tensors_presets.py` in the upstream image `Dockerfile.vllm` builds on. Once `Dockerfile.vllm` builds another vLLM release, that check fails until the record is taken again in that release's upstream image.
+The layout targets vLLM 0.32.0, the release in `halo:vllm-0.32.0`. On Hopper its kernels for these formats run weight-only, so served logprobs track the quantized weights, not the QAT forward, whose activations are fake-quantized too, unless the run trained with `lowp_activation_precision: bf16` ([Activation precision](#activation-precision)). The CPU tier holds the written `quantization_config` to what that release's compressed-tensors serializes for each preset, recorded by `tests/common/compressed_tensors_presets.py` in the upstream image `Dockerfile.vllm` builds on. Once `Dockerfile.vllm` builds another vLLM release, that check fails until the record is taken again in that release's upstream image.
 
 ### Calibrating nvfp4 input scales
 
@@ -414,9 +483,9 @@ torchrun --nproc_per_node=2 scripts/after_training/calibrate_lowp.py <calibratio
 
 The config is an SFT one. The tool builds the SFT trainer through `build_trainer` of `scripts/training/sft.py` and runs that trainer's evaluation loop over the rows, forward only. So the checkpoint, the dataset rendering, `max_length` and the parallelism layout are loaded the same way an SFT run of the config loads them, and a MoE is calibrated under the expert parallelism that trains it.
 
-The config has three fields that are the tool's own ([CalibrationArguments](../reference/configuration-reference.md#calibrationarguments)): `calibration_rows` is how many rows to draw from the tokenized train split, `calibration_seed` seeds the draw, and `calibration_baseline` names an earlier pass to report this one against. The result is written to `output_dir`.
+The tool's own fields are in [CalibrationArguments](../reference/configuration-reference.md#calibrationarguments): `calibration_rows` is how many rows to draw from the tokenized train split, `calibration_seed` seeds the draw, `calibration_baseline` names an earlier pass to report this one against, and the `calibration_gptq_*` fields set [GPTQ rounding](#gptq-rounding). The result is written to `output_dir`.
 
-- **Observed inputs.** With `lowp_precision: fp4`, this pass observes the input of all the modules in `lowp_computing_modules`, which is the roster that the `lowp_*` scope of your run produced. A converted dense projection is observed through a forward pre-hook. For an EP layer, the input to each projection in its grouped GEMM is handed over by the layer's `set_expert_input_observer`, and this happens before the fake-quant. The EP projections are named the way the layer stores its 3-D expert weights: `gate_proj`, `up_proj` and `down_proj`, or `gate_up_proj` and `down_proj` when they are fused. GptOss uses `gate_proj_gmm` and `up_proj_gmm` beside `down_proj`, whereas Nemotron-H uses `up_proj` and `down_proj`. The kernel warm-up is not observed, and the per-expert loop path refuses an observer. The forward that is run is the simulated W4A4 one, so the deeper layers are measured on the inputs they receive once the layers before them are quantized. With `lowp_precision: bf16`, the pass does not observe anything. It only scores.
+- **Observed inputs.** With `lowp_precision: fp4`, this pass observes the input of all the modules in `lowp_computing_modules`, which is the roster that the `lowp_*` scope of your run produced. A converted dense projection is observed through a forward pre-hook. For an EP layer, the input to each projection in its grouped GEMM is handed over by the layer's `set_expert_input_observer`, and this happens before the fake-quant. The EP projections are named the way the layer stores its 3-D expert weights: `gate_proj`, `up_proj` and `down_proj`, or `gate_up_proj` and `down_proj` when they are fused. GptOss uses `gate_proj_gmm` and `up_proj_gmm` beside `down_proj`, whereas Nemotron-H uses `up_proj` and `down_proj`. The kernel warm-up is not observed, and the per-expert loop path refuses an observer. The forward that is run is the simulated W4A4 one, so the deeper layers are measured on the inputs they receive once the layers before them are quantized. With `lowp_precision: bf16`, no input range is recorded. The pass scores, and with `calibration_gptq_format` it also takes each in-scope weight's Hessian from that forward ([GPTQ rounding](#gptq-rounding)).
 - **Statistics.** For each site, this pass records the largest absolute input and the number of tokens that reached it. For a dense projection, which is identified by its module name, there is a single value of each, and for an EP layer's `<layer>.<projection>` there is one of each per expert, in global expert order. Each rank fills in the values for its own experts, then one MAX and one SUM reduction are done across the ranks to get the totals. A NaN goes into the MAX as inf, so the non-finite refusal sees it no matter which rank it was on. All ranks derive the scales from the totals, so if a site is refused, all ranks raise.
 - **Scale.** The `input_global_scale` is stored in the same way as the `weight_global_scale` in the export, as the reciprocal of `nvfp4_global_scale(amax)`, which is a power of two. With this scale, a block is quantized exactly the same as it would be under the scale the simulated forward would use itself, because the two scales differ by a power of two, which is absorbed by the `e4m3` scale of the block. There are two exceptions: if an input is more than `E4M3_MAX × E2M1_MAX` times that divisor, which is at least the calibrated abs-max, then it is clipped, and if a block is so far under the calibrated abs-max that its `e4m3` scale becomes subnormal, then it loses precision.
 - **Unreached experts.** If an expert does not receive any rows, or only receives zeros, then its scale is the same as that of the expert with the largest abs-max in its projection, and never `1.0`, which would correspond to an abs-max of 2,688. The manifest reports how many experts were in this state, per site, and the pass warns you with the total. If there is a projection where no expert received a non-zero input, or if its abs-max is non-finite, then it is refused and no files are written.
@@ -424,6 +493,7 @@ The config has three fields that are the tool's own ([CalibrationArguments](../r
 - **Refused before any load:**
     - The MX precisions, which use a scale per block for their inputs at run time.
     - A non-default `lowp_backend` under fp4.
+    - A non-default `lowp_activation_precision`, whose `bf16` or `fp8` forward is not the W4A4 one the scales are written for.
     - Tensor, context, expert-tensor and pipeline parallelism, `init_from_scratch`, `use_peft` (merge the adapter first) and `token_sources`.
     - Any padding. That is `per_device_eval_batch_size` above 1 without `padding_free`, or any `pad_to_multiple_of`, which is refused next to `padding_free` by the collator. The padded positions go through every observed GEMM, so the statistics would reflect how the rows are padded and batched.
     - `generate_eval_examples`. The generated tokens would be observed, along with the rows.
@@ -463,7 +533,7 @@ python scripts/after_training/quantize_to_lowp.py \
 - **The config** is what compressed-tensors writes for its NVFP4 preset: `input_activations` with `dynamic: "local"` (block scales at run time, under the static global one) and `observer: "static_minmax"`. The preset is recorded by `tests/common/compressed_tensors_presets.py`, which also records the other presets. `quantization_config.json` records the pass under `input_scales` (`dir`, `model`, `rows`, `seed`, `tokens`, `fingerprint`, `eval_loss`), or `null` if the export is weight-only.
 - **Refused before any write:**
     - `--calibration` with mxfp8 or mxfp4, which use per-block scales for activations at run time, with Halo's own `block_scaled` layout, which no engine reads, or with `--dequantized`, which is scored with bf16 activations.
-    - A checkpoint that holds an [MTP head](mtp-heads.md) (a release, one from a bf16 run that trained a head, or the output of `reattach_vision_tower.py`). The error names the head before the calibration is read. No pass observes the head, since an fp4 run doesn't build one and a forward without one doesn't run its stored weights. You can't exclude a head stored under `mtp.*` (Qwen3.5, Qwen3-Next) with `--exclude`, because the targets that name the trunk's projections also match the head's modules. So its checkpoint is exported weight-only, which quantizes the head with the trunk. A head stored as decoder layers past the trunk (GLM-4 MoE Lite) can be excluded by passing its layers to `--exclude`. They are then left in bf16, next to a calibrated trunk.
+    - A checkpoint that holds an [MTP head](mtp-heads.md) (a release, one from a bf16 run that trained a head, or the output of `reattach_vision_tower.py`). The error names the head before the calibration is read. No pass observes the head, since an fp4 run doesn't build one and a forward without one doesn't run its stored weights. Without a keep window, you can't exclude a head stored under `mtp.*` (Qwen3.5, Qwen3-Next) with `--exclude`, because the targets that name the trunk's projections also match the head's modules. So its checkpoint is exported weight-only, which quantizes the head with the trunk. Under a `lowp_keep_*` window that holds the head's index in bf16, the targets no longer reach the head, and you get the calibrated export by adding `mtp\.` to `--exclude`. A head stored as decoder layers past the trunk (GLM-4 MoE Lite) can be excluded by adding its layers to `--exclude`. They are then left in bf16, next to a calibrated trunk. The refusal prints the whole value to pass, since `--exclude` replaces the default.
     - A directory that came out of a scoring-only pass, or out of a pass over a different format or a different `lowp_*` scope than the export restates.
     - A module that the export quantizes, but that no site of its kind covers, or a site that no module of the export reads, or an expert site whose number of experts doesn't match the checkpoint's. In all three cases the pass observed a different model or scope. If the scope covers a module, but `--include` or `--exclude` keeps it in high precision, the export counts that as reading its site, and doesn't give it a scale. vLLM uses `torch.empty` to allocate its input scales, and only fills in the scales that are in the checkpoint. If a scale were missing, it would be loaded as uninitialized memory, without an error.
 
@@ -485,6 +555,44 @@ The default kernels serve the W4A4 export the same way they serve the A16 one. U
 
 The emulation MoE backend refuses the A16 scheme, so its W4A4 row is set against Humming's A16, which computes differently. These are bf16 releases that were quantized after training, not QAT checkpoints.
 
+#### GPTQ rounding
+
+Round-to-nearest picks each weight's code alone. GPTQ ([arXiv:2210.17323](https://arxiv.org/abs/2210.17323)) picks a projection's codes column by column along the contraction axis and spreads each column's rounding error over the columns after it, weighted by the Hessian `sum x^T x` of the inputs that projection receives, so the layer's output over those inputs moves less. The block scales and the stored layout stay the format's own. The weights are then no longer the round-to-nearest ones a QAT forward quantized, so this is for quantizing a checkpoint after training, not for reproducing a QAT run.
+
+```bash
+# 1. The Hessians and the codes (lowp_precision: bf16, calibration_gptq_format: nvfp4 or mxfp4)
+torchrun --nproc_per_node=8 scripts/after_training/calibrate_lowp.py <gptq>.yaml
+# 2. The export from those codes
+python scripts/after_training/quantize_to_lowp.py \
+    --input_dir <checkpoint> --output_dir <checkpoint>-nvfp4-gptq \
+    --format nvfp4 --export_format compressed-tensors --rounding gptq --gptq_calibration <gptq-output_dir>
+```
+
+- **The pass.** `calibration_gptq_format` runs under `lowp_precision: bf16` only, so the Hessians are the bf16 model's. The weights rounded are those the `lowp_*` scope quantizes, read off the loaded model as the training conversion reads them: each EP layer under `lowp_apply_moe_experts`, and each dense MLP and shared-expert `nn.Linear` under `lowp_apply_dense_mlp`, outside the kept blocks. An EP layer's inputs come through `set_expert_input_observer`, a dense MLP's through a forward pre-hook on its gate and its down projection. Gate and up read one input, so they share a Hessian, and nvfp4 writes them under the larger of their two global scales, as the compressed-tensors export writes a merged layer, so a gate and up pair's nvfp4 codes export to compressed-tensors only. A family whose checkpoints store their experts only as fused banks (Gemma 4, GPT-OSS, Inkling, Inkling 2 and its loop variant, Mistral 4, Muse Spark, Step-3.7, Zaya) is refused before the forward: both export layouts read codes one expert's rows at a time, and `unfuse_moe_experts.py` does not split these families.
+- **The rounding.** Columns in order, 1% of the Hessian's mean diagonal added before the Cholesky (tenfold more while it fails), the rest of the weight updated every 128 columns. Each block's scale comes from the weights as updated when GPTQ reaches the block's first column. An input column no row reached keeps its weights to nearest. Under a diagonal Hessian GPTQ is round-to-nearest bit for bit.
+- **Where it runs.** An expert is rounded on the one rank that holds it and receives all its tokens, so a MoE pass needs `expert_parallel_size` equal to the world size. A dense projection's Hessian is summed across the ranks and its weight gathered, and the ranks take the dense projections in turn. An expert that received fewer than [`calibration_gptq_min_tokens`](../reference/configuration-reference.md#calibrationarguments) tokens is left out and rounded to nearest by the export. Every rank writes its codes into `output_dir`, so a pass across nodes needs a filesystem they all share.
+- **Memory.** Each rounded input keeps a `columns x columns` fp32 Hessian per local expert for the whole pass: 109.5 GiB over Qwen3-30B-A3B's 6,144 expert-layers, 13.7 GiB a rank at expert parallelism 8. A rank whose Hessians would pass [`calibration_gptq_budget_gib`](../reference/configuration-reference.md#calibrationarguments) is refused before the forward, on every rank. Qwen3-235B-A22B's take about 858 GiB, 107 GiB a rank at expert parallelism 8, so it is refused; a pass per block of layers is not built. A dense projection's Hessian sits on every rank, so a dense model's share is set by its config at any rank count: Qwen3-8B's take 22.5 GiB a rank, just under the default.
+- **Files.** Each rank writes the codes it rounded to `lowp_gptq/rank-<rank>-of-<world>.safetensors`: per site (a dense module by name, an EP layer's projection as `<layer>.<weight_attr>`) `weight_packed`, `weight_scale`, nvfp4's `weight_global_scale`, the global `experts` it holds and a `weight_sha256` per partition, the digest of the compute-dtype weight it was rounded from. No rank gathers another's experts, and the export reads the files directly. They take about one export's size, 15.2 GB for Qwen3-30B-A3B in mxfp4 and 16.1 GB in nvfp4. `lowp_calibration.json` gains a `gptq` section: `format`, `compute_dtype`, `min_tokens`, `damping`, `lazy_columns`, the `files`, per site its `kind`, `groups`, `rows`, `columns`, `partitions` and `rounded` and `starved` counts, the `clips` (elements whose rounding saturated at e2m1's largest magnitude) of `elements`, `starved_expert_layers` of `expert_layers`, `hessian_gib` on the busiest rank, `forward_seconds`, `seconds` and `peak_gib`, the rounding's peak, which leaves out the forward's. The log repeats the clip and starved counts.
+- **Refused.** Before any load: `calibration_gptq_format` under any other `lowp_precision`, under `moe_backend: mok`, whose kernels compute the experts where no observer reads them, with `mtp_loss_weight` set, which builds an MTP head the export would keep to nearest and refuse the codes of, and across nodes with `DIST_OUTPUT_SHARED_FILESYSTEM=0`, where rank 0's directory would miss the other nodes' codes. Before the forward: a scope with nothing to round, an expert held by several ranks, a family whose grouped projections no export spells per expert (GPT-OSS's `*_gmm`), a contraction axis that is no multiple of the block, and Hessians past the budget. Before the rounding: an input no rank's forward reached at all, a dense projection's or every expert of an EP layer's.
+- **The export.** `--rounding gptq --gptq_calibration <dir>` writes each module from its codes in place of rounding it to nearest, mxfp4 and nvfp4 only. It reads the modules as `--calibration` does, under the names they load into: a dense one by that name and an expert's projection by its EP layer's site at its index, gate's rows then up's for a fused `gate_up_proj` site. Refused before any write: nvfp4 in Halo's own `block_scaled` layout where the export writes either half of a gate and up pair, the other half selected too or left out by `--include` / `--exclude`, as that layout gives each its own global scale (a pair left out whole writes no codes, and a gateless family such as Nemotron-H exports its up and down there, as compressed-tensors refuses gateless experts), codes of another format, `lowp_*` scope or compute dtype, a module no site of its kind covers, a site no module reads (a module the scope covers and `--include` or `--exclude` keep in high precision counts as reading its site, and keeps its weight), a site counting other experts, a rank file missing or of another pass, a fused 3-D bank, which the pass writes per expert, a weight whose sha256 differs from the one its codes were rounded from (one read of every covered weight), and an nvfp4 pair the pass wrote under another global scale than the export's merged layer. The shared-scale pre-pass plans each pair's scale and rounds no codes of a module the pass covers. `quantization_config.json` records the pass under `rounding` (`method`, `dir`, `rows`, `seed`, `tokens`, `fingerprint`, `min_tokens`, `rounded_modules`, `round_to_nearest_modules`, and `mtp_head_modules` where the checkpoint stores an MTP head; `{"method": "rtn"}` otherwise), and its note says the weights are GPTQ's. A stored [MTP head](mtp-heads.md) has no codes, as a GPTQ pass refuses `mtp_loss_weight`, the setting that builds one, so it keeps round-to-nearest and is counted in `round_to_nearest_modules`. `--dequantized` writes the rounded weights as a plain checkpoint for the loss report, and `--calibration` adds nvfp4's input scales from a separate fp4 pass for W4A4.
+
+The recipe that was measured calibrates on a mix of 4,096 conversations, shuffled with Python's `random.Random(0)`:
+
+- the first 2,048 rows of `HuggingFaceH4/ultrachat_200k`'s `train_sft`, as they are,
+- 1,024 of `openai/gsm8k`'s `main` train problems (the list shuffled, then the first 1,024), the user turn the question followed by `\nSolve step by step, then give the final answer as a number on the last line, after '####'.` and the assistant turn the dataset's answer,
+- 1,024 of `cais/mmlu`'s `all` validation and dev questions (shuffled on, the same way), the user turn `{question}\n\nA. {choice}\nB. …\nD. {choice}\n\nAnswer with only the letter of the correct option.` and the assistant turn the letter.
+
+The GSM8K and MMLU rows use the prompt wording those evals score with, so the mix leans toward their formats. Over 512 rows of it at seeds 0, 1 and 2, measured as KL(bf16 ‖ export) per scored token on 128 of 256 held-out UltraChat rows, weights only (bf16 activations), on 8x H200 ([issue #370](https://github.com/whitecircle/halo/issues/370)):
+
+| | round-to-nearest | GPTQ, three draws | cut |
+|---|---:|---:|---:|
+| Qwen3-0.6B mxfp4 | 116.5 mnat | 49.4 to 49.8 | 57% |
+| Qwen3-0.6B nvfp4 | 66.9 mnat | 29.7 to 30.4 | 55% |
+| Qwen3-30B-A3B-Instruct-2507 mxfp4 | 26.8 mnat | 16.5 to 16.6 | 38% |
+| Qwen3-30B-A3B-Instruct-2507 nvfp4 | 18.3 mnat | 10.7 to 11.0 | 41% |
+
+On the MoE, 95 to 99 of 6,144 expert-layers received fewer than 128 tokens and were rounded to nearest, and GSM8K and MMLU through vLLM did not separate GPTQ from round-to-nearest, a tie in the formats the pool calibrates on, so no held-out result. This pass and export reproduce draw 0 within 0.2 mnat (Qwen3-0.6B 49.8 and 30.2, Qwen3-30B-A3B 16.7 and 10.8). On Qwen3-30B-A3B at expert parallelism 8 the pass took 13.7 GiB of Hessians and 38.3 GiB at the rounding's peak a GPU, about 30 s of forward and 60 s of rounding, and wrote 15.2 GB (mxfp4) and 16.1 GB (nvfp4) of codes.
+
 ## Usage
 
 ```yaml
@@ -492,6 +600,7 @@ The emulation MoE backend refuses the A16 scheme, so its W4A4 row is set against
 lowp_precision: fp8            # bf16 (off) | fp8 (mxfp8) | fp4 (nvfp4, accurate) | mxfp4 (fast fp4)
 lowp_apply_dense_mlp: true     # dense MLP and shared-expert gate/up/down (attention, routers, embeds, norms stay bf16)
 lowp_apply_moe_experts: true   # MoE expert grouped GEMMs; needs EP layers (use_grouped_gemm: true)
+lowp_activation_precision: match  # match (W8A8/W4A4) | bf16 (weight-only, as a W4A16 server runs) | fp8 (W4A8, fp4 modes)
 lowp_keep_first_blocks: 0      # keep the first/last N blocks bf16 (NVFP4 recipe — precision-sensitive ends)
 lowp_keep_last_blocks: 0
 ```

@@ -10,17 +10,18 @@ and 8 bits, and Halo trains LoRA on them.
 
 See the Inkling-2-Small and Inkling-2-Mini rows of the
 [Supported Matrix](../supported-matrix.md#model-families) for the modes, and
-[Rollout engines](../supported-matrix.md#rollout-engines) for online RL, which runs for Small on vLLM only.
+[Rollout engines](../supported-matrix.md#rollout-engines) for online RL. Both models run environment GRPO on vLLM only.
 
 - **Checkpoints:** `thinkingmachines/Inkling-2-Small` and `thinkingmachines/Inkling-2-Mini`.
-- **GPUs:** Mini is sized for one 96 GB card, with rows of up to 8,192 tokens. Small takes four B300s for SFT, 96
-  experts per GPU, or four for GRPO: two train with 192 experts each and two serve.
+- **GPUs:** Mini's SFT recipe targets one 96 GB card, with rows of up to 8,192 tokens. For GRPO, Mini uses one GPU
+  to train and one to serve by default. Small takes four B300s for SFT, 96 experts per GPU, or four for GRPO:
+  two train with 192 experts each and two serve.
 - **Disk:** 394 GB for Small, 20 GB for Mini.
-- **What ran:** on the releases, the Mini recipe ran for 4 steps on one B300 and peaked at 70.75 GiB. No 96 GB card
-  has run it, but rows of up to 12,800 tokens fit on a B300 capped at 94 GiB. Attention and expert LoRA on Small
-  trained for 150 SFT steps at EP4 on four B300s. Both GRPO recipes ran 16 rounds on four B300s, and five rounds of
-  each carried a gradient. Mini also ran three steps on two B300s at EP2 with the experts kept packed. The memory of
-  the SFT command for Small below is computed.
+- **What ran:** Mini SFT ran for 4 steps on one B300 and peaked at 70.75 GiB. No 96 GB card has run it, but
+  rows of up to 12,800 tokens fit on a B300 capped at 94 GiB. Attention and expert LoRA on Small
+  trained for 150 SFT steps at EP4 on four B300s. Both Small GRPO recipes ran 16 rounds on four B300s, and five
+  rounds of each carried a gradient. Mini also ran three SFT steps on two B300s at EP2 with the experts kept packed.
+  The memory of the SFT command for Small below is computed.
 
 ## Recipes
 
@@ -74,36 +75,46 @@ To adapt the experts as well, add `--lora_target_modules=o_proj.linear,gate_up_p
 
 ### GRPO
 
-This is an environment GRPO run, which trains a LoRA on Small. The server loads the release once and, after
+This is an environment GRPO run, which trains a LoRA on Small or Mini. The server loads the release once and, after
 each step, the trainer writes an adapter to disk that the server picks up.
 
-The server image is separate from the trainer image. It is `halo:vllm-0.34.0rc1.dev1133`, which only serves
-Inkling 2. The make targets start the containers themselves, so you run them from the root of the repo, on the
-host, with `HALO_SCRATCH` exported and your `.env` in place:
+The server image is separate from the trainer image. Both models use `halo:vllm-0.34.0rc1.dev1133`. The make
+targets start the containers themselves, so you run them from the root of the repo, on the host, with
+`HALO_SCRATCH` exported and your `.env` in place:
 
 ```bash
-make build-vllm-inkling2   # build the server image
+make build-vllm-inkling2   # build the shared server image
+```
+
+Then use the two commands for your model. Wait for the server to answer at `/health` before you start
+training. Small took about eight minutes to load.
+
+Both commands also use the training image, `halo:blackwell` by default. If you're on a Hopper host, or you
+pulled the image under its full name, pass `IMAGE=<your training image>`.
+
+```bash
+make up-vllm-inkling2-mini   # serve Mini on GPU 1
+make train-inkling2-mini EXTRA="--output_dir=$HALO_SCRATCH/checkpoints/inkling-2-mini-grpo"   # train on GPU 0
+```
+
+```bash
 make up-vllm-inkling2      # serve Small on GPUs 2,3
 make train-inkling2 EXTRA="--output_dir=$HALO_SCRATCH/checkpoints/inkling-2-small-grpo"   # train on GPUs 0,1
 ```
 
-The server took about eight minutes to come up, and `make train-inkling2` stops with an error until it
-answers.
+The recipes are in `examples/grpo/environmental/inkling2/vllm/`. They use closed-book exam questions from
+WebInstruct-verified, with up to two turns per episode:
 
-The last two targets also use the training image, `halo:blackwell` by default. If you're on a Hopper host, or
-you pulled the image under its full name, pass `IMAGE=<your training image>`.
-
-The recipes are in `examples/grpo/environmental/inkling2/vllm/`. Both run closed-book exam questions from
-WebInstruct-verified, with two turns per episode:
-
-- `inkling2-small-exam-qa-attention-lora-ep2.yaml`, the default, adapts the attention at rank 16. The trainer peaked
-  at 234.4 GiB on a B300.
+- `inkling2-mini-exam-qa-attention-lora.yaml` trains attention LoRA at EP1 with frozen bf16 experts.
+- `inkling2-small-exam-qa-attention-lora-ep2.yaml`, the default for Small, adapts the attention at rank 16. The
+  trainer peaked at 234.4 GiB on a B300.
 - `inkling2-small-exam-qa-expert-lora-ep2.yaml` adapts the attention output and the experts at rank 8, and peaked at
   250.4 GiB. Pass `INKLING2_LORA=expert` to both `up-vllm-inkling2` and `train-inkling2`. The server's expert LoRA
   kernels need a Blackwell GPU.
 
-To train on your own task, copy a recipe, edit its `dataset`, `environment_type` and `rewards`, and launch it with
-`make train-inkling2 INKLING2_CONFIG=<your copy>`. For a second server on the same host, see
+To train on your own task, copy a recipe and edit its `dataset`, `environment_type` and `rewards`. Pass
+`INKLING2_CONFIG=<your copy>` to `make train-inkling2-mini` for Mini or `make train-inkling2` for Small.
+For a second server on the same host, see
 [Rollouts](../../agent-docs/models/inkling2.md#rollouts) ↗.
 
 ## Settings that matter
@@ -116,7 +127,7 @@ To train on your own task, copy a recipe, edit its `dataset`, `environment_type`
 - **Balancing.** Keep `moe_balancing: none`, because the experts are frozen.
 - **Packing.** You don't need any extra flag for `packing: true`, because Halo keeps each document's attention
   and convolutions separate from the others'. `padding_free` is refused.
-- **GRPO row length.** Keep `max_train_row_tokens` at half of `packed_microbatch_tokens`, or lower. A trainer
+- **GRPO row length on Small.** Keep `max_train_row_tokens` at half of `packed_microbatch_tokens`, or lower. A trainer
   GPU holds 181.8 GiB before the first step at EP2. The caps ensure that all micro-batches fit in the
   remaining memory.
 - **Thinking caps.** If you cap thinking tokens, keep `rollout_reasoning_end_token: "<|end_message|>"`.
@@ -140,7 +151,7 @@ To train on your own task, copy a recipe, edit its `dataset`, `environment_type`
 - There is no training of the MTP head. transformers does not build the draft layers of the release, so
   `mtp_loss_weight` is refused.
 - Only adapter sync on vLLM has been validated, so online GRPO, full weight pushes and SGLang are refused.
-- Mini has no GRPO against a server, because no engine has served its adapters.
+- Mini's vLLM server accepts attention adapters only.
 
 ## Export and serve
 
@@ -155,7 +166,8 @@ halo run merge-peft-adapters \
   --output_dir /data/models/inkling-2-mini-merged
 ```
 
-No rollout engine has served Mini, so this page has no server command for it.
+During GRPO, vLLM loads Mini's attention adapters from the trainer. Loading a saved Mini adapter into vLLM after
+converting it with `export-engine-adapter` has not been tested.
 
 For Small, the server loads the adapter beside the release. Convert it to the names vLLM reads:
 

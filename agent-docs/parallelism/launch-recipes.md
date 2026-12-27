@@ -146,14 +146,14 @@ Because EP all-to-all traffic goes over NVLink within a node, a marginal lane si
 throughput, or hangs the run.
 
 You can check the health of your links using `scripts/profiling/nvlink_health.py`. This script reads
-`nvidia-smi` counters. It does not allocate any GPU, so it is safe to run next to a live job. It
-distinguishes between hard faults and FEC-absorbed churn, and returns a non-zero exit code if any link is
-unhealthy or down.
+`nvidia-smi` counters. It does not allocate any GPU, so it is safe to run next to a live job. It returns a
+non-zero exit code if it finds no links, if any link is unhealthy or down, or if a GPU has fewer active links
+than its peers.
 
 Run it before a long launch:
 
 ```bash
-python scripts/profiling/nvlink_health.py            # summary, exit 1 if unhealthy or down
+python scripts/profiling/nvlink_health.py            # summary, exit 1 if the check fails
 ```
 
 If your dataset is pre-tokenized and sharded per rank (`num_shards >= data_parallel_size`), see

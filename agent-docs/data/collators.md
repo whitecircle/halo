@@ -531,15 +531,22 @@ verdict, a fully-masked row. `build_span_labels` then refills the spans, copying
 or from already-masked `labels`, and optionally restores the closing token of each span from `input_ids`
 (the packed route's EOS rescue).
 
-The padded collator, the offline label bake (`prepare_dataset.py`) and the self-distillation and VLM label
-builder (`build_training_labels`) all share one batch masker built on top of `resolve_spans_or_warn`,
-`mask_batch_to_completion_spans`. It also takes an optional `attention_mask` to restrict the span search
-to the real tokens of a row.
+The padded collator and the self-distillation and VLM label builder (`build_training_labels`) share one batch
+masker built on top of `resolve_spans_or_warn`, `mask_batch_to_completion_spans`. It also takes an optional
+`attention_mask` to restrict the span search to the real tokens of a row.
 
 It also takes `extra_ignore_token_ids`, which are the media tokens on the VLM path, and it masks those after
 the span refill. That order is important, because the refill copies from `input_ids`. If you masked the extra
 ids before the refill, every one of them that is inside a completion span would come back as a trainable
 target.
+
+A VLM run keeps the padding side of its processor, and some processors pad left (Gemma 4, Nemotron 3.5 Super
+VL). With `train_on_completions_only: false`, `VLMDataCollator` and its self-distillation subclass also mask
+the first token of each left-padded row, because the only logit that predicts it sits at a pad.
+
+The offline label bake (`prepare_dataset.py`, `_completion_only_labels`) calls `resolve_spans_or_warn` and
+`build_span_labels` directly on `list[int]`, and applies the same `extra_ignore_token_ids` mask after the
+refill.
 
 The packed and padding-free collators apply the masking per sequence instead. They copy the spans out of
 `labels`, so that a document boundary keeps its own masking. The bake takes its policy from the artifact that

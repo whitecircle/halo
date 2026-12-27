@@ -135,7 +135,7 @@ With only this path (`HALO_FLEX_SLIDING=0`), Gemma4 32k `ep8` peaks at about 155
 
 **A tower that refuses the run's label**: transformers passes a string label to every sub-model, and if any of them refuses it, the build fails. `Gemma4AudioModel`, the audio tower of Gemma 4 E2B and E4B, is one such tower, because it only accepts eager. To get around this, when a tower's class refuses the run's label, each build (`from_pretrained_verified` and the meta shells) passes a per-sub-config label instead (`resolve_build_attn_implementation`). The text and vision towers get the run's label, including `sdpa_flex_sliding`. The refusing tower is left unpinned and builds on its class default, which is eager for the audio tower. In the same way, a pinned `flex_attention` on LFM2-VL builds its SigLIP2 tower on SDPA.
 
-The text sub-model always gets the run's label, so if a decoder refuses it, the build still fails. A resolved flash label never reaches a refusing tower, because `declares_flash_attention` moves the whole model off flash first (LFM2-VL, below).
+The text sub-model always gets the run's label, so if a decoder refuses it, the build still fails. A resolved flash label never reaches a refusing tower, because `declares_flash_attention` moves the whole model off flash first.
 
 **Qwen3.5 / Qwen3.6 / Qwen3-Next** train on FA4 in every script, on its head_dim-256 path. For a 256-wide query/key head, that means FA4's general SM100 forward kernel and a dedicated head_dim-256 backward. `uses_fa4_dedicated_head_dim` detects that width, and also counts MLA's `qk_nope_head_dim + qk_rope_head_dim`. The flash path in transformers pads a narrower value head up to the query/key width. Qwen3.5's partial-rotary `torch.cat` hands over strided q/k, and this path handles them as they are (below).
 
@@ -359,7 +359,6 @@ reason for each redirect.
 | Ling 2.0 · Ring | FA4 on Blackwell, FA3 on Hopper (`patch_remote_llama_flash_template`) |
 | Ling 3.0 | no fallback: the flash label fails the model build; set `attn_implementation: sdpa` |
 | Laguna | through remote code → SDPA with a warning, and a pinned flash label raises: its flash call never receives the sliding window (`remote_code_flash_loses_window`). In-library classes: FA4 on Blackwell, FA3 on Hopper |
-| LFM2-VL | → SDPA (its SigLIP2 tower declares no flash support, and `declares_flash_attention` reads each sub-model's class) |
 | DeepSeek-V4 | → eager (the family spec's `eager_only_attention`) |
 | Inkling 2 | → `inkling2_relative_flex` on CUDA (the family spec's `toolkit_attention`): FlexAttention with the relative logits and sinks, whatever is pinned except `eager`; eager on CPU ([Inkling 2](../models/inkling2.md)) |
 | GLM-5 Next · Inkling | → SDPA (upstream declares no flash support) |

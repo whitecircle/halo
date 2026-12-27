@@ -54,8 +54,9 @@ A few notes on the keys that cause problems:
   don't set it, SFT and self-distillation pick the backend for your GPU and model (FA4 on Blackwell
   and FA3 on Hopper). The scripts that pad batches (preference, reward, classification, teacher
   distillation and GRPO) also use the GPU pick on Blackwell, and default to SDPA on other GPUs.
-  Embedding also uses the GPU pick, but only if you have EP or TP. Otherwise it uses the
-  transformers default. You can find the per-family exceptions in the
+  Embedding also uses the GPU pick if you have EP, ETP or TP. Without any of them, it only does so
+  for a MoE that Halo has EP layers for, and only while `use_grouped_gemm` is on. Otherwise it uses
+  the transformers default. You can find the per-family exceptions in the
   [Supported matrix](supported-matrix.md#attention-backends).
 - **`model_revision`**: Set this to pin a commit from the Hub.
 - **`lora_target_modules`**: A list of one or more module names, or a bare string which is either

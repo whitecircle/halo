@@ -31,7 +31,7 @@ recipe is a placeholder, and the judge reward needs `OPENROUTER_API_KEY`.
    [Serve from the host](cookbooks/README.md#serve-from-the-host):
 
    ```bash
-   export VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1
+   export VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.2
    export VLLM_MODEL=Qwen/Qwen3.6-35B-A3B
    export VLLM_CHAT_TEMPLATE=/jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja
    export VLLM_TOOL_PARSER=qwen3_xml VLLM_REASONING_PARSER=qwen3
@@ -83,8 +83,8 @@ creates the sandbox with `auto_delete_interval=0`, which Daytona requires for GP
 stopping the sandbox deletes it and its disk. Write checkpoints to a Daytona volume or push them to
 the Hub.
 
-Use `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` for B300 and B200 and
-`public.ecr.aws/whitecircle/halo:hopper-1.3.1` for H200 and H100.
+Use `public.ecr.aws/whitecircle/halo:blackwell-1.3.2` for B300 and B200 and
+`public.ecr.aws/whitecircle/halo:hopper-1.3.2` for H200 and H100.
 
 ### SFT Qwen3-4B on 8× B300
 
@@ -151,8 +151,8 @@ access.
        VolumeMount,
    )
 
-   IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.1"
-   SNAPSHOT = "halo-blackwell-1.3.1-8xb300"
+   IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.2"
+   SNAPSHOT = "halo-blackwell-1.3.2-8xb300"
    GPUS = 8
    CONFIG = Path(sys.argv[1])
    RUN = CONFIG.stem
@@ -234,7 +234,7 @@ access.
 The run pushes the model to the Hub under the config's `hub_model_id`. Its checkpoints and
 `logs/qwen3-4b-daytona.log` are written to the `halo-runs` volume.
 
-- Use the `hopper-1.3.1` image and the matching `GpuType` on an H100 or H200. Lower `GPUS` if you
+- Use the `hopper-1.3.2` image and the matching `GpuType` on an H100 or H200. Lower `GPUS` if you
   want fewer GPUs. The snapshot name includes the size, so each size gets its own snapshot.
 - The Hub cache and `TMPDIR` are put on the sandbox's own disk, because the volume is a FUSE mount
   over object storage and too slow for either.

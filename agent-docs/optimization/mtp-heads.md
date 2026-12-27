@@ -42,7 +42,9 @@ A draft that would cross the start of a document is not scored under packing or 
 
 When you use a bias balancing mode with `joint` or `detached`, the head's gate is balanced as well, so `moe/*` counts one layer more. The slot of that gate keeps the release's key. The router aux loss is still the trunk's, since the head's gate runs outside the backbone forward that records it.
 
-A run logs `ntp_ce` and `mtp_ce`, each the cross-entropy per target over the world, next to `loss`, which is both terms weighted over one normalizer. Under `detached` with `max_grad_norm: 0`, the trunk's weights match a run with no head byte for byte, and `ntp_ce` is the same under either head loss. It is not the same as the `loss` of a run with no head, which is the mean of each rank's own average. On rows of unequal length these two differ, by up to 10% in the measured `detached` run, at equal weights.
+A run logs `ntp_ce` and `mtp_ce`, each the cross-entropy per target across all ranks, next to `loss`, which combines both terms using the next-token count. Under `detached` with `max_grad_norm: 0`, the trunk's weights match a run with no head byte for byte, and `ntp_ce` is the same under a hard and a soft head.
+
+For one step with token averaging across devices, `ntp_ce` matches the `loss` of a run with no head, without the router aux loss. Over a logging window, `ntp_ce` weights targets equally, while `loss` weights steps equally. With `average_tokens_across_devices: false`, the `loss` of a run with no head is the mean of the rank-local losses.
 
 ## Hard and soft
 
@@ -128,7 +130,7 @@ If you resume at `mtp_loss_weight: 0`, no head is built, and the checkpoint that
 | `merge_ep_shards` | Merged with the trunk's experts into the gathered save's bytes. A family whose export writes trunk copies refuses `save_sharded_ep`, and Nemotron-H refuses it for its trunk's names. |
 | `merge_models` | Merged when every input carries it, refused when only some do. The exception is a base's head under `task_arithmetic` or `ties` that no fine-tune stores, which the merge leaves out. |
 | `reattach_vision_tower` | The export's head replaces the base's whole, at the composite's level. If the export has none, the base's is carried with a warning, which offers a `head_only` fit only when the family has a head spec. |
-| `unfuse_moe_experts`, `quantize_to_lowp` | The head is streamed with the trunk. `quantize_to_lowp` quantizes its projections like the trunk's, as post-training quantization, since no QAT forward runs the head. It also refuses the head under a keep window and with `--calibration`, since no calibration pass observes it ([Exporting the scales](low-precision-moe-kernels.md#exporting-the-scales)). |
+| `unfuse_moe_experts`, `quantize_to_lowp` | The head is streamed with the trunk. `quantize_to_lowp` quantizes its projections like the trunk's, as post-training quantization, since no QAT forward runs the head. It also refuses the head under a keep window and with `--calibration`, since no calibration pass observes it ([Exporting the scales](low-precision-moe-kernels.md#exporting-the-scales)). Under `--rounding gptq`, the head keeps round-to-nearest and is counted in the manifest's `round_to_nearest_modules` ([GPTQ rounding](low-precision-moe-kernels.md#gptq-rounding)). |
 
 ## Serving
 

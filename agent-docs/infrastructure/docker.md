@@ -5,7 +5,7 @@ The host has no usable Python: PyTorch, DeepEP and Flash Attention are only in t
 - `halo:hopper` runs on H100/H200 (SM90) with FA2, FA3 and DeepEP.
 - `halo:blackwell` runs on B200 (SM100) and B300 (SM103) with FA2, FA4 and DeepEP, and has no FA3.
 - `halo:vllm-0.32.0` is the vLLM rollout server, a separate container.
-- `halo:vllm-0.34.0rc1.dev1133` is the vLLM rollout server for Inkling 2, the only family it serves.
+- `halo:vllm-0.34.0rc1.dev1133` is the vLLM rollout server for Inkling-2-Small and Inkling-2-Mini.
 - `halo:sglang-0.5.22` is the SGLang rollout server, a separate container.
 
 Release images are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags, and you
@@ -296,8 +296,8 @@ InfiniBand and RoCE run on the [baked defaults](#baked-in-environment-variables)
 `halo:vllm-0.32.0` is upstream `vllm/vllm-openai:v0.32.0` and `halo:sglang-0.5.22` upstream
 `lmsysorg/sglang:v0.5.22`, each with the `uv.lock` NCCL, the EFA userspace and the weight-sync patches
 asserted at build. `halo:vllm-0.34.0rc1.dev1133` is the same `Dockerfile.vllm` over vLLM's Inkling 2 build, vLLM main
-at commit `647a76866b4559a74e27d1c6b55fbffe85c07ce4`; it serves
-Inkling 2 and no other family ([Inkling 2](../models/inkling2.md#rollouts)). Its base is upstream's
+at commit `647a76866b4559a74e27d1c6b55fbffe85c07ce4`. It serves
+[Inkling-2-Small](../models/inkling2.md#rollouts) and [Inkling-2-Mini](../models/inkling2.md#inkling-2-mini). Its base is upstream's
 `vllm/vllm-openai` pinned by digest, and the build asserts the engine reports
 `0.34.0rc1.dev1133+g647a76866`. Each image pins its own torch and transformers, so the trainer never imports
 either engine.
@@ -319,8 +319,8 @@ docker pull public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133   # Inkling 2
 docker pull public.ecr.aws/whitecircle/halo:sglang-0.5.22
 ```
 
-The moving tags each come with an immutable tag that pins the release: `blackwell-1.3.1`, `hopper-1.3.1`,
-`vllm-0.32.0-1.3.1`, `vllm-0.34.0rc1.dev1133-1.3.1`, `sglang-0.5.22-1.3.1`. There is no `latest` tag, on
+The moving tags each come with an immutable tag that pins the release: `blackwell-1.3.2`, `hopper-1.3.2`,
+`vllm-0.32.0-1.3.2`, `vllm-0.34.0rc1.dev1133-1.3.2`, `sglang-0.5.22-1.3.2`. There is no `latest` tag, on
 purpose, because it would let a Hopper host pull a Blackwell image.
 
 Trainer and server images should come from the same release, because the vLLM image unpickles the trainer's
@@ -329,8 +329,8 @@ Trainer and server images should come from the same release, because the vLLM im
 To pin a release, pull its tag and retag it with the local name that the `make` targets use:
 
 ```bash
-docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.1
-docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.1 halo:hopper
+docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.2
+docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.2 halo:hopper
 ```
 
 The compose files take the server images from `VLLM_IMAGE` and `SGLANG_IMAGE` (defaulting to the local

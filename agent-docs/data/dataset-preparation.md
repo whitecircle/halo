@@ -98,7 +98,7 @@ The same two causes are checked again after the labels are baked. The script tak
 
 You can use `--tokenizer_backend gigatoken` to encode text to ids using the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder. This requires the optional `halo[gigatoken]` extra. Chat templating and decoding still happen using the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). On UltraChat 200K with Qwen3-0.6B, tokenization was about 6× faster. The token ids are checked against the HF tokenizer at startup, and the script raises if they differ. In VLM mode, the processor's inner tokenizer is swapped in the same way, but image processing dominates there, so the gain is small. For training, the same choice is available through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 
-When you pass `--train_on_completions_only`, the script bakes the completion-only `labels` into the saved dataset. These labels follow the span policy that the artifact's own runtime collator applies, in `mask_batch_to_completion_spans`, which trains on the marker tokens and, when searching for a turn's terminator, stops at the start of the next marker or the next turn of a different role. After a block that the template writes into the model's own turn, like Gemma 4's tool reply ([Collators](collators.md#eos-pad-and-the-response-template)), the span restarts.
+When you pass `--train_on_completions_only`, the script bakes the completion-only `labels` into the saved dataset. `resolve_spans_or_warn` and `build_span_labels` compute them under the span policy that the artifact's own runtime collator applies. That policy trains on the marker tokens and, when searching for a turn's terminator, stops at the start of the next marker or the next turn of a different role. After a block that the template writes into the model's own turn, like Gemma 4's tool reply ([Collators](collators.md#eos-pad-and-the-response-template)), the span restarts.
 
 The policy depends on `--pack_sequences`. Without it, the script uses `PADDED_SPAN_POLICY`, which has no end-of-sequence fallback. With it, the script uses `PACKED_SPAN_POLICY`, which ends a turn that has no terminator anywhere, and no turn of another role after it, at the end of the sequence.
 
@@ -157,7 +157,7 @@ VLM mode is `--is_vlm`, and it refuses packing. It stores `input_ids` with the v
 expanded, `attention_mask`, `labels` with the image tokens set to -100, `pixel_values` as float16 bytes,
 `pixel_values_shape`, and the patch grid (`image_grid_thw`, or `image_grid_hw` on Nemotron-H).
 
-A row that contains a video or audio part raises, since no collator feeds one to the model and dropping it would leave you with an artifact that looks complete but is not.
+A row that contains a video or audio part raises, and so does an `audios` column, since the artifact stores neither and dropping them would leave you with one that looks complete but is not. SFT and distillation train audio rows through the runtime VLM path ([Dataset Formats → SFT-VLM](dataset-formats.md#sft-vlm)).
 
 Passing `--is_vlm` together with `--tools_field`, `--reasoning_effort_field` or `--interleaved_thinking` also raises, and points you at the runtime VLM path, because the offline render would be different from the one you get at runtime.
 

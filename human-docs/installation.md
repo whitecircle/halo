@@ -65,14 +65,14 @@ Don't skip the retag, because the local name is what this guide, the `make` targ
 files use, with `halo:blackwell` as the default. On Hopper, pass `IMAGE=halo:hopper` to `make` and
 set `TRAIN_IMAGE=halo:hopper` for compose.
 
-- `:blackwell` and `:hopper` track the latest release. To pin it, use `:blackwell-1.3.1` or
-  `:hopper-1.3.1`.
+- `:blackwell` and `:hopper` track the latest release. To pin it, use `:blackwell-1.3.2` or
+  `:hopper-1.3.2`.
 - There is no `latest` tag, so you can't accidentally pull a Blackwell image on a Hopper host.
-- `:blackwell-1.3.1` is a 14.3 GB download, and `:hopper-1.3.1` is a 14.6 GB download. Once
-  unpacked, the Blackwell image takes up 30.5 GB of the disk where Docker's data directory lives.
+- `:blackwell-1.3.2` is a 14.3 GB download, and `:hopper-1.3.2` is a 14.6 GB download. Once
+  unpacked, the Blackwell image takes up 30.6 GB of the disk where Docker's data directory lives.
 - The RL rollout servers are in the same repository. They are tagged `:vllm-0.32.0` and
-  `:sglang-0.5.22`, and pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`. Inkling 2's
-  server is tagged `:vllm-0.34.0rc1.dev1133`, and pinned as `:vllm-0.34.0rc1.dev1133-1.3.1`.
+  `:sglang-0.5.22`, and pinned as `:vllm-0.32.0-1.3.2` and `:sglang-0.5.22-1.3.2`. Inkling 2's
+  server is tagged `:vllm-0.34.0rc1.dev1133`, and pinned as `:vllm-0.34.0rc1.dev1133-1.3.2`.
 
 Each published image contains the dependencies for its release, so use it with the checkout of that
 release's tag. A checkout of `main` needs an image built from it, because `main` moves ahead of the
@@ -90,8 +90,8 @@ make build-blackwell     # or: make build-hopper
 The first build takes a while because it compiles DeepEP from source in both images. It also
 compiles DeepGEMM and Mixture-of-Kittens in the Blackwell image and Flash Attention in the Hopper
 image. The published images of 1.3.1 and earlier do not include Mixture-of-Kittens, the kernels that
-back `moe_backend: mok`, and it is built for B300 alone, so that setting needs B300 GPUs and an
-image you built yourself.
+back `moe_backend: mok`, and it is built for B300 alone, so that setting needs B300 GPUs and the
+Blackwell image of 1.3.2 or later.
 
 ## 3. Create a `.env` file
 

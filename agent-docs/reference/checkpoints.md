@@ -138,15 +138,16 @@ merge the directories from the nodes with `merge_pp_stages.py`
 | `generation_config.json` | Yes | Yes | Sampling defaults, stop strings and the custom `eos_token_id` set, for a generative model only. `save_model_config` pairs it with `config.json`. `PretrainedConfig` does not carry it, so a save that writes only `config.json` serves with defaults. |
 | `trainer_state.json` | Yes | Yes | Step count, epoch, loss history, a `token_sources` run's mix fingerprint ([Pre-training](../training-methods/pretraining.md#training-from-datatrove-token-folders)) and the pin of a cached-target distillation run's cache ([Teacher distillation](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets)). This file is published last ([Interrupted saves](#interrupted-saves)) |
 | `optimizer_shard_XXXXX.pt` | Yes | No | Per-rank optimizer shard, for every torchrun sharded mode. Under multi-group EP, only the lowest rank in the replica group holds the replicated (FSDP-ignored) expert state, and the rest of the replica group read it from that shard. |
-| `optimizer_meta.pt` | Yes | No | Topology fingerprint gating exact resume |
+| `optimizer_meta.pt` | Yes | No | Topology fingerprint gating exact resume, and the table of what each shard holds that a [remap](#resuming-under-another-layout) reads |
 | `scheduler.pt` | Yes | Yes | LR scheduler state, saved in every mode so that resuming the run continues the schedule |
 | `router_balancing_biases.pt` | Yes | Yes | Router balancing biases of a bias-update run, written only when the model holds some, restored on resume ([The balancing sidecar](../training-methods/callbacks.md#the-balancing-sidecar)) |
 | `moe_expert_token_counts.json` | Yes | Yes | Per-layer, per-expert routed token slots since the run's first step, continued on resume ([Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)) |
 | `reference_logps.pt` | Yes | Yes | Frozen per-split reference scores: DPO/KTO `precompute_ref_log_probs` columns and offline GRPO raw completion-token log-probs. Resume validates token digests, row counts and reference settings before attaching them ([DPO](../training-methods/preference/dpo.md#resuming-a-precompute-run), [Offline GRPO](../training-methods/grpo/offline.md#reference-model)) |
 | `rng_state_<rank>.pth` | Yes | No | Per-rank RNG state (`rng_state.pth` single-process) |
-| `prefetch_pending-<rank>-of-<world>.pt` | Yes | Yes | Written by every async environmental GRPO rank. It holds the layout, the rounds the rank had submitted but not yet trained (empty without prefetch or on a TP/ETP follower), and the halting counters (zero-gradient, empty-rollout and episode-error rounds, early-stop streaks). On a resume under that layout, the rank submits the untrained rounds again first ([Multiple servers and prefetch](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)) |
+| `prefetch_pending-<rank>-of-<world>.pt` | Yes | Yes | Written by every environmental GRPO rank. It holds the rank's layout, its pending prompts, the halting counters and, inside a round, the [scored batch and its position](../training-methods/async-grpo/setup.md#prefetch-across-a-resume) |
 | `resume_adapter/`, `resume_adapter.json` | Yes | Yes | `merge_expert_lora_on_save` and embedding LoRA only: the unmerged adapter the merged checkpoint resumes from, and the marker that says so ([Merge-on-save checkpoints](#merge-on-save-checkpoints)) |
 | `training_provenance.json` | Yes | Yes | GptOss adapter saves only: whether the attention sinks were live or neutralized ([PEFT saving](#peft-lora-saving)) |
+| `lowp_training.json` | Yes | Yes | A low-precision run only: every `lowp_*` setting and `moe_backend`, removed by a later bf16 save into the same directory. A resume under other values is refused before the model loads. `quantize_to_lowp.py` refuses an export off its scope and names its activation mode and backends in the manifest, and a model merge, adapter merge or vocabulary patch drops it ([Activation precision](../optimization/low-precision-moe-kernels.md#activation-precision)) |
 
 `optimizer.pt` is never written by a torchrun sharded mode (FSDP2, pure TP). The optimizer state is sharded
 per rank there, so the base Trainer's copy would be the save rank's own state a second time. In these modes
@@ -515,10 +516,10 @@ python scripts/after_training/merge_ep_shards.py \
 ```
 
 The merge carries the resume state along with the weights: the step counters, the scheduler, the balancing
-biases, the reference log-probs, the pending prefetch rounds, the RNG states, and every rank's optimizer shard
-plus the `optimizer_meta.pt` that vouches for them. So the merged directory can be resumed exactly on the
-topology that wrote it, and under any other topology it runs into the same
-[fingerprint gates](#warm-restart-vs-exact-resume-torchrun) as the save.
+biases, the reference log-probs, the active and pending rollout rounds with their halting counters, the RNG
+states, and every rank's optimizer shard plus the `optimizer_meta.pt` that vouches for them. So the merged
+directory can be resumed exactly on the topology that wrote it, and under any other topology it runs into the
+same [fingerprint gates](#warm-restart-vs-exact-resume-torchrun) as the save.
 
 The merge refuses a meta that names a rank whose shard is not in the directory. If you try to resume from the
 unmerged directory, the resume raises the merge-first error.
@@ -820,10 +821,10 @@ If the run has an MTP head, it follows the same paths and reads its head from th
 
 | Mode | Path | Weight loading | Optimizer | Notes |
 |------|------|----------------|-----------|-------|
-| **FSDP2** (standard DP) | A at `use_grouped_gemm: false`, else B | Path A: `load_full_state_dict()` on rank 0 → `ModuleLayoutView` → `set_model_state_dict(full_state_dict=True, broadcast_from_rank0=True)`. Path B: loaded at construction, the re-read skipped | Per-rank FSDP2 shards | Exact resume, same world size |
+| **FSDP2** (standard DP) | A at `use_grouped_gemm: false`, else B | Path A: `load_full_state_dict()` on rank 0 → `ModuleLayoutView` → `set_model_state_dict(full_state_dict=True, broadcast_from_rank0=True)`. Path B: loaded at construction, the re-read skipped | Per-rank FSDP2 shards | Exact resume, also on [another layout](#resuming-under-another-layout) |
 | **Single process / DDP** | A at `use_grouped_gemm: false`, else B | Path A: each rank streams the weights into its own copy through `ModuleLayoutView`, and an adapter-only checkpoint is restored through `restore_adapters` at the adapters' live dtype. The base Trainer's loader is kept for Accelerate-managed FSDP and for sentence-transformers pipelines. | The base Trainer's `optimizer.pt` | Exact resume |
-| **TP** | B | Loaded at construction. Where it is read later (a best-model reload, a model built elsewhere), each rank streams the checkpoint (`StreamingCheckpointReader`, no rank-0 buffer) and `distribute_tensor`s each tensor into the live placements (`src_data_rank=None`), slicing GptOss `sinks` by `tp_rank`. TP+DP raises for a model not constructed from the checkpoint | Per-rank shards | Exact resume, same world size |
-| **CP** | B | Loaded at construction via `load_distributed_model()` | Per-rank shards (matching fingerprint) | Checkpoint has HF keys, model has CP wrapper keys |
+| **TP** | B | Loaded at construction. Where it is read later (a best-model reload, a model built elsewhere), each rank streams the checkpoint (`StreamingCheckpointReader`, no rank-0 buffer) and `distribute_tensor`s each tensor into the live placements (`src_data_rank=None`), slicing GptOss `sinks` by `tp_rank`. TP+DP raises for a model not constructed from the checkpoint | Per-rank shards | Exact resume, also on [another layout](#resuming-under-another-layout) |
+| **CP** | B | Loaded at construction via `load_distributed_model()` | Per-rank shards | Exact resume, also on [another layout](#resuming-under-another-layout), CP on or off included. Checkpoint has HF keys, model has CP wrapper keys |
 | **EP / ETP / EP+CP / EP+TP** | B | Loaded at construction; the checkpoint holds the hub-spelled full expert tensors, not the rank-local slices the EP model registers | Per-rank shards (matching fingerprint) | If the model was built from anything but the checkpoint, the loader refuses the resume |
 | **[PP / PP+EP](../parallelism/pipeline-parallelism.md)** | B at the default `use_grouped_gemm`, else stage-aware A | Path B: the stage loader reads the trained tensors at construction. Path A (and a best-model load): each rank maps the merged index's hub names onto the unsplit model (`ModuleLayoutView`, with the conversions the stage snapshotted), then onto its stage through `global_parameter_name`, and reads only those. A missing stage-retained tensor raises, as does a stage shard absent from this node's copy. On per-node output storage the locally-absent cross-stage tensors are skipped. | Per-rank shards, gated on the fingerprint **and** `pp_stage_partition` | Any topology drift raises, with no warm-restart fallback. PP+EP expert weights load at construction only, so a stage not built from the resume directory raises, on every rank at once. |
 
@@ -926,11 +927,11 @@ This applies to every torchrun sharded mode: FSDP2 DP, EP, EP+ETP, EP+CP, EP+TP,
 |--------|:--:|:--:|
 | Model weights | Restored (Path A) / rebuilt via `load_distributed_model()` (Path B) | Same — the weight path is independent of optimizer resume |
 | Dataloader position | Skipped to step | Skipped to step |
-| Optimizer state | Reinitialized | Restored from per-rank shards (matching fingerprint) |
+| Optimizer state | Reinitialized | Restored from per-rank shards (matching fingerprint), or [remapped](#resuming-under-another-layout) |
 | LR scheduler | Restored from `scheduler.pt` | Restored from `scheduler.pt` |
 | RNG states | New | Restored per-rank |
 | Checkpoint size | Smaller | ~2–3× larger (optimizer shards) |
-| World size + layout | Any | Must match the saved fingerprint |
+| World size + layout | Any | The saved fingerprint, or another world size, HSDP, TP or CP layout without EP, ETP or PP |
 
 Exact resume saves the optimizer state as per-rank shards with `torch.distributed.checkpoint.state_dict`,
 without gathering to rank 0, and loads the state back with `set_optimizer_state_dict`. The load is gated on
@@ -993,10 +994,10 @@ a share f of the parameters, the checkpoint is 3 + 2f(G − 1) times the size of
 Every restore decision is made uniformly across the ranks, so they all either restore, warm-restart or raise
 together:
 
-- **Fingerprint mismatch** triggers a warm restart, with a warning that names each key that differs, and shows
-  `saved='<absent>'` for a key that is missing from the meta. If the saved meta does not have
-  `expert_replica_size`, then the shards have every rank's own expert moments in them, so they can be restored
-  with any replica size.
+- **Fingerprint mismatch** triggers a warm restart if no [remap](#resuming-under-another-layout) covers it,
+  with a warning that names each key that differs, and shows `saved='<absent>'` for a key that is missing from
+  the meta. If the saved meta does not have `expert_replica_size`, then the shards have every rank's own expert
+  moments in them, so they can be restored with any replica size.
 - **Shards absent on every rank** trigger a warm restart, except when the directory still has proof that state
   was written, in which case it raises. The proof is either the shards of other ranks, or a
   fingerprint-matched meta on a non-shared filesystem, where a restart permuted the placement of the ranks on
@@ -1022,6 +1023,47 @@ restart. Rank 0 logs a warning with the same summary. The other gates keep their
 The explicit way to opt into a warm restart is to delete all of the `optimizer_shard_*.pt` files and
 `optimizer_meta.pt`. The base Trainer's loader only reads `optimizer.pt`/`.bin`, so resuming from a
 sharded-optimizer checkpoint in a non-sharded mode (single GPU or DDP) raises.
+
+#### Resuming under another layout
+
+A run without EP, ETP or PP can resume its optimizer state on another world size, or on another `use_hsdp`,
+`tensor_parallel_size` or `context_parallel_size` layout. There is no setting to turn on. Turning CP on or off
+is covered too, because the names are compared without the levels that the CP wrapper adds. The new layout
+must write per-rank shards itself. One GPU without FSDP2, or DDP, still refuses them.
+
+The save records in `optimizer_meta.pt` which index ranges of every global tensor each shard holds
+(`halo/checkpoint/parallel/optimizer_remap.py`). If the fingerprint differs on resume, each rank opens the
+shards that overlap the slices it now holds, and copies its part out. The shards are memory-mapped and opened
+under the node's `max_concurrent_loading` throttle. Every moment and step count is restored bit for bit, and
+rank 0 logs `Remapping the optimizer state onto this run's layout` with the keys that changed.
+
+The param groups are those of the resuming run, and turning TP or CP on or off can change how many there are.
+Every group then takes the saved LR schedule, as long as the groups share one. If their learning rates
+differ, a changed number of groups raises, and the error names both counts.
+
+Either every rank rebuilds its whole state or the run warm-restarts, never a mix. The run still warm-restarts
+in the cases below, and rank 0's warning says which one applied:
+
+- The run or the checkpoint uses EP, ETP or PP. Under PP, any change raises instead.
+- `optimizer_class`, `use_grouped_gemm`, `ep_scope` or `fsdp_shard_ep1_experts` changed.
+- A parameter is trained by only one of the two runs, or has another global shape.
+- The checkpoint has a fingerprint but no table. Either an earlier release wrote it, or its optimizer state is
+  not shaped like its parameters (FlashAdamW), which the save warns about.
+- The nodes read different `optimizer_meta.pt` files, for example because one of them kept another run's
+  checkpoint under the same step on a non-shared filesystem. The gates above still apply, so the resume raises
+  if a node's file is missing or unreadable, or has no fingerprint at an unchanged world size.
+
+A remap that fails partway is a failed restore. If a shard is missing or unreadable, or the shards do not
+cover what a rank holds, every rank raises, unless `allow_optimizer_warm_restart: true` is set.
+
+On a **non-shared output filesystem**, a rank reads only the shards of its own node. The remap works there if
+those shards cover the rank's slices, as one HSDP replica does for another. Otherwise it raises and names the
+absent files. In that case, copy every node's `optimizer_shard_*.pt` and `optimizer_meta.pt` into the
+checkpoint directory on every node, or resume from a shared filesystem.
+
+Keep the global batch size (per-device batch × data-parallel size × accumulation) the same across the change,
+so that the resume skips the samples the run already trained on. RNG states are per rank, and they do not
+carry over to ranks that the save did not have.
 
 Checkpoint rotation (`save_total_limit`) only happens after all of Halo's sidecar files have been written, and
 never after a failed save. This way the base Trainer does not delete the oldest checkpoint before this save's

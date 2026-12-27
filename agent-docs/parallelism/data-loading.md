@@ -170,10 +170,9 @@ micro-step from a counter, and no checkpoint stores that counter.
 A resume skips the batches of the steps that were already trained, which is
 `(global_step mod optimizer steps per epoch) × gradient_accumulation_steps` of the resumed epoch.
 `GenerationRoundMixin` starts the counter at that count, so if you save inside a round, you resume at the same
-micro-step of it. The round itself is not saved. Its remaining micro-steps train on the round that is
-generated first after the resume, and every later round starts on the batch that it would start on in an
-uninterrupted run. With `ignore_data_skip`, no batches are skipped and the counter starts at 0, the start of a
-round.
+micro-step of it. Online GRPO and SDPG use that offset on the first round they generate.
+[Environmental GRPO](../training-methods/async-grpo/setup.md#prefetch-across-a-resume) can finish the saved
+batch. With `ignore_data_skip`, no batches are skipped and the counter starts at 0, the start of a round.
 
 **Offline GRPO** uses `MultiGroupSampler` (`halo/trainers/grpo/offline/group_sampler.py`). A group is not
 packed into a single batch, because the advantages are pre-computed per example at tokenization time, when
@@ -181,7 +180,9 @@ packed into a single batch, because the advantages are pre-computed per example 
 
 The sampler first emits each group's indices, in the order the groups appear, then shards that sequence across
 the DP ranks itself. It then uses the seed to shuffle the indices on each rank, and reshuffles them every
-epoch.
+epoch. By default, the shuffle moves single rows. With `group_contiguous_batches: true` it moves groups, and
+the rank's rows of each group stay together and in order
+([Offline GRPO → Images](../training-methods/grpo/offline.md#images)).
 
 The dataloader passes `num_processes=1` to skip Accelerate's sharding. The number of indices on each rank is
 not the same (the remainder goes to the first ranks), so the dataloader all-reduces the number of batches on

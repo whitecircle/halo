@@ -112,24 +112,13 @@ repos can't be fetched anonymously. If you add a test that loads a new repo, add
 
 ## Release validation
 
-Halo 1.3.1 was validated with these runs, the GPU ones on 8× B300 machines:
+Halo 1.3.2 was validated with these runs, the GPU ones on 8× B300 machines:
 
-- **CPU tier:** 28,187 tests passed, 707 skipped and none failed on a release candidate.
-- **GPU core tier:** 473 one- and two-GPU launches passed on a release candidate's training image, and the 42
-  four-GPU launches on an earlier candidate.
-- **Other GPU rows:** 1,362 launches of `-m "gpu and not core"` on the released images, including the
-  rollout-server rows against the vLLM 0.32.0 and SGLang 0.5.22 images. All of them pass except the Step-3.7
-  vLLM weight-sync end-to-end row (`tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py`). On that
-  release, the row held one probe position to 0.06 nats, while the Step-3.7 push-exact rows on the same
-  checkpoint and server image see the trainer and the server up to 0.36 nats apart on identical weights
-  ([Trainer and engine noise](../training-methods/async-grpo/objective.md#trainer-and-engine-noise)).
-- **Throughput against 1.3.0:** Qwen3-8B FSDP2 is within 0.2% a step, gpt-oss-20b EP8 is 0.4% slower, and
-  Qwen3.5-35B-A3B EP8 is about 2% slower (cause not found). These are 20-step launches on one machine, two to
-  four a side, with Transformers 5.26.0 installed over the 1.3.0 image.
-- **Full-size checkpoints:** The pages for the three families added in 1.3.1 report their runs on the released
-  checkpoints: [Qwen4-35B-A3B](../models/qwen4_exp.md#qwen4-35b-a3b),
-  [Muse Glimmer 30B](../models/muse-glimmer.md#status) and
-  [Muse Spark Open](../models/muse-spark.md#measured-on-the-release).
+- **CPU tier:** 29,860 tests passed, 460 skipped and none failed, on the release tree and its Blackwell image.
+- **GPU tier:** All 2,037 launches of the manifest passed on release candidates, and 547 of them are core. 1,745
+  launches take one to four GPUs, 67 take eight, and 225 run against a live vLLM 0.32.0 or SGLang 0.5.22 server.
+  None of them uses the Inkling 2 vLLM image, whose recipe is the same as in 1.3.1.
+- **Throughput:** Not compared with 1.3.1.
 
 The runs on more than one machine are listed in
 [Verified topologies](../parallelism/multi-node.md#verified-topologies).

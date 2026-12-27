@@ -1,6 +1,6 @@
 # Rollout Servers
 
-A rollout server is a **separate inference container**, running vLLM 0.32.0 or SGLang 0.5.22, that generates the rollouts during RL. The trainer sends prompts over HTTP and pushes updated weights back over a per-server NCCL group through the clients in `halo/weight_sync/`. The trainer never imports either engine, because the stacks are ABI-incompatible. Inkling 2 is served from a second vLLM tag, `halo:vllm-0.34.0rc1.dev1133`, and takes adapters by path instead of a weight push ([Adapter sync](#adapter-sync)). [Online GRPO](../training-methods/grpo/online.md) is vLLM-only, and [Async GRPO with Environments](../training-methods/async-grpo/README.md) selects the engine with `rollout_backend`. Every other server knob is engine-neutral:
+A rollout server is a **separate inference container**, running vLLM 0.32.0 or SGLang 0.5.22, that generates the rollouts during RL. The trainer sends prompts over HTTP and pushes updated weights back over a per-server NCCL group through the clients in `halo/weight_sync/`. The trainer never imports either engine, because the stacks are ABI-incompatible. Inkling-2-Small and Inkling-2-Mini share a second vLLM tag, `halo:vllm-0.34.0rc1.dev1133`. Both load adapters by path and keep their launch weights ([Adapter sync](#adapter-sync)). [Online GRPO](../training-methods/grpo/online.md) is vLLM-only, and [Async GRPO with Environments](../training-methods/async-grpo/README.md) selects the engine with `rollout_backend`. Every other server knob is engine-neutral:
 
 ```yaml
 rollout_backend: vllm            # default; or sglang
@@ -153,9 +153,10 @@ streaming from the first full chunk until the last one lands. All servers are pa
 ([single vs multi-server](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)).
 
 - **vLLM** is paused with `/pause?mode=keep`. In-flight generations (the prefetched rounds) freeze and
-  then resume under the new weights, and the sampling-logprob IS ratio corrects for that staleness.
-  vLLM's default `abort` mode would return every in-flight request as a fragment with an ordinary stop
-  reason.
+  then resume under the new weights, and the sampling-logprob IS ratio corrects for that staleness. The
+  pause's default `clear_cache=True` preempts the running requests, so when they resume, they recompute
+  their KV under the new weights. vLLM's default `abort` mode would return every in-flight request as a
+  fragment with an ordinary stop reason.
 - **SGLang** is paused with `{"mode": "retract"}`. In-flight requests return to its queue with the
   tokens they hold, and they are resumed with their KV rebuilt under the new weights. The post-update
   cache flush skips the queue while it is paused. The `abort` mode would drop the requests, and
@@ -347,9 +348,8 @@ If you set `rollout_adapter_sync: true`, the policy is served as a LoRA adapter 
 instead of being folded into the weights.
 
 SGLang takes each version in the request body, or from `rollout_adapter_dir`. The latter is a directory that
-the trainer and every server mount at the same path. vLLM only loads from `rollout_adapter_dir`. It serves an
-adapter for Inkling 2 only, which is the one family validated on it (`adapter_sync_backends` on the family
-spec). Inkling-2-Mini (`inkling2_loop`) does not list any backend, so no engine serves it.
+the trainer and every server mount at the same path. vLLM requires `rollout_adapter_dir`, and it only serves
+adapters for Inkling-2-Small and Inkling-2-Mini (`adapter_sync_backends` on the family spec).
 
 - **First sync.** The base is synced as described above, with the adapters left out (`fold_adapters=False`),
   and then the adapter is loaded. If this is a restarted trainer, it first retires all the `halo-adapter-*`
@@ -379,7 +379,7 @@ spec). Inkling-2-Mini (`inkling2_loop`) does not list any backend, so no engine 
   server, and at the first sync of a `train()` (**First sync**). When a server refuses a load, the error
   message names `rollout_adapter_dir` and the mount next to the answer from the engine.
 - **Selection.** Each episode leases the newest version, and that version is used for the entire episode. Its requests include the version, as `model: <model_name>:<version>` on SGLang and `model: <version>` on vLLM, so a multi-turn episode and a prefetched round keep the version they started with. When no version is published, the request raises an error, because otherwise the engine would serve the base. The `isr_engine_reference` re-score also uses the newest version, named the same way.
-- **Base no push carries.** Families with `weight_sync_refusal` set are never pushed, and can only run on backends listed in their spec's `adapter_sync_backends`. That means Inkling 2 (frozen NVFP4/MXFP8 experts; attention LoRA, with or without expert LoRA) on vLLM. The trainer does not form a weight-sync group, and the preflight skips its quantization and MoE-runner checks. All servers must serve the trainer's launch base from the start, by the match under **Restart**, and a server with a different base fails the sync. Inkling-2-Mini is refused on every backend, because it does not list any.
+- **Base no push carries.** Families with `weight_sync_refusal` set are never pushed, and can only run on backends listed in their spec's `adapter_sync_backends`. On vLLM, Small supports attention LoRA, with or without expert LoRA, over its frozen NVFP4/MXFP8 experts, and Mini supports attention LoRA only. The trainer does not form a weight-sync group, and the preflight skips its quantization and MoE-runner checks. All servers must serve the trainer's launch base from the start, by the match under **Restart**, and a server with a different base fails the sync.
 - **Retirement.** After each load, the ranks combine the versions their episodes still hold, and rank 0
   unloads the rest. An episode that is canceled at its deadline can outlive its lease, and SGLang's unload
   then waits for its request. On SGLang, unloading frees the adapter's slot and its host copy. GPU memory does
@@ -412,17 +412,58 @@ spec). Inkling-2-Mini (`inkling2_loop`) does not list any backend, so no engine 
   until the first sync after the episode ends. The group re-forms itself under `single_group`. If a server is
   down at a sync, the sync fails and names the server.
 - **Launch flags.** Setting `SGLANG_LORA_MAX_RANK` enables the compose flags ([variables](#sglang)). For vLLM, the server needs `--enable-lora`, `--max-lora-rank` of at least `lora_r`, `--max-loras` of at least 2, `--max-cpu-loras` of at least `prefetch_depth` + 2 and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` (set in the Inkling 2 image). The startup preflight refuses a server whose rank, module list or loaded-adapter limit is too small for the run (`prefetch_depth` + 2 versions of the adapter are live at the same time). It also refuses an SGLang server with a quantized base, data-parallel replicas or speculative decoding. A vLLM server may have all three, and its base is the quantized release of Inkling 2. With replicas, pass `--api-server-count 1` to vLLM: one API server loads an adapter on every replica, and vLLM's default of one API server per replica refuses to start together with runtime adapter loading. With speculative decoding, the draft model does not use the adapter, but under vLLM's default `rejection_sample_method` the target model checks each drafted token, so the rollouts are still correct. Only the speedup depends on how far the adapter has moved the model. The module list check is only for SGLang, since its engine silently drops a module that is not in `--lora-target-modules`. SGLang answers a load past `--max-loaded-loras` with success and unloads its least recently used adapter, and an adapter that was loaded by tensors cannot come back after that. Its requests answer 400 "Failed to implicitly load", which no route reads as a missing adapter, so the preflight also counts every adapter that an SGLang server lists under a name outside `halo-adapter-*` against the limit. An adapter that is loaded after the preflight is not counted. vLLM lists every adapter that is registered, but `--max-cpu-loras` sizes a cache that is refilled from an adapter's directory, so adapters that are registered on vLLM are not counted.
+- **Repeat scores.** On one B200, vLLM scored the same 20 completion tokens 16 times with the same rank-16
+  Inkling-2-Mini adapter. The largest mean absolute gap between two repeats was 0.0395 nats per token with the
+  default LoRA shrink kernel and zero with `split_k=1`. The default splits K 64 ways below 128 tokens and 8 ways
+  at 128 tokens and above.
+
+  To use the rank-16 table from that replay, first export `HALO_SCRATCH` as the absolute path to a large writable
+  volume on the server host. Run this block and then `make up-vllm-inkling2-mini` in the same shell. Compose passes
+  `VLLM_TUNED_CONFIG_FOLDER` through and mounts `HALO_SCRATCH` at the same path.
+
+  The block writes one file per GPU model. vLLM replaces spaces and hyphens in the GPU name with underscores,
+  so `NVIDIA B300 SXM6 AC` needs `NVIDIA_B300_SXM6_AC_SHRINK.json`. Check the server log for
+  `Using tuned LoRA kernel configs from` followed by the path to the `_SHRINK.json` file. A missing shrink file
+  leaves the default split in effect. vLLM can warn about a missing expand table even when the shrink table loaded.
+
+  vLLM looks up `max_loras`, `num_slices`, `m`, `k` and `n` in that order. It needs an exact key for each
+  slice count (1, 4 and 6 for Inkling 2 attention) and takes the nearest key at the other levels.
+
+  ```bash
+  export VLLM_TUNED_CONFIG_FOLDER="${HALO_SCRATCH:?}/mini-lora-kernels"
+  python3 - <<'PY'
+  import json
+  import os
+  import subprocess
+  from pathlib import Path
+
+  folder = Path(os.environ["VLLM_TUNED_CONFIG_FOLDER"])
+  folder.mkdir(parents=True, exist_ok=True)
+  sizes = {}
+  for m, block_k in [(127, 256), (128, 32)]:
+      kernel = dict(block_m=32, block_n=16, block_k=block_k, split_k=1, num_warps=4,
+                    num_ctas=1, group_size_m=8, num_stages=2, max_nreg=None)
+      sizes[m] = {2304: {16: kernel}}
+  table = {2: {slices: sizes for slices in (1, 4, 6)}}
+  names = subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True)
+  for name in set(names.splitlines()):
+      gpu = name.replace(" ", "_").replace("-", "_")
+      (folder / f"{gpu}_SHRINK.json").write_text(json.dumps(table))
+  PY
+  ```
+
 - **Cost.** On SGLang 0.5.22, Qwen3.5-35B-A3B with `--enable-lora` and no adapter decoded 2.6% slower than a
   warm base, and 3.0% to 4.6% slower when an adapter was selected. vLLM did not meet the 5% bar, so Halo only
-  serves an adapter on it where no merged push exists (Inkling 2).
+  serves an adapter on it where no merged push exists (Inkling-2-Small and Inkling-2-Mini).
 
 These are refused at construction, with the reason in the message:
 
-- vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without `rollout_adapter_dir`, and a
+- vLLM for any family but Inkling-2-Small and Inkling-2-Mini, vLLM without `rollout_adapter_dir`, and a
   `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`
 - `routing_replay: rollout`, a `model_name` that is unset or holds a colon, QLoRA, TP, PP and CP
-- native expert LoRA, which only `halo:vllm-0.34.0rc1.dev1133` serves, on Inkling 2's experts at the attention adapters'
-  rank and scaling ([Inkling 2](../models/inkling2.md#rollouts))
+- native expert LoRA unless `halo:vllm-0.34.0rc1.dev1133` serves it on [Inkling-2-Small](../models/inkling2.md#rollouts)
+  at the attention adapters' rank and scaling
+- Mini's expert and loop message-gate adapters ([Mini](../models/inkling2.md#inkling-2-mini))
 - a LoRA variant (DoRA and every other `LoraConfig` field PEFT tags as one), `lora_bias`, `modules_to_save`,
   `rank_pattern` and `alpha_pattern`
 - a grown vocabulary, any trainable parameter that is not an adapter, and adapters not in bf16
@@ -793,7 +834,7 @@ logged as unread.
 | Refused | Because |
 |---|---|
 | A server off Halo's image (no `VLLM_HALO_PATCHES` in `vllm_env`, or one naming a build neither vLLM tag pins; no `halo_patches` on SGLang) | Upstream takes the same routes at the same version, but without the patches the experts revert behind a `200`. Each client also refuses it at group formation. You can still use it for serving only, without a sync |
-| A vLLM server on the other tag: Inkling 2 on `halo:vllm-0.32.0`, any other family on `halo:vllm-0.34.0rc1.dev1133` (`FAMILY_IMAGES` on the client) | The release has no Inkling 2 model, and no other family has run on the Inkling 2 build. The refusal names the tag and the `make` target that serve the family |
+| A vLLM server on the other tag: Inkling 2 Small or Mini on `halo:vllm-0.32.0`, any other family on `halo:vllm-0.34.0rc1.dev1133` (`FAMILY_IMAGES` on the client) | The release serves neither Inkling 2 Small nor Mini. No other family has run on the Inkling 2 build. The refusal names the tag and the `make` target that serve the family |
 | A server whose image lacks a patch the served family needs (`REQUIRED_PATCHES` on the client against the `halo_patches` names; an image that reports only its identity has none) | A push is acknowledged while part of the model keeps serving the launch weights. For `mistral3` on SGLang, every push answers `500`, and Qwen4 on SGLang decodes its reasoning and tool markers away |
 | A vLLM server launched without `--config-format mistral` and with a window past the trained tower's llama-4 scale start (`original_max_position_embeddings`: 16,384 on Ministral 3) | On a `config.json` vLLM applies no llama-4 query scale, and `/server_info` does not show which route `auto` took, so every token past the start may be scored off-policy ([Dense mistral3 towers](#dense-mistral3-towers)) |
 | An SGLang server whose window reaches past a tower's scale start other than 16,384 (Devstral Small 2: 8,192) | SGLang 0.5.22 scales every `ministral3` tower from 16,384, so it diverges from the trainer past the earlier of the two starts ([Dense mistral3 towers](#dense-mistral3-towers)) |
@@ -876,10 +917,10 @@ cannot update, with the loader fact for each (`UNSERVABLE_MODEL_TYPES`), and the
 | Muse Spark (`muse_spark`, `muse_spark_text`) | ✗ | ✗ | neither registers a class ([Muse Spark](../models/muse-spark.md#serving)) |
 | Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✓ | Each image serves the composite release on Flash-Next's model through its source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone. Online and environment GRPO push the tower spelled as the composite on vLLM ([on vLLM](../models/qwen4_exp.md#environment-grpo-on-vllm)), and environment GRPO does on SGLang ([on SGLang](../models/qwen4_exp.md#environment-grpo-on-sglang)) |
 
-A MoE that has no family spec is refused on both engines. The family spec itself refuses Inkling, Inkling 2,
-Qwen3-Next, Nemotron-H and Cohere2 MoE on both ([construction gates](#construction-gates)), though Inkling 2
-can run on vLLM under [adapter sync](#adapter-sync) alone. These families sync on both engines, expert
-distribution included:
+A MoE that has no family spec is refused on both engines. The family spec itself refuses full-weight sync for
+Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE on both ([construction gates](#construction-gates)).
+Inkling-2-Small and Inkling-2-Mini can run on vLLM, but only with [adapter sync](#adapter-sync). The
+following families sync on both engines, expert distribution included:
 
 - dense families, but no dense checkpoint under a MoE family's spelling other than
   [Ministral 3](#dense-mistral3-towers)
@@ -890,7 +931,7 @@ distribution included:
 
 Muse Glimmer is one of the dense families. Its rows in `test_weight_push_exact.py --family muse_glimmer`, `--reach` included, passed on both engines on 8× B300, one run each, on the 1.3.0 release candidates of the two images ([Muse Glimmer](../models/muse-glimmer.md#rollout-engines)).
 
-For per-family server flags, see the pages of [Muse Glimmer](../models/muse-glimmer.md#rollout-engines), [Step-3.7](../models/step3p7.md#serving-for-grpo-vllm), [Nemotron-H](../models/nemotron-h.md#checkpoints-and-serving) and [GLM-5 Next](../models/glm5-next.md#rl-weight-sync). The vLLM column is `halo:vllm-0.32.0`, and the Inkling 2 tag serves Inkling 2 alone ([vLLM](#vllm)).
+For per-family server flags, see the pages of [Muse Glimmer](../models/muse-glimmer.md#rollout-engines), [Step-3.7](../models/step3p7.md#serving-for-grpo-vllm), [Nemotron-H](../models/nemotron-h.md#checkpoints-and-serving) and [GLM-5 Next](../models/glm5-next.md#rl-weight-sync). The vLLM column covers `halo:vllm-0.32.0`, and the Inkling 2 tag serves Small and Mini ([vLLM](#vllm)).
 
 The engine's own `load_weights` receives hub names and full unsharded tensors from the sync. Each TP rank narrows its slice there, and under `--ep-size` the loader keeps its local experts. Most MoE loaders (Qwen3 MoE, GLM-4, gpt-oss, Bailing, LFM-2) give no server-side signal if an expert name is not covered by that mapping. They `continue` before their `not found in params_dict` warning, and the update returns `200 OK`, so the engine keeps its launch experts under a synced router. The server test tier catches this in its expert-only round, but in a run, the construction gate is the only guard.
 
@@ -964,9 +1005,9 @@ after any bump of the pin. The build asserts that the installed NCCL wheel and t
 process resolves both match the lock. `VLLM_NCCL_SO_PATH` points pynccl at that wheel, instead of the older
 system copy in the base image.
 
-The same Dockerfile also builds a second tag, `halo:vllm-0.34.0rc1.dev1133`, based on the vLLM Inkling 2 build ([Rollout server images](docker.md#rollout-server-images)). It is built with `make build-vllm-inkling2` (`--build-arg VLLM_ENGINE=inkling2`). This tag contains the source edits for Inkling 2 (`docker/vllm/patches/patch_vllm_inkling2.py`). With these edits, vLLM can read the model's `config.json` as the release ships it, and can serve LoRA on the model's SM100-family Blackwell NVFP4/MXFP8 experts (other expert backends refuse LoRA). It also has `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` set, and no split top-p guard or runner pin. All other families are served from `halo:vllm-0.32.0`.
+The same Dockerfile also builds a second tag, `halo:vllm-0.34.0rc1.dev1133`, based on the vLLM Inkling 2 build ([Rollout server images](docker.md#rollout-server-images)). It is built with `make build-vllm-inkling2` (`--build-arg VLLM_ENGINE=inkling2`). This tag contains the source edits for Inkling 2 (`docker/vllm/patches/patch_vllm_inkling2.py`). With these edits, vLLM can read the model's `config.json` as the release ships it, and can serve LoRA on Small's SM100-family Blackwell NVFP4/MXFP8 experts (other expert backends refuse LoRA). The same image serves [Mini's attention adapters](../models/inkling2.md#inkling-2-mini). It also has `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` set, and no split top-p guard or runner pin. All other families are served from `halo:vllm-0.32.0`.
 
-The client recognizes a server as a Halo image through its identity row, which must name the engine build that one of the two tags pins (`IMAGE`, `FAMILY_IMAGES` on `VLLMWeightSyncClient`; each build asserts its own). Only `halo:vllm-0.32.0` forms a weight-sync group. If the row names another build, including the Inkling 2 tag's, the server is refused before any join. Inkling 2 itself forms no group.
+The client recognizes a server as a Halo image through its identity row, which must name the engine build that one of the two tags pins (`IMAGE`, `FAMILY_IMAGES` on `VLLMWeightSyncClient`; each build asserts its own). Only `halo:vllm-0.32.0` forms a weight-sync group. If the row names another build, including the Inkling 2 tag's, the server is refused before any join. Neither Small nor Mini forms a group.
 
 If the server has no such row, the client first reads `GET /version` and refuses the server if it is older than 0.32.0 or does not report a version, because the packed transfer geometry (`packed`, `packed_buffer_size_bytes`, `packed_num_buffers`) is sent to `/init_weight_transfer_engine`, which older engines refuse. No other engine build is validated. If the row of a Halo image names its patches but not an engine build, the image is refused with the image remedy: build or pull the current tags.
 
@@ -1025,7 +1066,7 @@ docker run --gpus all --network=host --ipc=host \
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VLLM_IMAGE` | `halo:vllm-0.32.0` | The image compose runs; set it to the prebuilt `public.ecr.aws/whitecircle/halo:vllm-0.32.0`, or to `halo:vllm-0.34.0rc1.dev1133` for Inkling 2 (`make up-vllm-inkling2` sets it) |
+| `VLLM_IMAGE` | `halo:vllm-0.32.0` | The image Compose runs. For the prebuilt release, set it to `public.ecr.aws/whitecircle/halo:vllm-0.32.0`. Inkling-2-Small (`make up-vllm-inkling2`) and Inkling-2-Mini (`make up-vllm-inkling2-mini`) both use `halo:vllm-0.34.0rc1.dev1133` |
 | `VLLM_MODEL` | `Qwen/Qwen3-0.6B` | Hub id or local checkpoint |
 | `VLLM_PORT` | `8000` | Bound on the host; drives the serve command, the healthcheck, the container's `VLLM_SERVER_URL` and the Makefile's |
 | `VLLM_CUDA_DEVICES` | `7` | Server GPUs, which must be disjoint from `TRAINER_CUDA_DEVICES` (default `0,1,2,3,4,5,6`; a rank cannot broadcast to itself). Select them with `CUDA_VISIBLE_DEVICES` in a container that sees every GPU. Hiding devices instead (`--gpus device=N`) breaks the cross-container P2P import, and `/init_weight_transfer_engine` fails with `unhandled cuda error` |
@@ -1395,8 +1436,10 @@ the target distribution, up to the bf16 rounding that the batch shape of a draft
 the target logits, and the thinking budget is enforced on the target.
 
 The sync also updates the drafter's embeddings and `lm_head`, since they are the same modules as the target's.
-The MTP layer is not updated, and keeps its launch weights. This only affects acceptance. Step-3.5/3.7 are the
-exception, as they keep one head per draft layer. Nemotron-H's family is refused by the sync.
+The MTP layer is not updated, and keeps its launch weights. This only affects acceptance, which is logged per
+round on vLLM as [`rollout/spec_acceptance`](../training-methods/async-grpo/monitoring.md#rollout).
+Step-3.5/3.7 are the exception, as they keep one head per draft layer. Nemotron-H's family is refused by the
+sync.
 
 The head must be stored in the server base. If a run did not [train it](../optimization/mtp-heads.md), its
 exports do not have it, and vLLM refuses them at startup. SGLang does not check this for Qwen3.5/3.6, so its

@@ -69,6 +69,7 @@ changes.
 | `halo/trainers/grpo/rollout/trl_vllm_client.py` | `agent-docs/training-methods/grpo/online.md`, `agent-docs/reference/trainer-architecture.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/trainers/grpo/rollout/engine_preflight.py` | `agent-docs/training-methods/async-grpo/setup.md`, `agent-docs/training-methods/async-grpo/episodes.md`, `agent-docs/training-methods/grpo/online.md`, `agent-docs/infrastructure/rollout-servers.md` |
 | `halo/trainers/grpo/rollout/push_parity.py` | `agent-docs/infrastructure/rollout-servers.md` |
+| `halo/trainers/grpo/rollout/draft_acceptance.py` | `agent-docs/training-methods/async-grpo/monitoring.md`, `agent-docs/infrastructure/rollout-servers.md` |
 | `halo/trainers/grpo/environmental/async_rollouts.py` | `agent-docs/training-methods/async-grpo/setup.md` |
 | `halo/trainers/grpo/packed_forward.py`, `halo/trainers/grpo/rounds/{microbatch_plan,packed_rounds,packed_rules,rank_balance,row_order}.py`, `halo/trainers/grpo/environmental/{packed_rounds,row_order}.py` | `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/trainers/grpo/environmental/{trainer,environmental_rules}.py` | `agent-docs/training-methods/async-grpo/{setup,objective,reasoning}.md`, `agent-docs/reference/trainer-architecture.md` |
@@ -93,7 +94,7 @@ changes.
 | `halo/checkpoint/parallel/resume_source.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/architecture.md` |
 | `halo/checkpoint/parallel/disk_budget.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/architecture.md` |
 | `halo/checkpoint/parallel/reading.py` | `agent-docs/reference/architecture.md`, `agent-docs/reference/checkpoints.md` |
-| `halo/checkpoint/parallel/optimizer.py`, `halo/checkpoint/parallel/optimizer_meta.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/troubleshooting.md`, `agent-docs/data/filesystem-handling.md` |
+| `halo/checkpoint/parallel/optimizer.py`, `halo/checkpoint/parallel/optimizer_meta.py`, `halo/checkpoint/parallel/optimizer_remap.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/troubleshooting.md`, `agent-docs/data/filesystem-handling.md` |
 | `halo/checkpoint/config_export.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/models/README.md` |
 | `halo/checkpoint/tools/adapter_merge.py`, `halo/checkpoint/tools/adapter_stream_merge.py` | `agent-docs/reference/model-merging.md`, `agent-docs/reference/scripts-reference.md`, `agent-docs/optimization/peft.md` |
 | `halo/checkpoint/model_card.py` | `agent-docs/reference/checkpoints.md`, `human-docs/checkpoints.md` |
@@ -168,7 +169,7 @@ changes.
 | `halo/data/sources/s3_client.py`, `halo/data/sources/s3_dataset_store.py`, `halo/data/sources/dataset_cache.py`, `halo/data/sources/paths.py`, `halo/data/sources/s3_commands.py`, `scripts/before_training/s3.py` | `agent-docs/data/s3-utilities.md` |
 | `halo/data/preprocessed/`, `scripts/before_training/prepare_dataset.py` | `agent-docs/data/dataset-preparation.md`, `agent-docs/parallelism/data-loading.md` |
 | `halo/data/sources/{token_shards,token_mix}.py`, `halo/callbacks/token_mix_checkpoint.py`, the `token_sources` path of `scripts/training/sft.py` and `halo/entrypoints/data_setup.py` | `agent-docs/training-methods/pretraining.md`, `agent-docs/data/dataset-formats.md` (the folder layout), `agent-docs/reference/configuration-reference.md`, `human-docs/data.md` |
-| `halo/data/collators/teacher_targets.py`, `halo/callbacks/teacher_targets_checkpoint.py`, `halo/entrypoints/teacher_target_scoring.py`, `halo/entrypoints/distillation_teacher.py` | `agent-docs/training-methods/distillation/teacher-distillation.md` (Cached teacher targets); the producer also `agent-docs/reference/scripts-reference.md` |
+| `halo/data/collators/teacher_targets.py`, `halo/data/vlm_row_digest.py`, `halo/callbacks/teacher_targets_checkpoint.py`, `halo/entrypoints/teacher_target_scoring.py`, `halo/entrypoints/distillation_teacher.py` | `agent-docs/training-methods/distillation/teacher-distillation.md` (Cached teacher targets); the producer also `agent-docs/reference/scripts-reference.md` |
 | `halo/data/token_alignment.py`, `halo/data/collators/teacher_tokens.py` | `agent-docs/training-methods/distillation/teacher-distillation.md` (Cross-tokenizer); the collator also `agent-docs/data/collators.md` |
 | `halo/data/chat_render.py`, `halo/model_loading/tokenizer_backend.py` | `agent-docs/data/dataset-formats.md`, `agent-docs/data/dataset-preparation.md`; the final-turn close also `agent-docs/data/collators.md` |
 | `halo/data/render_columns.py` | `agent-docs/data/dataset-formats.md` |
@@ -287,6 +288,7 @@ changes.
 | `scripts/after_training/merge_pp_stages.py` | `agent-docs/reference/scripts-reference.md`, `agent-docs/reference/checkpoints.md`, `agent-docs/parallelism/pipeline-parallelism.md` |
 | `scripts/after_training/quantize_to_lowp.py`, `halo/checkpoint/tools/lowp_export.py`, `halo/checkpoint/tools/compressed_tensors_layout.py` | `agent-docs/optimization/low-precision-moe-kernels.md` |
 | `scripts/after_training/calibrate_lowp.py`, `halo/entrypoints/lowp_calibration.py`, `halo/checkpoint/tools/lowp_calibration.py` | `agent-docs/optimization/low-precision-moe-kernels.md` (Calibrating nvfp4 input scales), `agent-docs/reference/scripts-reference.md`; its fields also `agent-docs/reference/configuration-reference.md` (CalibrationArguments) |
+| `halo/entrypoints/lowp_gptq.py`, `halo/checkpoint/tools/lowp_gptq.py`, `halo/kernels/lowp/gptq.py` | `agent-docs/optimization/low-precision-moe-kernels.md` (GPTQ rounding), `agent-docs/reference/scripts-reference.md`; its fields also `agent-docs/reference/configuration-reference.md` (CalibrationArguments) |
 | `scripts/after_training/convert_to_bf16.py`, `halo/checkpoint/tools/bf16_conversion.py` | `agent-docs/reference/scripts-reference.md`, `agent-docs/reference/checkpoints.md` |
 | `scripts/after_training/merge_models.py`, `halo/checkpoint/tools/model_merge.py` | `agent-docs/reference/model-merging.md`, `agent-docs/reference/scripts-reference.md` |
 | `Dockerfile*`, `docker-compose*`, `docker/*/verify_*.py`, `docker/sglang/patches/` | `agent-docs/infrastructure/docker.md`; `Dockerfile.vllm`/`Dockerfile.sglang` + their compose files and server patches also `agent-docs/infrastructure/rollout-servers.md` |

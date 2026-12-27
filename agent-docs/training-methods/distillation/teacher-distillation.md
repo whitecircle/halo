@@ -163,7 +163,7 @@ The chunked path was 5–7% slower in tokens/s when every position was supervise
 
 ## Cached teacher targets
 
-You can use `scripts/before_training/score_teacher_targets.py` to score the rows of a teacher-distillation YAML with its teacher once and save the results as a cache. The cache follows Random Sampling KD ([Sparse Logit Sampling, arXiv:2503.16870](https://arxiv.org/abs/2503.16870)).
+You can use `scripts/before_training/score_teacher_targets.py` to score the text or image rows of a teacher-distillation YAML with its teacher once and save the results as a cache. The cache follows Random Sampling KD ([Sparse Logit Sampling, arXiv:2503.16870](https://arxiv.org/abs/2503.16870)).
 
 For each supervised position, the producer samples N tokens (with replacement) from the teacher's softmax at `distill_temperature`, and saves the distinct ids with their counts. `t = count / N` is an unbiased estimate of the teacher's probabilities. Therefore, a loss that is linear in them (`kl_divergence` or `soft_cross_entropy`) has the same expected gradient as in full KD, while a top-k target is biased.
 
@@ -182,7 +182,7 @@ python scripts/training/distillation/teacher_distill.py <distill.yaml> \
 
 The producer (`halo run score-teacher-targets` on one GPU) reads the same YAML and builds the rows exactly like the training script. Each rank loads a whole copy of the teacher, scores a contiguous slice of the rows from each split, one row per forward, and writes the results to its own Arrow shard in `output_dir/generation-<id>/<split>/`. Because of this, `output_dir` must be on a filesystem that is shared between all of the ranks.
 
-The draws of a row come from a generator seeded by `teacher_target_seed` and the token ids of the row. They are thus independent of the number of ranks and the order of the rows.
+The draws of a row come from a generator seeded by `teacher_target_seed` and the token ids of the row, plus its images on an image run. They are thus independent of the number of ranks and the order of the rows.
 
 `teacher_target_samples` (N) and `teacher_target_seed` are options of the producer ([TeacherTargetScoringArguments](../../reference/configuration-reference.md#teachertargetscoringarguments)), so set them on the producer's command line and not in the YAML, because the training script also reads the YAML and raises on an undeclared key.
 
@@ -190,7 +190,9 @@ For each split, the producer logs the mean, p50, p90 and p99 of the number of di
 
 The flatter the teacher is, the more distinct tokens it keeps for a position. So if you want the same level of noise in the targets, you need to use a bigger N.
 
-Every rank computes the digest of its own copy of each split. Rank 0 only publishes the cache once all the ranks agree on the number of rows and the token digest for each split. This way, no shard contains targets for rows that are not in the manifest.
+The producer also logs `teacher_draw_variance_mean`, the mean of `1 − Σ p²`. Divide it by N to get the expected squared error of the targets at one position. The noise of an optimizer step also averages out over its supervised positions, and their number is `supervised_positions_per_row` times the rows per step. So if you want to compare two runs, compare `teacher_draw_variance_mean / (N × positions per step)`.
+
+Every rank computes the digest of its own copy of each split. Rank 0 only publishes the cache once all the ranks agree on the number of rows and the digests for each split. This way, no shard contains targets for rows that are not in the manifest.
 
 Halo writes `teacher_targets.json` last. If this file is missing, the cache is not finished.
 
@@ -205,11 +207,11 @@ serve it. That is the case for:
 
 - A `distill_loss` other than `kl_divergence` and `soft_cross_entropy`.
 - `distill_topk`, `apply_hard_labels` or `use_chunked_distillation_loss`.
-- A run whose rows contain images or audio, or a YAML that sets `images_field`.
+- A dataset with an `audios` column.
 - A dataset that is saved in shards across ranks.
 - Node-local output when the run spans more than one node (`DIST_OUTPUT_SHARED_FILESYSTEM=0`).
 
-Each split of the cache is identified the same way as a frozen-reference cache ([offline GRPO](../grpo/offline.md#reference-model)): by the row count, a `token_digest` of `input_ids`, and the settings that a run recomputes (`distill_temperature`, `max_length`, the training dtype). When a split is attached, every rank checks this before the shards are joined to the rows by row order. All ranks raise on a mismatch, so a cache is never used to train on other rows. At construction, the trainer attaches its train and evaluation rows to the `train` and `test` splits in this way.
+Each split of the cache is identified the same way as a frozen-reference cache ([offline GRPO](../grpo/offline.md#reference-model)): by the row count, a `token_digest` of `input_ids`, and the settings that a run recomputes (`distill_temperature`, `max_length`, the training dtype). For the identity of an image split, see [Image rows](#image-rows). When a split is attached, every rank checks this before the shards are joined to the rows by row order. All ranks raise on a mismatch, so a cache is never used to train on other rows. At construction, the trainer attaches its train and evaluation rows to the `train` and `test` splits in this way.
 
 Rank 0 reads the manifest once and shares it with every training rank, so all ranks use the same generation. Every rank then memory-maps the shards itself, so if your nodes do not share a filesystem, the cache needs to be at the same path on every node. A single cache can be used for any rank count and is reused across epochs.
 
@@ -232,7 +234,19 @@ At N = 50, the cached run trails the live `kl_divergence` run by 0.1% on held-ou
 
 The cached run took 1,277 s for the epoch, including the 464 s that the producer spent scoring, versus 1,480 s for the live run. The live runs peaked at 15.3 GiB, while the three cached runs peaked at 10.9 to 13.5 GiB. Reusing the cache for a second epoch cost 0.25%.
 
-On image chat, with a flatter teacher (Qwen3.5-0.8B distilled from Qwen3.5-2B, a single seed), N = 50 trails the live run by 1.0% and N = 200 by 0.3%. All of these runs are from the #97 prototype, which drew its targets the same way but trained through its own script.
+On image chat, with a flatter teacher (Qwen3.5-0.8B distilled from Qwen3.5-2B, a single seed), N = 50 trails the live run by 1.0% and N = 200 by 0.3%. The image run had about 3,200 supervised positions per optimizer step, while the text runs had about 13,000, so part of that gap may come from the smaller steps and not from the teacher. All of these runs are from the #97 prototype, which drew its targets the same way but trained through its own script.
+
+### Image rows
+
+An image run uses the same two commands to score and to train. Any `per_device_train_batch_size` works, on either padding side.
+
+The rows of an image run are rendered and tokenized at collation, so they have no token ids that could be digested ahead of time. Instead, the producer and every training rank render each row through the processor's chat template. They hash its token ids, before image tokens are expanded, together with the bytes of its image files. No image is decoded. An image that is stored as a path is identified by the content of the file, and the same pixels in another encoding count as another image.
+
+The identity also contains a hash of `processor.to_dict()`, taken after `min_pixels` and `max_pixels` are applied, and of the tokens that the processor writes around an image. The processor settings are part of it because the image size can change while the number of image tokens stays the same. A text run refuses an image cache, and an image run refuses a text cache.
+
+Some chat templates write today's date into a row that has no system message, for example the Hub templates of Ministral 3 and Muse Glimmer. If you score a cache with such a template, it is refused on the next day, even when you resume a run that already trained on it. The date is only checked once, at startup. A training run that passes midnight continues with the new date in its prompts and the old date's targets. To avoid both problems, set `system_prompt` for both the scoring and the training run.
+
+Each rank checks the whole split before the first step, and has to read and hash every image file to do so. The rows are also copied once into a new Arrow file under `HF_DATASETS_CACHE`. If your dataset stores the image bytes itself, you need disk space for a second copy of them.
 
 ## Launch
 
@@ -280,7 +294,7 @@ If you use a bias update (`bias_update`, `bias_update_transient`, or `auto` wher
 
 The example sets `moe_balancing: none`. The script warns if the resolved mode is a bias update and `teacher_model` names the student's own checkpoint.
 
-You can export the student that you trained by running [`quantize_to_lowp.py`](../../optimization/low-precision-moe-kernels.md#qat--low-precision-inference) with the same scope and precision flags that were used in the run. The flags are not stored in the weights, and only a base Trainer save records the precision flags. The four scope flags are `--lowp_apply_dense_mlp`, `--lowp_apply_moe_experts`, `--lowp_keep_first_blocks` and `--lowp_keep_last_blocks`. The precision flag is `--bf16` or `--no-bf16`.
+You can export the student that you trained by running [`quantize_to_lowp.py`](../../optimization/low-precision-moe-kernels.md#qat--low-precision-inference) with the same scope and precision flags that were used in the run. The export refuses scope flags that disagree with the `lowp_training.json` the run saved, a file that `merge_peft_adapters.py` drops. Only a base Trainer save records the precision flags. The four scope flags are `--lowp_apply_dense_mlp`, `--lowp_apply_moe_experts`, `--lowp_keep_first_blocks` and `--lowp_keep_last_blocks`. The precision flag is `--bf16` or `--no-bf16`.
 
 If the run was an adapter run, either a PEFT run (`use_peft`) or a native expert LoRA run, then the student that was trained is the base model exported with the scope that you used in the run, with the adapter kept beside it in bf16, because the adapter was trained as a bf16 delta beside the quantized base model.
 

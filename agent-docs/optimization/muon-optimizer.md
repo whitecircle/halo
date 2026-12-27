@@ -55,6 +55,9 @@ construction raises an error that names the parameter. The fp32 master-weight kn
 Construction also raises if the model has no 2D+ parameter. And setting `bf16_optimizer: true` with
 `optim: muon` raises, since they both select an optimizer.
 
+The step raises if a local parameter, momentum or gradient is not contiguous in memory, because the kernels
+index flat storage.
+
 `state_dict` and `load_state_dict` are overridden to merge the scalar optimizer's moments into the standard
 per-parameter index space. Otherwise the moments would be reset on resume, since upstream Muon only saves
 its own state.

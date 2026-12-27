@@ -40,7 +40,7 @@ The noise for each element is keyed by its offset in the rank's local shard. It 
 
 ## Fused launch
 
-On sm_100 and sm_103 (B200, B300), a step takes only a few launches, no matter how many parameters there are, because one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization. Each launch is sent as soon as its 256 parameters are collected, while the host builds the rest. On any other GPU, including Hopper, one launch steps one parameter.
+On sm_90, sm_100 and sm_103 (H100, H200, B200, B300), a step takes only a few launches, no matter how many parameters there are, because one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization. Each launch is sent as soon as its 256 parameters are collected, while the host builds the rest. On any other GPU, one launch steps one parameter.
 
 The optimizer's build line says which step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
 
@@ -75,6 +75,8 @@ All numbers here were measured on Halo 1.1.0 or earlier, except for the fused la
 The fused launch is bit for bit identical to one tensor per launch. It gains 4.1% under FSDP2, 2.1% at ep1 and 1.5% at ep8. It changes ep2 by −0.1%. Those runs are on 8× B300 with 4,096-token sequences, on Halo 1.2.0.
 
 The fixed launch table does not compile any variant during the run, so the worst step at ep8 is 1.01× the median. On a table that grows during the run, it is 1.44–1.48× the median.
+
+On Hopper, a step over the 399 tensors of a Qwen3-8B FSDP2 rank at 8 GPUs takes 4.07 ms of GPU time on H200 and 5.54 ms on H100, with the clip scale and the skip flag set (Halo 1.3.1 image). At one tensor per launch, the host cannot keep the GPU busy, and the same step takes 33.57 ms and 39.87 ms. A whole training step gains less, because the host does most of that work while backward runs. On 2 H200s it goes from 679.3 ms to 676.0 ms (Qwen3-8B, FSDP2, 4,096-token rows).
 
 On GPT-OSS-20B, an AdamWBF16 step takes 31.8 ms, compared to 62.0 ms for `adamw_torch_fused` (−49%). It uses the same 134.2 GB of peak memory and the same bf16 (4B) state dtype. GPT-OSS-20B has 24 layers, 32 experts and 20.91B parameters, of which about 14B are trainable with the first 8 layers frozen. The step was measured on one B300 (SM103) in the Blackwell image.
 
@@ -159,7 +161,7 @@ torchrun --nproc_per_node=1 tests/gpu/optimizers/test_adamw_bf16.py
 # Fused launch vs per-tensor launches, bit for bit, incl. FSDP2 shards, resume and Qwen3-8B scale (2 GPUs)
 torchrun --nproc_per_node=2 tests/gpu/optimizers/test_adamw_bf16_fused.py
 
-# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100 and sm_103 (CPU)
+# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100, sm_103 and sm_120 (CPU)
 python tests/cpu/optimizers/test_adamw_bf16_fused_launch.py
 
 # The device skip flag on every path of AdamWBF16 and Muon, interpreted for the Triton ones (CPU)
