@@ -7,6 +7,7 @@ import os
 import types
 from unittest import mock
 
+import pyarrow as pa
 import pytest
 import torch
 import transformers
@@ -140,6 +141,39 @@ def test_filtered_image_rows_attach_with_their_stored_files(tmp_path, monkeypatc
     assert files == [[stored(png_bytes(0))], [stored(png_bytes(3))]]
 
 
+def test_a_batch_of_large_images_stays_under_the_offset_limit_of_an_arrow_array(tmp_path, monkeypatch):
+    """The copy's name reads the rows in batches and the copy is written in batches, each one Arrow array per column."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets"))
+    collator = _collator(sized_image_processor())
+    kept = ROWS.select([0, 1, 2] * 100)
+    cache = _write_cache(str(tmp_path / "cache"), kept, collator)
+    read = []
+    iterate = Dataset.iter
+
+    def recorded(self, batch_size, **kwargs):
+        read.append(batch_size)
+        return iterate(self, batch_size, **kwargs)
+
+    monkeypatch.setattr(Dataset, "iter", recorded)
+    _attach(kept, cache, collator)
+    (copy,) = (tmp_path / "datasets").glob("flattened-*")
+    with pa.memory_map(str(copy)) as source:
+        written = [batch.num_rows for batch in pa.ipc.open_stream(source)]
+    assert sum(written) == len(kept)
+    row_bytes = 200 * 2**20
+    assert read and max(read) * row_bytes < 2**31
+    assert max(written) * row_bytes < 2**31
+
+
+def test_runs_that_differ_only_in_processor_settings_share_one_copy_of_the_images(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets"))
+    kept = ROWS.select([0, 2])
+    for name, processor in (("first", sized_image_processor()), ("second", _bounded())):
+        collator = _collator(processor)
+        _attach(kept, _write_cache(str(tmp_path / name), kept, collator), collator)
+    assert len(list((tmp_path / "datasets").glob("flattened-*"))) == 1
+
+
 def _edited_template():
     processor = sized_image_processor()
     processor.chat_template = processor.chat_template.replace("{{ m['role'] }} ", "{{ m['role'] }} the ")
@@ -216,6 +250,30 @@ def test_the_producer_publishes_nothing_when_a_rank_holds_other_processor_settin
     for rank in range(2):
         assert "Ranks [1] hold other rows than rank 0" in (tmp_path / f"rank-{rank}.refusal").read_text()
     assert not (tmp_path / "cache" / TEACHER_TARGETS_MANIFEST).exists()
+
+
+def _missing_image_worker(rank: int, root: str) -> None:
+    collator = _collator(sized_image_processor())
+    path = os.path.join(root, f"image-{rank}.png")
+    with open(path, "wb") as handle:
+        handle.write(png_bytes(0))
+    rows = image_rows(*[(QUESTION, ANSWER, ({"bytes": None, "path": path},))] * 2)
+    if rank == 0:
+        os.remove(path)
+    teacher = _Teacher(len(collator.tokenizer))
+    teacher.register_forward_pre_hook(lambda *_: open(os.path.join(root, f"rank-{rank}.scored"), "w").close())
+    try:
+        _write_cache(os.path.join(root, "cache"), rows, collator, teacher)
+    except RuntimeError as exc:
+        with open(os.path.join(root, f"rank-{rank}.refusal"), "w", encoding="utf-8") as handle:
+            handle.write(str(exc))
+
+
+def test_no_rank_scores_when_one_rank_cannot_read_its_images(tmp_path):
+    run_gloo_ranks(_missing_image_worker, 2, str(tmp_path))
+    for rank in range(2):
+        assert "image-0.png" in (tmp_path / f"rank-{rank}.refusal").read_text()
+    assert not list(tmp_path.glob("*.scored"))
 
 
 @pytest.fixture(params=[{}, {"images": [[]]}], ids=["audio-alone", "beside-images"])

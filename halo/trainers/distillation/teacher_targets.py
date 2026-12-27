@@ -72,6 +72,7 @@ class TokenRowDigests:
     :class:`~halo.data.vlm_row_digest.VLMRowDigests`."""
 
     CHANGED_SETTINGS = None
+    BATCH_ROWS = REFERENCE_SCAN_ROWS
 
     def row_digests(self, rows: Dataset) -> Iterator[bytes]:
         return map(token_row_digest, rows["input_ids"])
@@ -375,13 +376,15 @@ def resolve_teacher_targets_vocab_width(targets: TeacherTargets, config, tokeniz
     return width
 
 
-def _flattened_cache_file_name(dataset: Dataset, token_digests: Mapping[str, str]) -> str:
-    """Names the flattened copy by the rows' content, the token columns through ``token_digests``: a plain filter keeps
-    its source's cache stamp, two selections of one file share its path, and ``_fingerprint`` differs across ranks."""
-    digest = hashlib.sha256(json.dumps(token_digests, sort_keys=True).encode())
+def _flattened_cache_file_name(dataset: Dataset, token_digests: Mapping[str, str], batch_rows: int) -> str:
+    """Names the flattened copy by the rows' content, a column that ``token_digests`` holds through its digest: a plain
+    filter keeps its source's cache stamp, two selections of one file share its path, and ``_fingerprint`` differs
+    across ranks."""
+    column_digests = {name: value for name, value in token_digests.items() if name in dataset.column_names}
+    digest = hashlib.sha256(json.dumps(column_digests, sort_keys=True).encode())
     digest.update(dataset.features.arrow_schema.serialize())
-    for column in [name for name in dataset.column_names if name not in token_digests]:
-        for table in dataset.select_columns([column]).with_format("arrow").iter(batch_size=REFERENCE_SCAN_ROWS):
+    for column in [name for name in dataset.column_names if name not in column_digests]:
+        for table in dataset.select_columns([column]).with_format("arrow").iter(batch_size=batch_rows):
             for batch in table.combine_chunks().to_batches():
                 digest.update(batch.serialize())
     return f"flattened-{digest.hexdigest()}.arrow"
@@ -440,12 +443,12 @@ def attach_teacher_targets(
     if dataset._indices is not None:
         operation_name = f"Flattening the '{split}' rows for teacher_targets"
         guard = DeferredRankFailure(operation_name)
-        cache_file_name = guard.run(lambda: _flattened_cache_file_name(dataset, identity["token_digests"]))
+        batch_rows = row_digests.BATCH_ROWS
+        cache_file_name = guard.run(lambda: _flattened_cache_file_name(dataset, identity["token_digests"], batch_rows))
         guard.store_reject(f"teacher_target_flattening_{split}")
-        # flatten_indices runs this map but takes no load_from_cache_file. A batch is written as one Arrow array per
-        # column, and one of 2 GiB of image bytes or more overflows its int32 offsets.
+        # flatten_indices runs this map but takes no load_from_cache_file.
         dataset = coordinated_dataset_operation(
-            partial(dataset.map, batched=True, batch_size=REFERENCE_SCAN_ROWS, desc=operation_name),
+            partial(dataset.map, batched=True, batch_size=batch_rows, desc=operation_name),
             dataset,
             operation_name,
             num_proc=None,

@@ -51,6 +51,21 @@ def test_a_template_edit_of_one_prompt_token_changes_the_rows_and_not_the_proces
     assert scored[PROCESSOR_DIGEST] == changed[PROCESSOR_DIGEST]
 
 
+@pytest.mark.parametrize(
+    ("column", "values"),
+    [("tools_json", ['[{"name": "noise"}]', '[{"name": "square"}]']), ("reasoning_effort", ["noise", "square"])],
+)
+def test_rows_that_differ_only_in_a_template_column_get_other_digests(column, values):
+    processor = sized_image_processor()
+    processor.chat_template = (
+        "{% if tools %}{{ tools[0]['name'] }} {% endif %}{{ reasoning_effort | default('') }} "
+        + processor.chat_template
+    )
+    row = _one_row(stored(png_bytes(0)))
+    rows = [row.map(lambda _, value=value: {column: value}, features=row.features) for value in values]
+    assert _row_digest(processor, rows[0]) != _row_digest(processor, rows[1])
+
+
 def test_a_tokenizer_of_the_same_vocabulary_that_splits_the_text_otherwise_changes_the_rows():
     rows = _one_row(stored(png_bytes(0)), question="Describe the image.")
     processor, other = sized_image_processor(), sized_image_processor()
@@ -88,6 +103,16 @@ def test_a_setting_of_the_image_processor_or_of_the_processor_itself_changes_the
         _digests(unified).split_digests(empty)[PROCESSOR_DIGEST]
         != _digests(longer).split_digests(empty)[PROCESSOR_DIGEST]
     )
+
+
+def test_a_token_the_processor_writes_around_an_image_changes_the_processor_digest():
+    rows = _one_row(stored(png_bytes(0)))
+    processor, other = sized_image_processor(), sized_image_processor()
+    other.vision_start_token = "<|video_pad|>"
+    assert processor.to_dict() == other.to_dict(), "premise: to_dict leaves the token out"
+    scored, changed = _digests(processor).split_digests(rows), _digests(other).split_digests(rows)
+    assert scored[PROCESSOR_DIGEST] != changed[PROCESSOR_DIGEST]
+    assert scored[IMAGE_ROWS_DIGEST] == changed[IMAGE_ROWS_DIGEST]
 
 
 def test_a_split_counts_its_rows_in_order():

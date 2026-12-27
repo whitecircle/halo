@@ -179,9 +179,9 @@ With N = 50, a cached run finished 0.1% behind live `kl_divergence` on held-out 
 
 An image run scores and trains with the same two commands, and any `per_device_train_batch_size` works on either padding side. Its rows are rendered and tokenized at collation, so they hold no token ids to digest ahead of time. The producer and every training rank instead render each row through the processor's chat template and hash its token ids, before image tokens are expanded, with the bytes of its image files. No image is decoded. An image stored as a path counts by the file's content, and the same pixels encoded again count as another image.
 
-The identity also holds a hash of `processor.to_dict()` after `min_pixels` and `max_pixels` are applied, because a changed image size can keep the number of image tokens. Text and image caches refuse each other's runs.
+The identity also holds a hash of `processor.to_dict()` after `min_pixels` and `max_pixels` are applied, because a changed image size can keep the number of image tokens, and of the tokens the processor writes around an image. Text and image caches refuse each other's runs.
 
-Ministral 3's template writes today's date into a row without a system message, so a cache scored on one day is refused on the next, also when that run resumes. The date is checked once, at startup: a training run that passes midnight goes on with the new date in its prompts and the old date's targets. Set `system_prompt` for both runs to avoid both.
+Some chat templates write today's date into a row without a system message, such as the Hub templates of Ministral 3 and Muse Glimmer. A cache scored with one on one day is refused on the next, also when that run resumes. The date is checked once, at startup: a training run that passes midnight goes on with the new date in its prompts and the old date's targets. Set `system_prompt` for both runs to avoid both.
 
 Each rank checks the whole split before the first step, which reads and hashes every image file. The rows are also copied once into a new Arrow file under `HF_DATASETS_CACHE`, so a dataset that stores its image bytes needs disk space for a second copy of them.
 

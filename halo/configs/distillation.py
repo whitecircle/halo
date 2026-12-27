@@ -350,7 +350,7 @@ class TeacherTargetScoringArguments(ValidatedConfig):
         default=0,
         metadata={
             "help": "Seed of the draws. Each row's generator is seeded from this and the SHA-256 of the row's token "
-            "ids, so a row's draws do not depend on rank count or row order."
+            "ids and, on an image run, its images, so a row's draws do not depend on rank count or row order."
         },
     )
 

@@ -193,15 +193,20 @@ def write_teacher_targets(
     shards = _generation_shards(rows_by_split, world)
     splits = {}
     for name, rows in rows_by_split.items():
+        # Before the draws, so rows that change while they are scored (an image file, a template's date) leave a cache
+        # that training refuses, and a rank that cannot read its images stops the others before they score.
+        guard = DeferredRankFailure(f"Identifying the '{name}' rows for teacher targets", exc_type=RuntimeError)
+        identity = guard.run(
+            lambda rows=rows: {
+                "num_rows": len(rows),
+                "token_digests": resolve_row_digests(collator).split_digests(rows),
+            }
+        )
+        guard.store_reject(f"teacher_targets_identity_{name}")
         guard = DeferredRankFailure(f"Scoring the '{name}' teacher targets", exc_type=RuntimeError)
         local = guard.run(
-            lambda name=name, rows=rows: {
-                # Before the draws, so rows that change while they are scored (an image file, a template's date) leave a
-                # cache that training refuses.
-                "identity": {
-                    "num_rows": len(rows),
-                    "token_digests": resolve_row_digests(collator).split_digests(rows),
-                },
+            lambda name=name, rows=rows, identity=identity: {
+                "identity": identity,
                 "stats": _score_shard(
                     teacher,
                     rows,

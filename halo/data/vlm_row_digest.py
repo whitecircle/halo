@@ -32,8 +32,10 @@ class VLMRowDigests:
 
     CHANGED_SETTINGS = (
         "processor setting such as min_pixels or max_pixels, or date where the chat template writes today's into a "
-        "row without a system message, as Ministral 3's does (set system_prompt to avoid it)"
+        "row without a system message (set system_prompt to avoid it)"
     )
+    # Rows per Arrow batch. An array's int32 offsets end at 2 GiB, so a batch holds up to 268 MB of images a row.
+    BATCH_ROWS = 8
 
     def __init__(self, processor, tokenizer, eos_token_ids: frozenset[int]):
         self.processor = processor
@@ -56,12 +58,17 @@ class VLMRowDigests:
             yield digest.digest()
 
     def split_digests(self, rows: Dataset) -> dict[str, str]:
-        """``rows`` in order, and the processor's settings, which hold neither the tokenizer nor the chat template: the
-        token ids already show both."""
+        """``rows`` in order, and the processor's settings beside the media tokens it took from its tokenizer, which it
+        writes around an image after the row's token ids are read. ``to_dict`` leaves those tokens out."""
         split = hashlib.sha256()
         for digest in self.row_digests(rows):
             split.update(digest)
-        settings = json.dumps(self.processor.to_dict(), sort_keys=True)
+        media_tokens = {
+            name: value
+            for name, value in vars(self.processor).items()
+            if name.endswith(("_token", "_token_id", "_token_ids"))
+        }
+        settings = json.dumps([self.processor.to_dict(), media_tokens], sort_keys=True, default=str)
         return {
             IMAGE_ROWS_DIGEST: split.hexdigest(),
             PROCESSOR_DIGEST: hashlib.sha256(settings.encode()).hexdigest(),
