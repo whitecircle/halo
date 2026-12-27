@@ -206,14 +206,14 @@ def test_mini_environmental_grpo_recipe_uses_attention_adapter_sync():
     assert not re.fullmatch(targets, "model.vision_tower.layers.6.self_attn.q_proj.linear")
 
 
-def test_example_output_dir_is_repo_relative(subtests):
-    """``/mnt`` is not guaranteed large, and only the repo-relative spelling is what ``.gitignore`` and ``make
-    clean`` know about."""
+def test_example_output_dir_is_under_checkpoints(subtests):
+    """``/mnt`` is not guaranteed large, and ``checkpoints/`` is what ``.gitignore`` and ``make clean`` know about and
+    what ``whitehalo launch`` mounts for a recipe it cannot read, one inside the image."""
     for config in _EXAMPLES:
         with subtests.test(example_id(config)):
             output_dir = yaml.safe_load(config.read_text(encoding="utf-8"))["output_dir"]
-            assert not output_dir.startswith("/"), (
-                f"{config.name}: output_dir={output_dir!r} hardcodes an absolute host path — ship checkpoints/<run>"
+            assert output_dir.startswith("checkpoints/"), (
+                f"{config.name}: output_dir={output_dir!r} is outside checkpoints/ — ship checkpoints/<run>"
             )
 
 
