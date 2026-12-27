@@ -152,8 +152,8 @@ access.
    )
 
    IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.1"
-   SNAPSHOT = "halo-blackwell-1.3.1-8xb300"
    GPUS = 8
+   SNAPSHOT = f"halo-blackwell-1.3.1-{GPUS}xb300"
    CONFIG = Path(sys.argv[1])
    RUN = CONFIG.stem
 

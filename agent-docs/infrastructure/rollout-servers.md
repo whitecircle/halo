@@ -333,7 +333,7 @@ before it.
   alone. The raise then names its reply and every server to restart. A resume that fails after a good push is
   retried three times, per server.
 - **Not covered.** On SGLang, `single_group` depends on the membership probe
-  (`trainers/grpo/test_sglang_membership_probe.py`), because an engine-side bounded receive, a dedicated
+  (`tests/gpu/trainers/grpo/test_sglang_membership_probe.py`), because an engine-side bounded receive, a dedicated
   SGLang membership route and engines that report their host and NCCL environment would need changes to the
   image. No gain over `per_server` is measured. The tests cover 1, 2, 4 and 8 servers per engine, cross-node
   and in colocated containers, in the GPU rows of `test_single_group_sync.py` and

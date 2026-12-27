@@ -348,6 +348,12 @@ OPT and BioGPT leak on dense backends. GPT-Neo and Moshi leak on dense backends 
 
 ## EOS, pad, and the response template
 
+| Rule | Padded SFT | Packed / padding-free SFT | Self-distillation | Offline bake / tree pack |
+|---|---|---|---|---|
+| Template with no turn terminator (`reject_untrainable_completions`) | Refused because trailing pad blocks any end-of-row fallback | Accepted via end-of-sequence fallback unless a marker prefix such as `<\|im_end\|>` cuts the final turn | Accepted unless every span hits another role's turn | Probe not run |
+| Resolved terminator set (`halo/data/turn_markers.py`) | Union of tokenizer EOS, `config.eos_token_id` (or `text_config`) and `generation_config.json` `eos_token_id`, excluding a distinct pad token listed only in `generation_config.json` | Same | Same | Same |
+| Where another role's turn stops an unclosed span (`halo/data/completion_spans.py`) | At the marker's first token only when that token is special (not plain text like `###` and not itself a terminator) and the full response marker does not follow it | Same | Same | Same |
+
 The turn terminator is the resolved terminator set, which is the set of ids that a served model stops at.
 
 A turn ends at the first token that is in the union of the tokenizer's EOS, the model config's `eos_token_id`

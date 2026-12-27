@@ -13,13 +13,17 @@ the same `TrainingArguments`, Accelerate FSDP configs, and PEFT/LoRA. The only c
 one-time BF16 dequantization of the FP8 releases: always for DeepSeek-V4 and GLM-5 Next, and for Mistral 4
 only when you train it without expert parallelism ([Models](models/README.md)).
 
-Start with the guides below, or jump to [Training Methods](training-methods/README.md), [Parallelism](parallelism/README.md), [Models](models/README.md), [Data](data/README.md), [Optimization](optimization/README.md), [Infrastructure](infrastructure/README.md), [Contributing](contributing/README.md), or the [Reference](reference/README.md).
+Start with [Installation](../human-docs/installation.md), [Quickstart](../human-docs/quickstart.md) and
+[Choosing a method](../human-docs/choosing-a-method.md), or open the reference for your task directly:
 
-- [Installation](../human-docs/installation.md): pull or build the Blackwell or Hopper image, the supported
-  path with everything compiled in, and start a container.
-- [Quickstart](../human-docs/quickstart.md): launch an example config, watch it, use the result.
-- [Choosing a method](../human-docs/choosing-a-method.md): match the data you have to a trainer.
-- [Configuration Reference](reference/configuration-reference.md): the YAML parser, CLI overrides, every field and environment variable.
+| Task | Direct pages | Section index |
+|---|---|---|
+| Config fields, `HALO_*` / `DIST_*` env vars, `--key=value` CLI rules | [Configuration Reference](reference/configuration-reference.md) ([env vars](reference/configuration-reference.md#environment-variables), [CLI overrides](reference/configuration-reference.md#cli-overrides)) | [Reference](reference/README.md) |
+| `halo launch` / `halo run` scripts, host `whitehalo` CLI and Python SDK | [Scripts Reference](reference/scripts-reference.md), [`whitehalo` SDK](../human-docs/whitehalo.md), [Launch Recipes](parallelism/launch-recipes.md) | [Infrastructure](infrastructure/README.md) |
+| SFT, DPO / SMPO / KTO, distillation, offline / online / async GRPO, callbacks | [Callbacks](training-methods/callbacks.md), [Async GRPO](training-methods/async-grpo/README.md), [Offline GRPO](training-methods/grpo/offline.md) | [Training Methods](training-methods/README.md) |
+| EP, CP, TP, ETP, PP, FSDP2, LoRA / QLoRA and model family support | [Supported Models](models/README.md), [PEFT / LoRA](optimization/peft.md), [Adding a Model](models/adding-a-model.md) | [Parallelism](parallelism/README.md), [Models](models/README.md) |
+| Dataset columns, `dataset_num_proc` sharing, collator turn masking, shared vs local storage | [Dataset Formats](data/dataset-formats.md), [Collators](data/collators.md), [Filesystem Handling](data/filesystem-handling.md) | [Data](data/README.md) |
+| Checkpoints, striped or sharded EP saves, resume, rollout servers, errors | [Checkpoints](reference/checkpoints.md), [Rollout Servers](infrastructure/rollout-servers.md), [Troubleshooting](reference/troubleshooting.md) | [Optimization](optimization/README.md), [Contributing](contributing/README.md) |
 
 Before you start tuning, read [GPU Training Theory](reference/gpu-training-theory.md). It explains the limits a training step hits on one GPU and across many, and it gives the measurements behind each optimization lever.
 

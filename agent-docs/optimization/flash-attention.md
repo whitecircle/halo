@@ -99,11 +99,11 @@ The EP and long-context throughput tables are in [Throughput Benchmarks](through
 
 **Nemotron-H** goes through FA4 on both towers on Blackwell and through FA3 on Hopper, where the text-only Lightning has run. Where neither imports, it uses FA2. Both towers call the varlen kernel. The text tower is causal, with 32 query heads and 2 KV heads at head_dim 128, and runs over packed documents and padded rows. The Radio vision tower is non-causal, with 16 heads at head_dim 80, and runs over the images of a batch. The warm-up compiles the calls of both, as it does for any non-causal tower on FA4.
 
-At 8,192 text tokens, a call takes 2.2 ms on FA4 and 6.3 ms on FA2. A vision block under checkpointing takes 7.3 ms and 18.8 ms at 13,322 vision tokens. Both calls are checked against eager, through the real modules, in `kernels/test_nemotron_attention_kernels.py`.
+At 8,192 text tokens, a call takes 2.2 ms on FA4 and 6.3 ms on FA2. A vision block under checkpointing takes 7.3 ms and 18.8 ms at 13,322 vision tokens. Both calls are checked against eager, through the real modules, in `tests/gpu/kernels/test_nemotron_attention_kernels.py`.
 
 **Muse Glimmer** uses FA4 on Blackwell and FA3 on Hopper, or FA2 where neither imports. The attention is causal, with 32 query heads and 2 KV heads at head_dim 128, and 3 of every 4 layers have a 2,048-token window. The weightless q/k norm and the query scale are applied before the kernel is called.
 
-On a B300, `kernels/test_fa4_gqa_ratio.py --heads 32 --kv-heads 2` runs FA4 at this head geometry, without a window, and compares it against fp64. `data/test_family_packing_isolation.py --family muse_glimmer` passes on both FA4 and FA2. On one release row, across its 52 layers, the dq, dk and dv from FA4 are as close to fp64 as those from FA2, with and without the window. No backend gives a stable gradient for a single row in bf16, and that includes exact attention ([Muse Glimmer → Known limits](../models/muse-glimmer.md#known-limits)).
+On a B300, `tests/gpu/kernels/test_fa4_gqa_ratio.py --heads 32 --kv-heads 2` runs FA4 at this head geometry, without a window, and compares it against fp64. `tests/gpu/data/test_family_packing_isolation.py --family muse_glimmer` passes on both FA4 and FA2. On one release row, across its 52 layers, the dq, dk and dv from FA4 are as close to fp64 as those from FA2, with and without the window. No backend gives a stable gradient for a single row in bf16, and that includes exact attention ([Muse Glimmer → Known limits](../models/muse-glimmer.md#known-limits)).
 
 **GptOss** (attention sinks):
 

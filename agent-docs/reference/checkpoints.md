@@ -147,6 +147,7 @@ merge the directories from the nodes with `merge_pp_stages.py`
 | `prefetch_pending-<rank>-of-<world>.pt` | Yes | Yes | Written by every async environmental GRPO rank. It holds the layout, the rounds the rank had submitted but not yet trained (empty without prefetch or on a TP/ETP follower), and the halting counters (zero-gradient, empty-rollout and episode-error rounds, early-stop streaks). On a resume under that layout, the rank submits the untrained rounds again first ([Multiple servers and prefetch](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)) |
 | `resume_adapter/`, `resume_adapter.json` | Yes | Yes | `merge_expert_lora_on_save` and embedding LoRA only: the unmerged adapter the merged checkpoint resumes from, and the marker that says so ([Merge-on-save checkpoints](#merge-on-save-checkpoints)) |
 | `training_provenance.json` | Yes | Yes | GptOss adapter saves only: whether the attention sinks were live or neutralized ([PEFT saving](#peft-lora-saving)) |
+| `training_args.bin` | Yes (HF default rung only) | Yes (HF default rung only) | Written only when `select_checkpoint_saver()` returns `None` (single-GPU without EP layers, `accelerate launch` DDP or FSDP) and delegates to HF `Trainer.save_model()`. Pickles `TrainingArguments` (`hub_token` and host paths included); exclude it before `hf upload`. |
 
 `optimizer.pt` is never written by a torchrun sharded mode (FSDP2, pure TP). The optimizer state is sharded
 per rank there, so the base Trainer's copy would be the save rank's own state a second time. In these modes

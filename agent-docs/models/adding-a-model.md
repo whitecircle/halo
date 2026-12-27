@@ -374,7 +374,7 @@ If the model isn't in transformers yet, or its `trust_remote_code` path conflict
 
     `apply_remote_code_compat_shims()` restores transformers APIs that have been removed, `is_torch_fx_available` and `ROPE_INIT_FUNCTIONS['default']`. It also binds names that remote files call without importing them (`DynamicLayer`). A plain function listed to `use_kernelized_func` is left unswapped where `kernels` would refuse it at import, as it would for Laguna 2.1's `apply_rotary_pos_emb`.
 
-    It also patches every loaded remote module for dispatchless eager attention, and converts legacy list-form tied-weight keys to the v5 dict form. `reject_untieable_list_ties` refuses a tied config that carried such a list, because `{}` ties nothing.
+    It also patches every loaded remote module for dispatchless eager attention, and replaces legacy v4 list-form `_tied_weights_keys` with an empty dict `{}` because a v4 list carries no tie source key. `reject_untieable_list_ties` then refuses any config with `tie_word_embeddings=True` whose class carried such a list, because `{}` leaves the weights untied.
 
 4. **Add a CPU test**, `tests/cpu/models/test_<name>_registration.py`, that checks that `AutoModelForCausalLM.from_pretrained` resolves to your class.
 5. **Remove the vendoring** once the model is in upstream. Delete the registration test, the directory and its registration import, and re-key any patches, the Liger spec and the EP layer to the upstream module. State the trigger for the removal, which is the upstream PR, in the docstring of `halo/models/<name>/__init__.py`.

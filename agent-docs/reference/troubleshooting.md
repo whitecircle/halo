@@ -23,6 +23,8 @@ Most runs that don't start are blocked by the environment:
 
 ## Symptom → cause → fix
 
+Playbooks on this page and sister pages: [OOM](#oom), [NCCL timeout / hang](#nccl-timeout--hang), [DeepEP build / runtime faults](#deepep-build--runtime-faults), [Parallelism config rejections](#parallelism-config-rejections), [Turning off a fused kernel](#turning-off-a-fused-kernel), [Rollout server symptoms](../infrastructure/rollout-servers.md#troubleshooting) and [Async GRPO symptoms](../training-methods/async-grpo/troubleshooting.md).
+
 | Symptom | Cause | Fix | Deep page |
 |---|---|---|---|
 | `torch.OutOfMemoryError: CUDA out of memory` | Activations + weights + optimizer states exceed VRAM. | Turn on gradient checkpointing, lower `per_device_train_batch_size` or `max_length`, or move to a sharded mode. See [OOM](#oom). | [GPU memory profiling](debugging.md#3-gpu-memory-profiling) |

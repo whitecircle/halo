@@ -441,11 +441,14 @@ CP is not supported, since pooling needs the complete sequence.
 ## Dataset maps
 
 `dataset_num_proc` sets the number of worker processes for the map/filter operations. If it is not set,
-Halo's maps use Halo's default, not one worker.
-[`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables) covers how the
-default is derived and how it is shared across ranks. The field is Halo's own on the SMPO, classification,
-distillation, offline GRPO, online GRPO and environmental GRPO configs, and TRL's own on the remaining
-configs taken from TRL.
+Halo's maps use Halo's default, not one worker. The load rank of each input filesystem maps with the full
+count while the other ranks on the node wait and read its cache; only on a pre-sharded per-rank dataset do
+the waiting ranks compute concurrently, each with `max(1, count // LOCAL_WORLD_SIZE)` workers
+([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)). In environment
+GRPO dataset maps, a renamed `answer_field` overwrites `answer` unless `context_fields` names `answer`, in
+which case the row's own `answer` is kept and the renamed `answer_field` is dropped. The field
+`dataset_num_proc` is Halo's own on the SMPO, classification, distillation, offline GRPO, online GRPO and
+environmental GRPO configs, and TRL's own on the remaining configs taken from TRL.
 
 Trainer-side map/filter callables must be module-level functions that take their state through `fn_kwargs`,
 never bound methods. At `num_proc > 1`, `datasets` ships the callable to the worker processes via dill,

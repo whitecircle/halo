@@ -560,9 +560,13 @@ entries the same way. accelerate's own `remainder` counts the dataset instead. T
 `RepeatSampler`, and it also trims real rows from a one-process loader (pre-sharded data, offline GRPO).
 
 A half-padded rank still averages its scalar loss over its padding, unless the eval loss reads
-`eval_split_rows`, which is the case for SMPO, classification, and teacher and self distillation. SFT's eval
-loss is TRL's model-forward mean over rows, and packing and padding-free collation flatten those rows across
-examples, so no row cut reaches it.
+`eval_split_rows`, which is the case for SMPO, classification, and teacher and self distillation. In SFT,
+`prediction_step` calls `DistributedSFTTrainer.compute_loss` (`halo/trainers/sft.py`) with
+`num_items_in_batch=None`, so each rank emits a per-batch token-mean `eval_loss` that `trim_to_split_rows`
+weights by row count and leaves untrimmed inside a half-padded rank's batch. `_record_loss_metrics` also does
+not read `eval_split_rows`, so SFT's `WorldMetrics` eval fractions (`eval_mean_token_accuracy`,
+`eval_entropy`, `eval_aux_loss`, `eval_ntp_ce`, `eval_mtp_ce`) count duplicated `even_batches` padding rows on
+tail ranks when the eval split does not divide evenly across DP ranks.
 
 If the eval dataloader gives a different number of batches per rank, or has no length, `evaluate()` replaces
 the per-step metric gather with the identity, since otherwise the ranks would deadlock in it. It warns that

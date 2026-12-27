@@ -78,11 +78,20 @@ whitehalo shell
 ```
 
 `-n`, `-a`, `-p`, `--numa-binding` and `--halo-rollout-backend` work as they do
-for [`halo launch`](cli.md#halo-launch). `launch` and `shell` give the
-container every GPU, while `run` gives it none. Pass `--gpus all` or
-`--gpus 0,1` to a tool that needs a GPU. Your `~/.aws` is not mounted unless
-you pass `--aws auto`, or `--aws <dir>` for another directory; it mounts
-read-only at `/root/.aws`.
+for [`halo launch`](cli.md#halo-launch). `whitehalo launch` is single-node only and refuses multi-node
+`torchrun` flags (`--nnodes`, `--node_rank`, `--master_addr`, `--rdzv_*`) with exit code 2. Your `~/.aws`
+is not mounted unless you pass `--aws auto`, or `--aws <dir>` for another directory; it mounts read-only at
+`/root/.aws`.
+
+| Flag or option | Behavior and limits |
+|---|---|
+| `--gpus all \| cpu \| 0,1` | `all` on `launch` and `shell`, `cpu` on `run`. Passing `cpu` (or `none` or `wh.CpuOnly()`) drops `--ipc=host`, `--shm-size` and the ulimits, and sets `NVIDIA_VISIBLE_DEVICES=void` plus `CUDA_VISIBLE_DEVICES=""` so a host whose default Docker runtime is `nvidia` still hides GPUs. |
+| `--auto-pull` / `--skip-preflight` | Missing images exit with code `15` without pulling unless you pass `--auto-pull`. Passing `--skip-preflight` skips engine, GPU and local-image inspection, so `--auto-pull` will not pull when `--skip-preflight` is set. |
+| `--rdma none \| auto \| infiniband \| efa` | `infiniband` and `auto` pass `--device /dev/infiniband`. `efa` passes each `/dev/infiniband/uverbs*` device individually (falling back to `/dev/infiniband` only when no `uverbs*` node exists) and sets `FI_PROVIDER=efa`. |
+| `--docker-runtime` / `DOCKER_RUNTIME` | Docker gets `--runtime nvidia` automatically only when `DefaultRuntime` contains `sysbox` and the `nvidia` runtime is registered. On any other custom default runtime, set `--docker-runtime` or `DOCKER_RUNTIME` yourself. |
+| `--scratch auto \| none \| <dir>` | Uses `HALO_SCRATCH` or the largest non-root local mount above 20 GB. `doctor` and the planners warn when `<scratch>/tmp` exceeds 64 characters because Unix domain sockets break past 108 bytes. On a rootless engine without unlimited `RLIMIT_MEMLOCK`, `--ulimit memlock=-1` is omitted with a warning. |
+| `--detach` | Replaces `--rm` with `-d` on Docker and Podman so an exited container stays around for `job.status()` and `job.logs()` until you remove it (`whitehalo shell` has no `--detach`). |
+| Auto-mounted `output_dir` | Zero-clone launches refuse exact `/`, `/tmp`, `/var`, `/home`, `/root`, `/opt`, `/run` and `/srv` as `output_dir` (a subdirectory such as `/tmp/my-run` is allowed), and refuse any path under `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/sbin`, `/sys` or `/usr` with exit code 2. |
 
 Outside a Halo checkout, `whitehalo launch` runs the recipes in the image's own `/workspace`. It
 mounts `./checkpoints` at `/workspace/checkpoints`, or any explicit `--output_dir` path, so your
@@ -209,6 +218,26 @@ with wh.HaloClient() as client:
         )
     )
 ```
+
+`InlineConfig` writes `run-<sha256[:12]>.yaml` into `<scratch>/tmp/whitehalo-configs` (or
+`<cwd>/.whitehalo/configs` when scratch is `none`) for local bind-mounting, so targeting a remote
+`tcp://`, `http://` or `https://` `DOCKER_HOST` or `CONTAINER_HOST` outside a Halo container raises
+`InvalidRequestError` (exit code 2) before launch. `InlineConfig.extra` raises `ValueError` if it repeats
+`model_name_or_path`, `output_dir` or `dataset`, and nested lists or mappings inside `ConfigEntry` take
+`wh.ConfigList(items=(...))` and `wh.ConfigTable(entries=(...))` wrappers rather than raw Python `list` or
+`dict` objects.
+
+`JobHandle` exposes `status()`, `is_running()`, `snapshot()`, `logs(tail=None)`, `wait(timeout_seconds=None)`
+and `stop(timeout_seconds=10)`. `logs()` reads from the container engine API, so for a detached job started
+inside a Halo container (`HALO_IN_CONTAINER=1`), `job.logs()` always returns `""` because no container engine
+is used, while `job.stop()` signals the local POSIX process group (`SIGTERM`, then `SIGKILL`).
+
+`client.plan_launch(request, write_staged_file=False)`, `client.plan_run(request)` and
+`client.plan_shell(request)` return an `ExecutionPlan` without creating host directories or writing staged
+YAML files. `HaloClient` provides direct shortcut methods for `sft`, `dpo`, `smpo`, `kto` and `grpo` only;
+`classification`, `embedding`, `reward-model`, `self-distill` and `teacher-distill` run through
+`client.launch(wh.LaunchRequest(method=wh.TrainingMethod.TEACHER_DISTILL, ...))` (or `client.plan_launch(...)`
+to dry-run).
 
 ## CLI for agents and scripts
 
