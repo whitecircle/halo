@@ -65,15 +65,15 @@ Don't skip the retag, because this guide, the `make` targets and the compose fil
 name. They default to `halo:blackwell`. On Hopper, pass `IMAGE=halo:hopper` to `make` and set
 `TRAIN_IMAGE=halo:hopper` for compose.
 
-- `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.1` and
-  `:hopper-1.3.1` pin it.
+- `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.2` and
+  `:hopper-1.3.2` pin it.
 - There is no `latest` tag, so a Hopper host can't pull a Blackwell image by
   mistake.
-- `:blackwell-1.3.1` is a 14.3 GB download and `:hopper-1.3.1` a 14.6 GB one. Unpacked,
-  the Blackwell image takes 30.5 GB of the disk that holds Docker's data directory.
+- `:blackwell-1.3.2` is a 14.3 GB download and `:hopper-1.3.2` a 14.6 GB one. Unpacked,
+  the Blackwell image takes 30.6 GB of the disk that holds Docker's data directory.
 - The RL rollout servers are in the same repository, as `:vllm-0.32.0` and
-  `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`.
-  Inkling 2's server is `:vllm-0.34.0rc1.dev1133`, pinned as `:vllm-0.34.0rc1.dev1133-1.3.1`.
+  `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.2` and `:sglang-0.5.22-1.3.2`.
+  Inkling 2's server is `:vllm-0.34.0rc1.dev1133`, pinned as `:vllm-0.34.0rc1.dev1133-1.3.2`.
 
 A published image contains its release's dependencies, so use it with the checkout of that release's tag.
 `main` moves ahead of the published images between releases, and a checkout of `main` needs an image built
@@ -89,7 +89,7 @@ make build-blackwell     # or: make build-hopper
 The first build is slow because it compiles DeepEP from source in both images, plus DeepGEMM and
 Mixture-of-Kittens in the Blackwell one and Flash Attention in the Hopper one. Mixture-of-Kittens,
 the kernels behind `moe_backend: mok`, is not in the published images of 1.3.1 and earlier, and it
-is built for B300 alone, so that setting needs B300 GPUs and an image you built yourself.
+is built for B300 alone, so that setting needs B300 GPUs and the Blackwell image of 1.3.2 or later.
 
 ## 3. Create a `.env` file
 

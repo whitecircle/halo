@@ -692,8 +692,8 @@ defers `save_total_limit` rotation until the new checkpoint is complete, and kee
 `_restore_trainer_sidecars` reads its files back and is called on every rank of a resume (never a best-model
 load). The shared reference mixin overrides the write for DPO/KTO and offline GRPO's `reference_logps.pt`.
 DPO/KTO read it back during TRL's `__init__`, and offline GRPO restores it during construction,
-not through the resume hook. The async GRPO rollout mixin overrides both for its pending prefetch
-rounds. Each trainer lists the overriding mixin ahead of `DistributedTrainerMixin` in its bases,
+not through the resume hook. The async GRPO rollout mixin overrides both for its active scored
+round, its pending prefetch rounds and its halting counters. Each trainer lists the overriding mixin ahead of `DistributedTrainerMixin` in its bases,
 and each override calls `super()` first, so the defaults still run: they write and read back
 `moe_expert_token_counts.json` ([Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)).
 

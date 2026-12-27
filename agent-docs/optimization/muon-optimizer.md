@@ -49,6 +49,9 @@ bf16, naming the offender. This makes the fp32 master-weight knobs (`fp32_non_ep
 `fp32_experts`) incompatible with `optim: muon`. It also raises if the model has no 2D+ parameter. Setting
 `bf16_optimizer: true` alongside `optim: muon` raises too, because both select an optimizer.
 
+The step raises on a local parameter, momentum or gradient that is not contiguous in memory, because the kernels
+index flat storage.
+
 `state_dict` and `load_state_dict` are overridden to merge the scalar optimizer's moments into the
 standard per-parameter index space. Upstream Muon saves only its own state, so without this the moments
 would be reset on resume.
