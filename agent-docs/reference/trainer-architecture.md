@@ -525,10 +525,10 @@ its rows. The last round's count includes the padding rows, but the gather drops
 else. On several ranks `eval_loss` is therefore skewed when the split is not a multiple of
 `per_device_eval_batch_size` × the data-parallel size, and less so on a larger split.
 
-If the eval dataloader yields a different number of batches per rank, or has no length, `evaluate()` replaces
-the per-step metric gather with the identity, since otherwise the ranks would deadlock. It warns that the eval
-loss and `compute_metrics` values it logs are then rank 0's shard, not the global value. A dict of named
-splits is checked split by split.
+`evaluate()` keeps metrics and token counts local if ranks get different numbers of batches or the
+dataloader has no length. A per-batch gather could block a rank after a peer finishes. The logged loss
+and `compute_metrics` values then cover only rank 0's shard. The trainer checks each named split
+separately and restores `average_tokens_across_devices` after each split.
 
 ## Training loop integration
 
@@ -539,17 +539,18 @@ DDP. `AcceleratorMixin` replaces `prepare()` with `no_wrap_prepare` for model, o
 True even for dense models, so the second half prevents the mixin from taking over an accelerate-managed DDP or
 FSDP launch.
 
-In CP mode, `DistributedSFTTrainer` sets `model_accepts_loss_kwargs = False`, which disables HuggingFace's
-`num_items_in_batch` loss scaling. CP ranks process chunks of the same sequence, so FSDP averaging already
-produces correct gradients. With the scaling enabled, both the loss and `grad_norm` would be inflated by
-`cp_size`.
+HuggingFace sets `model_accepts_loss_kwargs` from `model.accepts_loss_kwargs`. If the attribute is absent,
+it checks whether `forward` accepts `**kwargs`. With the flag on, the trainer passes the step's target
+count as `num_items_in_batch` instead of dividing the loss by `gradient_accumulation_steps`.
 
-HuggingFace infers that flag from the model's forward signature alone (any `**kwargs` makes it True)
-and then drops its own `/gradient_accumulation_steps` division. A trainer whose `compute_loss`
-normalizes its own loss (a batch mean, or offline GRPO's share of the optimizer step's normalizer) therefore
-declares `LOSS_IS_OWN_MEAN`, which `_configure_distributed_modes`
-applies once for every trainer that declares it. It also sets `loss_is_scaled_for_ga = False`, since a
-`compute_loss_func` drops the same division.
+Outside CP, `DistributedSFTTrainer._restore_trl_overrides` enables the flag for built-in Transformers
+classes that set `accepts_loss_kwargs = False` but shift labels for the loss (`_loss_shifts_labels`).
+CP disables the flag because ranks share a sequence and FSDP already averages their gradients. Scaling
+again would multiply `loss` and `grad_norm` by `cp_size`.
+
+The base trainer applies `LOSS_IS_OWN_MEAN` last. For trainers that compute their own mean, it sets
+`model_accepts_loss_kwargs` and `loss_is_scaled_for_ga` to `False` so that HuggingFace divides by
+`gradient_accumulation_steps` even with a `compute_loss_func`.
 
 ## SFT loss and metrics
 

@@ -442,9 +442,7 @@ def _fit_row(ctx, cli, fit: _Fit, streams, tokenizer, root: str) -> dict:
 
 def _detached_row(ctx, cli, streams, tokenizer, root: str) -> dict:
     """COLLECTIVE. The clip off and determinism on, so each detached run's trunk bytes must be the run with no head's
-    and its next-token curve the other head loss's, while the head moves and the trunk moved from its start. The run
-    with no head logs ``loss``, a mean over the ranks, against ``ntp_ce``'s world fraction, so its curve compares to
-    neither."""
+    and its next-token curve the other head loss's, while the head moves and the trunk moved from its start."""
     pin_deterministic_ep_dispatch()
     steps = cli.steps or _DETACHED_STEPS
     schedule = {
