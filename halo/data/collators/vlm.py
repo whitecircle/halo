@@ -133,8 +133,9 @@ class VLMDataCollator:
                 batch["labels"][row, position] = LABEL_IGNORE_INDEX
 
     def _build_labels(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None) -> torch.Tensor:
-        """Pad and media tokens masked, and with ``train_on_completions_only`` everything outside the completions."""
-        return build_training_labels(
+        """Pad and media tokens masked, and with ``train_on_completions_only`` everything outside the completions. A
+        left-padded row's first token is masked too: only a pad position's logit predicts it."""
+        labels = build_training_labels(
             input_ids,
             self.tokenizer,
             self.response_prompt_template,
@@ -145,6 +146,11 @@ class VLMDataCollator:
             span_policy=self._COMPLETION_SPAN_POLICY,
             span_bounds=self.span_bounds,
         )
+        if attention_mask is not None:
+            starts = attention_mask.argmax(dim=-1)
+            padded = starts.nonzero().squeeze(-1)
+            labels[padded, starts[padded]] = LABEL_IGNORE_INDEX
+        return labels
 
 
 def _stacked_vision_tensors(examples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
