@@ -139,8 +139,9 @@ rollout_server_configs:
   field.
 - With `rollout_adapter_sync: true` (LoRA), only the adapter is sent and nothing is paused. A round in flight
   finishes on the adapter version it started with, and rounds drawn later use the newest. SGLang takes one base
-  push first. vLLM serves it for Inkling 2 with `rollout_adapter_dir` and takes no push
-  ([Adapter sync](../../infrastructure/rollout-servers.md#adapter-sync)).
+  push first.
+  For Inkling-2-Small and Inkling-2-Mini, vLLM keeps the base it launched with and loads each adapter from
+  `rollout_adapter_dir` ([Adapter sync](../../infrastructure/rollout-servers.md#adapter-sync)).
 - Every push pauses all servers at once. The rounds in flight wait for the push to finish, then resume under the new
   weights with the tokens they hold (vLLM freezes them, SGLang requeues them), so one server can overlap a round with
   the update the same way several can.

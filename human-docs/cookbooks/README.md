@@ -26,7 +26,7 @@ cookbook disagrees with the [Supported Matrix](../supported-matrix.md), the matr
 | [Nemotron 3.5](halo-nemotron-3.5-super-cookbook.md) | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16`, `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` | 8 | No |
 | [DeepSeek-V4](halo-deepseek-v4-cookbook.md) | `deepseek-ai/DeepSeek-V4-Flash` | 8 for LoRA, or 16 | No |
 | [Inkling](halo-inkling-cookbook.md) | `thinkingmachines/Inkling-Small` | 16 | No |
-| [Inkling 2](halo-inkling-2-cookbook.md) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini` | 4, or 1 for Mini | vLLM, for Small |
+| [Inkling 2](halo-inkling-2-cookbook.md) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini` | 4 for Small, 1 for Mini SFT or 2 for Mini GRPO | vLLM for both (attention adapters only for Mini) |
 | [Step-3.7 Flash](halo-step-3.7-flash-cookbook.md) | `stepfun-ai/Step-3.7-Flash` | 8 for LoRA, or 16 | vLLM |
 
 The dense Qwen recipes have no cookbook. Their model pages table them, and

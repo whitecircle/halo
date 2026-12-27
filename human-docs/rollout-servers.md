@@ -198,8 +198,9 @@ them.
 
 A LoRA run on SGLang can send only the adapter. With `rollout_adapter_sync: true`, it pushes the frozen
 base once, then loads the small adapter after each step without pausing the server. Launch the server
-with `SGLANG_LORA_MAX_RANK` set to at least `lora_r`. On vLLM, only Inkling 2 (not Inkling-2-Mini) can be
-served this way, from `halo:vllm-0.34.0rc1.dev1133`, with `rollout_adapter_dir` set and no base push.
+with `SGLANG_LORA_MAX_RANK` set to at least `lora_r`. vLLM supports adapter sync only for Inkling-2-Small
+and Inkling-2-Mini. Use `halo:vllm-0.34.0rc1.dev1133` and set `rollout_adapter_dir`. Both models keep
+their launch weights without a base push. Mini takes attention adapters only.
 Give each live run its own servers and its own `rollout_adapter_dir`, because a run's first sync unloads
 every `halo-adapter-*` version on the servers and deletes every `halo-adapter-*` directory in
 `rollout_adapter_dir`. The trainer refuses a model or server it cannot serve this way and names the

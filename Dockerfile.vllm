@@ -1,8 +1,8 @@
 # vLLM (CUDA 13) server image for RL rollouts and NCCL weight sync, in two tags from this file:
 #   make build-vllm           halo:vllm-0.32.0         VLLM_ENGINE=release, upstream vllm/vllm-openai:v0.32.0
 #   make build-vllm-inkling2  halo:vllm-0.34.0rc1.dev1133   VLLM_ENGINE=inkling2, pinned vLLM main
-# Every family but Inkling 2 is served from the release tag (Qwen4 through a source edit that reads its release as
-# Qwen3.8-Flash-Next's), and Inkling 2 only from its own. Over the base, each
+# Inkling 2 Small and Mini share the Inkling 2 tag. Other families use the release tag, including Qwen4
+# through a source edit that reads its release as Qwen3.8-Flash-Next's. Over the base, each
 # tag adds the phased weight-sync protocol the trainer drives, the parser plugins, R3 routed-experts capture
 # (`--enable-return-routed-experts`, needs `--moe-backend triton`), the NCCL wheel at uv.lock's exact pin so both
 # ends load one runtime, and the shared EFA userspace. Serving flags and supported families:
