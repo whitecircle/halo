@@ -45,6 +45,7 @@ from halo.trainers.grpo.on_policy import GenerationRoundMixin, OnPolicyGRPOInitM
 from halo.trainers.grpo.online_loss_forward import OnlineLossForwardMixin
 from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.grpo.rollout.completions_logging import DecoupledCompletionsLogMixin
+from halo.trainers.grpo.rollout.draft_acceptance import DraftAcceptance
 from halo.trainers.grpo.rollout.push_parity import verify_first_push_parity
 from halo.trainers.grpo.rollout.trl_vllm_client import TrlVLLMClient
 from halo.trainers.grpo.rollout.weight_push import sync_trainer_weights
@@ -88,6 +89,8 @@ class DistributedOnlineGRPOTrainer(
     VALIDATED_COMPOSITE_PUSH = True
     # Whether the first weight push has been checked against the trainer's own log-probs (``verify_first_push_parity``).
     first_push_verified: bool = False
+    # The main process's alone, as TRL's client is.
+    _draft_acceptance: DraftAcceptance | None = None
     # MaxRL advantages; off unless ``_adopt_advantage_hooks`` reads ``use_maxrl``.
     _use_maxrl: bool = False
 
@@ -211,6 +214,7 @@ class DistributedOnlineGRPOTrainer(
         self.vllm_generation.sync_weights = types.MethodType(type(self)._distributed_sync_weights, self)
         config = self.parallelism_config
         if is_global_main_process():
+            self._draft_acceptance = DraftAcceptance([self.vllm_generation.vllm_client])
             logger.info(
                 "Installed distributed-aware vLLM weight sync "
                 f"(ep={config.has_ep_group}, tp={config.is_tp_mode}, "
@@ -232,6 +236,8 @@ class DistributedOnlineGRPOTrainer(
         first all-reduce in ``model.forward``; broadcast from the TP leader."""
         with self._phase_timers.span(Phase.ROLLOUT, "host"):
             result = super()._generate_single_turn(*args, **kwargs)
+        if self._draft_acceptance is not None:
+            self._draft_acceptance.log_round(self._metrics["train" if self.model.training else "eval"])
         return self._broadcast_object_from_tp_leader(result)
 
     def _calculate_rewards(self, *args, **kwargs):

@@ -307,6 +307,9 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
                 rollout_results, device, mode, len(inputs) - episodes, reasoning_tokens
             )
         self._log_rollout_metrics(rollout_results, mode, reasoning_tokens)
+        # After that reduction, which every rank joins with its own round collected.
+        if self._draft_acceptance is not None:
+            self._draft_acceptance.log_round(self._metrics[mode])
         return result
 
     def _extract_prompts_and_contexts(self, inputs: list[dict]) -> tuple[list[str], list[dict | None]]:

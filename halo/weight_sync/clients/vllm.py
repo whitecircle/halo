@@ -21,6 +21,7 @@ from halo.weight_sync.clients.base import (
     HTTP_PROBE_TIMEOUT_S,
     RESCORE_TIMEOUT_S,
     RUNTIME_ADAPTER_ROUTES_FACT,
+    DraftCounts,
     EngineImage,
     ServedBase,
     ServerFlags,
@@ -49,6 +50,15 @@ _STRICT_TOOL_CALLING_KEY = "VLLM_ENFORCE_STRICT_TOOL_CALLING"
 # Without it the server registers no runtime adapter route, and a load answers 404.
 _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
+# On /metrics only when the server launched with a speculative config.
+_ACCEPTED_TOKENS_COUNTER = "vllm:spec_decode_num_accepted_tokens_total"
+_DRAFT_TOKENS_COUNTER = "vllm:spec_decode_num_draft_tokens_total"
+
+
+def _counter_total(metrics: str, name: str) -> float | None:
+    """Counter ``name`` summed over the engines a ``/metrics`` text lists it for, ``None`` where it lists none."""
+    samples = re.findall(rf"^{re.escape(name)}(?:\{{.*\}})? (\S+)$", metrics, re.MULTILINE)
+    return sum(map(float, samples)) if samples else None
 
 
 class VLLMWeightSyncClient(WeightSyncClientBase):
@@ -232,6 +242,13 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
                 ),
             },
         )
+
+    def read_draft_counts(self) -> DraftCounts | None:
+        metrics = self.request("GET", "/metrics", retry=False, timeout=HTTP_PROBE_TIMEOUT_S).text
+        accepted, drafted = (
+            _counter_total(metrics, name) for name in (_ACCEPTED_TOKENS_COUNTER, _DRAFT_TOKENS_COUNTER)
+        )
+        return None if accepted is None or drafted is None else DraftCounts(accepted, drafted)
 
     def reports_sampled_token_ids(self) -> bool | None:
         """``--return-tokens-as-token-ids`` shows on no reply field but the logprobs themselves."""
