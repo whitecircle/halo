@@ -1,4 +1,6 @@
-"""Halo OCI image coordinate resolution, ECR Public manifest probes, and Docker/Podman pull/retag."""
+"""Halo OCI image coordinate resolution, registry manifest probes, and Docker/Podman pull/retag.
+
+Images are pulled from the Hugging Face registry first; ECR Public is the fallback."""
 
 from __future__ import annotations
 
@@ -8,7 +10,7 @@ import sys
 
 import msgspec
 
-from whitehalo._catalog import DEFAULT_CATALOG, ReleaseCatalog
+from whitehalo._catalog import DEFAULT_CATALOG, ECR_PUBLIC_REGISTRY, HF_REGISTRY, ReleaseCatalog
 from whitehalo.docker_api import DockerEngineClient
 from whitehalo.errors import DockerNotInstalledError, ImagePullError, ServerUnreachableError
 from whitehalo.transport import REDIRECT_LIMIT, HeaderEntry, ModernHttpTransport
@@ -31,12 +33,19 @@ _OCI_MANIFEST_ACCEPT = (
 )
 
 
-class _WireEcrToken(msgspec.Struct, frozen=True, kw_only=True):
+_TOKEN_URLS = {
+    HF_REGISTRY: "https://huggingface.co/api/registry/token?service=https://cr.hf.co&scope=repository:{repo}:pull",
+    ECR_PUBLIC_REGISTRY: "https://public.ecr.aws/token/",
+}
+_FALLBACK_REGISTRIES = {HF_REGISTRY: ECR_PUBLIC_REGISTRY}
+
+
+class _WireToken(msgspec.Struct, frozen=True, kw_only=True):
     token: str = ""
 
 
 class ImagePair(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
-    """Paired ECR Public remote image ref, optional local pinned tag, and canonical moving local alias."""
+    """Paired registry remote image ref, optional local pinned tag, and canonical moving local alias."""
 
     remote: ImageRef
     local_alias: ImageRef
@@ -59,7 +68,7 @@ def resolve_image_pair(
     registry: str | None = None,
     repository: str | None = None,
 ) -> ImagePair:
-    """Resolve the ECR Public remote tag, local pinned tag, and local moving alias for one :class:`ImageRole`."""
+    """Resolve the registry remote tag, local pinned tag, and local moving alias for one :class:`ImageRole`."""
     reg = catalog.registry if registry is None else registry
     repo = catalog.repository if repository is None else repository
 
@@ -89,19 +98,20 @@ def resolve_image_pair(
 
 
 def probe_remote_oci_digest(ref: ImageRef, *, http: ModernHttpTransport) -> RemoteImageProbe:
-    """Check whether ``ref`` exists on Amazon ECR Public without pulling layers; the token never leaves its host."""
-    if ref.registry != "public.ecr.aws":
+    """Check whether ``ref`` exists on the Hugging Face registry or ECR Public without pulling layers."""
+    token_url = _TOKEN_URLS.get(ref.registry)
+    if token_url is None:
         return RemoteImageProbe(reachable=False, digest=None)
     try:
         token_resp = http.request(
-            "GET", "https://public.ecr.aws/token/", timeout_seconds=5.0, max_redirects=REDIRECT_LIMIT
+            "GET", token_url.format(repo=ref.repository), timeout_seconds=5.0, max_redirects=REDIRECT_LIMIT
         )
         if token_resp.status_code != 200:
             return RemoteImageProbe(reachable=False, digest=None)
-        token = msgspec.json.decode(token_resp.body, type=_WireEcrToken).token
+        token = msgspec.json.decode(token_resp.body, type=_WireToken).token
         if not token:
             return RemoteImageProbe(reachable=False, digest=None)
-        manifest_url = f"https://public.ecr.aws/v2/{ref.repository}/manifests/{ref.tag}"
+        manifest_url = f"https://{ref.registry}/v2/{ref.repository}/manifests/{ref.tag}"
         head_resp = http.request(
             "HEAD",
             manifest_url,
@@ -128,20 +138,30 @@ def require_engine_cli(engine: ResolvedContainerEngine = ResolvedContainerEngine
     return found
 
 
+def _run_engine(engine_bin: str, *args: str, env: dict[str, str]) -> int:
+    return subprocess.run([engine_bin, *args], stdout=sys.stderr, stderr=sys.stderr, env=env, check=False).returncode
+
+
+def _pull_with_fallback(ref: ImageRef, *, docker_client: DockerEngineClient) -> None:
+    """Pull ``ref``; if a Hugging Face pull fails (outage, rate limit), pull ECR Public and tag it as ``ref``."""
+    engine_bin = require_engine_cli(docker_client.engine_kind)
+    env = docker_client.cli_env()
+    engine = docker_client.engine_kind.value
+    if _run_engine(engine_bin, "pull", ref.full_name, env=env) == 0:
+        return
+    fallback_registry = _FALLBACK_REGISTRIES.get(ref.registry)
+    if fallback_registry is None:
+        raise ImagePullError(f"`{engine} pull {ref.full_name}` failed")
+    fallback = msgspec.structs.replace(ref, registry=fallback_registry)
+    if _run_engine(engine_bin, "pull", fallback.full_name, env=env) != 0:
+        raise ImagePullError(f"`{engine} pull` failed for {ref.full_name} and {fallback.full_name}")
+    if _run_engine(engine_bin, "tag", fallback.full_name, ref.full_name, env=env) != 0:
+        raise ImagePullError(f"`{engine} tag {fallback.full_name} {ref.full_name}` failed")
+
+
 def pull_explicit_image(ref: ImageRef, *, docker_client: DockerEngineClient) -> None:
     """Pull an explicit :class:`ImageRef` using the same daemon endpoint as ``docker_client``."""
-    engine_bin = require_engine_cli(docker_client.engine_kind)
-    completed = subprocess.run(
-        [engine_bin, "pull", ref.full_name],
-        stdout=sys.stderr,
-        stderr=sys.stderr,
-        env=docker_client.cli_env(),
-        check=False,
-    )
-    if completed.returncode != 0:
-        raise ImagePullError(
-            f"`{docker_client.engine_kind.value} pull {ref.full_name}` exited with status {completed.returncode}"
-        )
+    _pull_with_fallback(ref, docker_client=docker_client)
 
 
 def pull_and_retag_image(
@@ -159,17 +179,7 @@ def pull_and_retag_image(
     pulled = False
 
     if force_pull or not already_present:
-        completed = subprocess.run(
-            [engine_bin, "pull", pair.remote.full_name],
-            stdout=sys.stderr,
-            stderr=sys.stderr,
-            env=cli_env,
-            check=False,
-        )
-        if completed.returncode != 0:
-            raise ImagePullError(
-                f"`{docker_client.engine_kind.value} pull {pair.remote.full_name}` exited with status {completed.returncode}"
-            )
+        _pull_with_fallback(pair.remote, docker_client=docker_client)
         pulled = True
 
     retagged = False

@@ -757,7 +757,7 @@ class HaloClient:
                     name="halo_image",
                     status=CheckStatus.FAIL,
                     summary=f"Halo image not pulled locally: {target_image.full_name}",
-                    hint="Run `whitehalo setup` (or `whitehalo.setup()`) to pull it from ECR Public.",
+                    hint="Run `whitehalo setup` (or `whitehalo.setup()`) to pull it (Hugging Face registry, ECR Public as fallback).",
                     error_code=ErrorCode.IMAGE_MISSING,
                     exit_code=ExitCode.IMAGE_MISSING,
                 )
@@ -801,7 +801,7 @@ class HaloClient:
         )
 
     def setup(self, request: SetupRequest = _DEFAULT_SETUP) -> SetupResult:
-        """Pull and optionally retag prebuilt Halo container image(s) from Amazon ECR Public."""
+        """Pull and optionally retag prebuilt Halo container image(s) from the Hugging Face registry, falling back to ECR Public."""
         active_mode = self._effective_mode(request.engine)
         if active_mode is ExecutionMode.CONTAINER:
             return SetupResult(
@@ -892,7 +892,7 @@ class HaloClient:
         )
 
     def images(self, request: ImagesRequest = _DEFAULT_IMAGES) -> ImageCatalogReport:
-        """Inspect local (and optionally remote ECR Public) status for all Halo catalog images."""
+        """Inspect local (and optionally remote registry) status for all Halo catalog images."""
         active_mode = self._effective_mode(request.engine)
         engine_client = None if active_mode is ExecutionMode.CONTAINER else self._engine_client_for(request.engine)
         resolved_arch: ResolvedGpuArch | None = None

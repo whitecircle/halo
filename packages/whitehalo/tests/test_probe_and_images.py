@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from whitehalo._catalog import DEFAULT_CATALOG
 from whitehalo.errors import ArchDetectionError, ScratchUnavailableError
-from whitehalo.images import resolve_image_pair
+from whitehalo.images import pull_explicit_image, resolve_image_pair
 from whitehalo.probe import (
     check_env_file_hygiene,
     check_tmpdir_length,
@@ -26,11 +28,13 @@ from whitehalo.types import (
     ExplicitScratch,
     GpuArch,
     GpuCompatibility,
+    ImageRef,
     ImageRole,
     MovingTag,
     NoScratch,
     PinnedRelease,
     RdmaMode,
+    ResolvedContainerEngine,
     ResolvedGpuArch,
     ScratchVolume,
 )
@@ -137,31 +141,31 @@ def test_execution_mode_env_override() -> None:
         (
             ImageRole.TRAINER,
             PinnedRelease(version="1.3.0rc2"),
-            "public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2",
+            "cr.hf.co/whitecircle/halo:blackwell-1.3.0rc2",
             "halo:blackwell",
         ),
         (
             ImageRole.TRAINER,
             MovingTag(),
-            "public.ecr.aws/whitecircle/halo:blackwell",
+            "cr.hf.co/whitecircle/halo:blackwell",
             "halo:blackwell",
         ),
         (
             ImageRole.VLLM,
             PinnedRelease(version="1.3.0rc2"),
-            f"public.ecr.aws/whitecircle/halo:vllm-{DEFAULT_CATALOG.vllm_version}-1.3.0rc2",
+            f"cr.hf.co/whitecircle/halo:vllm-{DEFAULT_CATALOG.vllm_version}-1.3.0rc2",
             f"halo:vllm-{DEFAULT_CATALOG.vllm_version}",
         ),
         (
             ImageRole.VLLM_INKLING2,
             PinnedRelease(version="1.3.0rc2"),
-            f"public.ecr.aws/whitecircle/halo:vllm-{DEFAULT_CATALOG.vllm_inkling2_version}-1.3.0rc2",
+            f"cr.hf.co/whitecircle/halo:vllm-{DEFAULT_CATALOG.vllm_inkling2_version}-1.3.0rc2",
             f"halo:vllm-{DEFAULT_CATALOG.vllm_inkling2_version}",
         ),
         (
             ImageRole.SGLANG,
             MovingTag(),
-            f"public.ecr.aws/whitecircle/halo:sglang-{DEFAULT_CATALOG.sglang_version}",
+            f"cr.hf.co/whitecircle/halo:sglang-{DEFAULT_CATALOG.sglang_version}",
             f"halo:sglang-{DEFAULT_CATALOG.sglang_version}",
         ),
     ],
@@ -227,3 +231,30 @@ def test_detect_rdma_devices(tmp_path: Path) -> None:
     assert detect_rdma_devices(RdmaMode.NONE, dev_root=ib) == ()
     assert detect_rdma_devices(RdmaMode.INFINIBAND, dev_root=ib) == (ib,)
     assert detect_rdma_devices(RdmaMode.EFA, dev_root=ib) == (ib / "uverbs0", ib / "uverbs1")
+
+
+class _PullStub:
+    engine_kind = ResolvedContainerEngine.DOCKER
+
+    def cli_env(self) -> dict[str, str]:
+        return {}
+
+
+def test_pull_falls_back_to_ecr_when_hf_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv[1:])
+        return subprocess.CompletedProcess(
+            argv, 1 if argv[1:3] == ["pull", "cr.hf.co/whitecircle/halo:blackwell"] else 0
+        )
+
+    images_mod = sys.modules["whitehalo.images"]
+    monkeypatch.setattr(images_mod.shutil, "which", lambda name: name)
+    monkeypatch.setattr(images_mod.subprocess, "run", fake_run)
+    ref = ImageRef(registry="cr.hf.co", repository="whitecircle/halo", tag="blackwell", role=ImageRole.TRAINER)
+    pull_explicit_image(ref, docker_client=_PullStub())  # type: ignore[arg-type]
+    assert calls[1:] == [
+        ["pull", "public.ecr.aws/whitecircle/halo:blackwell"],
+        ["tag", "public.ecr.aws/whitecircle/halo:blackwell", "cr.hf.co/whitecircle/halo:blackwell"],
+    ]
