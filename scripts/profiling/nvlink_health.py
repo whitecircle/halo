@@ -16,10 +16,10 @@ system never wired reads as down too wherever nvidia-smi still lists it, so the 
 wired NVLink nodes. A GPU with fewer active links than its peers is short of links, which catches a
 link absent from both listings. Either takes NVLink bandwidth from DeepEP and NCCL.
 
-Exits non-zero when any link is unhealthy or down, or a GPU is short of links, so it works as a
+Exits non-zero when no links are found, any link is unhealthy or down, or a GPU is short of links. Use it as a
 preflight gate before a long run:
 
-    python scripts/profiling/nvlink_health.py                 # summary, exit 1 if unhealthy or down
+    python scripts/profiling/nvlink_health.py                 # summary, exit 1 if the check fails
     python scripts/profiling/nvlink_health.py --per_link      # every link, not just flagged ones
     python scripts/profiling/nvlink_health.py --json          # machine-readable
 
@@ -179,6 +179,12 @@ def main() -> int:
         return 1
     if args.json:
         print(json.dumps(report, indent=2))
+    if not any(report.values()):
+        print(
+            "No links found. Check GPU visibility and whether all links are inactive or this host has no NVLink.",
+            file=sys.stderr,
+        )
+        return 1
 
     unhealthy = [(g, ln) for g, links in report.items() for ln, r in links.items() if r["unhealthy"]]
     marginal = [(g, ln) for g, links in report.items() for ln, r in links.items() if r["marginal"]]

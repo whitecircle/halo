@@ -1,5 +1,5 @@
 """The producer of cached teacher targets (Random Sampling KD, Anshumann et al., *Sparse Logit Sampling*,
-arXiv:2503.16870): a teacher-distillation YAML's own text rows, scored once by its teacher and written beside a
+arXiv:2503.16870): a teacher-distillation YAML's own text or image rows, scored once by its teacher and written beside a
 manifest holding each split's identity. Data-parallel over ranks with an unsharded teacher, one row per forward."""
 
 import gc
@@ -20,7 +20,14 @@ from halo.configs.distillation import (
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.turn_markers import resolve_eos_token_ids
-from halo.entrypoints.data_setup import load_script_datasets, prepare_chat_text_split, resolve_vlm_run
+from halo.data.vlm_detection import reject_audio_columns_across_ranks
+from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.entrypoints.data_setup import (
+    load_script_datasets,
+    prepare_chat_text_split,
+    prepare_raw_vlm_split,
+    resolve_vlm_run,
+)
 from halo.entrypoints.distillation_teacher import (
     build_text_distill_collator,
     load_distill_teacher,
@@ -37,6 +44,7 @@ from halo.entrypoints.model_setup import (
 )
 from halo.entrypoints.script import init_training_script
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
 from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks
 from halo.runtime.consensus import DeferredRankFailure, run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import is_output_shared_filesystem
@@ -51,19 +59,18 @@ from halo.trainers.distillation.teacher_distillation import (
     reject_token_loss_across_tokenizers,
 )
 from halo.trainers.distillation.teacher_targets import (
-    TEACHER_TARGET_TOKEN_COLUMNS,
     TEACHER_TARGETS_FORMAT,
     TEACHER_TARGETS_VERSION,
     TeacherTargetShardWriter,
     draw_teacher_targets,
     reject_unservable_by_teacher_targets,
+    resolve_row_digests,
     row_draw_seed,
     teacher_target_label_settings,
     teacher_target_settings,
     token_ids_digest,
     write_teacher_targets_manifest,
 )
-from halo.trainers.reference_logps import token_digest
 
 logger = logging.getLogger(__name__)
 
@@ -71,13 +78,13 @@ logger = logging.getLogger(__name__)
 def _score_rows(teacher, rows, collator, writer, *, vocab_width, temperature, num_samples, seed, device) -> dict:
     """Draw and write each row's targets; returns this rank's sums for the split's log."""
     unique_counts = torch.zeros(num_samples + 1, dtype=torch.int64)
-    totals = {"entropy": 0.0, "top1": 0.0, "max_target_id": -1}
-    for row in rows:
+    totals = {"rows": 0, "entropy": 0.0, "top1": 0.0, "draw_variance": 0.0, "max_target_id": -1}
+    for row, row_digest in zip(rows, resolve_row_digests(collator).row_digests(rows), strict=True):
         batch = collator([row])
         supervised = (batch["labels"][0, 1:] != LABEL_IGNORE_INDEX).nonzero().squeeze(-1).to(device)
         inputs = logits_forward_inputs({key: value.to(device) for key, value in batch.items()})
         logits = teacher(**inputs).logits[0, :-1, :vocab_width]
-        generator = torch.Generator(device=device).manual_seed(row_draw_seed(seed, row["input_ids"]))
+        generator = torch.Generator(device=device).manual_seed(row_draw_seed(seed, row_digest))
         parts = []
         for positions in supervised.split(logit_chunk_rows(logits.size(-1))):
             logprobs = softened_log_probs(logits[positions], temperature)
@@ -85,8 +92,10 @@ def _score_rows(teacher, rows, collator, writer, *, vocab_width, temperature, nu
             parts.append(draw_teacher_targets(probs, num_samples, generator))
             totals["entropy"] += float(-(probs * logprobs).sum())
             totals["top1"] += float(probs.max(-1).values.sum()) if probs.numel() else 0.0
+            totals["draw_variance"] += float((1 - probs.square().sum(-1)).sum())
         ids, counts, lengths = (torch.cat(part) for part in zip(*parts, strict=True))
         writer.add_row(ids, counts, lengths, supervised)
+        totals["rows"] += 1
         totals["max_target_id"] = max(totals["max_target_id"], int(ids.max()) if ids.numel() else -1)
         unique_counts += torch.bincount(lengths.cpu(), minlength=num_samples + 1)
     return {**totals, "unique_counts": unique_counts.tolist()}
@@ -130,6 +139,7 @@ def _merge_split_stats(parts: list[dict]) -> dict:
 
     return {
         "supervised_positions": positions,
+        "supervised_positions_per_row": positions / max(sum(part["rows"] for part in parts), 1),
         "unique_per_position_mean": float(unique_counts @ np.arange(unique_counts.size)) / max(positions, 1),
         "unique_per_position_p50": percentile(0.5),
         "unique_per_position_p90": percentile(0.9),
@@ -138,6 +148,8 @@ def _merge_split_stats(parts: list[dict]) -> dict:
         "positions_single_token_fraction": float(unique_counts[1]) / max(positions, 1),
         "teacher_entropy_mean": sum(part["entropy"] for part in parts) / max(positions, 1),
         "teacher_top1_prob_mean": sum(part["top1"] for part in parts) / max(positions, 1),
+        # Summed over the vocabulary, the variance of a position's targets is this over N.
+        "teacher_draw_variance_mean": sum(part["draw_variance"] for part in parts) / max(positions, 1),
         "max_target_id": max(part["max_target_id"] for part in parts),
     }
 
@@ -150,8 +162,8 @@ def _merge_split_parts(parts: list[dict]) -> dict:
     if differ:
         raise ValueError(
             f"Ranks {differ} hold other rows than rank 0 for this split ({identities[0]} on rank 0), so their shards "
-            f"would hold targets for rows the manifest does not name. Give every rank the same dataset copy, or score "
-            f"on one node."
+            f"would hold targets for rows the manifest does not name. Give every rank the same dataset copy, tokenizer "
+            f"and processor files, or score on one node."
         )
     return {**identities[0], "stats": _merge_split_stats([part["stats"] for part in parts])}
 
@@ -181,9 +193,20 @@ def write_teacher_targets(
     shards = _generation_shards(rows_by_split, world)
     splits = {}
     for name, rows in rows_by_split.items():
+        # Before the draws, so rows that change while they are scored (an image file, a template's date) leave a cache
+        # that training refuses, and a rank that cannot read its images stops the others before they score.
+        guard = DeferredRankFailure(f"Identifying the '{name}' rows for teacher targets", exc_type=RuntimeError)
+        identity = guard.run(
+            lambda rows=rows: {
+                "num_rows": len(rows),
+                "token_digests": resolve_row_digests(collator).split_digests(rows),
+            }
+        )
+        guard.store_reject(f"teacher_targets_identity_{name}")
         guard = DeferredRankFailure(f"Scoring the '{name}' teacher targets", exc_type=RuntimeError)
         local = guard.run(
-            lambda name=name, rows=rows: {
+            lambda name=name, rows=rows, identity=identity: {
+                "identity": identity,
                 "stats": _score_shard(
                     teacher,
                     rows,
@@ -197,10 +220,6 @@ def write_teacher_targets(
                     seed=seed,
                     device=device,
                 ),
-                "identity": {
-                    "num_rows": len(rows),
-                    "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
-                },
             }
         )
         guard.store_reject(f"teacher_targets_{name}")
@@ -283,12 +302,8 @@ def run_teacher_target_scoring(
             f"data-parallel rank its own slice, and the producer scores whole splits in row order. Point dataset at "
             f"one written with --num_shards 1 (prepare_dataset.py), for the producer and the training run alike."
         )
-    if resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model):
-        raise ValueError(
-            "This run takes the VLM path (its rows carry images or audio, or the YAML sets images_field), and cached "
-            "teacher targets serve text rows only for now. Drop the image and audio data and unset images_field, or "
-            "distill from a live teacher_model."
-        )
+    is_vlm = resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model)
+    reject_audio_columns_across_ranks(ds, "Teacher-target scoring")
 
     teacher_tokenizer, teacher_config = load_teacher_metadata(args=args, model_config=model_config)
     reject_neutralized_teacher_sinks(teacher_config, reset_sinks=args.reset_sinks)
@@ -296,23 +311,39 @@ def run_teacher_target_scoring(
         model_config, sinks_reset=args.reset_sinks, companion_configs=(teacher_config,)
     )
     # The student loads as the training script loads it, so its tokenizer setup and row cap are the run's.
-    policy = load_policy_model(context, training_config, model_config, args, vlm_run=False, attn_default=attn_default)
+    policy = load_policy_model(context, training_config, model_config, args, vlm_run=is_vlm, attn_default=attn_default)
     student = policy.model
+    if is_vlm:
+        mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(training_config, args, student, policy.tokenizer)
-    install_resolved_tokenizer(policy.processing_class, tokenizer)
-    apply_text_path_padding_side(tokenizer, False)
+    processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
+    apply_text_path_padding_side(tokenizer, is_vlm)
     reject_token_loss_across_tokenizers(training_config.distill_loss, tokenizer, teacher_tokenizer)
     vocab_width = resolve_shared_vocab_width(student.config, teacher_config, tokenizer, teacher_tokenizer)
-    train, test = prepare_chat_text_split(
-        ds,
-        tokenizer,
-        args,
-        training_config,
-        student.config,
-        student.generation_config,
-        desc="Processing distillation dataset",
-    )
-    collator = build_text_distill_collator(args, tokenizer, student.config, student.generation_config)
+    # Each desc enters the row map's cache key, so the training script's own reuses the mapped rows.
+    if is_vlm:
+        apply_image_pixel_bounds(processing_class, args.min_pixels, args.max_pixels)
+        train, test, collator = prepare_raw_vlm_split(
+            ds,
+            args,
+            training_config,
+            processing_class,
+            tokenizer,
+            student.config,
+            student.generation_config,
+            desc="Processing VLM distillation dataset",
+        )
+    else:
+        train, test = prepare_chat_text_split(
+            ds,
+            tokenizer,
+            args,
+            training_config,
+            student.config,
+            student.generation_config,
+            desc="Processing distillation dataset",
+        )
+        collator = build_text_distill_collator(args, tokenizer, student.config, student.generation_config)
     label_settings = teacher_target_label_settings(
         args, resolve_eos_token_ids(tokenizer, student.config, student.generation_config)
     )
@@ -327,7 +358,7 @@ def run_teacher_target_scoring(
         training_config=training_config,
         requested_attn=attn_default,
         is_vlm=resolve_teacher_image_class(
-            args, model_config, image_run=False, multimodal_student=multimodal_student, dataset=ds
+            args, model_config, image_run=is_vlm, multimodal_student=multimodal_student, dataset=ds
         ),
         local_rank=context.local_rank,
     )

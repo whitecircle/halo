@@ -21,13 +21,16 @@ class _MetricsHost(rm.RolloutMetricsMixin):
     def __init__(self):
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
         self.async_config = types.SimpleNamespace(truncation_alarm_rate=None, episode_error_rate_limit=None)
+        self._weight_version = 0
 
 
-def _episode(latency: float, tokens: int, requests_expired_in_sync: int = 0):
+def _episode(latency: float, tokens: int, requests_expired_in_sync: int = 0, versions: tuple[int, int] = (0, 0)):
     return types.SimpleNamespace(
         latency=latency,
         generation_tokens=tokens,
         requests_expired_in_sync=requests_expired_in_sync,
+        dispatch_weight_version=versions[0],
+        return_weight_version=versions[1],
         episode_length=1,
         terminated_naturally=True,
         trajectory=None,
@@ -141,6 +144,19 @@ def test_a_rank_without_a_rollout_pool_logs_the_same_totals_keys_as_a_leader(mon
         cls.log(host, logs)
         logged.append(sorted(logs))
     assert logged[0] == logged[1] and "async/total_rollouts" in logged[0]
+
+
+def test_the_round_logs_its_staleness_against_the_weights_about_to_train(monkeypatch) -> None:
+    """Three pushes in: an episode started under version 1 is 2 behind, one under 2 is 1 behind, and the first saw a
+    push land while it ran."""
+    _fake_dp_world(monkeypatch, world=1)
+    host = _MetricsHost()
+    host._weight_version = 3
+    _log_round(host, [_episode(1.0, 10, versions=(1, 2)), _episode(1.0, 10, versions=(2, 2))])
+    logged = host._metrics["train"]
+    assert logged["async/staleness_mean"] == [1.5]
+    assert logged["async/staleness_max"] == [2]
+    assert logged["async/crossed_push_rate"] == [0.5]
 
 
 if __name__ == "__main__":

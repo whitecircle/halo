@@ -34,6 +34,7 @@ from halo.checkpoint.parallel.resume_source import classify_resume_weights, reso
 from halo.checkpoint.parallel.resume_weights import load_resume_weights
 from halo.checkpoint.reading import load_full_state_dict
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR
+from halo.kernels.lowp.spec import LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.adapters import randomize_adapters
@@ -203,7 +204,7 @@ class _RunTrainer(DistributedTrainerMixin, BaseTrainerSave):
         )
         self.state = TrainerState(global_step=3, log_history=[{"trajectory": trajectory}])
         self.parallelism_config = SimpleNamespace(
-            is_tp_mode=False, merge_expert_lora_on_save=merge_expert_lora_on_save
+            lowp=LowpSpec(), is_tp_mode=False, merge_expert_lora_on_save=merge_expert_lora_on_save
         )
         self._fsdp_wrapped = True
         self.lr_scheduler = None
@@ -485,7 +486,7 @@ class _SaveModelTrainer(DistributedTrainerMixin):
 
     def __init__(self, ctx):
         self.ctx = ctx
-        self.parallelism_config = SimpleNamespace(is_pp_mode=False, merge_expert_lora_on_save=True)
+        self.parallelism_config = SimpleNamespace(lowp=LowpSpec(), is_pp_mode=False, merge_expert_lora_on_save=True)
 
     def _top_level_model(self):
         return self.ctx.model

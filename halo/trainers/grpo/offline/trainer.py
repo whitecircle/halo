@@ -585,11 +585,10 @@ class OfflineGRPOTrainer(
         # model.training, since HF sets should_evaluate alongside should_log and clears it only after evaluate(): a
         # step that logs and evals would read "eval", drop the train sign metrics and prefix eval_* onto a train line.
         mode = "train" if self.model.training else "eval"
-        # COLLECTIVE when anything was recorded. Under PP only the last stage's ranks record anything, as DP
-        # replicas of the whole sample set, so they fold over the stage group (a world flush would block the other
-        # stages in a collective they never enter) and the chain gets the scalars from the broadcast below.
-        sign_metrics = self._sign_metrics[mode]
-        metrics = sign_metrics.flush(group=self._pp_stage_group) if sign_metrics else {}
+        # COLLECTIVE over the stage group (or world without PP): every rank always calls flush(), records or not,
+        # so an asymmetric rank never deadlocks. Under PP each stage flushes its own stage group (earlier stages flush
+        # nothing among themselves) and receives the last stage's scalars from the broadcast below.
+        metrics = self._sign_metrics[mode].flush(group=self._pp_stage_group)
 
         current_min_log_prob = self._live_min_log_prob
         if current_min_log_prob is not None:

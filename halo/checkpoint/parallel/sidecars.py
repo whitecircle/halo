@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from functools import partial
+from typing import Any
 
 import torch
 
@@ -12,11 +13,14 @@ from halo.checkpoint.format import ROUTER_BALANCING_BIASES_FILE, SCHEDULER_STATE
 from halo.checkpoint.parallel.reading import consensus_read
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.collectives import combine_across_ranks
-from halo.runtime.consensus import barrier_on_exit, rank_consensus
+from halo.runtime.consensus import barrier_on_exit, rank_consensus, reject_across_ranks
 from halo.runtime.filesystem import is_fs_save_rank
 from halo.runtime.ranks import get_global_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+# The lists a scheduler's state dict holds one entry per param group in.
+_PER_GROUP_SCHEDULE_FIELDS = ("base_lrs", "_last_lr", "lr_lambdas", "min_lrs", "max_lrs", "_init_lrs")
 
 
 def save_lr_scheduler(lr_scheduler, checkpoint_dir: str) -> None:
@@ -32,39 +36,62 @@ def save_lr_scheduler(lr_scheduler, checkpoint_dir: str) -> None:
                 logger.info(f"✓ Persisted LR scheduler to {checkpoint_dir}")
 
 
+def _fit_schedule_to_groups(saved: dict[str, Any], live: dict[str, Any]) -> str | None:
+    """Resize ``saved``'s per-group lists in place to ``live``'s param group count, which TP or CP on or off changes.
+    Returns why they cannot follow: only one schedule shared by every group has an entry for a group the save lacked."""
+    saved_groups, live_groups = len(saved.get("_last_lr") or ()), len(live.get("_last_lr") or ())
+    if not saved_groups or not live_groups or saved_groups == live_groups:
+        return None
+    for owner, state in (("the save's", saved), ("this run's", live)):
+        for field in _PER_GROUP_SCHEDULE_FIELDS:
+            values = state.get(field) or [None]
+            if any(value != values[0] for value in values):
+                return (
+                    f"{SCHEDULER_STATE_FILE} covers {saved_groups} param group(s), this run's optimizer has {live_groups}, "
+                    f"and {field} differs between {owner} groups ({values}), so nothing says which group follows which "
+                    "schedule. Resume with the param groups of the save."
+                )
+    for field in _PER_GROUP_SCHEDULE_FIELDS:
+        if saved.get(field):
+            saved[field] = saved[field][:1] * live_groups
+    return None
+
+
 def restore_lr_scheduler(lr_scheduler, optimizer, checkpoint: str) -> bool:
     """COLLECTIVE. Restore ``scheduler.pt`` and push its LR into ``optimizer``; True when restored. Runs on every
-    resume path, the optimizer state's warm restarts included."""
+    resume path, the optimizer state's warm restarts included. A schedule every param group shares follows a changed
+    group count; differing ones raise."""
+    remedy = f" Or delete {SCHEDULER_STATE_FILE} to explicitly accept an LR-schedule warm restart from step 0."
 
-    def restore(path: str) -> None:
-        """Applied inside the joined read, so a state dict the scheduler refuses fails the world like a torn file."""
+    def restore(path: str) -> str | None:
+        """Applied inside the joined read, so a state dict the scheduler refuses fails the world like a torn file.
+        Returns why the schedule does not fit this run's param groups, which is no torn file."""
         if lr_scheduler is None:
-            return  # nothing to restore into; a present file is then not an error
-        lr_scheduler.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
+            return None  # nothing to restore into; a present file is then not an error
+        saved = torch.load(path, map_location="cpu", weights_only=False)
+        misfit = _fit_schedule_to_groups(saved, lr_scheduler.state_dict())
+        if misfit is None:
+            lr_scheduler.load_state_dict(saved)
+        return misfit
 
     # Absent everywhere is a legitimate warm restart; a subset or a torn copy raises.
-    _state, path = consensus_read(
+    misfit, path = consensus_read(
         os.path.join(checkpoint, SCHEDULER_STATE_FILE),
         restore,
         what=SCHEDULER_STATE_FILE,
         checkpoint=checkpoint,
-        remedy=f" Or delete {SCHEDULER_STATE_FILE} to explicitly accept an LR-schedule warm restart from step 0.",
+        remedy=remedy,
     )
     if path is None or lr_scheduler is None:
         return False
+    # Joined, since the param groups are a PP stage's own.
+    reject_across_ranks(f"{misfit}{remedy}" if misfit else None, f"Restoring the LR schedule of {checkpoint}")
     # load_state_dict updates the scheduler alone and HF steps the optimizer first, so the first resumed
     # step would run at the LR _initial_step() left in param_groups (~0 under a warmup).
     last_lr = getattr(lr_scheduler, "_last_lr", None)
     if optimizer is not None and last_lr:
-        if len(last_lr) != len(optimizer.param_groups):
-            logger.warning(
-                f"Restored LR schedule tracks {len(last_lr)} param group(s) but the optimizer has "
-                f"{len(optimizer.param_groups)} — leaving the live learning rates untouched; the first "
-                f"resumed step runs at the schedule's step-0 LR."
-            )
-        else:
-            for group, lr in zip(optimizer.param_groups, last_lr, strict=True):
-                group["lr"] = lr
+        for group, lr in zip(optimizer.param_groups, last_lr, strict=True):
+            group["lr"] = lr
     if is_global_main_process():
         logger.info(f"✓ Restored LR scheduler state from {checkpoint}")
     return True

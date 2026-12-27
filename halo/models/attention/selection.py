@@ -261,7 +261,7 @@ def declares_attention_backends(model_config) -> bool:
 
 def declares_flash_attention(model_config) -> bool:
     """No flash kernel reads a prefix LM's mask, so its trained tokens would attend to those they are scored on. A
-    composite hands every sub-model the same label, so each sub-model's class has to take it (LFM2-VL's SigLIP2 tower
+    composite hands every sub-model the same label, so each sub-model's class has to take it (Gemma 4's audio tower
     does not)."""
     if has_prefix_lm_attention(model_config):
         return False

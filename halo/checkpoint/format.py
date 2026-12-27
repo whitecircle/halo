@@ -58,6 +58,8 @@ OPTIMIZER_SHARD_GLOB = "optimizer_shard_*.pt"
 ROUTER_BALANCING_BIASES_FILE = "router_balancing_biases.pt"
 # Per-layer, per-expert routed token slots over the run, beside each checkpoint (MoELoadMetricsBase).
 MOE_EXPERT_TOKEN_COUNTS_FILE = "moe_expert_token_counts.json"
+# The low-precision numerics a run trained under, beside every save of one (lowp_record.py).
+LOWP_TRAINING_FILE = "lowp_training.json"
 REFERENCE_LOGPS_FILE = "reference_logps.pt"
 # NVIDIA ModelOpt's manifest, where an older export keeps the scheme its config.json does not declare.
 HF_QUANT_CONFIG_FILE = "hf_quant_config.json"
@@ -93,12 +95,15 @@ CHECKPOINT_COMPLETION_MARKERS = (
     OPTIMIZER_META_FILE,
     RESUME_ADAPTER_MARKER_FILE,
 )
-# Resume state the aux copy drops by name when it drops the resume sidecars.
+# Resume state the aux copy drops by name when it drops the resume sidecars, for an artifact that is a new base (a
+# merge, an adapter merge, a vocabulary patch). The low-precision record goes with it: it describes the run that trained
+# the source's weights, which a merge's output is not, and its scope would stop that output's export.
 UNSUFFIXED_RESUME_ENTRIES = (
     TRAINER_STATE_FILE,
     RESUME_ADAPTER_DIR,
     RESUME_ADAPTER_MARKER_FILE,
     MOE_EXPERT_TOKEN_COUNTS_FILE,
+    LOWP_TRAINING_FILE,
 )
 
 # Never carried over by the aux copy: a stray weight file would shadow the fresh safetensors.

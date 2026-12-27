@@ -668,6 +668,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_fla_simple_gla.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "bailing"), timeout=600),
     "kernels/test_fake_quant_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_deepgemm_cast_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_lowp_activation_precision.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_expert_lora.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "lora", "moe"), timeout=600),
     "kernels/test_packed_broadcast_memory.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_ep_trainer.py": TestSpec(
@@ -677,6 +678,11 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision fp8",
             "--precision fp4",
             "--precision mxfp4",
+            "--precision fp4 --activation bf16",
+            "--precision mxfp4 --activation bf16",
+            "--precision mxfp4 --activation fp8",
+            "--precision mxfp4 --native --activation bf16",
+            "--precision mxfp4 --native --activation fp8",
             "--precision fp8 --native",
             "--precision mxfp4 --native",
             "--precision mxfp4 --native --checkpointing",
@@ -689,6 +695,17 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision mxfp4 --native --backward fp8 --optimizer adamw_torch_fused",
         ),
         timeout=900,
+    ),
+    # GPTQ passes of `calibrate_lowp.py` on a tiny checkpoint, one per layout, and the export reading each back.
+    "kernels/test_lowp_gptq_layouts.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "qwen3"),
+        args_matrix=(
+            "--family qwen3",
+            Row("--family qwen3_moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+        ),
+        timeout=1800,
+        launcher="python",
     ),
     # Passes of `calibrate_lowp.py` on a tiny checkpoint: one per layout, then the loss report's three.
     "kernels/test_lowp_calibration_layouts.py": TestSpec(
@@ -1574,6 +1591,17 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "4gpu", "pp", "moe", "deepseek_v4", "glm5"),
         timeout=900,
         args_matrix=("--family deepseek_v4", "--family glm5_next"),
+    ),
+    "parallelism/test_optimizer_remap_resume.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "tp", "cp", "qwen3"),
+        args_matrix=(
+            "--through tp --optim adamw",
+            "--through tp --optim muon",
+            "--through cp --optim adamw",
+            "--through cp --optim muon",
+        ),
+        timeout=600,
     ),
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
@@ -3330,6 +3358,8 @@ MANIFEST: dict[str, TestSpec] = {
                             "--data mixed --ep-size 1",
                             "--data mixed --ep-size 1 --zero3",
                             "--data mixed --ep-size 1 --freeze-embedding",
+                            "--data unequal",
+                            "--data unequal --ep-size 1",
                         ),
                     ),
                 )
