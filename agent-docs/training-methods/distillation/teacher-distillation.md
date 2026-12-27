@@ -183,7 +183,7 @@ The identity also holds a hash of `processor.to_dict()` after `min_pixels` and `
 
 Ministral 3's template writes today's date into a row without a system message, so a cache scored on one day is refused on the next, also when that run resumes. The date is checked once, at startup: a training run that passes midnight goes on with the new date in its prompts and the old date's targets. Set `system_prompt` for both runs to avoid both.
 
-Each rank checks the whole split before the first step. On 4,049 rows with 2.0 GB of images, one rank on a Ryzen 7 7800X3D spent 7.8 s on the check and the copy below, and 5.5 s on a later run that found the copy (one run each). The rows are also copied once into a new Arrow file under `HF_DATASETS_CACHE`, so a dataset that stores its image bytes needs disk space for a second copy of them.
+Each rank checks the whole split before the first step, which reads and hashes every image file. The rows are also copied once into a new Arrow file under `HF_DATASETS_CACHE`, so a dataset that stores its image bytes needs disk space for a second copy of them.
 
 ## Launch
 
