@@ -46,6 +46,7 @@ from halo.trainers.distillation.teacher_targets import (
     TEACHER_TARGETS_VERSION,
     TeacherTargets,
     TeacherTargetShardWriter,
+    TokenRowDigests,
     attach_teacher_targets,
     draw_teacher_targets,
     load_teacher_targets,
@@ -54,6 +55,7 @@ from halo.trainers.distillation.teacher_targets import (
     row_draw_seed,
     teacher_target_settings,
     token_ids_digest,
+    token_row_digest,
     verify_teacher_targets_temperature,
     write_teacher_targets_manifest,
 )
@@ -106,13 +108,16 @@ def test_draws_are_sorted_unique_ids_whose_counts_sum_to_n_and_average_to_the_te
 
 def test_a_rows_draws_follow_its_tokens_not_its_place_and_the_seed_changes_them():
     row = [5, 1, 4, 1]
-    assert row_draw_seed(0, row) == row_draw_seed(0, np.asarray(row, dtype=np.int32))
-    assert row_draw_seed(0, row) != row_draw_seed(1, row)
-    assert row_draw_seed(0, row) != row_draw_seed(0, row[::-1])
+    digest = token_row_digest(row)
+    assert digest == token_row_digest(np.asarray(row, dtype=np.int32))
+    assert row_draw_seed(0, digest) != row_draw_seed(1, digest)
+    assert row_draw_seed(0, digest) != row_draw_seed(0, token_row_digest(row[::-1]))
+    assert row_draw_seed(0, digest) == 2242051816087895574, "a published cache's draws must reproduce"
     logits = _logits(4)
 
     def draw(seed):
-        return draw_teacher_targets(softmax(logits, -1), 50, torch.Generator().manual_seed(row_draw_seed(seed, row)))
+        generator = torch.Generator().manual_seed(row_draw_seed(seed, digest))
+        return draw_teacher_targets(softmax(logits, -1), 50, generator)
 
     assert all(torch.equal(a, b) for a, b in zip(draw(0), draw(0), strict=True))
     assert not torch.equal(draw(0)[0], draw(1)[0]) or not torch.equal(draw(0)[1], draw(1)[1])
@@ -282,7 +287,7 @@ def test_scored_rows_round_trip_through_shards_attach_and_a_padded_batch(tmp_pat
     table[torch.arange(VOCAB), (torch.arange(VOCAB) * 3 + 1) % VOCAB] = 30.0
     teacher_logits = table if vocab_width is None else torch.cat([table, torch.full((VOCAB, 1), 100.0)], dim=-1)
     cache = _scored_cache(tmp_path, 2, _StubTeacher(teacher_logits), live_collator, vocab_width)
-    attached = attach_teacher_targets(SCORED_ROWS, "train", cache, SETTINGS)
+    attached = attach_teacher_targets(SCORED_ROWS, "train", cache, SETTINGS, TokenRowDigests())
     assert attached["teacher_target_positions"] == [[1, 2, 3], [0], [2, 3, 4], []]
     batch = TeacherTargetsCollator(live_collator)(list(attached))
     live = live_collator(list(SCORED_ROWS))
@@ -479,7 +484,9 @@ def _rows(n=5):
 
 def test_the_cache_attaches_by_row_order_to_the_rows_it_was_drawn_for(tmp_path):
     dataset = _rows()
-    attached = attach_teacher_targets(dataset, "train", _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS), SETTINGS)
+    attached = attach_teacher_targets(
+        dataset, "train", _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS), SETTINGS, TokenRowDigests()
+    )
     assert attached["input_ids"] == dataset["input_ids"]
     assert attached["teacher_target_ids"] == [[[row % VOCAB]] for row in range(5)]
     assert attached["teacher_target_counts"] == [[[7]]] * 5
@@ -490,7 +497,9 @@ def test_filtered_rows_attach_in_order_without_copying_the_cache(tmp_path, monke
     """A filter leaves an indices mapping, and concatenating an indexed dataset would flatten the cache too."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets"))
     dataset = _rows(7).filter(lambda row: row["input_ids"][0] % 3 != 0)
-    attached = attach_teacher_targets(dataset, "train", _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS), SETTINGS)
+    attached = attach_teacher_targets(
+        dataset, "train", _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS), SETTINGS, TokenRowDigests()
+    )
     assert attached["input_ids"] == dataset["input_ids"]
     assert attached["teacher_target_ids"] == [[[row % VOCAB]] for row in range(len(dataset))]
     assert sorted(path.name for path in (tmp_path / "train").iterdir()) == [
@@ -520,7 +529,9 @@ def _attach_on_a_shared_cache(_rank: int, directory: str, source: str) -> list[d
     for num_proc in (4, 2):
         rows = _token_rows(source, num_proc)
         with mock.patch.object(arrow_dataset, "ArrowWriter", wraps=arrow_dataset.ArrowWriter) as writer:
-            attached = attach_teacher_targets(rows, "train", load_teacher_targets(directory), SETTINGS)
+            attached = attach_teacher_targets(
+                rows, "train", load_teacher_targets(directory), SETTINGS, TokenRowDigests()
+            )
         launches.append(
             {"fingerprint": rows._fingerprint, "files_written": writer.call_count, "rows": attached.to_dict()}
         )
@@ -569,7 +580,7 @@ def test_equal_length_selections_of_one_split_never_share_a_flattened_file(tmp_p
     assert selections[0]["input_ids"] == selections[1]["input_ids"], "control: the same tokens"
     for twin, selection in enumerate(selections):
         cache = _cache(tmp_path / f"targets{twin}", selection, SETTINGS, tokens=TOKENS)
-        assert attach_teacher_targets(selection, "train", cache, SETTINGS)["twin"] == [twin] * 16
+        assert attach_teacher_targets(selection, "train", cache, SETTINGS, TokenRowDigests())["twin"] == [twin] * 16
     assert len(list((tmp_path / "datasets").glob("flattened-*"))) == 2
 
 
@@ -587,7 +598,7 @@ def test_rows_that_differ_only_in_one_part_of_the_file_name_never_share_a_flatte
     for name, rows in (("first", first), ("second", second)):
         assert rows._indices is not None, "control: rows without an indices mapping are never flattened"
         attached = attach_teacher_targets(
-            rows, "train", _cache(tmp_path / name, rows, SETTINGS, tokens=TOKENS), SETTINGS
+            rows, "train", _cache(tmp_path / name, rows, SETTINGS, tokens=TOKENS), SETTINGS, TokenRowDigests()
         )
         assert attached.select_columns(rows.column_names).to_dict() == rows.to_dict()
     assert len(list((tmp_path / "datasets").glob("flattened-*"))) == 2
@@ -605,9 +616,9 @@ def test_rows_that_differ_only_in_one_part_of_the_file_name_never_share_a_flatte
 def test_the_cache_refuses_other_rows_or_settings(tmp_path, rows, settings, match):
     cache = _cache(tmp_path, _rows(), SETTINGS, tokens=TOKENS)
     with pytest.raises(ValueError, match=match):
-        attach_teacher_targets(rows, "train", cache, settings)
+        attach_teacher_targets(rows, "train", cache, settings, TokenRowDigests())
     with pytest.raises(ValueError, match="holds no 'test' split"):
-        attach_teacher_targets(_rows(), "test", cache, SETTINGS)
+        attach_teacher_targets(_rows(), "test", cache, SETTINGS, TokenRowDigests())
 
 
 @pytest.mark.parametrize(
@@ -758,28 +769,45 @@ def test_the_trainer_attaches_train_and_test_and_refuses_what_the_cache_cannot_s
     dataset = _rows()
     cache = _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS)
     args = _args(max_length=8)
-    train, evaluation = DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset, None)
+    train, evaluation = DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset, None, None)
     assert evaluation is None and train["teacher_target_counts"] == [[[7]]] * 5
     with pytest.raises(ValueError, match="holds no 'test' split"):
-        DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset, dataset)
+        DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset, dataset, None)
     with pytest.raises(ValueError, match="one map-style train Dataset by row order, got IterableDataset"):
-        DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset.to_iterable_dataset(), None)
+        DistributedTeacherDistillationTrainer._attach_teacher_targets(
+            cache, args, dataset.to_iterable_dataset(), None, None
+        )
     with pytest.raises(ValueError, match="cannot be re-tempered"):
         DistributedTeacherDistillationTrainer._attach_teacher_targets(
-            cache, _args(max_length=8, distill_temperature=2.0), dataset, None
+            cache, _args(max_length=8, distill_temperature=2.0), dataset, None, None
         )
 
 
 def test_the_split_log_reads_percentiles_off_the_unique_count_histogram():
     parts = [
-        {"unique_counts": [0, 6, 2, 0, 1], "entropy": 3.0, "top1": 6.0, "max_target_id": 9},
-        {"unique_counts": [0, 2, 0, 0, 1], "entropy": 1.0, "top1": 2.0, "max_target_id": 11},
+        {
+            "unique_counts": [0, 6, 2, 0, 1],
+            "entropy": 3.0,
+            "top1": 6.0,
+            "max_target_id": 9,
+            "rows": 2,
+            "draw_variance": 4.0,
+        },
+        {
+            "unique_counts": [0, 2, 0, 0, 1],
+            "entropy": 1.0,
+            "top1": 2.0,
+            "max_target_id": 11,
+            "rows": 1,
+            "draw_variance": 2.0,
+        },
     ]
     stats = _merge_split_stats(parts)
     assert stats["supervised_positions"] == 12
     assert stats["unique_per_position_p50"] == 1 and stats["unique_per_position_p90"] == 4
     assert stats["unique_per_position_max"] == 4 and stats["max_target_id"] == 11
     assert stats["positions_single_token_fraction"] == pytest.approx(8 / 12)
+    assert stats["supervised_positions_per_row"] == 4 and stats["teacher_draw_variance_mean"] == 0.5
     assert stats["unique_per_position_mean"] == pytest.approx((8 * 1 + 2 * 2 + 2 * 4) / 12)
 
 

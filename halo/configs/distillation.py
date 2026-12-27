@@ -290,8 +290,8 @@ class TeacherDistillScriptArguments(VisionTrainingArguments, ConversationRenderA
         metadata={
             "help": "Directory of cached teacher targets written by scripts/before_training/score_teacher_targets.py, "
             "in place of teacher_model: the run loads no teacher and trains on N sampled tokens per supervised "
-            "position (Random Sampling KD, arXiv:2503.16870). kl_divergence and soft_cross_entropy only, text rows "
-            "only. See agent-docs/training-methods/distillation/teacher-distillation.md#cached-teacher-targets."
+            "position (Random Sampling KD, arXiv:2503.16870). kl_divergence and soft_cross_entropy only, text "
+            "and image rows. See agent-docs/training-methods/distillation/teacher-distillation.md#cached-teacher-targets."
         },
     )
     teacher_model_revision: str | None = field(

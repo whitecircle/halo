@@ -61,6 +61,7 @@ from halo.trainers.distillation.teacher_targets import (
     TeacherTargets,
     attach_teacher_targets,
     reject_unservable_by_teacher_targets,
+    resolve_row_digests,
     resolve_teacher_targets_vocab_width,
     teacher_target_settings,
     verify_resumed_teacher_targets,
@@ -202,7 +203,7 @@ class DistributedTeacherDistillationTrainer(
             )
         if teacher_targets is not None:
             train_dataset, eval_dataset = self._attach_teacher_targets(
-                teacher_targets, args, train_dataset, eval_dataset
+                teacher_targets, args, train_dataset, eval_dataset, data_collator
             )
             callbacks = [*(callbacks or []), TeacherTargetsCheckpointCallback(teacher_targets.pin)]
         elif teacher_tokenizer is None:
@@ -304,7 +305,7 @@ class DistributedTeacherDistillationTrainer(
         reject_lowp_teacher(teacher_model)
 
     @staticmethod
-    def _attach_teacher_targets(teacher_targets: TeacherTargets, args, train_dataset, eval_dataset):
+    def _attach_teacher_targets(teacher_targets: TeacherTargets, args, train_dataset, eval_dataset, data_collator):
         """COLLECTIVE: ``(train, eval)`` with their cached target columns, the ``train`` and ``test`` splits the
         producer scored, once the config is one the cache serves and each split's identity matches."""
         reject_unservable_by_teacher_targets(args)
@@ -316,10 +317,11 @@ class DistributedTeacherDistillationTrainer(
                     f"{type(dataset).__name__}."
                 )
         settings = teacher_target_settings(args)
+        row_digests = resolve_row_digests(data_collator)
         if train_dataset is not None:
-            train_dataset = attach_teacher_targets(train_dataset, "train", teacher_targets, settings)
+            train_dataset = attach_teacher_targets(train_dataset, "train", teacher_targets, settings, row_digests)
         if eval_dataset is not None:
-            eval_dataset = attach_teacher_targets(eval_dataset, "test", teacher_targets, settings)
+            eval_dataset = attach_teacher_targets(eval_dataset, "test", teacher_targets, settings, row_digests)
         return train_dataset, eval_dataset
 
     def _configure_aligned_groups(self, tokenizer, teacher_tokenizer) -> torch.device:

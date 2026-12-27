@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -21,8 +21,10 @@ from datasets import Dataset, concatenate_datasets
 from halo.callbacks.teacher_targets_checkpoint import find_saved_teacher_targets
 from halo.checkpoint.atomic import staged_file
 from halo.configs.distillation import MAX_TEACHER_TARGET_SAMPLES, TEACHER_TARGET_DISTILL_LOSSES
-from halo.data.collators.teacher_targets import TEACHER_TARGET_CACHE_COLUMNS
+from halo.data.collators.teacher_targets import TEACHER_TARGET_CACHE_COLUMNS, TeacherTargetsCollator
+from halo.data.collators.vlm import VLMDataCollator
 from halo.data.pipeline.coordinated_map import coordinated_dataset_operation
+from halo.data.vlm_row_digest import VLMRowDigests
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.runtime.consensus import DeferredRankFailure, reject_across_ranks
 from halo.trainers.distillation.divergences import resolve_vocab_width_of_rows
@@ -39,7 +41,7 @@ logger = logging.getLogger(__name__)
 TEACHER_TARGETS_MANIFEST = "teacher_targets.json"
 TEACHER_TARGETS_FORMAT = "teacher_targets"
 TEACHER_TARGETS_VERSION = 2
-# The token columns a split's identity digests: the text rows prepare_chat_text_split builds.
+# The token columns a text split's identity digests: the rows prepare_chat_text_split builds.
 TEACHER_TARGET_TOKEN_COLUMNS = ("input_ids",)
 _TARGET_IDS, _TARGET_COUNTS, _TARGET_POSITIONS = TEACHER_TARGET_CACHE_COLUMNS
 # A record batch's list offsets are int32, so a batch holds fewer entries than 2**31.
@@ -60,11 +62,38 @@ def token_ids_digest(tokenizer) -> str:
     return hashlib.sha256(json.dumps(sorted(tokenizer.get_vocab().items())).encode()).hexdigest()
 
 
-def row_draw_seed(seed: int, input_ids: Sequence[int]) -> int:
-    """A row's generator seed, from ``seed`` and the SHA-256 of its int64 token ids, so its draws do not depend on the
-    rank that scores it or its place in the split."""
-    row = hashlib.sha256(np.asarray(input_ids, dtype=np.int64).tobytes()).digest()
-    return int.from_bytes(hashlib.sha256(seed.to_bytes(8, "little") + row).digest()[:8], "little") >> 1
+def token_row_digest(input_ids: Sequence[int]) -> bytes:
+    """SHA-256 of a text row's int64 token ids."""
+    return hashlib.sha256(np.asarray(input_ids, dtype=np.int64).tobytes()).digest()
+
+
+class TokenRowDigests:
+    """The identity of text rows, tokenized ahead of collation: the counterpart of
+    :class:`~halo.data.vlm_row_digest.VLMRowDigests`."""
+
+    CHANGED_SETTINGS = None
+
+    def row_digests(self, rows: Dataset) -> Iterator[bytes]:
+        return map(token_row_digest, rows["input_ids"])
+
+    def split_digests(self, rows: Dataset) -> dict[str, str]:
+        return {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS}
+
+
+def resolve_row_digests(collator) -> TokenRowDigests | VLMRowDigests:
+    """How the rows ``collator`` reads are identified: a :class:`VLMDataCollator` renders and tokenizes its rows itself,
+    so theirs hold no token ids to digest."""
+    if isinstance(collator, TeacherTargetsCollator):
+        collator = collator.inner
+    if isinstance(collator, VLMDataCollator):
+        return VLMRowDigests(collator.processor, collator.tokenizer, collator.eos_token_ids)
+    return TokenRowDigests()
+
+
+def row_draw_seed(seed: int, row_digest: bytes) -> int:
+    """A row's generator seed, from ``seed`` and the row's digest, so its draws do not depend on the rank that scores
+    it or its place in the split."""
+    return int.from_bytes(hashlib.sha256(seed.to_bytes(8, "little") + row_digest).digest()[:8], "little") >> 1
 
 
 def draw_teacher_targets(
@@ -358,23 +387,30 @@ def _flattened_cache_file_name(dataset: Dataset, token_digests: Mapping[str, str
     return f"flattened-{digest.hexdigest()}.arrow"
 
 
-def attach_teacher_targets(dataset: Dataset, split: str, targets: TeacherTargets, settings: Mapping) -> Dataset:
-    """COLLECTIVE: ``dataset`` with ``split``'s target columns beside its own, once its identity (row count, token
-    digests, ``settings``) matches the one the producer recorded; raises on every rank otherwise."""
+def attach_teacher_targets(
+    dataset: Dataset,
+    split: str,
+    targets: TeacherTargets,
+    settings: Mapping,
+    row_digests: TokenRowDigests | VLMRowDigests,
+) -> Dataset:
+    """COLLECTIVE: ``dataset`` with ``split``'s target columns beside its own, once its identity (row count,
+    ``row_digests``, ``settings``) matches the one the producer recorded; raises on every rank otherwise."""
     guard = DeferredRankFailure(f"Identifying the '{split}' rows for teacher_targets", exc_type=ValueError)
     identity = guard.run(
         lambda: {
             "num_rows": len(dataset),
-            "token_digests": {column: token_digest(dataset, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
+            "token_digests": row_digests.split_digests(dataset),
             "settings": dict(settings),
         }
     )
-    guard.reject()
+    guard.store_reject(f"teacher_target_identity_{split}")
     entry = targets.manifest["splits"].get(split)
     mismatch = (
         f"it holds no '{split}' split (it holds {sorted(targets.manifest['splits'])})"
         if entry is None
-        else identity_rows_mismatch(entry, identity) or identity_content_mismatch(entry, identity)
+        else identity_rows_mismatch(entry, identity)
+        or identity_content_mismatch(entry, identity, row_digests.CHANGED_SETTINGS)
     )
     reject_across_ranks(
         None
@@ -405,10 +441,11 @@ def attach_teacher_targets(dataset: Dataset, split: str, targets: TeacherTargets
         operation_name = f"Flattening the '{split}' rows for teacher_targets"
         guard = DeferredRankFailure(operation_name)
         cache_file_name = guard.run(lambda: _flattened_cache_file_name(dataset, identity["token_digests"]))
-        guard.reject()
-        # flatten_indices runs this map but takes no load_from_cache_file.
+        guard.store_reject(f"teacher_target_flattening_{split}")
+        # flatten_indices runs this map but takes no load_from_cache_file. A batch is written as one Arrow array per
+        # column, and one of 2 GiB of image bytes or more overflows its int32 offsets.
         dataset = coordinated_dataset_operation(
-            partial(dataset.map, batched=True, desc=operation_name),
+            partial(dataset.map, batched=True, batch_size=REFERENCE_SCAN_ROWS, desc=operation_name),
             dataset,
             operation_name,
             num_proc=None,

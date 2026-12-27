@@ -254,10 +254,10 @@ def _undecoded_image_feature(feature: Any) -> Any:
     return feature
 
 
-def _with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetDict:
+def with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetDict:
     """``dataset`` handing a map each ``Image`` value as stored, ``{"bytes", "path"}``, its Arrow data shared."""
     if isinstance(dataset, DatasetDict):
-        return DatasetDict({name: _with_undecoded_images(split) for name, split in dataset.items()})
+        return DatasetDict({name: with_undecoded_images(split) for name, split in dataset.items()})
     # How Dataset.cast_column switches a decode flag; its cast of a list of images would rewrite the whole dataset.
     view = copy.deepcopy(dataset)
     view.info.features = _undecoded_image_feature(dataset.features)
@@ -311,7 +311,7 @@ def _cached_map_or_filter(
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
-    source = dataset if decode_images else _with_undecoded_images(dataset)
+    source = dataset if decode_images else with_undecoded_images(dataset)
     if json_typed:
         work = _typed_map_work(source, fn, desc, op_kwargs, operation_name)
     else:
