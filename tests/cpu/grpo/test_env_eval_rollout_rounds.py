@@ -22,6 +22,7 @@ class _Args:
         self.eval_on_start = False
         self.per_device_eval_batch_size = per_device
         self.dataloader_drop_last = drop_last
+        self.dataloader_persistent_workers = False
 
     @property
     def eval_batch_size(self) -> int:
@@ -41,6 +42,8 @@ def _trainer(
     host.async_config = AsyncRolloutConfig(eval_rollout_batch_size=rows)
     host.num_generations_eval = num_generations_eval
     host._needs_custom_dataloader = lambda: custom_path
+    host._eval_dataloaders = {}
+    host.eval_dataset = types.SimpleNamespace()
     return host
 
 

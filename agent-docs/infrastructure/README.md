@@ -1,6 +1,6 @@
 # Infrastructure
 
-The images, the rollout servers, the EP transport and the clusters Halo runs on.
+These pages cover the images, the rollout servers, the EP transport and the clusters Halo runs on.
 
 - [Docker](docker.md): the training and rollout-server images, with the launch recipe, contents, build, baked environment and registry pins.
 - [Rollout servers](rollout-servers.md): weight sync, adapter sync, server patches, required flags and the families each engine serves, for the vLLM 0.32.0 and SGLang 0.5.22 containers and the vLLM build that serves Inkling 2.

@@ -7,11 +7,9 @@ import inspect
 import pytest
 from trl import GRPOTrainer
 
-from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
-from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
-from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
+from tests.common.rosters import generation_round_trainer_classes
 
-TRAINERS = [DistributedOnlineGRPOTrainer, DistributedAsyncEnvironmentalGRPOTrainer, DistributedSDPGTrainer]
+TRAINERS = generation_round_trainer_classes()
 
 
 def _trl_call(trl_method) -> tuple[list, dict] | None:

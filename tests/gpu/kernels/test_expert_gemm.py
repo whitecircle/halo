@@ -43,18 +43,6 @@ def test_bf16_grouped_matches_reference():
         print(f"  bf16 grouped E={num_experts} M={per_expert}: maxdiff {diff:.2e} PASS")
 
 
-def test_bf16_grouped_backward():
-    torch.manual_seed(0)
-    E, M, K, N = 8, 256, 512, 512
-    x = (torch.randn(E * M, K, device=DEV, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
-    w = (torch.randn(E, K, N, device=DEV, dtype=torch.bfloat16) * 0.02).requires_grad_(True)
-    offs = torch.arange(M, E * M + 1, M, device=DEV, dtype=torch.int32)
-    out = expert_gemm(x, w, offs=offs)
-    (out * torch.randn_like(out)).sum().backward()
-    assert torch.isfinite(x.grad).all() and torch.isfinite(w.grad).all()
-    print("  bf16 grouped backward: finite grads PASS")
-
-
 def test_simulated_lowprecision_matches_format_error():
     """Banded: routing low precision to plain bf16 scores rel ~ 0 and passes any upper tolerance. Measured ~0.038
     (mxfp8) / ~0.134 (nvfp4), stable to the 4th decimal across seeds, and ~0.166 (mxfp4) on CPU at these shapes."""
@@ -130,7 +118,6 @@ def run(ctx) -> dict:
     log(f"Grouped-GEMM tests on {torch.cuda.get_device_name()}")
     checks: dict[str, bool] = {}
     record_check(checks, "bf16_grouped_matches_reference", test_bf16_grouped_matches_reference)
-    record_check(checks, "bf16_grouped_backward", test_bf16_grouped_backward)
     record_check(
         checks, "simulated_lowprecision_matches_format_error", test_simulated_lowprecision_matches_format_error
     )

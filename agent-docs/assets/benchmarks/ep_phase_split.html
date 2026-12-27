@@ -34,14 +34,21 @@
 
   .row + .group-head { margin-top: var(--group-gap); }
 
+  /* The key spaces its names like the segments of the bar under it. */
   .key {
     display: flex;
-    gap: 32px;
+    gap: 4px;
     font-size: 21px;
     color: var(--body);
   }
 
-  .key span { display: inline-flex; align-items: center; gap: 10px; }
+  .key span {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    white-space: nowrap;
+  }
 
   .key i {
     width: 14px;
@@ -107,16 +114,18 @@
     ]],
   ];
 
-  function key() {
+  /** The key, each name over its own segment of the bar with these shares, so the names give the stack order. */
+  function key(shares) {
     const node = el("div", "key");
 
-    for (const [name, hue] of PHASES) {
+    PHASES.forEach(([name, hue], i) => {
       const item = el("span");
+      item.style.flex = `${shares[i]} 1 0`;
       const swatch = el("i");
       swatch.style.setProperty("--hue", hue);
       item.append(swatch, name);
       node.append(item);
-    }
+    });
 
     return node;
   }
@@ -126,7 +135,7 @@
 
   GROUPS.forEach(([heading, rows], g) => {
     const head = el("div", "group-head");
-    head.append(el("div", "name", heading), g === 0 ? key() : el("div"));
+    head.append(el("div", "name", heading), g === 0 ? key(rows[0].slice(1)) : el("div"));
     plot.append(head);
 
     for (const [shape, ...shares] of rows) {

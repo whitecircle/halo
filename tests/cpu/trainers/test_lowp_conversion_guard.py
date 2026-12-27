@@ -121,6 +121,7 @@ class _ModeSetupHost(DistributedTrainerMixin):
     _accelerate_manages_fsdp = False
     label_smoother = None
     compute_loss_func = None
+    optimizer = None
 
     def __init__(self, model, precision: str):
         self.model = model

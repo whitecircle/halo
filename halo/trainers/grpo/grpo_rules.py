@@ -29,7 +29,8 @@ def reject_unhonored_trl_options(
 ) -> None:
     """``use_adaptive_entropy`` keeps its coefficient in a sidecar TRL restores only through the base optimizer load,
     which a sharded resume replaces. ``entropy_coef`` trains through the entropy's gradient, which the chunked sweep
-    detaches. The DP-sharded loader's prompt-group sampler needs a dataset with a length."""
+    detaches. TRL's bias-corrected KL at sequence level weighs each token's KL by its row's ratio. The DP-sharded
+    loader's prompt-group sampler needs a dataset with a length."""
     if training_args.use_adaptive_entropy:
         raise ValueError(
             "use_adaptive_entropy is not supported: a sharded resume does not restore TRL's adaptive "
@@ -39,6 +40,18 @@ def reject_unhonored_trl_options(
         raise ValueError(
             f"entropy_coef={training_args.entropy_coef} trains nothing with use_chunked_grpo_logprobs: the "
             "chunked sweep returns a detached entropy. Set entropy_coef: 0.0 or turn the chunked sweep off."
+        )
+    if (
+        training_args.importance_sampling_level == "sequence"
+        and training_args.beta != 0.0
+        and training_args.use_bias_correction_kl
+    ):
+        raise ValueError(
+            f"use_bias_correction_kl with importance_sampling_level='sequence' and beta={training_args.beta}: TRL "
+            "multiplies each token's KL term by its row's sequence ratio, the geometric mean of the row's token "
+            "ratios, where the unbiased reverse-KL gradient needs the token's own ratio, so the KL term trains a "
+            "different gradient than the KL penalty the config sets. Set use_bias_correction_kl: false, "
+            "importance_sampling_level: token, or beta: 0.0."
         )
     if not needs_custom_dataloader:
         return

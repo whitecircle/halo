@@ -14,9 +14,7 @@ from transformers.models.laguna.configuration_laguna import LagunaConfig
 from transformers.models.laguna.modeling_laguna import LagunaForCausalLM
 
 from halo.callbacks.balancing import apply_balancing_mode
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers, ep_claimed_blocks
@@ -26,6 +24,7 @@ from halo.models.moe import router_aux_gradient
 from halo.models.moe.balancing import resolve_balancing_mode
 from halo.models.moe.config_fields import resolve_expert_count
 from halo.models.moe.router_logits import declared_routers
+from tests.common.cp_model import one_rank_cp
 from tests.common.models import (
     TINY_GLM5_CONFIG,
     TINY_GLM5_VISION_CONFIG,
@@ -225,7 +224,7 @@ def test_cp_wrapper_resolves_and_routes_through_its_inner_model(tmp_path):
         inner = _build("qwen3_moe", balanced=False)
         # The Ulysses validator reads a flash label; no attention kernel runs here.
         inner.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-        wrapper = UlyssesModel(inner, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+        wrapper = one_rank_cp(inner)
         assert resolve_balancing_mode("auto", wrapper, is_moe=True) == "aux_loss"
         apply_balancing_mode(wrapper, "aux_loss", is_moe=True)
         assert getattr(inner.model, router_aux_gradient._INSTALLED_ATTR, None) is not None

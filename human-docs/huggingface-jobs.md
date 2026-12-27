@@ -1,8 +1,8 @@
 # Running Halo on Hugging Face Jobs
 
-You can run Halo on Hugging Face Jobs with Halo's prebuilt images from Amazon
-ECR Public, from the `hf jobs` CLI or from Python with
-`huggingface_hub.run_job`. You need no local GPU and no image build.
+You can run Halo on Hugging Face Jobs using Halo's prebuilt images from Amazon ECR Public, either
+through the `hf jobs` CLI or through Python with `huggingface_hub.run_job`. You don't need a local
+GPU or an image build.
 
 ## Prerequisites
 
@@ -31,27 +31,27 @@ ECR Public, from the `hf jobs` CLI or from Python with
    on. A fine-grained token without the Jobs permission gets
    `403 Forbidden ... missing permissions: job.write`.
 
-3. Create a private Storage Bucket for checkpoints and caches:
+3. Create a private Storage Bucket for checkpoints and the model cache:
 
    ```bash
    hf buckets create halo-runs --private
    ```
 
-   A job's container disk is deleted when the job exits, so keep anything you
-   need in the bucket. Personal buckets are public by default; an existing
-   one turns private with `hf buckets settings /halo-runs --private`.
+   The job's container disk is deleted when the job exits, so save anything you need to your bucket.
+   Personal buckets are public by default. To make an existing one private, use
+   `hf buckets settings /halo-runs --private`.
 
 ## Hardware flavors and Halo images
 
-Pin a release tag such as `1.3.1` so your jobs are reproducible. The tags Halo
+Pin a release tag such as `1.3.2` so your jobs are reproducible. The tags Halo
 publishes, all of them pullable without a login, are listed in
 [Installation](installation.md#2-get-the-image).
 
 | HF Jobs `--flavor` | GPUs and memory | Local storage | Halo image |
 | --- | --- | --- | --- |
-| `h200` | 1× H200 (141 GB) | 3 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
-| `h200x2` / `h200x4` / `h200x8` | 2–8× H200 (282–1128 GB) | 6–24 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
-| `rtx-pro-6000` (`x2`/`x4`/`x8`) | 1–8× RTX PRO 6000 (96–768 GB) | 475 GB–3.8 TB | `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` |
+| `h200` | 1× H200 (141 GB) | 3 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.2` |
+| `h200x2` / `h200x4` / `h200x8` | 2–8× H200 (282–1128 GB) | 6–24 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.2` |
+| `rtx-pro-6000` (`x2`/`x4`/`x8`) | 1–8× RTX PRO 6000 (96–768 GB) | 475 GB–3.8 TB | `public.ecr.aws/whitecircle/halo:blackwell-1.3.2` |
 
 Run `hf jobs hardware` to see current pricing and availability for your
 account. In every Halo training image the working directory is `/workspace`,
@@ -71,7 +71,7 @@ if not hf_token:
     raise RuntimeError("Run `hf auth login` or export HF_TOKEN first.")
 
 job = run_job(
-    image="public.ecr.aws/whitecircle/halo:hopper-1.3.1",
+    image="public.ecr.aws/whitecircle/halo:hopper-1.3.2",
     command=[
         "halo",
         "launch",
@@ -89,6 +89,7 @@ job = run_job(
     env={
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
+        "HF_DATASETS_CACHE": "/tmp/hf-datasets",
     },
     secrets={"HF_TOKEN": hf_token},
     volumes=[
@@ -99,18 +100,16 @@ job = run_job(
 print(f"Submitted HF Job: {job.id} ({job.url})")
 ```
 
-This job, like every training job on this page, runs the Halo 1.3.1 that the
-image holds at `/workspace`, not your checkout, so changes you made to Halo do
-not reach it. `halo launch` and `whitehalo launch` run that copy even when you
-start them from another directory.
+This job, like every training job on this page, runs the Halo 1.3.2 in the image at `/workspace`,
+not your checkout, so your changes to Halo don't reach it. `halo launch` and `whitehalo launch` run
+that copy even if you call them from another directory.
 
 ### whitehalo inside a job
 
-To use [whitehalo](whitehalo.md) in the job, for its `--request-json` input or
-its JSON output, run it with `uvx whitehalo==1.3.1`. It depends only on
-`msgspec` and PyYAML, so it leaves the image's `torch` alone. Inside a Halo image it runs
-Halo directly, not through Docker; if it tries to reach a Docker daemon, add
-`HALO_IN_CONTAINER=1` to the job's environment.
+To use [whitehalo](whitehalo.md) in the job, for its `--request-json` input or its JSON output, run
+it with `uvx whitehalo==1.3.2`. It depends only on `msgspec` and PyYAML, so it does not touch the
+image's `torch`. Inside a Halo image it runs Halo directly, not through Docker. If it tries to talk
+to a Docker daemon, add `HALO_IN_CONTAINER=1` to the job's environment.
 
 ```python
 import os
@@ -121,10 +120,10 @@ if not hf_token:
     raise RuntimeError("Run `hf auth login` or export HF_TOKEN first.")
 
 job = run_job(
-    image="public.ecr.aws/whitecircle/halo:hopper-1.3.1",
+    image="public.ecr.aws/whitecircle/halo:hopper-1.3.2",
     command=[
         "uvx",
-        "whitehalo==1.3.1",
+        "whitehalo==1.3.2",
         "launch",
         "sft",
         "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
@@ -140,6 +139,7 @@ job = run_job(
     env={
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
+        "HF_DATASETS_CACHE": "/tmp/hf-datasets",
     },
     secrets={"HF_TOKEN": hf_token},
     volumes=[
@@ -163,16 +163,17 @@ hf jobs run --dry-run \
   --secrets WANDB_API_KEY \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
-  uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.2 -- \
+  uvx whitehalo==1.3.2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --output_dir=/outputs/qwen3-4b-lora \
     --push_to_hub=true \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
 To submit, replace `--dry-run` with `--detach`. `halo launch`, the CLI the
-image ships, works in place of `uvx whitehalo==1.3.1 launch`.
+image ships, works in place of `uvx whitehalo==1.3.2 launch`.
 
 ```bash
 export HF_TOKEN=hf_...
@@ -186,9 +187,10 @@ hf jobs run --detach \
   --secrets WANDB_API_KEY \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
-  uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.2 -- \
+  uvx whitehalo==1.3.2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --output_dir=/outputs/qwen3-4b-lora \
     --push_to_hub=true \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
@@ -196,11 +198,10 @@ hf jobs run --detach \
 
 ## Your own config and dataset
 
-`dataset` cannot be set on the command line
-([Overriding on the command line](configuration.md#overriding-on-the-command-line)),
-so put it in a YAML file of your own. Mount its directory with
-`-v ./configs:/configs:ro`, and `hf jobs run` uploads the directory to a bucket
-and mounts it read-only.
+You can't set `dataset` on the command line
+([Overriding on the command line](configuration.md#overriding-on-the-command-line)), so set it in a
+YAML file of your own. Mount the file's directory with `-v ./configs:/configs:ro`. `hf jobs run`
+uploads the directory to a bucket and mounts it read-only.
 
 Save `./configs/sft-custom.yaml`:
 
@@ -249,10 +250,11 @@ hf jobs run --detach \
   --secrets HF_TOKEN \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v ./configs:/configs:ro \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
-  uvx whitehalo==1.3.1 launch sft /configs/sft-custom.yaml
+  public.ecr.aws/whitecircle/halo:hopper-1.3.2 -- \
+  uvx whitehalo==1.3.2 launch sft /configs/sft-custom.yaml
 ```
 
 A Hub dataset repository mounts read-only the same way, without a copy on the
@@ -271,19 +273,19 @@ hf jobs run --detach \
   --secrets WANDB_API_KEY \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
-  uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.2 -- \
+  uvx whitehalo==1.3.2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
     --output_dir=/outputs/qwen3-4b-full
 ```
 
 ## RTX PRO 6000
 
-The auto-selected FlashAttention-4 does not run on the RTX PRO 6000, and
-expert parallelism does not either, because DeepEP needs NVLink between the
-GPUs ([Supported hardware](supported-matrix.md#runtime)). Nothing has been
-validated on the card. Use the Blackwell image with
-`--attn_implementation=sdpa`:
+The auto-selected FlashAttention-4 does not run on the RTX PRO 6000, and neither does expert
+parallelism, since DeepEP needs NVLink between the GPUs
+([Supported hardware](supported-matrix.md#runtime)). Nothing has been validated on this card. Use
+the Blackwell image with `--attn_implementation=sdpa`:
 
 ```bash
 hf jobs run --detach \
@@ -293,9 +295,10 @@ hf jobs run --detach \
   --secrets HF_TOKEN \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
+  -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:blackwell-1.3.1 -- \
-  uvx whitehalo==1.3.1 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  public.ecr.aws/whitecircle/halo:blackwell-1.3.2 -- \
+  uvx whitehalo==1.3.2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --attn_implementation=sdpa \
     --output_dir=/outputs/qwen3-4b-rtx6000 \
     --report_to=none
@@ -303,11 +306,11 @@ hf jobs run --detach \
 
 ## Online GRPO in a network group
 
-Jobs in one network group (`--network-group`, `--network-alias`) reach each
-other on any port, so Halo's vLLM rollout server and the GRPO trainer run as
-two jobs side by side. The job runs your command in place of the image's
-default `CMD`, so pass the server flags the trainer needs yourself and start it with `vllm serve`, since the image has no bare `python`
-([Rollout servers](rollout-servers.md#start-a-vllm-server)):
+Jobs in the same network group (`--network-group`, `--network-alias`) can reach each other on any
+port, so Halo's vLLM rollout server and the GRPO trainer can run as two jobs side by side. The
+image's entrypoint is `vllm serve` and its `CMD` holds the default server flags. The job replaces
+both with your command, so start it with `vllm serve` and pass the server flags the trainer needs
+yourself ([Rollout servers](rollout-servers.md#start-a-vllm-server)):
 
 ```bash
 # 1. Start the pinned vLLM rollout server in network group "halo-grpo"
@@ -319,7 +322,7 @@ hf jobs run --detach \
   --network-alias vllm \
   -e VLLM_SERVER_DEV_MODE=1 \
   --secrets HF_TOKEN \
-  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1 -- \
+  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.2 -- \
   vllm serve Qwen/Qwen3-4B-Instruct-2507 \
     --port 8000 \
     --dtype auto \
@@ -337,8 +340,8 @@ hf jobs run --detach \
   --secrets HF_TOKEN \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.1 -- \
-  bash -lc 'uvx whitehalo==1.3.1 launch grpo/online \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.2 -- \
+  bash -lc 'uvx whitehalo==1.3.2 launch grpo/online \
     examples/grpo/online/qwen3/online-grpo-qwen3-4b-smoke.yaml --nproc 4 -- \
     --vllm_server_host="${HF_NETWORK_GROUP_PREFIX}vllm" \
     --vllm_server_port=8000 \
@@ -362,7 +365,17 @@ hf jobs cancel <job_id>     # stop a running job
   `--ssh` to `hf jobs run` and connect with `hf jobs ssh <job_id>`.
 - If DataLoader workers crash with `SIGBUS` or `Bus error` on a smaller
   flavor, pass `--dataloader_num_workers=0`.
-- `save_strategy: "no"` writes no weights. Use `save_strategy: steps` with
+- If a dataset `map` or `filter` dies with
+  `One of the subprocesses has abruptly died during map operation`, check that `HF_DATASETS_CACHE`
+  is on the job's own disk, as in the commands above. `load_dataset` renames its cache folder right
+  after writing it, and if a bucket mount is still uploading those files, it saves them under the
+  old name and the map workers can't find them. A job that kept this cache on the bucket will leave
+  it broken for the next one, so delete it with
+  `hf buckets rm --recursive <YOUR_USER>/halo-runs/hf/datasets/ --include 'hf/datasets/*'`. Keep the
+  filter: without it, an older `hf` will also delete paths that only start with that name.
+- If the map workers run out of memory instead, lower their number with
+  `-e HALO_DATASET_NUM_PROC=<n>` ([Environment variables](environment-variables.md#when-to-set-the-others)).
+- `save_strategy: "no"` writes no weights. If you want them saved, use `save_strategy: steps` with
   `save_only_model: true`, `--push_to_hub=true`, or both.
 
 See also [Installation](installation.md), [whitehalo](whitehalo.md),

@@ -1,22 +1,22 @@
 # AI tooling
 
-The training images ship with skills that teach coding agents this codebase's
-configs, limits, and footguns. [Claude Code](https://github.com/anthropics/claude-code)
-itself is not installed by default. Build with
-`--build-arg INSTALL_CLAUDE_CODE=1` to bake it in, or install it in a running
-container with `curl -fsSL https://claude.ai/install.sh | bash`.
+The training images come with skills that teach coding agents how this codebase works, including its
+configs, limits and common mistakes. [Claude Code](https://github.com/anthropics/claude-code) is not
+installed by default, but you can install it either when building the image with
+`--build-arg INSTALL_CLAUDE_CODE=1`, or in a running container with
+`curl -fsSL https://claude.ai/install.sh | bash`.
 
 ## Using it
 
-From a shell inside the container (bring your own subscription or API key):
+Start it from a shell inside the container, with your own subscription or API key:
 
 ```bash
 cd /workspace && claude
 ```
 
-Describe the task. Six skills (`parallelism`, `optimize`, `debug`, `docs`, `voice`, `visuals`) fire on
-their own when relevant. The other six are user-invoked only: name them with
-`/launch`, `/checkpoints`, `/data`, `/add-model`, `/rl-setup`, `/write-tests`.
+Describe the task. The `parallelism`, `optimize`, `debug`, `docs`, `voice` and `visuals` skills will
+trigger on their own when relevant. The rest only run when you name them: `/launch`, `/checkpoints`,
+`/data`, `/add-model`, `/rl-setup`, `/write-tests`.
 
 | Skill | What it does |
 | --- | --- |
@@ -35,12 +35,11 @@ their own when relevant. The other six are user-invoked only: name them with
 
 ## What the agent reads
 
-Every skill is grounded in [`agent-docs/`](../agent-docs/README.md) ↗, the same
-reference this guide points to. The skills themselves live in
-[`skills/`](../skills/) ↗ at the repo root as plain Markdown in the
-[Agent Skills](https://agentskills.io) format, readable by any tool. The
-directory is tracked in the repo and copied into the images, so a local checkout
-and the in-image agent both find it with no extra setup.
+Every skill works from [`agent-docs/`](../agent-docs/README.md) ↗, the same reference this guide
+points to. The skills live in [`skills/`](../skills/) ↗ at the repo root as plain Markdown in the
+[Agent Skills](https://agentskills.io) format, so any tool can read them. They're tracked in the
+repo and copied into the images, so a local checkout and the in-image agent both find them with no
+extra setup.
 
-The rules the agent follows live in `CLAUDE.md`, with `AGENTS.md` symlinked to
-it for other scaffolds.
+The agent reads its rules from `CLAUDE.md`, which is also symlinked as `AGENTS.md` for other
+scaffolds.

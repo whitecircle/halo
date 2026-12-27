@@ -1,25 +1,24 @@
 # Halo user guide
 
-Halo is a distributed training toolkit for large language models, built on the
-HuggingFace stack (Transformers, TRL, Accelerate). It adds expert, context,
-tensor, expert-tensor and pipeline parallelism to native HuggingFace models.
+Halo is a distributed training toolkit for large language models. It is built on top of the
+HuggingFace stack (Transformers, TRL, Accelerate) and adds expert, context, tensor, expert-tensor
+and pipeline parallelism to native HuggingFace models.
 
-It covers supervised fine-tuning through asynchronous multi-turn RL, on dense
-models and the MoE families in the [Supported matrix](supported-matrix.md#model-families).
-You start from a HuggingFace model, and the result loads with `from_pretrained`.
+Halo covers supervised fine-tuning through asynchronous multi-turn RL, on dense models and the MoE
+families in the [Supported matrix](supported-matrix.md#model-families). You start with a HuggingFace
+model and end with a model that loads with `from_pretrained`.
 
-Read the guide in order for a first run, or jump to the section you need. Links
-marked ↗ go to [`agent-docs/`](../agent-docs/README.md), the detailed reference
-written for the AI agents that maintain the repo. Read it when you want the
-mechanism.
+Read the guide in order for a first run, or jump to the section you need. Links marked ↗ go to
+[`agent-docs/`](../agent-docs/README.md), the detailed reference written for the AI agents that
+maintain the repo, which is worth reading if you want to understand the mechanism.
 
 ## Get started
 
 - [Installation](installation.md): pull or build the image, start a container,
   set up `.env` and the caches.
-- [`whitehalo` launcher & SDK](whitehalo.md): `pip install whitehalo` for
-  zero-torch host launches (Docker & rootless Podman), preflight checks, image
-  setup, and Python/agent control.
+- [`whitehalo` launcher and SDK](whitehalo.md): `pip install whitehalo` if you want to launch from a
+  host without PyTorch, on Docker or rootless Podman. It runs preflight checks, sets up images and
+  can be driven from Python or by an agent.
 - [Quickstart](quickstart.md): launch an example config and watch it train.
 - [Choosing a method](choosing-a-method.md): match the data you have to a
   trainer.
@@ -53,8 +52,8 @@ mechanism.
   overrides, and what the parser refuses.
 - [Datasets](data.md): the columns each method reads, mixing sources, and
   offline tokenize, pack and shard.
-- [Environment variables](environment-variables.md): the few you set. The image
-  already sets the tricky ones.
+- [Environment variables](environment-variables.md): the few you set. The image already sets the
+  ones that are easy to get wrong.
 - [The `halo` CLI](cli.md): `halo launch` for training, `halo run` for every
   other tool.
 
@@ -65,8 +64,8 @@ mechanism.
 
 ## Scale
 
-- [Parallelism](parallelism.md): EP, CP, TP, ETP and PP, and the layout rules that
-  reject a bad shape before it costs you a run.
+- [Parallelism](parallelism.md): EP, CP, TP, ETP and PP, plus the rules that reject an invalid
+  layout before it wastes a run.
 - [Clusters and multi-node](clusters.md): one torchrun per node, fabric,
   storage, SkyPilot, RunPod, Nomad.
 - [Hugging Face Jobs](huggingface-jobs.md): run Halo on managed HF GPUs
@@ -75,8 +74,7 @@ mechanism.
   `whitehalo`, Volumes v2, and multi-node clusters.
 - [Daytona](daytona.md): run Halo in one Daytona GPU sandbox, and send
   environmental GRPO's code execution to Daytona sandboxes.
-- [Performance](performance.md): the throughput to expect, the levers that move
-  it, and the ones that don't.
+- [Performance](performance.md): what throughput to expect, what moves it and what doesn't.
 - [Supported matrix](supported-matrix.md): model family × mode, runtime
   versions, what is validated and the standing limits.
 

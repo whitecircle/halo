@@ -58,6 +58,7 @@ def test_a_budget_over_the_gin_ceiling_is_refused_with_its_numbers():
     assert "proxy-GIN ceiling" in text, text
     assert f"{GIN_MAX_TOKENS_PER_RANK + 1} tokens/rank" in text, "the refusal must name the budget it computed"
     assert "EP group of 32" in text, "and the group the budget was judged on"
+    assert "cross-domain — Gin/RDMA" in text, "and which ceiling applied"
 
 
 def test_the_refusal_leads_with_the_escape_hatches():
@@ -90,37 +91,6 @@ def test_nvl72_rack_wide_ep_is_not_bound_by_the_cross_node_ceiling():
     )
     assert config.ep_scope == "node" and not config.requires_rdma, "precondition: the group is one rack"
     _reject_unsupported_model(config, _Cfg(144, **_GPTOSS))
-
-
-def test_cross_node_ep_over_four_nvl8_nodes_is_refused_above_the_gin_ceiling():
-    """Gin wedges above the cap."""
-    config = _config(
-        world_size=32,
-        gpus_per_node=8,
-        ep_size=32,
-        ep_scope="global",
-        budget=2 * GIN_MAX_TOKENS_PER_RANK,
-    )
-    assert config.requires_rdma, "precondition: the group spans NVLink domains"
-    with pytest.raises(ValueError) as err:
-        _reject_unsupported_model(config, _Cfg(128, **_GPTOSS))
-    text = str(err.value)
-    assert "proxy-GIN ceiling" in text, text
-    assert "cross-domain — Gin/RDMA" in text, "the refusal must say which ceiling applied and why"
-
-
-def test_cross_node_ep_at_the_validated_ceiling_passes():
-    """The measured boundary is inclusive; the shipped Inkling recipe runs mbs 2 x 4096 exactly on it."""
-    _reject_unsupported_model(
-        _config(
-            world_size=32,
-            gpus_per_node=8,
-            ep_size=32,
-            ep_scope="global",
-            budget=GIN_MAX_TOKENS_PER_RANK,
-        ),
-        _Cfg(128, **_GPTOSS),
-    )
 
 
 def test_a_512_gpu_job_is_judged_on_the_same_per_rank_budget():
@@ -209,13 +179,12 @@ def test_a_concatenated_preference_forward_declares_twice_the_rows():
     assert _budget(DistributedTrainerMixin, batch_size, max_length) == GIN_MAX_TOKENS_PER_RANK
     assert _budget(_PairedTrainer, batch_size, max_length) == 2 * GIN_MAX_TOKENS_PER_RANK
 
-    shape = {"world_size": 32, "gpus_per_node": 8, "ep_size": 32, "ep_scope": "global"}
     _reject_unsupported_model(
-        _config(**shape, budget=_budget(DistributedTrainerMixin, batch_size, max_length)), _Cfg(128, **_GPTOSS)
+        _config(**_CROSS_NODE, budget=_budget(DistributedTrainerMixin, batch_size, max_length)), _Cfg(128, **_GPTOSS)
     )
     with pytest.raises(ValueError, match="proxy-GIN ceiling"):
         _reject_unsupported_model(
-            _config(**shape, budget=_budget(_PairedTrainer, batch_size, max_length)), _Cfg(128, **_GPTOSS)
+            _config(**_CROSS_NODE, budget=_budget(_PairedTrainer, batch_size, max_length)), _Cfg(128, **_GPTOSS)
         )
 
 

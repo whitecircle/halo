@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 
 E4M3_MAX = 448.0  # largest finite value of float8_e4m3fn
 E2M1_MAX = 6.0  # largest magnitude of e2m1
-_E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)  # e2m1 magnitudes, codes 0..7
-_E2M1_BOUNDARIES = tuple((a + b) / 2 for a, b in zip(_E2M1_LEVELS[:-1], _E2M1_LEVELS[1:], strict=True))
+E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)  # e2m1 magnitudes, codes 0..7
+_E2M1_BOUNDARIES = tuple((a + b) / 2 for a, b in zip(E2M1_LEVELS[:-1], E2M1_LEVELS[1:], strict=True))
 # Midpoints whose lower level has an odd mantissa code; hardware RNE resolves these ties up (0.75→1.0)
 # while bucketize resolves every tie down, and exact ties are routine at bf16 over power-of-two scales.
 _E2M1_TIES_UP = _E2M1_BOUNDARIES[1::2]
@@ -175,7 +175,7 @@ def _restore_axis(t: torch.Tensor, axis: int, ndim: int) -> torch.Tensor:
     return t
 
 
-def _e8m0_scale(amax: torch.Tensor, format_max: float) -> tuple[torch.Tensor, torch.Tensor]:
+def e8m0_scale(amax: torch.Tensor, format_max: float) -> tuple[torch.Tensor, torch.Tensor]:
     """``(fp32 exponent, biased-exponent uint8)``. A NaN block takes the ``0xFF`` code, as a NaN exponent casts to
     ``uint8`` 0, a finite near-zero block."""
     scale_exp = torch.ceil(torch.log2(amax.clamp(min=_AMAX_FLOOR) / format_max)).clamp(-E8M0_BIAS, E8M0_BIAS)
@@ -204,12 +204,12 @@ def _e8m0_scale_down(blocks: torch.Tensor, scale_exp: torch.Tensor) -> torch.Ten
 def _mxfp8_core(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """``blocks`` → (``e4m3`` data, ``e8m0`` biased-exponent scale ``[*, n_block, 1]`` uint8)."""
     format_max = _ELEMENT_MAX["mxfp8"]
-    scale_exp, scales = _e8m0_scale(blocks.abs().amax(dim=-1, keepdim=True), format_max)
+    scale_exp, scales = e8m0_scale(blocks.abs().amax(dim=-1, keepdim=True), format_max)
     data = _e8m0_scale_down(blocks, scale_exp).clamp(-format_max, format_max).to(torch.float8_e4m3fn)
     return data, scales
 
 
-def _e2m1_round(scaled: torch.Tensor) -> torch.Tensor:
+def e2m1_round(scaled: torch.Tensor) -> torch.Tensor:
     """``uint8`` codes, ``sign << 3 | magnitude-level``, of block values already brought to ``e2m1``'s range."""
     sign = (scaled < 0).to(torch.uint8)
     mag = scaled.abs().clamp(max=E2M1_MAX)
@@ -218,16 +218,16 @@ def _e2m1_round(scaled: torch.Tensor) -> torch.Tensor:
     return (codes + ties_up.to(torch.uint8)) | (sign << 3)
 
 
-def _e2m1_codes(blocks: torch.Tensor, divisor: torch.Tensor) -> torch.Tensor:
+def e2m1_codes(blocks: torch.Tensor, divisor: torch.Tensor) -> torch.Tensor:
     """NVFP4's codes, ``blocks / divisor`` rounded, as its divisor is no power of two. Only an exactly-zero divisor is
     substituted, as an epsilon floor would corrupt every tensor whose real scales sit below it."""
-    return _e2m1_round(blocks / divisor.masked_fill(divisor == 0, 1.0))
+    return e2m1_round(blocks / divisor.masked_fill(divisor == 0, 1.0))
 
 
 def _mxfp4_core(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
     """``blocks`` → (e2m1 code uint8, ``e8m0`` scale ``[*, n_block, 1]`` uint8, no global scale)."""
-    scale_exp, scales = _e8m0_scale(blocks.abs().amax(dim=-1, keepdim=True), _ELEMENT_MAX["mxfp4"])
-    return _e2m1_round(_e8m0_scale_down(blocks, scale_exp)), scales, None
+    scale_exp, scales = e8m0_scale(blocks.abs().amax(dim=-1, keepdim=True), _ELEMENT_MAX["mxfp4"])
+    return e2m1_round(_e8m0_scale_down(blocks, scale_exp)), scales, None
 
 
 def nvfp4_global_scale(amax: torch.Tensor) -> torch.Tensor:
@@ -251,7 +251,7 @@ def _nvfp4_core(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch
     global_divisor = global_scale.masked_fill(global_scale == 0, 1.0)
     # Redundant in exact arithmetic; keeps fp rounding from pushing the scale past e4m3's range (NaN).
     scale = (amax / _ELEMENT_MAX["nvfp4"] / global_divisor).clamp(max=E4M3_MAX).to(torch.float8_e4m3fn)
-    code = _e2m1_codes(blocks, scale.float() * global_scale)
+    code = e2m1_codes(blocks, scale.float() * global_scale)
     return code, scale, global_scale
 
 
@@ -306,7 +306,7 @@ def dequantize(q: BlockScaledTensor) -> torch.Tensor:
     if q.packed:
         low = (work & 0x0F).to(torch.long)
         high = (work >> 4).to(torch.long)
-        levels = _constant_tensor(_E2M1_LEVELS, q.data.device, torch.float32)
+        levels = _constant_tensor(E2M1_LEVELS, q.data.device, torch.float32)
         mag = torch.stack([levels[low & 0x7], levels[high & 0x7]], dim=-1)
         sgn = torch.stack([1 - 2 * (low >> 3), 1 - 2 * (high >> 3)], dim=-1)
         elems = (mag * sgn).reshape(*work.shape[:-1], work.shape[-1] * 2)

@@ -33,7 +33,7 @@ from tests.common.distributed import group_max_abs_diff
 from tests.common.ep_stubs import gloo_ep_dispatch
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_GPTOSS_CONFIG, TINY_QWEN3_MOE_CONFIG
-from tests.common.routing_ties import init_at_release_router_scale, nudge_nearest_tie
+from tests.common.routing_ties import init_at_release_router_scale, nudge_nearest_tie, partner_noise
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_QWEN4_MOE_TEXT_CONFIG, tiny_family_model
 
 SEED = 7
@@ -157,24 +157,6 @@ def _stock_grads(stock: nn.Module, router_attr: str, lead: int) -> tuple[torch.T
 
 def _rank_generator(rank: int) -> torch.Generator:
     return torch.Generator().manual_seed(SEED + 1000 + rank)
-
-
-def _partner_noise(index: int, noise: dict[int, torch.Tensor], adds: bool):
-    """A decoder pre-hook adding, on a partner that is not its group's first, the same seeded noise to the layer's
-    hidden states at every call: the forward, the recompute and the eval pass."""
-
-    def add_noise(module, args, kwargs):
-        if not adds:
-            return None
-        hidden = args[0] if args else kwargs["hidden_states"]
-        if index not in noise:
-            draw = torch.randn(hidden.shape, generator=torch.Generator().manual_seed(SEED + index))
-            noise[index] = PARTNER_NOISE * hidden.detach().std() * draw.to(hidden)
-        if args:
-            return (hidden + noise[index], *args[1:]), kwargs
-        return args, {**kwargs, "hidden_states": hidden + noise[index]}
-
-    return add_noise
 
 
 def _block_worker(rank: int, output_dir: str, layout: str) -> None:
@@ -383,7 +365,9 @@ def _order_worker(rank: int, output_dir: str, family: str, layout: str, reentran
         noise: dict[int, torch.Tensor] = {}
         outputs: list[torch.Tensor] = []
         for index, decoder in enumerate(model.model.layers):
-            decoder.register_forward_pre_hook(_partner_noise(index, noise, rank != lead), with_kwargs=True)
+            decoder.register_forward_pre_hook(
+                partner_noise(index, noise, rank != lead, scale=PARTNER_NOISE, seed=SEED), with_kwargs=True
+            )
             decoder.register_forward_hook(lambda m, args, out: outputs.append(_block_output(out).detach()))
         ids = torch.randint(0, model.config.vocab_size, (1, TOKENS), generator=torch.Generator().manual_seed(lead))
         for layer in layers:

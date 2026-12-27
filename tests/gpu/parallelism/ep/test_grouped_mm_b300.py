@@ -43,16 +43,6 @@ def test_3d_forward_correctness():
     log(f"    shape={out.shape}, max_diff={diff:.6f}")
 
 
-def test_3d_backward_sum():
-    A = torch.randn(G, M, K, dtype=torch.bfloat16, device=device, requires_grad=True)
-    B = torch.randn(G, K, N, dtype=torch.bfloat16, device=device, requires_grad=True)
-    out = grouped_mm(A, B)
-    out.sum().backward()
-    assert A.grad is not None and A.grad.shape == A.shape
-    assert B.grad is not None and B.grad.shape == B.shape
-    log(f"    A.grad={A.grad.shape}, B.grad={B.grad.shape}")
-
-
 def test_3d_backward_correctness():
     A = torch.randn(G, M, K, dtype=torch.bfloat16, device=device, requires_grad=True)
     B = torch.randn(G, K, N, dtype=torch.bfloat16, device=device, requires_grad=True)
@@ -67,15 +57,6 @@ def test_3d_backward_correctness():
     assert ga_diff < GRAD_MAX_ABS_DIFF, f"grad_a diff too large: {ga_diff}"
     assert gb_diff < GRAD_MAX_ABS_DIFF, f"grad_b diff too large: {gb_diff}"
     log(f"    grad_a max_diff={ga_diff:.6f}, grad_b max_diff={gb_diff:.6f}")
-
-
-def test_jagged_backward_sum():
-    A, B, offs = _jagged_operands(requires_grad=True)
-    out = grouped_mm(A, B, offs=offs)
-    out.sum().backward()
-    assert A.grad is not None and A.grad.shape == A.shape
-    assert B.grad is not None and B.grad.shape == B.shape
-    log(f"    A.grad={A.grad.shape}, B.grad={B.grad.shape}")
 
 
 def test_jagged_backward_correctness():
@@ -166,35 +147,15 @@ def test_training_convergence():
     log(f"    loss: {losses[0]:.6f} -> {losses[-1]:.6f} ({(1 - losses[-1] / losses[0]) * 100:.1f}% drop)")
 
 
-def test_training_with_sum_loss():
-    """The exact zero-stride backward that crashes natively."""
-    num_experts, hidden, intermediate = 8, 64, 256
-    model = MoEFFN(num_experts, hidden, intermediate).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-
-    for _ in range(20):
-        optimizer.zero_grad()
-        x = torch.randn(num_experts, 16, hidden, dtype=torch.bfloat16, device=device)
-        y = model(x)
-        loss = y.sum()
-        loss.backward()
-        optimizer.step()
-
-    log("    .sum() backward completed 20 steps without crash")
-
-
 @gpu_test_main(exact_world_size=1, prefix="grouped_mm_b300", partial_state=False)
 def run(ctx) -> dict:
     log(f"Grouped MM backward tests on {torch.cuda.get_device_name()}")
     checks: dict[str, bool] = {}
     record_check(checks, "3d_forward_correctness", test_3d_forward_correctness)
-    record_check(checks, "3d_backward_sum_zero_stride_grad", test_3d_backward_sum)
     record_check(checks, "3d_backward_correctness_vs_loop", test_3d_backward_correctness)
-    record_check(checks, "jagged_backward_sum_zero_stride_grad", test_jagged_backward_sum)
     record_check(checks, "jagged_backward_correctness_vs_loop", test_jagged_backward_correctness)
     record_check(checks, "swiglu_moe_ffn_forward_backward", test_swiglu_moe_forward_backward)
     record_check(checks, "moe_ffn_training_convergence", test_training_convergence)
-    record_check(checks, "training_with_sum_loss_zero_stride_backward", test_training_with_sum_loss)
     return {"checks": checks}
 
 

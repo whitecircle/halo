@@ -33,8 +33,13 @@ FAMILIES = {
 }
 
 
-def _torch_fused_loss(hidden_states, lm_head_weight, labels, hidden_size, shift_labels=None, **kwargs):
+def _torch_fused_loss(
+    hidden_states, lm_head_weight, labels, hidden_size, shift_labels=None, chunk_mem_const: int | None = None, **kwargs
+):
     """``LigerForCausalLMLoss``'s contraction on any device."""
+    assert chunk_mem_const is None or (
+        isinstance(chunk_mem_const, int) and not isinstance(chunk_mem_const, bool) and chunk_mem_const >= 1
+    )
     logits = hidden_states.reshape(-1, hidden_size) @ lm_head_weight.T
     logits = logits.view(*hidden_states.shape[:-1], -1)
     return ForCausalLMLoss(logits, labels, vocab_size=logits.shape[-1], shift_labels=shift_labels, **kwargs)

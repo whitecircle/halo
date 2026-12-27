@@ -4,10 +4,12 @@ full logits of both models score on either loss path (``--chunked``).
 
 ``alpha * KL(teacher_T || student_T) * T^2 + (1 - alpha) * CE``, each term one mean over the supervised positions. A
 dropped ``T^2``, reversed KL, ignored ``alpha``, per-row mean or unused teacher all keep the loss finite. Teacher and
-student start from one checkpoint, so step 1's KL is exactly 0 and the pinned step is later.
+student start from one checkpoint, so step 1's KL is exactly 0 and the pinned step is later. ``--cached`` trains from a
+cache of that teacher's sampled targets (Random Sampling KD) with no teacher loaded, the KL taken against ``count / N``.
 """
 
 import argparse
+import os
 import random
 
 import torch
@@ -18,15 +20,24 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from halo.configs.distillation import TeacherDistillationConfig
 from halo.data.collators.padded import DataCollatorForCausalLMWithPadding
+from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
-from tests.common.distributed import ensure_model_downloaded, snapshot_full_weights, world_all, world_mean
+from halo.trainers.distillation.teacher_targets import TeacherTargets
+from tests.common.distributed import (
+    ensure_model_downloaded,
+    shared_output_dir,
+    snapshot_full_weights,
+    world_all,
+    world_mean,
+)
 from tests.common.dp_layout import dp_layout_checks, hsdp_layout, probe_forward
 from tests.common.harness import gpu_test_main
 from tests.common.models import QWEN3_0_6B
 from tests.common.rank_log import log
+from tests.common.teacher_target_cache import dense_teacher_targets, sampled_kl_per_token, write_teacher_target_cache
 from tests.common.tolerances import TOL
 from tests.common.training_checks import step_losses
 
@@ -50,6 +61,8 @@ DIALOGUE_EXCHANGES = 6
 # Rows with token KL means k_a, k_b and supervised counts in ratio r separate the per-row mean from the token mean by
 # |k_a - k_b| / 2 * (r - 1) / (r + 1); this floor on r keeps most of it.
 MIN_COUNT_RATIO = 10
+# Draws per supervised position in the cached targets. A power of two, so ``count / N`` and its sums are exact in fp32.
+NUM_TARGET_SAMPLES = 32
 
 LOSS_REL_TOL = TOL.exact_objective_rel
 # A control shows the pin would fail, so its threshold is the pin's tolerance.
@@ -173,13 +186,79 @@ def clm_term(student_logits, hard_labels) -> float:
     return float(total / valid)
 
 
+def live_kl_and_controls(student_logits, teacher_logits, supervised, clm) -> tuple[float, dict[str, float]]:
+    """The KL term against the live teacher's logits, and the loss each defect would log instead."""
+    kl = kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE)
+    controls = {
+        # Silently rescales the distillation gradient by 1/T^2.
+        "temperature_squared_dropped": ALPHA
+        * kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE, scale_by_t2=False)
+        + (1 - ALPHA) * clm,
+        # KL is asymmetric, so this optimizes the wrong direction.
+        "kl_direction_reversed": ALPHA
+        * kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE, reverse=True)
+        + (1 - ALPHA) * clm,
+        # The CLM term silently disappears.
+        "alpha_ignored": kl,
+        # Short rows' tokens outweigh long rows'.
+        "kl_reduced_per_row": ALPHA
+        * kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE, per_row=True)
+        + (1 - ALPHA) * clm,
+        # A dropped wiring degrades the term to self-distillation: KL(student || student) == 0.
+        "teacher_logits_unused": ALPHA * kl_term(student_logits, student_logits, supervised, temperature=TEMPERATURE)
+        + (1 - ALPHA) * clm,
+    }
+    return kl, controls
+
+
+def cached_kl_and_controls(student_logits, targets, supervised, clm) -> tuple[float, dict[str, float]]:
+    """The KL term against the batch's cached ``count / N`` targets, and the loss each defect would log instead."""
+    per_token = sampled_kl_per_token(student_logits, targets, TEMPERATURE)
+    kl = float(global_token_mean(per_token, supervised))
+
+    def mixed(distillation) -> float:
+        return ALPHA * float(distillation) + (1 - ALPHA) * clm
+
+    entropy = -torch.xlogy(targets, targets).sum(-1) * TEMPERATURE**2
+    shifted = sampled_kl_per_token(student_logits, targets.roll(1, dims=1), TEMPERATURE)
+    controls = {
+        "temperature_squared_dropped": mixed(kl / TEMPERATURE**2),
+        "alpha_ignored": kl,
+        "kl_reduced_per_row": mixed(global_token_mean(per_token, supervised, per_row=True)),
+        # The same gradient, but the logged term carries the targets' entropy.
+        "soft_cross_entropy_in_place_of_kl": mixed(global_token_mean(per_token + entropy, supervised)),
+        # Each position scored against the targets drawn for the one before it.
+        "targets_shifted_one_position": mixed(global_token_mean(shifted, supervised)),
+    }
+    return kl, controls
+
+
+def score_cached_targets(ctx, tokenizer, dataset, collator, config) -> TeacherTargets:
+    """COLLECTIVE: the cache the producer writes for ``dataset`` under ``config``, scored by the student's checkpoint."""
+    teacher = build_model().to(ctx.device).eval().requires_grad_(False)
+    return write_teacher_target_cache(
+        os.path.join(shared_output_dir(ctx), "teacher_targets"),
+        teacher,
+        tokenizer,
+        dataset,
+        collator,
+        config,
+        teacher_name=MODEL_NAME,
+        num_samples=NUM_TARGET_SAMPLES,
+        seed=SEED,
+    )
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--zero3", action="store_true", help="fsdp_reshard_after_forward=True (FULL_SHARD)")
 parser.add_argument("--hsdp", action="store_true", help="HSDP over two simulated NVLink domains (4+ ranks)")
 parser.add_argument("--world", type=int, default=None, help="the exact rank count (1: one process, no FSDP wrap)")
 parser.add_argument("--chunked", action="store_true", help="use_chunked_distillation_loss: no [tokens, vocab] logits")
 parser.add_argument("--tp-size", type=int, default=1, help="tensor parallelism of the student")
+parser.add_argument("--cached", action="store_true", help="train from cached sampled teacher targets, no teacher")
 ARGS = parser.parse_args()
+if ARGS.cached and ARGS.chunked:
+    parser.error("--cached refuses --chunked: the chunked loss does not carry sparse targets")
 
 
 @gpu_test_main(min_world_size=4 if ARGS.hsdp else ARGS.tp_size, exact_world_size=ARGS.world, prefix="test_distill")
@@ -226,19 +305,25 @@ def run(ctx):
         use_chunked_distillation_loss=ARGS.chunked,
     )
 
+    collator = DataCollatorForCausalLMWithPadding(tokenizer=tokenizer, mlm=False)
+    cache = score_cached_targets(ctx, tokenizer, dataset, collator, config) if ARGS.cached else None
     trainer = DistributedTeacherDistillationTrainer(
         student_model=build_student(parallelism_config),
-        teacher_model=build_model(),
-        teacher_tokenizer=tokenizer,
+        teacher_model=None if ARGS.cached else build_model(),
+        teacher_tokenizer=None if ARGS.cached else tokenizer,
+        teacher_targets=cache,
         args=config,
         train_dataset=dataset,
-        data_collator=DataCollatorForCausalLMWithPadding(tokenizer=tokenizer, mlm=False),
+        data_collator=TeacherTargetsCollator(collator) if ARGS.cached else collator,
         processing_class=tokenizer,
         parallelism_config=parallelism_config,
     )
     ctx.on_teardown(trainer.cleanup_ep)
 
-    checks["teacher_frozen"] = not any(p.requires_grad for p in trainer.teacher_model.parameters())
+    if ARGS.cached:
+        checks["no_teacher_loaded"] = trainer.teacher_model is None
+    else:
+        checks["teacher_frozen"] = not any(p.requires_grad for p in trainer.teacher_model.parameters())
     if parallelism_config.is_tp_mode:
         head = trainer.model.get_output_embeddings().weight
         checks["tp_head_is_one_vocab_parallel_tied_weight"] = (
@@ -275,21 +360,33 @@ def run(ctx):
     checks["pinned_step_captured"] = bool(captured) and bool(weights)
     if not checks["pinned_step_captured"]:
         return {"checks": checks, "metrics": metrics}
-    checks["teacher_still_frozen_after_training"] = not any(
-        p.requires_grad for p in trainer.teacher_model.parameters()
-    )
+    if not ARGS.cached:
+        checks["teacher_still_frozen_after_training"] = not any(
+            p.requires_grad for p in trainer.teacher_model.parameters()
+        )
 
     student = build_model()
     student.load_state_dict(weights)
     student = student.to(ctx.device).eval()
-    # Frozen throughout: an input to the objective, outside the math under test.
-    teacher = trainer.teacher_model
 
     input_ids, attention_mask = captured["input_ids"], captured["attention_mask"]
     hard_labels = captured["labels"][..., 1:].contiguous()
     supervised = hard_labels != LABEL_IGNORE_INDEX
     student_logits = shifted_logits(student, input_ids, attention_mask)
-    teacher_logits = shifted_logits(teacher, input_ids, attention_mask)
+    clm = clm_term(student_logits, hard_labels)
+    if ARGS.cached:
+        targets = dense_teacher_targets(
+            captured["teacher_target_ids"],
+            captured["teacher_target_counts"],
+            NUM_TARGET_SAMPLES,
+            student_logits.size(-1),
+        )
+        checks["targets_sum_to_one_on_supervised_positions_only"] = torch.equal(targets.sum(-1), supervised.float())
+        kl, controls = cached_kl_and_controls(student_logits, targets, supervised, clm)
+    else:
+        # Frozen throughout: an input to the objective, outside the math under test.
+        teacher_logits = shifted_logits(trainer.teacher_model, input_ids, attention_mask)
+        kl, controls = live_kl_and_controls(student_logits, teacher_logits, supervised, clm)
 
     # Required on every rank: the compared loss is a DP mean, so a rank whose rows are alike dilutes the per-row
     # control.
@@ -298,8 +395,6 @@ def run(ctx):
         int(counts.max()) >= MIN_COUNT_RATIO * int(counts.min()), ctx.device
     )
 
-    kl = kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE)
-    clm = clm_term(student_logits, hard_labels)
     expected = world_mean(ALPHA * kl + (1 - ALPHA) * clm, ctx.device)
     logged = losses[PINNED_STEP - 1]
     metrics["pinned_loss"], metrics["pinned_reference"] = logged, expected
@@ -319,25 +414,6 @@ def run(ctx):
             1.0, abs(want)
         )
 
-    controls = {
-        # Silently rescales the distillation gradient by 1/T^2.
-        "temperature_squared_dropped": ALPHA
-        * kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE, scale_by_t2=False)
-        + (1 - ALPHA) * clm,
-        # KL is asymmetric, so this optimizes the wrong direction.
-        "kl_direction_reversed": ALPHA
-        * kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE, reverse=True)
-        + (1 - ALPHA) * clm,
-        # The CLM term silently disappears.
-        "alpha_ignored": kl,
-        # Short rows' tokens outweigh long rows'.
-        "kl_reduced_per_row": ALPHA
-        * kl_term(student_logits, teacher_logits, supervised, temperature=TEMPERATURE, per_row=True)
-        + (1 - ALPHA) * clm,
-        # A dropped wiring degrades the term to self-distillation: KL(student || student) == 0.
-        "teacher_logits_unused": ALPHA * kl_term(student_logits, student_logits, supervised, temperature=TEMPERATURE)
-        + (1 - ALPHA) * clm,
-    }
     for name, value in controls.items():
         gap = abs(logged - world_mean(value, ctx.device))
         metrics[f"control_{name}_gap"] = gap

@@ -102,7 +102,7 @@ from tests.common.memory import finish_phase
 from tests.common.models import QWEN3_0_6B, TINY_GPTOSS_CONFIG, TINY_QWEN3_CONFIG
 from tests.common.numerics import worst_relative_l2
 from tests.common.pinned_params import SEED, load_row_model, tiny_family_checkpoint
-from tests.common.poisoned_step import final_norm
+from tests.common.poisoned_step import PoisonSteps
 from tests.common.pp_equivalence import build_dense_model, build_patched_moe_model
 from tests.common.pp_trainers import build_sft_rows
 from tests.common.rank_log import log
@@ -175,25 +175,6 @@ if ARGS.fp32_masters and ARGS.mode not in FP32_MASTER_MODES:
 MODE = MODES[ARGS.mode]
 AXES = MODE.axes | (FP32_MASTER_AXES if ARGS.fp32_masters else {})
 NORM_ONLY = ARGS.max_grad_norm <= 0
-
-
-class _PoisonSteps(TrainerCallback):
-    """The last rank multiplies its final norm's output by NaN on the optimizer steps in ``steps``."""
-
-    def __init__(self, trainer, steps):
-        self.steps = frozenset(steps)
-        self.armed = False
-        if self.steps and dist.get_rank() == dist.get_world_size() - 1:
-            final_norm(trainer.model).register_forward_hook(self._poison)
-
-    def _poison(self, module, inputs, output):
-        return output * float("nan") if self.armed else None
-
-    def on_step_begin(self, args, state, control, **kwargs):
-        self.armed = state.global_step + 1 in self.steps
-
-    def on_step_end(self, args, state, control, **kwargs):
-        self.armed = False
 
 
 def _stepped_optimizer(trainer):
@@ -455,7 +436,7 @@ def run(ctx):
             **_trainer_inputs(pc, moe_checkpoint),
             **guard_kwargs,
         )
-        trainer.add_callback(_PoisonSteps(trainer, poison_steps))
+        trainer.add_callback(PoisonSteps(trainer, poison_steps))
         ctx.on_teardown(trainer.cleanup_ep)
         return trainer
 

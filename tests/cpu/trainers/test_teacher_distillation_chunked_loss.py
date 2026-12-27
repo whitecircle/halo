@@ -656,6 +656,7 @@ def _memory_host(
     student_rows: int = 2**17,
     teacher_rows: int = 2**17,
     aligned_groups: bool = False,
+    cached_targets: bool = False,
 ):
     """A trainer's state the full-logits check reads: in bf16, 2 rows × 1024 tokens × 2**17 vocab × 3 planes × 2 B is
     1.5 GiB."""
@@ -663,6 +664,7 @@ def _memory_host(
         model=_with_head_rows(student_rows),
         teacher_model=_with_head_rows(teacher_rows),
         _aligned_groups=aligned_groups,
+        _teacher_targets=object() if cached_targets else None,
         args=types.SimpleNamespace(
             use_chunked_distillation_loss=chunked,
             max_length=max_length,
@@ -747,6 +749,19 @@ def test_the_larger_head_sets_the_weighed_vocabulary(free_memory, caplog, studen
         )
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 1 and f"× {2**17} vocab" in messages[0], messages
+
+
+def test_cached_teacher_targets_weigh_only_the_students_head_and_two_planes(free_memory, caplog):
+    """No teacher forward runs, so its head adds no plane and its width does not count."""
+    free_memory(int(0.6 * _GIB))
+    with caplog.at_level(logging.WARNING, logger=full_logits_memory.__name__):
+        DistributedTeacherDistillationTrainer._warn_if_full_logits_large(
+            _memory_host(student_rows=2**16, teacher_rows=2**18, cached_targets=True)
+        )
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1 and f"× {2**16} vocab" in messages[0] and "× 4 B" in messages[0], messages
+    assert "use_chunked_distillation_loss" not in messages[0], "the cache refuses the chunked loss"
+    assert "gradient checkpointing" in messages[0] and "PEFT" in messages[0], messages
 
 
 @pytest.mark.parametrize(

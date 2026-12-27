@@ -3,8 +3,10 @@ moved what it replaces fails at load."""
 
 import functools
 import inspect
+from collections.abc import Callable
 
 from halo.kernels.hub_kernel_dispatch import resolve_kernels_wrapped
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 _LEGACY_CACHE_NAMES = ("past_key_values", "cache_params")
 
@@ -44,3 +46,12 @@ def verify_upstream_parameters(function, expected: tuple[str, ...], patch: str) 
             f"{function.__qualname__} takes {names} in this {library} release, but the toolkit's replacement "
             f"({patch}) is written for {expected}: re-derive it on this release's code."
         )
+
+
+def patch_upstream_forward(owner: type, forward: Callable) -> None:
+    """Replace ``owner``'s upstream forward with ``forward``, a plain function that names upstream's parameters in
+    order; raises when upstream's moved. Idempotent."""
+    if inspect.unwrap(owner.forward) is forward:
+        return
+    verify_upstream_parameters(owner.forward, tuple(inspect.signature(forward).parameters), forward.__qualname__)
+    patch_layer_forward(owner, forward)

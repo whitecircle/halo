@@ -94,7 +94,7 @@ def _preference_reference(*, reset_sinks, attn_default=None, attn_implementation
 
 def _script_teacher(*, reset_sinks):
     """The script preloads the teacher for the trainer."""
-    return distill_script._load_distill_teacher(
+    return distill_script.load_distill_teacher(
         args=types.SimpleNamespace(teacher_model=AUX_MODEL, teacher_model_revision=None, reset_sinks=reset_sinks),
         model_config=types.SimpleNamespace(trust_remote_code=False),
         training_config=types.SimpleNamespace(bf16=True, fp16=False),

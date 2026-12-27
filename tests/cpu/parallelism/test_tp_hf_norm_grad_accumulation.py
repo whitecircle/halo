@@ -6,7 +6,6 @@ SUM."""
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +22,7 @@ from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.parallel import tp as tp_loading
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo import gloo_rank_results
 from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
@@ -93,7 +92,7 @@ def _relative_error(got: torch.Tensor, want: torch.Tensor) -> float:
     return (got - want).abs().max().item() / max(want.abs().max().item(), 1e-12)
 
 
-def _rank(rank: int, checkpoint: str, load_class, dp: int, retarget: bool, out_path: str) -> None:
+def _rank(rank: int, checkpoint: str, load_class, dp: int, retarget: bool) -> dict:
     """Under FSDP2 each DP replica accumulates its own micro-batches and the wrap AVG-reduces them, so the reference
     backpropagates every replica's loss divided by ``dp``."""
     pc = SimpleNamespace(tp_size=TP_SIZE, data_parallel_size=dp, max_concurrent_loading=None, fp32_non_ep_params=False)
@@ -145,16 +144,7 @@ def _rank(rank: int, checkpoint: str, load_class, dp: int, retarget: bool, out_p
             result["late_retarget"] = None
         except RuntimeError as error:
             result["late_retarget"] = str(error)
-    with open(f"{out_path}.{rank}", "w") as fh:
-        json.dump(result, fh)
-
-
-def _results(out_path: str, world: int = TP_SIZE) -> list[dict]:
-    results = []
-    for rank in range(world):
-        with open(f"{out_path}.{rank}") as fh:
-            results.append(json.load(fh))
-    return results
+    return result
 
 
 def _assert_matches(results: list[dict]) -> None:
@@ -182,27 +172,24 @@ def test_the_roster_carries_plan_norms():
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_accumulated_gradients_match_the_unsharded_model(case, checkpoints, tmp_path):
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_rank, TP_SIZE, checkpoints(case), DENSE_FAMILIES[case].load_class, 1, True, out)
-    _assert_matches(_results(out))
+def test_accumulated_gradients_match_the_unsharded_model(case, checkpoints):
+    results = gloo_rank_results(_rank, TP_SIZE, checkpoints(case), DENSE_FAMILIES[case].load_class, 1, True)
+    _assert_matches(results)
 
 
-def test_accumulated_gradients_under_fsdp2_match_the_unsharded_model(checkpoints, tmp_path):
+def test_accumulated_gradients_under_fsdp2_match_the_unsharded_model(checkpoints):
     """FSDP2 replaces every parameter object at the wrap, after the retarget registered the norms by name."""
-    out = str(tmp_path / "result")
-    run_gloo_ranks(
-        _rank, DP_SIZE * TP_SIZE, checkpoints("qwen3"), DENSE_FAMILIES["qwen3"].load_class, DP_SIZE, True, out
+    results = gloo_rank_results(
+        _rank, DP_SIZE * TP_SIZE, checkpoints("qwen3"), DENSE_FAMILIES["qwen3"].load_class, DP_SIZE, True
     )
-    _assert_matches(_results(out, DP_SIZE * TP_SIZE))
+    _assert_matches(results)
 
 
-def test_negative_control_a_live_per_backward_all_reduce_is_caught(checkpoints, tmp_path):
+def test_negative_control_a_live_per_backward_all_reduce_is_caught(checkpoints):
     """Without the retarget the norms carry the first micro-batch twice, which the comparison above must report; a
     retarget after a grad-enabled forward finds the all-reduce registered and raises."""
-    out = str(tmp_path / "result")
-    run_gloo_ranks(_rank, TP_SIZE, checkpoints("qwen3"), DENSE_FAMILIES["qwen3"].load_class, 1, False, out)
-    for rank, result in enumerate(_results(out)):
+    results = gloo_rank_results(_rank, TP_SIZE, checkpoints("qwen3"), DENSE_FAMILIES["qwen3"].load_class, 1, False)
+    for rank, result in enumerate(results):
         norms = set(result["plan_norms"])
         assert norms and not result["registered"], f"rank {rank}: premise: no norm is left to the step-time SUM"
         assert all(result["errors"][name] > GRAD_RTOL for name in norms), f"rank {rank}: {result['errors']}"

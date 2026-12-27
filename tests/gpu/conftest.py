@@ -8,6 +8,7 @@ import takes the whole session down.
 
 import contextlib
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -69,6 +70,9 @@ _SERVER_TIERS = {
 _SERVER_PROBE_TIMEOUT_S = 5
 # Set by the make server tiers: an unreachable server is then a usage error, like the zero-GPU refusal below.
 _REQUIRE_SERVER_VAR = "HALO_TEST_REQUIRE_SERVER"
+
+# Leave room for pytest capture, the launcher contract test and a subprocess's pipes.
+_LAUNCH_FD_MARGIN = 16
 
 # AF_UNIX paths cap at 108 bytes and `datasets` binds a SyncManager socket under TMPDIR; pytest's nodeid-derived
 # tmp_path overflows it and the test dies after its assertions pass. Budget covers `pymp-XXXXXXXX/listener-XXXXXXXX`.
@@ -221,8 +225,12 @@ class GPUCase:
                 stdout = ""
             return None, stdout, leaked
 
+    @property
+    def max_attempts(self) -> int:
+        return 3 if self.spec.flaky else 1
+
     def run(self, tmp_path: Path):
-        attempts = 3 if self.spec.flaky else 1
+        attempts = self.max_attempts
         last = None
         for attempt in range(attempts):
             code, stdout, leaked = self._launch_once(tmp_path)
@@ -332,6 +340,26 @@ def _absent_server(markers: tuple) -> str | None:
     return None
 
 
+def _ensure_port_budget(reservations: int, *, mixed: bool = False) -> None:
+    """Each launch attempt keeps its port open until pytest exits, even after a retry."""
+    needed = len(os.listdir("/proc/self/fd")) + reservations + _LAUNCH_FD_MARGIN
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return
+    if hard != resource.RLIM_INFINITY and hard < needed:
+        raise pytest.UsageError(
+            f"{reservations} port reservations need at least {needed} file descriptors including launcher overhead, "
+            f"but the hard limit is {hard}. Run fewer rows or start Docker with --ulimit nofile={needed}:{needed}."
+        )
+    if mixed:
+        # CPU tests can hold more sockets after collection. Preserve their original allowance where possible.
+        needed = max(needed, soft + reservations)
+        if hard != resource.RLIM_INFINITY:
+            needed = min(needed, hard)
+    if needed > soft:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+
+
 # trylast: after ``-m``/``-k`` deselection, so a CPU-tier run from the repo root is not refused for having no GPU.
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
@@ -358,6 +386,7 @@ def pytest_collection_modifyitems(config, items):
             "container was started with `--gpus all` (see the Makefile's DOCKER_RUN), and that "
             "CUDA_VISIBLE_DEVICES is not empty. Refusing to report a skipped tier as success."
         )
+    reservations = 0
     for item, case in cases:
         if have < case.spec.nproc:
             item.add_marker(pytest.mark.skip(reason=f"needs {case.spec.nproc} GPUs, {have} visible"))
@@ -372,3 +401,7 @@ def pytest_collection_modifyitems(config, items):
                     "tier as success."
                 )
             item.add_marker(pytest.mark.skip(reason=absent))
+        elif case.spec.launcher == "torchrun":
+            reservations += case.max_attempts
+    if reservations and not config.option.collectonly:
+        _ensure_port_budget(reservations, mixed=any("cpu" in item.keywords for item in items))

@@ -118,16 +118,16 @@ class GroupedLoaderMixin:
             # Already sharded by the sampler; num_processes=1 avoids accelerator re-sharding.
             return self._prepare_dataloader(eval_dataloader, num_processes=1, process_index=0)
 
-        if eval_dataset is None or isinstance(eval_dataset, str) or eval_dataset is self.eval_dataset:
-            return self._cached_eval_dataloader(eval_dataset, build)
-        if isinstance(eval_dataset, datasets.Dataset):
-            # Not the constructor's "eval" split: keyed by its fingerprint, which an attached reference
-            # column derives from the scores' digest.
-            return self._cached_eval_dataloader(eval_dataset, build, key=f"eval/{eval_dataset._fingerprint}")
-        raise ValueError(
-            f"Offline GRPO evaluates a map-style datasets.Dataset, since its sampler cuts rows by group and equalizes "
-            f"the batch counts across ranks; got {type(eval_dataset).__name__}."
-        )
+        if (
+            eval_dataset is not None
+            and eval_dataset is not self.eval_dataset
+            and not isinstance(eval_dataset, (str, datasets.Dataset))
+        ):
+            raise ValueError(
+                f"Offline GRPO evaluates a map-style datasets.Dataset, since its sampler cuts rows by group and equalizes "
+                f"the batch counts across ranks; got {type(eval_dataset).__name__}."
+            )
+        return self._cached_eval_dataloader(eval_dataset, build)
 
     def _build_grouped_dataloader(self, dataset, group_ids, *, batch_size: int, shuffle: bool) -> DataLoader:
         """COLLECTIVE when the world has peers. Batch count equalized to the world minimum, else faster ranks exit and

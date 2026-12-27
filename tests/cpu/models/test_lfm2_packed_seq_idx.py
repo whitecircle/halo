@@ -2,8 +2,6 @@
 """LFM2's conv mixer reads ``seq_idx`` from forward kwargs and nothing model-side derives it, so packed documents cross
 the ShortConv on every attention backend unless the collators emit it."""
 
-from unittest.mock import MagicMock
-
 import pytest
 import torch
 from transformers.models.lfm2_moe import Lfm2MoeConfig
@@ -11,6 +9,7 @@ from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeForCausalLM
 from transformers.models.qwen3 import Qwen3Config
 
 from halo.data.collators.factory import select_data_collator
+from tests.common.padding_tokenizer import padding_tokenizer
 
 SEED = 1234
 
@@ -37,26 +36,6 @@ def _tiny_model(*, sparse_ffn: bool = True) -> Lfm2MoeForCausalLM:
     model = Lfm2MoeForCausalLM(config).eval()
     model.config._attn_implementation = "sdpa"
     return model
-
-
-def _mock_tokenizer() -> MagicMock:
-    tok = MagicMock()
-    tok.pad_token_id = 0
-    tok.eos_token_id = 1
-    tok.padding_side = "right"
-
-    def _pad(features, **kwargs):
-        max_len = max(len(f["input_ids"]) for f in features)
-        out = {"input_ids": [], "attention_mask": []}
-        for f in features:
-            ids = list(f["input_ids"])
-            pad = max_len - len(ids)
-            out["input_ids"].append(ids + [tok.pad_token_id] * pad)
-            out["attention_mask"].append([1] * len(ids) + [0] * pad)
-        return {key: torch.tensor(value) for key, value in out.items()}
-
-    tok.pad.side_effect = _pad
-    return tok
 
 
 def _doc_b_drift(
@@ -115,7 +94,7 @@ def test_seq_idx_isolates_the_conv(sparse_ffn):
 def test_factory_emits_seq_idx_for_lfm2_only():
     lfm2_config = _tiny_model().config
     collator = select_data_collator(
-        _mock_tokenizer(), train_on_completions_only=False, packing=True, model_config=lfm2_config
+        padding_tokenizer(), train_on_completions_only=False, packing=True, model_config=lfm2_config
     )
     rows = [{"input_ids": [5, 6, 7, 8], "attention_mask": [1, 1, 1, 1], "seq_lengths": [2, 2]}]
     batch = collator.torch_call(rows)
@@ -126,7 +105,7 @@ def test_factory_emits_seq_idx_for_lfm2_only():
     qwen3_config = Qwen3Config(num_hidden_layers=1)
     qwen3_config._attn_implementation = "flash_attention_2"
     other = select_data_collator(
-        _mock_tokenizer(), train_on_completions_only=False, packing=True, model_config=qwen3_config
+        padding_tokenizer(), train_on_completions_only=False, packing=True, model_config=qwen3_config
     )
     assert "seq_idx" not in other.torch_call(rows)
 

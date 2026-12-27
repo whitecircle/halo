@@ -195,7 +195,10 @@ class _UnixSocketConnection(http.client.HTTPConnection):
 
 
 class UnixHttpTransport:
-    """Keep-alive HTTP/1.1 client over a local ``AF_UNIX`` socket; it follows no redirect and uses no proxy."""
+    """Keep-alive HTTP/1.1 client over a local ``AF_UNIX`` socket; it follows no redirect and uses no proxy.
+
+    ``missing_socket_hint`` replaces the default hint of the error raised when the socket file does not exist.
+    """
 
     def __init__(
         self,
@@ -203,10 +206,12 @@ class UnixHttpTransport:
         *,
         timeout_seconds: float = 5.0,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        missing_socket_hint: str | None = None,
     ) -> None:
         self._socket_path = socket_path
         self._timeout_seconds = timeout_seconds
         self._max_body_bytes = max_body_bytes
+        self._missing_socket_hint = missing_socket_hint
         self._conn = _UnixSocketConnection(socket_path)
 
     @property
@@ -274,7 +279,10 @@ class UnixHttpTransport:
                     f"Permission denied connecting to Docker socket {self._socket_path}: {exc}"
                 ) from exc
             except OSError as exc:
-                raise DockerNotRunningError(f"Cannot reach Docker daemon at {self._socket_path}: {exc}") from exc
+                hint = self._missing_socket_hint if isinstance(exc, FileNotFoundError) else None
+                raise DockerNotRunningError(
+                    f"Cannot reach Docker daemon at {self._socket_path}: {exc}", hint=hint
+                ) from exc
             sock = conn.sock
         try:
             sock.settimeout(_time_left(deadline))

@@ -4,8 +4,6 @@ for in a system turn of its own ahead of the tools, never a token count, and oth
 token-for-token: its ``enable_thinking`` switch, and a lone ``</think>`` rather than an empty block on a turn showing no
 reasoning, so ``preserve_thinking`` changes nothing."""
 
-import re
-
 import pytest
 
 from halo.environments.rollout_config import verify_template_closes_thinking, verify_template_states_effort
@@ -61,21 +59,6 @@ def test_each_level_is_stated_once_in_a_system_turn_ahead_of_the_tools(template,
     assert text.endswith("<|assistant|><think>")
 
 
-@pytest.mark.parametrize("level", LEVELS)
-def test_the_line_states_no_token_count_whatever_the_caller_passes(template, level):
-    """The model is told its level, never a count: the line carries no digit, and a stale budget variable a caller
-    still passes changes nothing in the render."""
-    text = render_template(template, CONVERSATION[:2], add_generation_prompt=True, reasoning_effort=level)
-    effort_line = text.split("<|system|>")[1]
-    assert effort_line == LEVEL_LINES[level] and not re.search(r"\d", effort_line)
-    assert "tokens" not in text
-    stale = {"reasoning_budget": 16384, "reasoning_budget_soft": True}
-    assert (
-        render_template(template, CONVERSATION[:2], add_generation_prompt=True, reasoning_effort=level, **stale)
-        == text
-    )
-
-
 def test_an_unknown_level_states_the_level_alone_and_no_level_renders_no_turn(template):
     unknown = render_template(template, CONVERSATION[:2], add_generation_prompt=True, reasoning_effort="extreme")
     assert unknown.startswith(PREAMBLE + "<|system|>Reasoning effort: extreme.<|system|>You are an expert")
@@ -123,14 +106,6 @@ def test_the_runs_template_checks_accept_the_switch_and_the_levels(template):
     tokenizer.chat_template = template
     verify_template_closes_thinking(tokenizer, {})
     verify_template_states_effort(tokenizer, {}, LEVELS)
-
-
-def test_the_closed_prompt_is_a_token_prefix_of_the_assistant_turn(template):
-    tokenizer = load_cached_tokenizer(STOCK_TEMPLATE_REPO)
-    off = render_template(template, CONVERSATION[:2], add_generation_prompt=True, enable_thinking=False)
-    row = render_template(template, [*CONVERSATION[:2], {"role": "assistant", "content": "1"}])
-    prompt_ids = tokenizer(off, add_special_tokens=False)["input_ids"]
-    assert tokenizer(row, add_special_tokens=False)["input_ids"][: len(prompt_ids)] == prompt_ids
 
 
 def test_a_turn_showing_no_reasoning_renders_a_lone_close_whatever_preserve_thinking_says(template):

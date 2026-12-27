@@ -9,7 +9,7 @@ SHELL := /bin/bash
 
 IMAGE        ?= halo:blackwell
 # SemVer for the versioned image tags the push targets publish alongside the moving tags.
-VERSION      ?= 1.3.1
+VERSION      ?= 1.3.2
 # The engine release a server image builds, read off its Dockerfile ARG (the one place it is pinned).
 # Dockerfile.vllm builds a shared tag for Inkling 2 Small and Mini. Other families use vLLM $(VLLM_VERSION).
 VLLM_VERSION   := $(shell sed -n 's/^ARG VLLM_VERSION=//p' Dockerfile.vllm)
@@ -395,7 +395,7 @@ train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at V
 	  publishes into: for a server on this host pass its VLLM_PORT and leave VLLM_SERVER_URL unset, for any other pass \
 	  the INKLING2_ADAPTER_DIR its up-vllm-inkling2 was given))
 	@curl -sf $(VLLM_SERVER_URL)/health >/dev/null || { echo "No Inkling 2 server at $(VLLM_SERVER_URL): \
-	  $(INKLING2_SERVE_COMMAND) VLLM_PORT=$(VLLM_PORT) (it takes ~5 minutes to load)"; exit 1; }
+	  $(INKLING2_SERVE_COMMAND) VLLM_PORT=$(VLLM_PORT) (it takes about 8 minutes to load)"; exit 1; }
 	$(DOCKER_RUN) bash -lc "halo launch grpo/environmental $(INKLING2_CONFIG) \
 	  --nproc $(call device_count,$(INKLING2_TRAINER_DEVICES)) \
 	  --model_name_or_path='$(INKLING2_DIR)' --rollout_adapter_dir='$(INKLING2_ADAPTER_DIR)' \

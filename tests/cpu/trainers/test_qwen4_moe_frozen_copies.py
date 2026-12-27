@@ -226,7 +226,7 @@ def test_a_teachers_tokenizer_reads_its_subfolder(release, subfolder):
         teacher_model_revision=None,
         teacher_tokenizer_subfolder=subfolder,
     )
-    tokenizer, config = script["_load_teacher_metadata"](
+    tokenizer, config = script["load_teacher_metadata"](
         args=args, model_config=types.SimpleNamespace(trust_remote_code=False)
     )
     compat_ids = list(range(2, 2 + len(COMPAT_WORDS)))

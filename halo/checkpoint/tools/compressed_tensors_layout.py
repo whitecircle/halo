@@ -20,7 +20,8 @@ DEFAULT_EXPORT_FORMAT: ExportFormat = BLOCK_SCALED
 
 # compressed-tensors' ``CompressionFormat`` per block-scaled format, and the ``QuantizationArgs`` its MXFP8, MXFP4 and
 # NVFP4A16 presets serialize to (compressed-tensors 0.17.0). MX trains with both GEMM operands quantized, so its
-# activations are declared dynamic; nvfp4 is weight-only, as an engine's W4A4 needs a calibrated static input scale.
+# activations are declared dynamic. nvfp4 is weight-only unless the export carries the calibrated static input
+# scales an engine's W4A4 needs, under the NVFP4 preset.
 COMPRESSED_TENSORS_FORMAT = {
     "mxfp8": "mxfp8-quantized",
     "mxfp4": "mxfp4-pack-quantized",
@@ -32,6 +33,11 @@ COMPRESSED_TENSORS_ARGS = {
     "nvfp4": {"num_bits": 4, "strategy": "tensor_group", "scale_dtype": "torch.float8_e4m3fn"},
 }
 DYNAMIC_ACTIVATION_FORMATS = ("mxfp8", "mxfp4")
+# The formats whose activations take one static global scale per input, which a calibration pass measures.
+CALIBRATED_INPUT_FORMATS = ("nvfp4",)
+# compressed-tensors' observer for each ``dynamic`` value: a static weight's, none for a scale taken at run time,
+# and the static min-max for nvfp4's activations (``"local"``: block scales at run time under a static global one).
+_OBSERVERS = {False: "memoryless_minmax", True: None, "local": "static_minmax"}
 _TARGET_REGEX_PREFIX = "re:"
 
 
@@ -86,11 +92,18 @@ def reject_ambiguous_targets(targets: list[str], quantized: list[str], modules: 
         )
 
 
-def compressed_tensors_config(fmt: str, targets: list[str]) -> dict:
+def compressed_tensors_config(fmt: str, targets: list[str], *, static_input_scales: bool = False) -> dict:
     """The ``quantization_config`` compressed-tensors' loaders read: one config group over ``targets``, with the
-    fields ``QuantizationConfig.model_dump_json`` writes."""
+    fields ``QuantizationConfig.model_dump_json`` writes. ``static_input_scales`` declares nvfp4's activations
+    quantized too, as the NVFP4 preset does (W4A4), each under the ``input_global_scale`` the export writes beside
+    its module's weight. Without it nvfp4 is the NVFP4A16 preset, activations in high precision."""
+    if static_input_scales and fmt not in CALIBRATED_INPUT_FORMATS:
+        raise ValueError(
+            f"{fmt} takes no static input scale: its activations are scaled per block at run time. Only "
+            f"{list(CALIBRATED_INPUT_FORMATS)} export calibrated input scales."
+        )
 
-    def quantization_args(*, dynamic: bool) -> dict:
+    def quantization_args(*, dynamic: bool | str) -> dict:
         return {
             "num_bits": COMPRESSED_TENSORS_ARGS[fmt]["num_bits"],
             "type": "float",
@@ -102,7 +115,7 @@ def compressed_tensors_config(fmt: str, targets: list[str]) -> dict:
             "actorder": None,
             "scale_dtype": COMPRESSED_TENSORS_ARGS[fmt]["scale_dtype"],
             "zp_dtype": None,
-            "observer": None if dynamic else "memoryless_minmax",
+            "observer": _OBSERVERS[dynamic],
             "observer_kwargs": {},
         }
 
@@ -112,7 +125,11 @@ def compressed_tensors_config(fmt: str, targets: list[str]) -> dict:
             "group_0": {
                 "targets": targets,
                 "weights": quantization_args(dynamic=False),
-                "input_activations": quantization_args(dynamic=True) if fmt in DYNAMIC_ACTIVATION_FORMATS else None,
+                "input_activations": quantization_args(dynamic="local")
+                if static_input_scales
+                else quantization_args(dynamic=True)
+                if fmt in DYNAMIC_ACTIVATION_FORMATS
+                else None,
                 "output_activations": None,
                 "format": compression_format,
             }

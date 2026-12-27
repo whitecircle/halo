@@ -102,6 +102,7 @@ class _ModeHost(DistributedTrainerMixin):
     _accelerate_manages_fsdp = False
     _fsdp_wrapped = False
     _accelerate_manages_ddp = False
+    optimizer = None
 
     def __init__(self, config, layers):
         self.parallelism_config = config

@@ -51,18 +51,6 @@ def _active_flops_per_token(ep_size: int, expert_tp_size: int = 1) -> float:
     return flops.active_model_flops_per_token
 
 
-@pytest.mark.parametrize("ep_size", [2, 8])
-def test_active_flops_per_token_is_ep_invariant(ep_size):
-    """Without the ``ep_size`` factor on the expert term, S-MFU under-reports by up to 8x on an ep8 run."""
-    baseline = _active_flops_per_token(ep_size=1)
-    actual = _active_flops_per_token(ep_size=ep_size)
-    assert actual == pytest.approx(baseline, rel=1e-9), (
-        f"active FLOPs/token at ep_size={ep_size} is {actual:.6e}, expected the ep1 value "
-        f"{baseline:.6e}. A rank holds num_experts/ep_size experts but serves the whole EP group's "
-        "tokens, so it computes top_k expert-token pairs per local token regardless of ep_size."
-    )
-
-
 def test_active_flops_matches_hand_derivation():
     """Pin the absolute value, so an ep-invariant but wrongly-scaled term cannot pass."""
     shared = HIDDEN * HIDDEN

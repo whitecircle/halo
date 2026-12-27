@@ -41,10 +41,10 @@ from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_exampl
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
-from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks
 from halo.runtime.consensus import store_join_recorded_failure
-from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank, is_input_shared_filesystem
+from halo.runtime.ranks import get_global_rank, get_local_world_size, get_node_rank, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -254,10 +254,10 @@ def _undecoded_image_feature(feature: Any) -> Any:
     return feature
 
 
-def _with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetDict:
+def with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetDict:
     """``dataset`` handing a map each ``Image`` value as stored, ``{"bytes", "path"}``, its Arrow data shared."""
     if isinstance(dataset, DatasetDict):
-        return DatasetDict({name: _with_undecoded_images(split) for name, split in dataset.items()})
+        return DatasetDict({name: with_undecoded_images(split) for name, split in dataset.items()})
     # How Dataset.cast_column switches a decode flag; its cast of a list of images would rewrite the whole dataset.
     view = copy.deepcopy(dataset)
     view.info.features = _undecoded_image_feature(dataset.features)
@@ -311,7 +311,7 @@ def _cached_map_or_filter(
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
-    source = dataset if decode_images else _with_undecoded_images(dataset)
+    source = dataset if decode_images else with_undecoded_images(dataset)
     if json_typed:
         work = _typed_map_work(source, fn, desc, op_kwargs, operation_name)
     else:
@@ -386,6 +386,18 @@ def run_load_rank_first(work: Callable[[], Any], operation_name: str) -> Any:
         result, failure = _run_or_record(work, f"[{operation_name}] Rank {global_rank} from the main rank's output")
     _reject_operation_failure(failure, operation_name)
     return result
+
+
+def share_from_load_rank(payload: Any, what: str) -> Any:
+    """COLLECTIVE: on every rank, the ``payload`` its input scope's load rank passed; any other rank's is ignored. It
+    waits under the NCCL watchdog, so join long work behind the payload on the store first."""
+    scope = None if is_input_shared_filesystem() else get_node_rank()
+    by_scope = combine_across_ranks(
+        (scope, payload) if is_fs_load_rank() else None,
+        lambda gathered: dict(entry for entry in gathered if entry is not None),
+        what=what,
+    )
+    return by_scope[scope]
 
 
 def coordinated_dataset_operation(

@@ -99,13 +99,13 @@ def _row(digit: int, *, images: int = 1) -> dict:
     return {"history": history, "images": [image.pixels for image in row_images]}
 
 
-def _sft_collator(processor: Gemma3Processor) -> VLMDataCollator:
+def _sft_collator(processor: Gemma3Processor, *, completions_only: bool = True) -> VLMDataCollator:
     return VLMDataCollator(
         processor,
         processor.tokenizer,
         256,
-        train_on_completions_only=True,
-        response_prompt_template=_MARKER,
+        train_on_completions_only=completions_only,
+        response_prompt_template=_MARKER if completions_only else None,
         model_config=_tiny_gemma3_config(processor),
     )
 
@@ -119,6 +119,24 @@ def test_an_sft_batch_of_several_rows_pairs_each_row_with_its_images(images_per_
     soft_tokens = (batch["input_ids"] == processor.tokenizer.image_token_id).sum(dim=-1)
     assert soft_tokens.tolist() == [n * _IMAGE_SEQ_LENGTH for n in images_per_row]
     assert (batch["labels"] != -100).any(dim=-1).all(), "every row trains its answer"
+
+
+@pytest.mark.parametrize("completions_only", [True, False], ids=["completions-only", "all-tokens"])
+@pytest.mark.parametrize("padding_side", ["left", "right"])
+def test_a_padded_row_trains_the_tokens_it_trains_alone(padding_side, completions_only):
+    """The loss scores ``labels[:, 1:]``, which drops a lone row's first token. Left padding moves that token inside
+    the scored range, where a pad position's logit would predict it."""
+    processor = _tiny_gemma3_processor()
+    processor.tokenizer.padding_side = padding_side
+    collator = _sft_collator(processor, completions_only=completions_only)
+    rows = [_row(3, images=2), _row(5, images=0)]
+    batch = collator(rows)
+    assert batch["attention_mask"][1].tolist() != [1] * batch["attention_mask"].shape[1], "premise: a padded row"
+
+    for row, example in enumerate(rows):
+        alone = (collator([example])["labels"][0, 1:] != -100).nonzero().flatten()
+        start = int(batch["attention_mask"][row].argmax())
+        assert (batch["labels"][row, 1:] != -100).nonzero().flatten().tolist() == (alone + start).tolist()
 
 
 def test_a_reward_pair_collates_on_a_processor_that_batches_images_per_text():
