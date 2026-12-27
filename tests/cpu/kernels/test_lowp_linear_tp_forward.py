@@ -236,6 +236,30 @@ def test_apply_refuses_a_colwise_input_without_the_tp_remedy(rank):
     assert "tensor_parallel_size" not in message, message
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("precision", ["fp4", "mxfp4"])
+@pytest.mark.parametrize(
+    ("intermediate", "hidden", "projection", "tp_sharded"),
+    [(2 * WIDTH, 2 * WIDTH, "down_proj", True), (4 * WIDTH, WIDTH, "gate_proj", False)],
+    ids=["rowwise_shard", "colwise_input"],
+)
+def test_apply_refuses_an_axis_the_fp8_activation_cast_cannot_block(
+    intermediate, hidden, projection, tp_sharded, precision, rank
+):
+    """At TP 2 that projection contracts over 64 on each rank, which the weights' own blocks split and the fp8 cast's
+    1x128 blocks do not."""
+    with fake_process_group(rank, 2):
+        model = _tp_model(2, intermediate, hidden=hidden)
+        with pytest.raises(ValueError) as raised:
+            apply_lowp_compute(
+                model, LowpSpec(precision=precision, activation_precision="fp8"), expert_weight_cacheable=True
+            )
+    message = str(raised.value)
+    for fragment in (f"lowp_activation_precision='fp8' cannot run layers.0.mlp.{projection}", "over 64"):
+        assert fragment in message, f"{fragment!r} missing from: {message}"
+    assert ("lower tensor_parallel_size" in message) is tp_sharded, message
+
+
 @pytest.mark.parametrize("quant_format", sorted(QUANTIZERS))
 def test_lowp_linear_quantizes_dtensor_operands_shard_locally(quant_format):
     """Block boundaries tile the contraction shards; the fp4 formats' ``bucketize`` has no DTensor sharding rule."""
