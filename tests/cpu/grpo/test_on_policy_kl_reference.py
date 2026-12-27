@@ -82,8 +82,13 @@ class _OnPolicyHost(OnPolicyGRPOInitMixin, GRPOTrainer):
 
 
 class _StubTrlVLLMClient:
+    base_url = "http://engine"
+
     def __init__(self, **_):
         pass
+
+    def read_draft_counts(self) -> None:
+        """It does not draft."""
 
     def init_communicator(self, device):
         pass

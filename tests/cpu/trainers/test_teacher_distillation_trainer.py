@@ -409,7 +409,7 @@ def _read_cache_generation(rank, root):
         targets = teacher_distill_script._load_cached_teacher_targets(
             types.SimpleNamespace(teacher_targets=".", **_CACHED_LABEL_ARGS),
             _args(distill_temperature=TEMPERATURE),
-            is_vlm=False,
+            None,
             dataset_presharded=False,
         )
     assert targets.num_samples == 5
@@ -569,10 +569,21 @@ def _run_cached_script(tmp_path, built=None, **stubs):
     )
 
 
-def test_the_script_trains_from_a_cache_with_no_teacher_and_its_collator(tmp_path):
+@pytest.mark.parametrize(
+    "stubs",
+    [
+        {},
+        {
+            "resolve_vlm_run": lambda *a, **k: True,
+            "prepare_raw_vlm_split": lambda *a, **k: ("train rows", None, _live_collator),
+        },
+    ],
+    ids=["text", "image"],
+)
+def test_the_script_trains_from_a_cache_with_no_teacher_and_its_collator(tmp_path, stubs):
     kwargs = {}
     with pytest.raises(_TrainerBuilt):
-        _run_cached_script(tmp_path, kwargs)
+        _run_cached_script(tmp_path, kwargs, **stubs)
     assert kwargs["teacher_model"] is None and kwargs["teacher_tokenizer"] is None
     assert kwargs["teacher_targets"].directory == str(tmp_path / "cache")
     assert isinstance(kwargs["data_collator"], TeacherTargetsCollator)
@@ -581,20 +592,12 @@ def test_the_script_trains_from_a_cache_with_no_teacher_and_its_collator(tmp_pat
     assert kwargs["callbacks"] == []
 
 
-@pytest.mark.parametrize(
-    ("stubs", "match"),
-    [
-        ({"resolve_vlm_run": lambda *a, **k: True}, "serves text rows"),
-        ({"load_script_datasets": lambda *a, **k: (None, True)}, "disjoint shard per rank"),
-    ],
-    ids=["image", "presharded"],
-)
-def test_the_script_refuses_an_image_or_presharded_cached_run_before_the_student_loads(tmp_path, stubs, match):
+def test_the_script_refuses_a_presharded_cached_run_before_the_student_loads(tmp_path):
     def no_student(*args, **kwargs):
         raise _StudentLoaded
 
-    with pytest.raises(ValueError, match=match):
-        _run_cached_script(tmp_path, load_policy_model=no_student, **stubs)
+    with pytest.raises(ValueError, match="disjoint shard per rank"):
+        _run_cached_script(tmp_path, load_policy_model=no_student, load_script_datasets=lambda *a, **k: (None, True))
 
 
 @pytest.mark.parametrize(

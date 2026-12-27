@@ -1182,7 +1182,8 @@ tensors), you can draft with it through `VLLM_SPECULATIVE_CONFIG='{"method":"mtp
 The default rejection sampling keeps the target distribution, up to the bf16 rounding a draft's batch shape changes
 ([Serving](../optimization/mtp-heads.md#serving), SGLang's flags too). `processed_logprobs` come from the target logits,
 and the thinking budget is enforced on the target. The drafter's embeddings and `lm_head` are the same modules as the
-target's, so the sync updates them too. The MTP layer keeps its launch weights, which only affects acceptance.
+target's, so the sync updates them too. The MTP layer keeps its launch weights, which only affects acceptance, logged
+per round on vLLM as [`rollout/spec_acceptance`](../training-methods/async-grpo/monitoring.md#rollout).
 Step-3.5/3.7 are the exception, keeping one head per draft layer. The sync refuses Nemotron-H's family. The server base
 must store the head, and vLLM refuses at startup the exports of a run that did not
 [train it](../optimization/mtp-heads.md), because they lack it. `patch_vocab` and `convert_to_bf16` write a stored

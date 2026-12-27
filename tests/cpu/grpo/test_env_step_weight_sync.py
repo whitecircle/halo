@@ -178,6 +178,8 @@ def _trainer_outside_train(rank: int):
         rollout_server_url="http://engine:8000",
         rollout_server_configs=None,
         rollout_connection_timeout=1.0,
+        # Read for the draft counters alone, which would build a client more.
+        get_server_urls=list,
     )
     trainer._weight_sync_client = trainer._rollout_manager = trainer._loop = None
     trainer._prefetch_thread = trainer._engine_rescore_clients = None

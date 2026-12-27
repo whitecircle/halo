@@ -19,7 +19,7 @@ from datasets import Image as ImageFeature
 from PIL import ExifTags, Image, PngImagePlugin, TiffImagePlugin, TiffTags
 
 from halo.configs.distillation import SelfDistillScriptArguments
-from halo.data.pipeline.coordinated_map import _with_undecoded_images, coordinated_map
+from halo.data.pipeline.coordinated_map import coordinated_map, with_undecoded_images
 from halo.data.pipeline.preferences import (
     VLM_SMPO_FEATURES,
     render_vlm_preference_row,
@@ -390,7 +390,7 @@ def _stored_and_read(tmp_path, form: str, raw: bytes) -> tuple[list[str], list[I
     path.write_bytes(raw)
     dataset, images_field = _rows(form, raw, str(path))
     mapped = _prepared(dataset, images_field)
-    row = _with_undecoded_images(dataset)[0]
+    row = with_undecoded_images(dataset)[0]
     conversation = json.loads(row["messages"]) if isinstance(row["messages"], str) else row["messages"]
     _history, images = build_vlm_history(conversation, row.get("images"))
     formats = [Image.open(io.BytesIO(_stored(mapped, index)[0]["bytes"])).format for index in range(len(mapped))]
