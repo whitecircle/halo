@@ -488,12 +488,13 @@ python -m tests.common.goldens.<name> --regen  # rewrites it from today's code
 | `weight_sync_transcript` | What each engine's client sends through its public lifecycle in twelve scenarios per engine (dense and MoE syncs, formation and finish failures, aborts before and mid-stream, an unusable client at exit): every request with its route, body, timeout and retry policy, what went on the NCCL wire, and the at-exit hooks left | `tests/cpu/weight_sync/test_request_transcript.py` |
 | `registry_order` | What each toolkit registry holds, in its own order: the EP layer classes and their claims, the CP, PP and head claims, the weight-sync clients, the Liger and MoE family specs, the sequence-classification heads, the named optimizers and the environment types | `tests/cpu/conventions/test_registry_order.py` |
 | `token_mix_stream` | The source and window each of the first 12,288 samples of a fixed weighted mix over two task files of the recorded 4-byte datatrove folder reads, and a digest of their rows | `tests/cpu/data/test_token_mix.py` |
+| `trl_parity` | What Halo's trainers do where TRL does the work: the config defaults and annotations, prepared rows, batches, losses with gradient probes, logged metrics, row order and scored GRPO rounds | `tests/cpu/trl_parity/test_trl_parity.py` |
 
 The grid (`tests/common/goldens/shape_grid.py`) is every shape `ParallelismConfig` accepts with a pipeline
 stage of at most 32 ranks, at every NVLink domain that divides the stage. It also includes the same sweep at
 64, 72, 128, 144 and 256 ranks on 8-GPU nodes and 72-GPU NVL72 racks. Each grid golden (a `GridGolden`)
-stores a digest per shape, and the full record for a readable subset, so a failure reads as a diff. Six of
-the goldens need a note:
+stores a digest per shape, and the full record for a readable subset, so a failure reads as a diff. Seven
+of the goldens need a note:
 
 - **`ep_group_order`.** It is recorded on a gloo default group, where every group is a `new_group` call. An
   NCCL group bound to its device splits each call's groups at once
@@ -522,6 +523,11 @@ the goldens need a note:
 - **`registry_order`.** The check renders in a fresh interpreter, so it sees the order that the code
   and the generator's imports produce. It records classes by name, so a move that keeps each name and
   its order leaves the file unchanged.
+- **`trl_parity`.** Each row is recorded from a real trainer on a tiny CPU model, and its floats compare to a
+  tolerance: 1e-8 relative where the row computes in float64, 1e-5 where TRL or transformers drops to float32, and
+  1e-3 on the MoE rows. A trainer that replaces TRL's enters through `ARMS` (`tests/common/trl_trainers.py`), and the
+  file then has to pass as it is. The shipped recipes are not recorded: the test resolves each one and compares every
+  recorded field to the recipe's own value, or to the golden's default where the recipe sets none.
 
 ### Move kit
 
