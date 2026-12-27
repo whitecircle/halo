@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tempfile
+from itertools import takewhile
 from pathlib import Path
 
 import msgspec
@@ -41,6 +43,7 @@ _FORBIDDEN_EXACT_MOUNT_DIRS = frozenset(
         Path("/tmp"),
         Path("/usr"),
         Path("/var"),
+        Path("/workspace"),  # The image's own code.
     }
 )
 _FORBIDDEN_SUBTREE_MOUNT_DIRS = (
@@ -56,26 +59,51 @@ _FORBIDDEN_SUBTREE_MOUNT_DIRS = (
     Path("/usr"),
 )
 
+# What the trainer expands in output_dir (halo.configs.parser): %<letter> and the %% escape.
+_DATE_DIRECTIVE = re.compile(r"%[%a-zA-Z]")
 
-def validate_output_dir_mount(resolved: Path) -> None:
-    """Reject dangerous system directories before auto-mounting ``output_dir`` into a container."""
-    if resolved == resolved.parent or resolved in _FORBIDDEN_EXACT_MOUNT_DIRS:
-        raise InvalidRequestError(
-            f"Refusing to bind-mount system or root directory as output_dir: {resolved}",
-            hint="Choose a dedicated subdirectory for output_dir (e.g. ./checkpoints/my-run).",
-        )
-    for forbidden in _FORBIDDEN_SUBTREE_MOUNT_DIRS:
-        if resolved.is_relative_to(forbidden):
+
+def above_date_pattern(output_dir: Path) -> Path:
+    """Return the deepest directory of ``output_dir`` known before the trainer expands its date pattern."""
+    return Path(*takewhile(lambda part: _DATE_DIRECTIVE.search(part) is None, output_dir.parts))
+
+
+def is_too_broad_to_mount(directory: Path) -> bool:
+    """Whether a mount of ``directory`` would share a system directory, a home directory or the image's own code."""
+    return (
+        directory in _FORBIDDEN_EXACT_MOUNT_DIRS
+        or Path.home().resolve().is_relative_to(directory)
+        or any(directory.is_relative_to(forbidden) for forbidden in _FORBIDDEN_SUBTREE_MOUNT_DIRS)
+    )
+
+
+def output_dir_mount(output_dir: Path, *, host_dir: Path, container_dir: Path, create_dir: bool) -> BindMount:
+    """Return the mount of ``host_dir`` that keeps ``output_dir``, creating the directory with ``create_dir``.
+
+    Raises if the directory is too broad to mount, on the host or in the container.
+    """
+    for directory in (host_dir, container_dir):
+        if is_too_broad_to_mount(directory):
             raise InvalidRequestError(
-                f"Refusing to bind-mount system path as output_dir: {resolved}",
-                hint="Choose a dedicated writable data or scratch subdirectory for output_dir.",
+                f"Refusing to bind-mount {directory} for output_dir {output_dir}: it is a system, home or workspace "
+                "directory.",
+                hint="Choose a dedicated subdirectory for output_dir (e.g. ./checkpoints/my-run).",
             )
+    if create_dir:
+        try:
+            host_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise InvalidRequestError(
+                f"Cannot create {host_dir} for output_dir {output_dir}: {exc.strerror}."
+            ) from exc
+    return BindMount(host_path=host_dir, container_path=container_dir)
 
 
 class ResolvedConfig(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """Resolved config argument and any extra host bind mounts needed by the container."""
 
     cli_arg: str
+    output_dir: Path | None
     host_file_path: Path | None
     staged_path: Path | None
     extra_mounts: tuple[BindMount, ...]
@@ -167,6 +195,9 @@ def resolve_config_source(
     if isinstance(source, BuiltinExample):
         return ResolvedConfig(
             cli_arg=source.relative_path,
+            output_dir=(
+                Path("checkpoints") if repo_root is None else read_config_output_dir(repo_root / source.relative_path)
+            ),
             host_file_path=None,
             staged_path=None,
             extra_mounts=(),
@@ -192,9 +223,11 @@ def resolve_config_source(
                 hint="Pass an existing local YAML path, or use BuiltinExample('examples/...') for an image example.",
             )
 
+        output_dir = read_config_output_dir(resolved)
         if mode is ExecutionMode.CONTAINER:
             return ResolvedConfig(
                 cli_arg=str(resolved),
+                output_dir=output_dir,
                 host_file_path=resolved,
                 staged_path=None,
                 extra_mounts=(),
@@ -205,6 +238,7 @@ def resolve_config_source(
             rel = resolved.relative_to(repo_root)
             return ResolvedConfig(
                 cli_arg=rel.as_posix(),
+                output_dir=output_dir,
                 host_file_path=resolved,
                 staged_path=None,
                 extra_mounts=(),
@@ -215,6 +249,7 @@ def resolve_config_source(
         mount = BindMount(host_path=resolved, container_path=resolved, read_only=True)
         return ResolvedConfig(
             cli_arg=resolved.as_posix(),
+            output_dir=output_dir,
             host_file_path=resolved,
             staged_path=None,
             extra_mounts=(mount,),
@@ -225,26 +260,21 @@ def resolve_config_source(
     assert isinstance(source, InlineConfig)
     output_dir = source.output_dir.expanduser()
     resolved_output = output_dir.resolve() if output_dir.is_absolute() else (cwd / output_dir).resolve()
-    if mode is not ExecutionMode.CONTAINER:
-        validate_output_dir_mount(resolved_output)
     yaml_bytes = encode_inline_config_yaml(source, resolved_output_dir=resolved_output)
     digest = hashlib.sha256(yaml_bytes).hexdigest()[:12]
     stage_dir = _stage_directory(cwd, scratch)
     staged_file = stage_dir / f"run-{digest}.yaml"
 
     if write_staged_file:
-        resolved_output.mkdir(parents=True, exist_ok=True)
         _atomic_write_bytes(staged_file, yaml_bytes)
 
     mounts: list[BindMount] = []
-    if mode is not ExecutionMode.CONTAINER:
-        if scratch is None or not stage_dir.is_relative_to(scratch.mount_point):
-            mounts.append(BindMount(host_path=staged_file, container_path=staged_file, read_only=True))
-        if scratch is None or not resolved_output.is_relative_to(scratch.mount_point):
-            mounts.append(BindMount(host_path=resolved_output, container_path=resolved_output, read_only=False))
+    if mode is not ExecutionMode.CONTAINER and (scratch is None or not stage_dir.is_relative_to(scratch.mount_point)):
+        mounts.append(BindMount(host_path=staged_file, container_path=staged_file, read_only=True))
 
     return ResolvedConfig(
         cli_arg=staged_file.as_posix(),
+        output_dir=resolved_output,
         host_file_path=staged_file,
         staged_path=staged_file,
         extra_mounts=tuple(mounts),

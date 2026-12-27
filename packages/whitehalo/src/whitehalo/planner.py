@@ -9,7 +9,7 @@ from pathlib import Path
 
 import msgspec
 
-from whitehalo.config_stage import read_config_output_dir, resolve_config_source, validate_output_dir_mount
+from whitehalo.config_stage import above_date_pattern, is_too_broad_to_mount, output_dir_mount, resolve_config_source
 from whitehalo.docker_api import HALO_CONTAINER_LABEL
 from whitehalo.errors import InvalidConfigError, InvalidRequestError
 from whitehalo.probe import (
@@ -50,8 +50,11 @@ from whitehalo.types import (
 )
 
 _CONTAINER_WORKSPACE = Path("/workspace")
-_CONTAINER_CHECKPOINTS = _CONTAINER_WORKSPACE / "checkpoints"
-_CONTAINER_AWS_DIR = Path("/root/.aws")
+_CONTAINER_HOME = Path("/root")
+_CONTAINER_AWS_DIR = _CONTAINER_HOME / ".aws"
+_SHARED_MEMORY = BindMount(host_path=Path("/dev/shm"), container_path=Path("/dev/shm"))
+_CHECKPOINTS = Path("checkpoints")
+_TRAINER_DEFAULT_OUTPUT_DIR = Path("trainer_output")
 
 _ROLLOUT_BACKEND_ENV: dict[RolloutBackend, tuple[EnvEntry, ...]] = {
     RolloutBackend.MODAL: (
@@ -210,62 +213,84 @@ def _resolve_accelerate_arg(
     )
 
 
-def _rewrite_zero_clone_output_overrides(
-    overrides: tuple[ConfigOverride, ...],
+def _output_dir_override(item: ConfigOverride) -> Path | None:
+    """Return the ``output_dir`` that ``item`` sets, if it does: the trainer's parser reads ``-`` in a key as ``_``."""
+    key, _, value = item.to_cli_arg().removeprefix("--").partition("=")
+    return Path(value) if key.replace("-", "_") == "output_dir" else None
+
+
+def _in_checkpoints(output_dir: Path) -> bool:
+    """Whether ``output_dir`` is under the relative ``checkpoints/``, which is mounted whole at ``/workspace``."""
+    return Path(os.path.normpath(output_dir)).is_relative_to(_CHECKPOINTS)
+
+
+def _with_host_output_dir(
+    overrides: tuple[ConfigOverride, ...], *, configured: Path | None, cwd: Path
+) -> tuple[ConfigOverride, ...]:
+    """Without a checkout, pass ``output_dir`` as the resolved host path it is mounted at.
+
+    A relative one starts at ``cwd``, and the container has none of the host's symlinks. A config's ``checkpoints/``
+    stays as it is.
+    """
+
+    def on_host(output_dir: Path) -> ConfigOverride:
+        return ConfigOverride(key="output_dir", value=(cwd / os.path.expanduser(output_dir)).resolve().as_posix())
+
+    given = [_output_dir_override(item) for item in overrides]
+    if any(given):
+        return tuple(on_host(path) if path else item for item, path in zip(overrides, given, strict=True))
+    if configured is None or _in_checkpoints(configured) or on_host(configured).value == configured.as_posix():
+        return overrides
+    return (*overrides, on_host(configured))
+
+
+def _missing_output_dir_mount(
+    output_dir: Path,
     *,
-    cwd: Path,
-    scratch: ScratchVolume | None,
-    is_inline_config: bool,
-    config_file_path: Path | None,
-    create_dirs: bool,
-) -> tuple[tuple[ConfigOverride, ...], tuple[BindMount, ...]]:
-    """Ensure zero-clone launches persist checkpoints on the host instead of losing them inside ``--rm``."""
-    rewritten: list[ConfigOverride] = []
-    mounts: list[BindMount] = []
-    saw_output_dir = False
+    mounts: tuple[BindMount, ...],
+    host_root: Path,
+    is_remote_engine: bool,
+    detach: bool,
+    create_dir: bool,
+    warnings: list[str],
+) -> BindMount | None:
+    """Return the mount ``output_dir`` needs to outlive the container, or ``None`` if ``mounts`` already hold it.
 
-    for item in overrides:
-        if item.key in ("output_dir", "output-dir") and isinstance(item.value, str):
-            saw_output_dir = True
-            raw_path = Path(item.value).expanduser()
-            resolved = raw_path.resolve() if raw_path.is_absolute() else (cwd / raw_path).resolve()
-            validate_output_dir_mount(resolved)
-            if create_dirs:
-                resolved.mkdir(parents=True, exist_ok=True)
-            if scratch is None or not resolved.is_relative_to(scratch.mount_point):
-                mounts.append(BindMount(host_path=resolved, container_path=resolved))
-            rewritten.append(ConfigOverride(key="output_dir", value=resolved.as_posix()))
-        else:
-            rewritten.append(item)
+    A read-only mount of a parent directory does not hold it. A relative ``output_dir`` starts at ``host_root``. On a
+    remote engine, whose directories whitehalo cannot see, a detached launch gets a warning, since its container stays,
+    and any other launch raises.
+    """
+    fixed = above_date_pattern(output_dir)
+    in_home = fixed.parts[:1] == ("~",)
+    trainer_path = _CONTAINER_HOME.joinpath(*fixed.parts[1:]) if in_home else _CONTAINER_WORKSPACE / fixed
+    container_dir = Path(os.path.normpath(trainer_path))
 
-    if not saw_output_dir and not is_inline_config:
-        yaml_out = read_config_output_dir(config_file_path) if config_file_path is not None else None
-        if yaml_out is not None and yaml_out.is_absolute():
-            resolved_yaml_out = yaml_out.resolve()
-            validate_output_dir_mount(resolved_yaml_out)
-            if create_dirs:
-                resolved_yaml_out.mkdir(parents=True, exist_ok=True)
-            if scratch is None or not resolved_yaml_out.is_relative_to(scratch.mount_point):
-                mounts.append(BindMount(host_path=resolved_yaml_out, container_path=resolved_yaml_out))
-            # The container sees the mount at its resolved path, without the host's symlinks.
-            if resolved_yaml_out != yaml_out:
-                rewritten.append(ConfigOverride(key="output_dir", value=resolved_yaml_out.as_posix()))
-        elif yaml_out is not None and (not yaml_out.parts or yaml_out.parts[0] != "checkpoints"):
-            resolved_yaml_out = (cwd / yaml_out).resolve()
-            validate_output_dir_mount(resolved_yaml_out)
-            if create_dirs:
-                resolved_yaml_out.mkdir(parents=True, exist_ok=True)
-            if scratch is None or not resolved_yaml_out.is_relative_to(scratch.mount_point):
-                mounts.append(BindMount(host_path=resolved_yaml_out, container_path=resolved_yaml_out))
-            rewritten.append(ConfigOverride(key="output_dir", value=resolved_yaml_out.as_posix()))
-        else:
-            host_checkpoints = (cwd / "checkpoints").resolve()
-            validate_output_dir_mount(host_checkpoints)
-            if create_dirs:
-                host_checkpoints.mkdir(parents=True, exist_ok=True)
-            mounts.append(BindMount(host_path=host_checkpoints, container_path=_CONTAINER_CHECKPOINTS))
+    covering = [mount for mount in mounts if container_dir.is_relative_to(mount.container_path)]
+    if covering:
+        nearest = max(covering, key=lambda mount: len(mount.container_path.parts))
+        if not nearest.read_only or nearest.container_path == container_dir:
+            return None
+    elif _in_checkpoints(output_dir):
+        fixed, container_dir = _CHECKPOINTS, _CONTAINER_WORKSPACE / _CHECKPOINTS
 
-    return tuple(rewritten), tuple(mounts)
+    if is_remote_engine:
+        problem = f"No writable mount covers output_dir {output_dir}"
+        remedy = (
+            "Give output_dir a subdirectory of its own, which you can mount."
+            if is_too_broad_to_mount(container_dir)
+            else f"Mount a directory of the engine's host with --mount HOST_DIR:{container_dir}."
+        )
+        if not detach:
+            raise InvalidRequestError(f"{problem}, so --rm would delete its checkpoints.", hint=remedy)
+        warnings.append(f"{problem}. Copy the checkpoints out before you remove the container. {remedy}")
+        return None
+
+    return output_dir_mount(
+        output_dir,
+        host_dir=(host_root / os.path.expanduser(fixed)).resolve(),
+        container_dir=container_dir,
+        create_dir=create_dir,
+    )
 
 
 def _build_container_run_argv(
@@ -488,17 +513,8 @@ def plan_launch(
     )
 
     overrides = request.overrides
-    extra_mounts: list[BindMount] = [*resolved_cfg.extra_mounts, *accel_mounts]
     if mode is not ExecutionMode.CONTAINER and repo_root is None and not is_remote_engine:
-        overrides, ckpt_mounts = _rewrite_zero_clone_output_overrides(
-            overrides,
-            cwd=cwd,
-            scratch=scratch,
-            is_inline_config=isinstance(request.config, InlineConfig),
-            config_file_path=resolved_cfg.host_file_path,
-            create_dirs=write_staged_file,
-        )
-        extra_mounts.extend(ckpt_mounts)
+        overrides = _with_host_output_dir(overrides, configured=resolved_cfg.output_dir, cwd=cwd)
 
     inner: list[str] = [
         *_halo_cli_prefix(mode),
@@ -545,10 +561,24 @@ def plan_launch(
         cwd=cwd,
         repo_root=repo_root,
         scratch=scratch,
-        extra_mounts=tuple(extra_mounts),
+        extra_mounts=(*resolved_cfg.extra_mounts, *accel_mounts),
         rollout_backend=request.rollout_backend,
         mount_cwd_if_zero_clone=None,
     )
+    # --ipc=host, which every launch with GPUs passes, shares the host's /dev/shm.
+    shared = () if isinstance(request.container.gpus, CpuOnly) else (_SHARED_MEMORY,)
+    overridden = [path for path in map(_output_dir_override, overrides) if path]
+    output_mount = _missing_output_dir_mount(
+        overridden[-1] if overridden else resolved_cfg.output_dir or _TRAINER_DEFAULT_OUTPUT_DIR,
+        mounts=(*mounts, *shared),
+        host_root=repo_root or cwd,
+        is_remote_engine=is_remote_engine,
+        detach=request.detach,
+        create_dir=write_staged_file,
+        warnings=warnings,
+    )
+    if output_mount is not None:
+        mounts = (*mounts, output_mount)
     warnings.extend(resolved_cfg.warnings)
     hidden = [
         path

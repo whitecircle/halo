@@ -94,9 +94,23 @@ so for a checkout of `main` between releases you'll need an image built from tha
 `make build-blackwell` or `make build-hopper` and then pass it to `whitehalo launch` as
 `--image halo:blackwell` or `--image halo:hopper`.
 
-A config file outside a Halo checkout is mounted alone and read-only at its own path. For a local
-launch without a checkout, if an absolute `output_dir` in that file goes through a host symlink,
-`whitehalo` passes the resolved path to the trainer. An explicit `--output_dir` still wins. If the config
+When the config or an override puts `output_dir` outside those mounts, such as `/data/runs/sft` in a
+checkout, `whitehalo launch` mounts that directory too. If the path has a date pattern
+(`runs/sft-%m%d`), it mounts the directory above the pattern. It refuses to mount a system directory
+or your home directory, so give your runs a directory of their own there.
+
+On a remote Docker or Podman host, `whitehalo` can't choose a directory for you, so it refuses the
+launch until a mount covers `output_dir`. For `output_dir: checkpoints/sft`, you can pass
+`--mount /data/runs:/workspace/checkpoints`. With `--detach` the container stays after the run, so you
+get a warning instead.
+
+For a local launch without a checkout, `whitehalo` passes the trainer an `output_dir` outside
+`checkpoints/` as its full path on the host, with symlinks resolved. An explicit `--output_dir` still
+wins. Other paths, such as `resume_from_checkpoint`, are passed as you wrote them. One under
+`checkpoints/` works as it is. For any other path, give the resolved one, and mount it with `--mount`
+if it isn't inside `output_dir`.
+
+A config file outside a Halo checkout is mounted alone and read-only at its own path. If the config
 names a dataset or template that lives next to it, that file won't exist in the container, and the
 plan warns you with its name. Mount it with `--mount HOST:HOST:ro` and use its absolute path in the
 config, since a relative path resolves against `/workspace` in the container.

@@ -19,6 +19,8 @@ from whitehalo.executor import JobHandle, execute_plan
 from whitehalo.planner import plan_launch, plan_run, plan_shell
 from whitehalo.probe import GpuProbeResult
 from whitehalo.types import (
+    AllGpus,
+    AutoRepo,
     BindMount,
     BuiltinExample,
     CheckStatus,
@@ -26,6 +28,8 @@ from whitehalo.types import (
     ConfigEntry,
     ConfigFile,
     ConfigList,
+    ConfigOverride,
+    ConfigSource,
     ContainerEngineInfo,
     ContainerOptions,
     CpuOnly,
@@ -39,6 +43,7 @@ from whitehalo.types import (
     ExplicitScratch,
     GpuArch,
     GpuDevice,
+    GpuSelection,
     ImageRef,
     ImageWorkspace,
     InlineConfig,
@@ -50,6 +55,7 @@ from whitehalo.types import (
     NumaAffinity,
     PortNumber,
     RdmaMode,
+    RepoMount,
     ResolvedContainerEngine,
     ResolvedGpuArch,
     RolloutBackend,
@@ -1069,3 +1075,265 @@ def test_a_mount_from_home_or_an_absolute_link_keeps_its_own_spelling(
         plan = client.plan_shell(ShellRequest(container=options, dry_run=True))
     assert f"{home / 'data'}:/data" in plan.argv
     assert f"{link}:/link" in plan.argv
+
+
+def _output_dir_plan(
+    cwd: Path,
+    output_dir: str | None,
+    *overrides: ConfigOverride,
+    config: ConfigSource | None = None,
+    repo: RepoMount | None = None,
+    mode: ExecutionMode = ExecutionMode.DOCKER,
+    scratch: ScratchVolume | None = None,
+    mounts: tuple[BindMount, ...] = (),
+    detach: bool = False,
+    is_remote_engine: bool = False,
+    write_staged_file: bool = False,
+    gpus: GpuSelection | None = None,
+) -> CommandPlan:
+    if config is None:
+        path = cwd / "run.yaml"
+        path.write_text(
+            "model_name_or_path: m\n" + (f"output_dir: {output_dir}\n" if output_dir is not None else ""),
+            encoding="utf-8",
+        )
+        config = ConfigFile(path=path)
+    return plan_launch(
+        LaunchRequest(
+            method=TrainingMethod.SFT,
+            config=config,
+            overrides=overrides,
+            container=ContainerOptions(
+                repo=repo or AutoRepo(), env_file=NoEnvFile(), mounts=mounts, gpus=gpus or AllGpus()
+            ),
+            detach=detach,
+        ),
+        mode=mode,
+        image=ImageRef.parse("halo:blackwell"),
+        scratch=scratch,
+        cwd=cwd,
+        is_remote_engine=is_remote_engine,
+        write_staged_file=write_staged_file,
+        host_env={},
+    )
+
+
+# {root} is the test directory: {root}/halo is a checkout, {root}/work is not, and {root}/link points at {root}/data.
+@pytest.mark.parametrize("mode", [ExecutionMode.DOCKER, ExecutionMode.PODMAN])
+@pytest.mark.parametrize(
+    ("cwd", "yaml_value", "override_arg", "host", "container"),
+    [
+        ("halo", "{root}/data/run", None, "data/run", "{root}/data/run"),
+        ("halo", "checkpoints/x", ("output_dir", "{root}/data/run"), "data/run", "{root}/data/run"),
+        ("halo", "checkpoints/x", ("output-dir", "{root}/data/run"), "data/run", "{root}/data/run"),
+        ("halo", "{root}/data/%Y/run-%m", None, "data", "{root}/data"),
+        ("halo", "{root}/link/run", None, "data/run", "{root}/link/run"),
+        ("halo", "~/run", None, "home/run", "/root/run"),
+        ("halo", "../data/run", None, "data/run", "/data/run"),
+        ("work", "runs/sft-%m%d-%H%M", None, "work/runs", "{root}/work/runs"),
+        ("work", "{root}/data/run-%Y", None, "data", "{root}/data"),
+        ("work", "{root}/data/100%%/run", None, "data", "{root}/data"),
+        ("work", None, ("output_dir", "runs/sft-%m%d"), "work/runs", "{root}/work/runs"),
+        ("work", None, ("output-dir", "out/run"), "work/out/run", "{root}/work/out/run"),
+        ("work", None, ("output-dir", "run-%Y"), "work", "{root}/work"),
+        ("work", "~/run", None, "home/run", "{root}/home/run"),
+        ("work", "checkpoints/../runs/x", None, "work/runs/x", "{root}/work/runs/x"),
+        ("work", "~nobody-here/run", None, "work/~nobody-here/run", "{root}/work/~nobody-here/run"),
+        ("work", "checkpoints/x", ("output-dir", "{root}/data/run"), "data/run", "{root}/data/run"),
+        ("work", None, None, "work/trainer_output", "/workspace/trainer_output"),
+    ],
+)
+def test_an_output_dir_no_mount_covers_is_mounted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ExecutionMode,
+    cwd: str,
+    yaml_value: str | None,
+    override_arg: tuple[str, str] | None,
+    host: str,
+    container: str,
+) -> None:
+    root = tmp_path.resolve()
+    _make_fake_halo_repo(root / "halo")
+    for name in ("work", "data", "home"):
+        (root / name).mkdir()
+    (root / "link").symlink_to(root / "data")
+    monkeypatch.setenv("HOME", str(root / "home"))
+
+    overrides = () if override_arg is None else (override(override_arg[0], override_arg[1].format(root=root)),)
+    plan = _output_dir_plan(
+        root / cwd,
+        None if yaml_value is None else yaml_value.format(root=root),
+        *overrides,
+        mode=mode,
+        write_staged_file=True,
+    )
+    expected = BindMount(host_path=root / host, container_path=Path(container.format(root=root)))
+    assert expected in plan.mounts
+    assert plan.argv[plan.argv.index(expected.to_docker_arg()) - 1] == "-v"
+    # Podman refuses a bind mount whose host directory is missing.
+    assert expected.host_path.is_dir()
+    assert not list(root.rglob("*%*"))
+
+
+def test_an_inline_or_edited_example_output_dir_no_mount_covers_is_mounted(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    repo = _make_fake_halo_repo(root / "halo")
+    (root / "work").mkdir()
+    inline = InlineConfig(model_name_or_path="m", output_dir=Path("runs/%Y"))
+    assert BindMount(host_path=root / "work/runs", container_path=root / "work/runs") in (
+        _output_dir_plan(root / "work", None, config=inline, write_staged_file=True).mounts
+    )
+    assert not list(root.rglob("*%*"))
+
+    # A relative output_dir starts at the checkout, whatever directory the launch came from.
+    (repo / "examples").mkdir()
+    (repo / "examples" / "mine.yaml").write_text("output_dir: ../runs/x\n", encoding="utf-8")
+    edited = BuiltinExample(relative_path="examples/mine.yaml")
+    (root / "work" / "deeper").mkdir()
+    assert BindMount(host_path=root / "runs/x", container_path=Path("/runs/x")) in (
+        _output_dir_plan(root / "work" / "deeper", None, config=edited, repo=LocalRepo(path=repo)).mounts
+    )
+
+
+def test_a_covered_output_dir_leaves_the_plan_alone(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    repo, work = _make_fake_halo_repo(root / "halo"), root / "work"
+    work.mkdir()
+    checkout = BindMount(host_path=repo, container_path=Path("/workspace"))
+    checkpoints = BindMount(host_path=work / "checkpoints", container_path=Path("/workspace/checkpoints"))
+    config = BindMount(host_path=work / "run.yaml", container_path=work / "run.yaml", read_only=True)
+    scratch = ScratchVolume(mount_point=root / "scratch", available_bytes=10**12, filesystem_type="xfs")
+    scratch_mount = BindMount(host_path=scratch.mount_point, container_path=scratch.mount_point)
+
+    assert _output_dir_plan(repo, "checkpoints/run-%Y").mounts == (checkout,)
+    assert _output_dir_plan(repo, "/workspace/checkpoints/run").mounts == (checkout,)
+    assert _output_dir_plan(repo, f"{root}/scratch/run", scratch=scratch).mounts == (checkout, scratch_mount)
+    assert _output_dir_plan(work, f"{root}/scratch/%Y", scratch=scratch).mounts == (scratch_mount, config)
+    for relative in ("checkpoints/run", "checkpoints/run-%Y", "checkpoints/sft/run"):
+        assert _output_dir_plan(work, relative).mounts == (config, checkpoints)
+    run = BindMount(host_path=work / "checkpoints/run", container_path=work / "checkpoints/run")
+    hyphen = _output_dir_plan(work, None, override("output-dir", "checkpoints/run"))
+    assert hyphen.mounts == (config, run)
+    assert hyphen.argv[-1] == f"--output_dir={work}/checkpoints/run"
+    data = BindMount(host_path=root / "data", container_path=Path("/data"))
+    assert _output_dir_plan(repo, "/data/run-%Y", mounts=(data,)).mounts == (checkout, data)
+
+
+def test_a_remote_launch_needs_a_mount_for_its_output_dir(tmp_path: Path) -> None:
+    """The client cannot see a remote engine's directories, so the mount has to come from the user."""
+    root = tmp_path.resolve()
+    repo, work = _make_fake_halo_repo(root / "halo"), root / "work"
+    work.mkdir()
+    shipped = example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml")
+
+    for cwd, output_dir, config, hint in (
+        (work, None, shipped, "--mount HOST_DIR:/workspace/checkpoints."),
+        (work, "checkpoints/sft", None, "--mount HOST_DIR:/workspace/checkpoints."),
+        (repo, "/data/run-%Y", None, "--mount HOST_DIR:/data."),
+        # A mount there would hide the image's code.
+        (work, "run-%Y", None, "Give output_dir a subdirectory of its own"),
+    ):
+        with pytest.raises(InvalidRequestError, match="No writable mount covers output_dir") as refused:
+            _output_dir_plan(cwd, output_dir, config=config, is_remote_engine=True)
+        assert hint in (refused.value.detail.hint or "")
+
+    # A detached container stays after the run, so its checkpoints can still be copied out.
+    detached = _output_dir_plan(work, None, config=shipped, is_remote_engine=True, detach=True)
+    assert detached.mounts == () and "--rm" not in detached.argv
+    assert [warning for warning in detached.warnings if "No writable mount covers output_dir checkpoints" in warning]
+
+    named = BindMount(host_path=Path("/srv/runs"), container_path=Path("/workspace/checkpoints"))
+    covered = _output_dir_plan(
+        work, None, config=shipped, is_remote_engine=True, mounts=(named,), write_staged_file=True
+    )
+    assert covered.mounts == (named,)
+    run = BindMount(host_path=Path("/srv/sft"), container_path=Path("/workspace/checkpoints/sft"))
+    assert run in _output_dir_plan(work, "checkpoints/sft/%Y", is_remote_engine=True, mounts=(run,)).mounts
+    assert not [warning for warning in covered.warnings if "No writable mount covers" in warning]
+
+
+def test_an_output_dir_whose_mount_is_too_broad_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path.resolve()
+    repo, work = _make_fake_halo_repo(root / "halo"), root / "home/work"
+    work.mkdir(parents=True)
+    (root / "system").symlink_to("/usr")
+    monkeypatch.setenv("HOME", str(root / "home"))
+    for cwd, refused, directory in (
+        (repo, "/tmp/run-%Y", "/tmp"),
+        (repo, "/usr/run", "/usr/run"),
+        (repo, f"{root}/system/run", "/usr/run"),
+        (repo, "../run", "/run"),
+        # The container runs as root, and a home directory holds keys.
+        (repo, "~/run-%Y", f"{root}/home"),
+        (work, "../run-%Y", f"{root}/home"),
+        (work, f"{root}/run-%Y", f"{root}"),
+        # A mount over /workspace would hide the image's code.
+        (work, "/workspace/run-%Y", "/workspace"),
+    ):
+        with pytest.raises(InvalidRequestError, match=f"Refusing to bind-mount {directory} for output_dir "):
+            _output_dir_plan(cwd, refused)
+
+
+def test_an_output_dir_override_wins_over_the_config_in_every_spelling(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    work = root / "work"
+    work.mkdir()
+    for key, value, passed in (
+        ("output_dir", f"{root}/disk/run", f"{root}/disk/run"),
+        ("output_dir", "other", f"{work}/other"),
+        ("output-dir", "other", f"{work}/other"),
+        ("output_dir", 7, f"{work}/7"),
+    ):
+        plan = _output_dir_plan(work, "runs/sft", ConfigOverride(key=key, value=value))
+        assert [arg for arg in plan.argv if arg.startswith(("--output_dir", "--output-dir"))] == [
+            f"--output_dir={passed}"
+        ]
+        assert plan.mounts[-1] == BindMount(host_path=Path(passed), container_path=Path(passed))
+
+    # The trainer refuses a repeated override, so both have to reach it.
+    twice = _output_dir_plan(work, None, override("output_dir", f"{root}/disk/a"), override("output-dir", "b"))
+    assert twice.argv[-2:] == (f"--output_dir={root}/disk/a", f"--output_dir={work}/b")
+
+
+def test_a_mount_of_your_own_replaces_the_automatic_one(tmp_path: Path) -> None:
+    """Docker refuses two mounts at one container path."""
+    root = tmp_path.resolve()
+    work = root / "work"
+    work.mkdir()
+    config = BindMount(host_path=work / "run.yaml", container_path=work / "run.yaml", read_only=True)
+    data = BindMount(host_path=root / "disk", container_path=Path("/data"))
+    checkpoints = BindMount(host_path=root / "disk", container_path=Path("/workspace/checkpoints"))
+    assert _output_dir_plan(work, "/data/run-%Y", mounts=(data,)).mounts == (config, data)
+    assert _output_dir_plan(work, "checkpoints/run", mounts=(checkpoints,)).mounts == (config, checkpoints)
+
+
+def test_an_output_dir_under_a_read_only_mount_gets_a_writable_one(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    repo, work = _make_fake_halo_repo(root / "halo"), root / "work"
+    work.mkdir()
+    data = BindMount(host_path=root / "data", container_path=root / "data", read_only=True)
+    run = BindMount(host_path=root / "data/run", container_path=root / "data/run")
+    whole = BindMount(host_path=root, container_path=root)
+    for cwd in (repo, work):
+        assert _output_dir_plan(cwd, f"{root}/data/run", mounts=(data,)).mounts[1:] == (data, run)
+        assert _output_dir_plan(cwd, f"{root}/data/run", mounts=(whole, data)).mounts[1:] == (whole, data, run)
+        # The mount point itself is taken, and the trainer fails on it at startup.
+        assert _output_dir_plan(cwd, f"{root}/data", mounts=(data,)).mounts[1:] == (data,)
+
+
+def test_an_output_dir_in_shared_memory_needs_no_mount_with_gpus(tmp_path: Path) -> None:
+    repo = _make_fake_halo_repo(tmp_path.resolve() / "halo")
+    checkout = BindMount(host_path=repo, container_path=Path("/workspace"))
+    plan = _output_dir_plan(repo, "/dev/shm/run")
+    assert plan.mounts == (checkout,) and "--ipc=host" in plan.argv
+    with pytest.raises(InvalidRequestError, match="Refusing to bind-mount /dev/shm/run"):
+        _output_dir_plan(repo, "/dev/shm/run", gpus=CpuOnly())
+
+
+def test_an_output_dir_that_cannot_be_created_is_named(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    repo = _make_fake_halo_repo(root / "halo")
+    (root / "file").touch()
+    with pytest.raises(InvalidRequestError, match=f"Cannot create {root}/file/run for output_dir"):
+        _output_dir_plan(repo, f"{root}/file/run", write_staged_file=True)
