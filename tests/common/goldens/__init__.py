@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import operator
 from collections.abc import Callable
 from pathlib import Path
 
 
-def regen_main(golden: Path, render: Callable[[], str]) -> None:
+def regen_main(golden: Path, render: Callable[[], str], matches: Callable[[str, str], bool] = operator.eq) -> None:
     """``--regen`` rewrites ``golden``; without it, exit non-zero when the committed file differs from what today's
-    code renders."""
+    code renders, as ``matches(committed, rendered)`` reads the two."""
     parser = argparse.ArgumentParser(description=f"Regenerate or check {golden.name} against today's code.")
     parser.add_argument("--regen", action="store_true", help="rewrite the golden instead of checking it")
     regen = parser.parse_args().regen
@@ -23,5 +24,5 @@ def regen_main(golden: Path, render: Callable[[], str]) -> None:
         logging.disable(logging.NOTSET)
     if regen:
         golden.write_text(text, encoding="utf-8")
-    elif golden.read_text(encoding="utf-8") != text:
+    elif not matches(golden.read_text(encoding="utf-8"), text):
         raise SystemExit(f"{golden} is stale against today's code; rerun with --regen for a deliberate change.")
