@@ -1,11 +1,13 @@
 """The topology fingerprint and the OptimizerShardStore gate deciding restore vs warm restart vs torn raise.
 Consensus outcomes that cannot occur single-process are simulated by monkeypatching ``rank_consensus``."""
 
+import datetime
 import os
 
 import pytest
 import torch
 import torch.nn as nn
+from transformers import SchedulerType, get_scheduler
 
 import halo.checkpoint.parallel.optimizer as optimizer_mod
 import halo.checkpoint.parallel.reading as coordination_mod
@@ -14,6 +16,7 @@ from halo.checkpoint.parallel.optimizer_meta import OptimizerStateFingerprint
 from halo.checkpoint.parallel.sidecars import restore_lr_scheduler
 from halo.runtime.consensus import RankConsensus
 from tests.common.checkpoint_io import load_context
+from tests.common.gloo import run_gloo_ranks
 
 # What a 1.1.0 save wrote to optimizer_meta.pt, verbatim: one rank, AdamW, no parallelism.
 SAVED_BY_1_1_0 = {
@@ -507,10 +510,10 @@ def test_a_peer_without_the_fingerprint_raises_on_every_rank(tmp_path, monkeypat
     asked: list[bool] = []
 
     def peer_lacks_the_fingerprint(local):
-        # Calls 1-3 are the shard-presence probe and the meta's torn and rank-count gates; call 4 is the fingerprint
-        # question, the only one the peer answers differently.
+        # Calls 1-4 are the shard-presence probe, the changed-layout question and the meta's torn and rank-count gates;
+        # call 5 is the fingerprint question, the only one the peer answers differently.
         asked.append(local)
-        return RankConsensus(False, True) if len(asked) == 4 else RankConsensus(local, local)
+        return RankConsensus(False, True) if len(asked) == 5 else RankConsensus(local, local)
 
     monkeypatch.setattr(optimizer_mod, "rank_consensus", peer_lacks_the_fingerprint)
     restore = _Recorder()
@@ -519,7 +522,7 @@ def test_a_peer_without_the_fingerprint_raises_on_every_rank(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="no topology fingerprint"):
         OptimizerShardStore(_ctx(model, optimizer)).load(str(tmp_path))
 
-    assert asked[3] is True, "this rank's own meta carried a fingerprint; only the peer's did not"
+    assert asked[4] is True, "this rank's own meta carried a fingerprint; only the peer's did not"
     assert restore.calls == []
 
 
@@ -596,6 +599,100 @@ def test_restored_schedule_lr_is_applied_per_param_group(tmp_path):
 
     assert [g["lr"] for g in optimizer.param_groups] == pytest.approx(trained)
     assert trained[0] != pytest.approx(trained[1]), "premise: the groups must carry distinct LRs"
+
+
+# What each schedule needs to build, and to move its rate within the steps below. Greedy reaches its maximum, its
+# minimum and its reset, which read one per-group list each.
+SCHEDULE_OPTIONS = {
+    SchedulerType.COSINE_WITH_MIN_LR: {"min_lr": 0.01},
+    SchedulerType.COSINE_WARMUP_WITH_MIN_LR: {"min_lr": 0.01},
+    SchedulerType.WARMUP_STABLE_DECAY: {"num_decay_steps": 25},
+    SchedulerType.REDUCE_ON_PLATEAU: {"factor": 0.5, "patience": 1},
+    SchedulerType.GREEDY: {"factor": 0.5, "patience": 1, "min_lr": 0.08, "max_lr": 0.7, "reset_start": 2},
+}
+METRIC_SCHEDULES = (SchedulerType.REDUCE_ON_PLATEAU, SchedulerType.GREEDY)
+SAVED_STEPS, TOTAL_STEPS = 5, 40
+
+
+def _scheduled(kind: SchedulerType, rates: list[float]):
+    """An optimizer with a param group per rate, under one of the schedules ``lr_scheduler_type`` names."""
+    groups = [{"params": [torch.nn.Parameter(torch.ones(2))], "lr": rate} for rate in rates]
+    optimizer = torch.optim.SGD(groups, lr=0.1)
+    options = SCHEDULE_OPTIONS.get(kind)
+    return optimizer, get_scheduler(kind, optimizer, 2, TOTAL_STEPS, scheduler_specific_kwargs=options)
+
+
+def _train(kind: SchedulerType, optimizer, scheduler, steps: range) -> None:
+    for step in steps:
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                param.grad = torch.ones_like(param)
+        optimizer.step()
+        # A loss that falls for ten steps and then rises.
+        scheduler.step(*([abs(step - 10.0)] if kind in METRIC_SCHEDULES else []))
+
+
+@pytest.mark.parametrize("kind", SchedulerType, ids=lambda kind: kind.value)
+@pytest.mark.parametrize("saved_groups, live_groups", [(3, 2), (2, 3), (1, 2)])
+def test_one_shared_schedule_follows_a_changed_group_count(kind, saved_groups, live_groups, tmp_path):
+    """TP or CP on or off sorts the parameters into another number of weight-decay groups. The run that was never
+    interrupted is the oracle."""
+    whole_optimizer, whole_scheduler = _scheduled(kind, [0.1] * saved_groups)
+    _train(kind, whole_optimizer, whole_scheduler, range(SAVED_STEPS))
+    torch.save(whole_scheduler.state_dict(), tmp_path / "scheduler.pt")
+    optimizer, scheduler = _scheduled(kind, [0.1] * live_groups)
+
+    assert restore_lr_scheduler(scheduler, optimizer, str(tmp_path))
+
+    rates = []
+    for step in range(SAVED_STEPS, TOTAL_STEPS):
+        rates.append(whole_optimizer.param_groups[0]["lr"])
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx([rates[-1]] * live_groups), step
+        _train(kind, whole_optimizer, whole_scheduler, range(step, step + 1))
+        _train(kind, optimizer, scheduler, range(step, step + 1))
+    if kind not in (SchedulerType.CONSTANT, SchedulerType.CONSTANT_WITH_WARMUP):
+        assert len(set(rates)) > 1, "premise: the schedule must move after the restore"
+    if kind == SchedulerType.GREEDY:
+        assert {0.7, 0.08, 0.1} <= set(rates), "premise: its maximum, its minimum and its reset"
+
+
+@pytest.mark.parametrize(
+    "saved_rates, live_rates, owner",
+    [([0.1, 0.1, 0.01], [0.1, 0.1], "the save's"), ([0.1, 0.1, 0.1], [0.1, 0.01], "this run's")],
+    ids=["save", "run"],
+)
+def test_group_schedules_that_differ_do_not_follow_a_changed_group_count(saved_rates, live_rates, owner, tmp_path):
+    """Any pairing would be a guess, so it raises, and not as the torn file the reader reports."""
+    torch.save(_scheduled(SchedulerType.LINEAR, saved_rates)[1].state_dict(), tmp_path / "scheduler.pt")
+    optimizer, scheduler = _scheduled(SchedulerType.LINEAR, live_rates)
+    before = scheduler.state_dict()
+    with pytest.raises(
+        RuntimeError, match=f"covers 3 param group.*has 2, and base_lrs differs between {owner}"
+    ) as raised:
+        restore_lr_scheduler(scheduler, optimizer, str(tmp_path))
+    assert "torn" not in str(raised.value) and "delete scheduler.pt" in str(raised.value)
+    assert scheduler.state_dict() == before
+
+
+def _one_misfit_worker(rank: int, root: str) -> None:
+    """Rank 0 holds the save's three groups, and rank 1 two that no entry of the schedule belongs to."""
+    optimizer, scheduler = _scheduled(SchedulerType.LINEAR, [0.1, 0.1, 0.01][: 3 - rank])
+    try:
+        restore_lr_scheduler(scheduler, optimizer, root)
+        raised = "nothing"
+    except RuntimeError as error:
+        raised = str(error)
+    with open(os.path.join(root, f"raised.{rank}"), "w") as fh:
+        fh.write(raised)
+
+
+def test_one_rank_whose_groups_do_not_fit_the_schedule_stops_every_rank(tmp_path):
+    """PP gives each stage param groups of its own. A rank that resumed alone would hang in its next collective."""
+    torch.save(_scheduled(SchedulerType.LINEAR, [0.1, 0.1, 0.01])[1].state_dict(), tmp_path / "scheduler.pt")
+    run_gloo_ranks(_one_misfit_worker, 2, str(tmp_path), pg_timeout=datetime.timedelta(seconds=60))
+    for rank in range(2):
+        raised = (tmp_path / f"raised.{rank}").read_text()
+        assert "failed on 1 of 2 rank(s) [1]" in raised and "covers 3 param group(s)" in raised, raised
 
 
 if __name__ == "__main__":
