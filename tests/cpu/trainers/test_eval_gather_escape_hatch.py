@@ -31,10 +31,14 @@ class _Accelerator:
 
 
 class _InnerTrainer:
-    """Records what the two seams did at the moment of the call: after the hatch, before the restore."""
-
     def evaluate(self, *args, **kwargs):
-        self.observed.append((self.gather_function(_SENTINEL), self.accelerator.pad_across_processes(_SENTINEL)))
+        self.observed.append(
+            (
+                self.gather_function(_SENTINEL),
+                self.accelerator.pad_across_processes(_SENTINEL),
+                self.args.average_tokens_across_devices,
+            )
+        )
         return dict(_SENTINEL_METRICS)
 
 
@@ -43,8 +47,17 @@ class _StubTrainer(DistributedTrainerMixin, _InnerTrainer):
 
     eval_dataset = None
 
-    def __init__(self, *, top_entropy_quantile: float = 1.0, unequal: bool = True):
-        self.args = SimpleNamespace(top_entropy_quantile=top_entropy_quantile)
+    def __init__(
+        self,
+        *,
+        top_entropy_quantile: float = 1.0,
+        unequal: bool = True,
+        average_tokens_across_devices: bool = True,
+    ):
+        self.args = SimpleNamespace(
+            top_entropy_quantile=top_entropy_quantile,
+            average_tokens_across_devices=average_tokens_across_devices,
+        )
         self.accelerator = _Accelerator()
         self.gather_function = lambda tensor: ("real-gather", tensor)
         self.observed: list = []
@@ -87,19 +100,23 @@ def test_the_refusal_fires_before_anything_is_neutralized(distributed):
 
     assert trainer.gather_function(_SENTINEL) == ("real-gather", _SENTINEL)
     assert "pad_across_processes" not in trainer.accelerator.__dict__
+    assert trainer.args.average_tokens_across_devices is True
 
 
-def test_both_seams_are_identity_inside_the_hatch_and_restored_after(distributed):
-    trainer = _StubTrainer()
+@pytest.mark.parametrize("average_tokens_across_devices", [True, False])
+def test_both_seams_are_identity_inside_the_hatch_and_restored_after(distributed, average_tokens_across_devices):
+    trainer = _StubTrainer(average_tokens_across_devices=average_tokens_across_devices)
 
     assert trainer.evaluate() == _SENTINEL_METRICS
 
-    gathered, padded = trainer.observed[0]
+    gathered, padded, average_tokens = trainer.observed[0]
     assert gathered is _SENTINEL, "gather_function must be identity while the inner loop runs"
     assert padded is _SENTINEL, "pad_across_processes must be identity too — evaluation_loop pads there"
+    assert average_tokens is False, "average_tokens_across_devices must stay off while the inner loop runs"
 
     assert trainer.gather_function(_SENTINEL) == ("real-gather", _SENTINEL)
     assert trainer.accelerator.pad_across_processes(_SENTINEL) == ("class-padded", _SENTINEL)
+    assert trainer.args.average_tokens_across_devices is average_tokens_across_devices
 
 
 def test_the_hatch_is_unwound_when_the_inner_evaluate_raises(distributed):
@@ -110,6 +127,7 @@ def test_the_hatch_is_unwound_when_the_inner_evaluate_raises(distributed):
 
     assert trainer.gather_function(_SENTINEL) == ("real-gather", _SENTINEL)
     assert "pad_across_processes" not in trainer.accelerator.__dict__
+    assert trainer.args.average_tokens_across_devices is True
 
 
 def test_the_equal_batch_path_never_swaps_either_seam(distributed):
@@ -118,9 +136,10 @@ def test_the_equal_batch_path_never_swaps_either_seam(distributed):
 
     assert trainer.evaluate() == _SENTINEL_METRICS
 
-    gathered, padded = trainer.observed[0]
+    gathered, padded, average_tokens = trainer.observed[0]
     assert gathered == ("real-gather", _SENTINEL)
     assert padded == ("class-padded", _SENTINEL)
+    assert average_tokens is True
 
 
 def test_the_hatch_warns_that_the_logged_metrics_are_one_ranks_shard(distributed):

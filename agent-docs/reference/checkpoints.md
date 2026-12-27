@@ -119,7 +119,7 @@ merges the node directories ([Per-node export](../parallelism/pipeline-paralleli
 | `moe_expert_token_counts.json` | Yes | Yes | Per-layer, per-expert routed token slots since the run's first step, continued on resume ([Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)) |
 | `reference_logps.pt` | Yes | Yes | Frozen per-split reference scores: DPO/KTO `precompute_ref_log_probs` columns and offline GRPO raw completion-token log-probs. Resume validates token digests, row counts and reference settings before attaching them ([DPO](../training-methods/preference/dpo.md#resuming-a-precompute-run), [Offline GRPO](../training-methods/grpo/offline.md#reference-model)) |
 | `rng_state_<rank>.pth` | Yes | No | Per-rank RNG state (`rng_state.pth` single-process) |
-| `prefetch_pending-<rank>-of-<world>.pt` | Yes | Yes | Every async environmental GRPO rank: the layout, the rounds it had submitted but not yet trained (empty without prefetch or on a TP/ETP follower), which it submits again first on a resume under that layout, and the halting counters (zero-gradient, empty-rollout and episode-error rounds, early-stop streaks) ([Multiple servers and prefetch](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)) |
+| `prefetch_pending-<rank>-of-<world>.pt` | Yes | Yes | Each environmental GRPO rank saves its layout, pending prompts, halting counters and, inside a round, the [scored batch and its position](../training-methods/async-grpo/setup.md#prefetch-across-a-resume). |
 | `resume_adapter/`, `resume_adapter.json` | Yes | Yes | `merge_expert_lora_on_save` and embedding LoRA only: the unmerged adapter the merged checkpoint resumes from, and the marker that says so ([Merge-on-save checkpoints](#merge-on-save-checkpoints)) |
 | `training_provenance.json` | Yes | Yes | GptOss adapter saves only: whether the attention sinks were live or neutralized ([PEFT saving](#peft-lora-saving)) |
 
@@ -421,7 +421,7 @@ python scripts/after_training/merge_ep_shards.py \
 ```
 
 The merge carries the resume state along with the weights: step counters, scheduler, balancing biases,
-reference log-probs, pending prefetch rounds, RNG states, and every rank's optimizer shard with the
+reference log-probs, the active and pending rollout rounds with their halting counters, RNG states, and every rank's optimizer shard with the
 `optimizer_meta.pt` that vouches for them. So the merged directory resumes exactly on the topology that wrote
 it, and under any other topology it meets the same [fingerprint gates](#warm-restart-vs-exact-resume-torchrun)
 as the save. The merge refuses a meta that names a rank whose shard is absent, and a resume pointed at the

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The expert gather's merge_lora refusal must reject a real fold under expert TP. ``_send_ep_expert_weights`` asks
-every layer for ``merge_lora=True``, so a guard on the flag alone rejects every sync at ``expert_tp_size > 1``."""
+"""The expert gather's merge_lora refusal must reject a real fold under expert TP. ``_send_ep_expert_weights`` defaults
+to ``merge_lora=True`` (the full-sync path), so a guard on the flag alone rejects every sync at ``expert_tp_size > 1``."""
 
 from __future__ import annotations
 
@@ -95,9 +95,9 @@ class _RecordingSender:
         pass
 
 
-def _sync(layer: nn.Module) -> _RecordingSender:
+def _sync(layer: nn.Module, *, fold_adapters: bool = True) -> _RecordingSender:
     sender = _RecordingSender()
-    gather_and_send_weights(_Model(layer), sender)
+    gather_and_send_weights(_Model(layer), sender, fold_adapters=fold_adapters)
     return sender
 
 
@@ -149,6 +149,26 @@ def test_expert_lora_without_expert_tp_still_folds():
     assert not torch.allclose(sent, base.transpose(1, 2), atol=1e-5), (
         "vLLM received the FROZEN base experts — the adapter delta is non-trivial by construction"
     )
+
+
+def test_expert_lora_fold_adapters_false_sends_frozen_base():
+    """AdapterSync pushes the base with ``fold_adapters=False`` and loads the expert adapter on top; folding native
+    expert LoRA here would apply the delta twice."""
+    layer = _EPLayerStub(expert_tp_size=1, expert_lora=True)
+    assert {"gate_up_proj", "down_proj"} <= set(layer._expert_lora_attrs)
+
+    sender = _sync(layer, fold_adapters=False)
+    for attr in ("gate_up_proj", "down_proj"):
+        sent = sender.sent[f"{LAYER_PATH}.experts.{attr}"]
+        base = getattr(layer, attr).detach()
+        delta = layer.expert_lora_scaling * torch.bmm(
+            getattr(layer, f"{attr}_lora_A").detach(), getattr(layer, f"{attr}_lora_B").detach()
+        )
+        assert torch.equal(sent, base.transpose(1, 2)), f"fold_adapters=False did not send frozen base {attr}"
+        assert not torch.allclose(sent, (base + delta).transpose(1, 2), atol=1e-5), (
+            f"fold_adapters=False folded native expert LoRA into pushed base {attr}"
+        )
+    assert not any("lora_" in name for name in sender.sent), f"adapter key sent in base push: {sorted(sender.sent)}"
 
 
 def test_guard_raises_on_a_real_fold_under_expert_tp():

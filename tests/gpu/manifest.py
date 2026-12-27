@@ -3341,6 +3341,8 @@ MANIFEST: dict[str, TestSpec] = {
                             "--data mixed --ep-size 1",
                             "--data mixed --ep-size 1 --zero3",
                             "--data mixed --ep-size 1 --freeze-embedding",
+                            "--data unequal",
+                            "--data unequal --ep-size 1",
                         ),
                     ),
                 )

@@ -372,7 +372,7 @@ args and decay parameters and returns an optimizer, without touching trainer sta
 |---|---|
 | `bf16_optimizer` | `AdamWBF16` (stochastic rounding) |
 | `args.optim` present in the `NAMED_OPTIMIZER_BUILDERS` registry (`halo/optimizers/registry.py`; Muon, FlashAdamW) | That builder |
-| `fp32_non_ep_params` (or `optim: sgd` on a model with EP layers) | Param groups split by `(weight_decay, dtype, is_dtensor)`, each fused under `optim: adamw_torch_fused` and single-tensor otherwise, `foreach` off (one foreach/fused update cannot mix DTensor and plain-tensor params, and torch refuses foreach beside fused) |
+| `fp32_non_ep_params` (or `optim: sgd` on a model with EP layers, or native LoRA under TP) | Param groups split by `(weight_decay, dtype, is_dtensor)`, each fused under `optim: adamw_torch_fused` and single-tensor otherwise, `foreach` off (one foreach/fused update cannot mix DTensor and plain-tensor params, and torch refuses foreach beside fused) |
 | else | The base Trainer optimizer |
 
 `build_optimizer` (`halo/trainers/construction/optimizer_selection.py`) returns `None` for that last row, and
@@ -514,14 +514,21 @@ same way. accelerate's own `remainder` counts the dataset instead, which miscoun
 real rows from a one-process loader (pre-sharded data, offline GRPO).
 
 A half-padded rank's scalar loss still averages over its padding, except where the eval loss reads
-`eval_split_rows` (SMPO, classification, teacher and self distillation). SFT's eval loss is TRL's
-model-forward mean over rows, which packing and padding-free collation flatten across examples, so
-no row cut reaches it.
+`eval_split_rows` (SMPO, classification, teacher and self distillation). SFT's eval loss comes
+out of the model's forward, which packing and padding-free collation flatten across examples, so no row cut
+reaches it.
 
-If the eval dataloader yields a different number of batches per rank, or has no length, `evaluate()` replaces
-the per-step metric gather with the identity, since otherwise the ranks would deadlock. It warns that the eval
-loss and `compute_metrics` values it logs are then rank 0's shard, not the global value. A dict of named
-splits is checked split by split.
+Outside CP and PP, where the model takes a target count (`model_accepts_loss_kwargs`), SFT divides each rank's
+target sum by the target count of the whole round and multiplies by the number of data-parallel ranks. A full
+round then averages to the mean over its targets, and `eval_loss` is the mean of the rounds, each weighted by
+its rows. The last round's count includes the padding rows, but the gather drops the ranks that hold nothing
+else. On several ranks `eval_loss` is therefore skewed when the split is not a multiple of
+`per_device_eval_batch_size` × the data-parallel size, and less so on a larger split.
+
+`evaluate()` keeps metrics and token counts local if ranks get different numbers of batches or the
+dataloader has no length. A per-batch gather could block a rank after a peer finishes. The logged loss
+and `compute_metrics` values then cover only rank 0's shard. The trainer checks each named split
+separately and restores `average_tokens_across_devices` after each split.
 
 ## Training loop integration
 
@@ -532,17 +539,18 @@ DDP. `AcceleratorMixin` replaces `prepare()` with `no_wrap_prepare` for model, o
 True even for dense models, so the second half prevents the mixin from taking over an accelerate-managed DDP or
 FSDP launch.
 
-In CP mode, `DistributedSFTTrainer` sets `model_accepts_loss_kwargs = False`, which disables HuggingFace's
-`num_items_in_batch` loss scaling. CP ranks process chunks of the same sequence, so FSDP averaging already
-produces correct gradients. With the scaling enabled, both the loss and `grad_norm` would be inflated by
-`cp_size`.
+HuggingFace sets `model_accepts_loss_kwargs` from `model.accepts_loss_kwargs`. If the attribute is absent,
+it checks whether `forward` accepts `**kwargs`. With the flag on, the trainer passes the step's target
+count as `num_items_in_batch` instead of dividing the loss by `gradient_accumulation_steps`.
 
-HuggingFace infers that flag from the model's forward signature alone (any `**kwargs` makes it True)
-and then drops its own `/gradient_accumulation_steps` division. A trainer whose `compute_loss`
-normalizes its own loss (a batch mean, or offline GRPO's share of the optimizer step's normalizer) therefore
-declares `LOSS_IS_OWN_MEAN`, which `_configure_distributed_modes`
-applies once for every trainer that declares it. It also sets `loss_is_scaled_for_ga = False`, since a
-`compute_loss_func` drops the same division.
+Outside CP, `DistributedSFTTrainer._restore_trl_overrides` enables the flag for built-in Transformers
+classes that set `accepts_loss_kwargs = False` but shift labels for the loss (`_loss_shifts_labels`).
+CP disables the flag because ranks share a sequence and FSDP already averages their gradients. Scaling
+again would multiply `loss` and `grad_norm` by `cp_size`.
+
+The base trainer applies `LOSS_IS_OWN_MEAN` last. For trainers that compute their own mean, it sets
+`model_accepts_loss_kwargs` and `loss_is_scaled_for_ga` to `False` so that HuggingFace divides by
+`gradient_accumulation_steps` even with a `compute_loss_func`.
 
 ## SFT loss and metrics
 
@@ -586,9 +594,11 @@ packages, and, at the top level, `early_stop.py` and the shared modules below.
   its adapters disabled).
 
 The support code is in `objective/`, which holds the pure loss-side functions, and `rollout/`, which holds
-`trl_vllm_client.py` and three more modules:
+`trl_vllm_client.py` and five more modules:
 
 - `weight_push.py`: the push and its construction gate
+- `adapter_sync.py`: the adapter-only sync of a LoRA run, and its refusals
+- `push_parity.py`: the parity probe after the first weight push
 - `engine_preflight.py`: the COLLECTIVE rollout-server preflights
 - `completions_logging.py`: `DecoupledCompletionsLogMixin`, which both on-policy trainers compose to write the
   completions record under `save_completions` and the console table under TRL's `log_completions`
@@ -682,8 +692,8 @@ defers `save_total_limit` rotation until the new checkpoint is complete, and kee
 `_restore_trainer_sidecars` reads its files back and is called on every rank of a resume (never a best-model
 load). The shared reference mixin overrides the write for DPO/KTO and offline GRPO's `reference_logps.pt`.
 DPO/KTO read it back during TRL's `__init__`, and offline GRPO restores it during construction,
-not through the resume hook. The async GRPO rollout mixin overrides both for its pending prefetch
-rounds. Each trainer lists the overriding mixin ahead of `DistributedTrainerMixin` in its bases,
+not through the resume hook. The async GRPO rollout mixin overrides both for its active scored
+round, its pending prefetch rounds and its halting counters. Each trainer lists the overriding mixin ahead of `DistributedTrainerMixin` in its bases,
 and each override calls `super()` first, so the defaults still run: they write and read back
 `moe_expert_token_counts.json` ([Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)).
 

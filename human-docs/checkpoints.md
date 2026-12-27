@@ -201,14 +201,17 @@ Upload the checkpoint directory (or a converted copy), not the whole `output_dir
 training state, because it would be public with the weights:
 
 - `trainer_state.json` and `scheduler.pt`;
+- `training_args.bin` (a full fine-tune on one GPU, or a run under `accelerate launch`): the pickled
+  training arguments, with your paths and any `hub_token` you set;
 - `optimizer*` and `rng_state*`, unless the run set `save_only_model: true`;
 - `router_balancing_biases.pt` (bias balancing);
 - `moe_expert_token_counts.json` (MoE runs that log expert load or balance
   with a bias);
 - `reference_logps.pt` (DPO/KTO `precompute_ref_log_probs`, or offline GRPO full
   fine-tuning at `kl_beta > 0`);
-- `prefetch_pending-*.pt` (async GRPO, on every rank): with prefetch on, the
-  drawn but untrained prompts, answers included;
+- `prefetch_pending-*.pt` (async GRPO, on every rank): a mid-round save includes the scored prompts
+  and completions even with prefetch off. With prefetch on, the file also holds pending prompts and
+  their answers;
 - `resume_adapter/` and `resume_adapter.json` (`merge_expert_lora_on_save` or
   embedding LoRA).
 

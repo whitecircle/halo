@@ -156,6 +156,23 @@ def _advance_steps_and_collect_grads(state: dict, params: list, names: list[str]
     return with_grad, seeds
 
 
+def _require_contiguous_group(params: list, state: dict) -> None:
+    """The Triton kernels index flat storage, so every local tensor in the group must be contiguous before the first
+    launch."""
+    for p in params:
+        if p.grad is None:
+            continue
+        tensors = [("parameter", to_local(p.detach())), ("gradient", to_local(p.grad))]
+        if p in state and "momentum" in state[p]:
+            tensors.insert(1, ("momentum", to_local(state[p]["momentum"])))
+        for role, tensor in tensors:
+            if not tensor.is_contiguous():
+                raise ValueError(
+                    f"Muon steps contiguous local shards: got a non-contiguous {role} of shape "
+                    f"{tuple(tensor.shape)} with strides {tensor.stride()}"
+                )
+
+
 def _resolve_adjust_lr_fn(adjust_lr):
     if adjust_lr == "rms_norm":
         return adjust_lr_rms_norm
@@ -195,6 +212,7 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
                     "The fused Muon step orthogonalizes whole matrices in place: a param group's "
                     "param_split_fn / param_recombine_fn is not supported."
                 )
+            _require_contiguous_group(group["params"], self.state)
             group_params, sr_seeds = _advance_steps_and_collect_grads(
                 self.state, group["params"], group["param_names"]
             )
@@ -269,6 +287,7 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
             live.update({k: v for k, v in saved.items() if k != "params"})
         if self.scalar_optimizer is None:
             return
+        self.scalar_optimizer.state.clear()
         scalar_ids = {id(p) for g in self.scalar_optimizer.param_groups for p in g["params"]}
         for p in [p for p in self.state if id(p) in scalar_ids]:
             self.scalar_optimizer.state[p] = self.state.pop(p)
