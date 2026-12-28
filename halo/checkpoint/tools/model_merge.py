@@ -233,12 +233,13 @@ def _merge_ties(
             delta = torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
         deltas.append(delta)
     stacked = torch.stack(deltas, dim=0)
+    # ``delta`` too: the loop variable alone keeps one full copy alive.
+    del deltas, delta
     elected_sign = torch.sign(stacked.sum(dim=0))
     agree = (torch.sign(stacked) == elected_sign) & (elected_sign != 0)
-    weighted = stacked * agree
-    count = agree.sum(dim=0).clamp(min=1)
-    merged_delta = weighted.sum(dim=0) / count
-    return base_f + lambda_ * merged_delta
+    stacked *= agree
+    count = agree.sum(dim=0, dtype=torch.int32).clamp(min=1)
+    return stacked.sum(dim=0).div_(count).mul_(lambda_).add_(base_f)
 
 
 class _MergeMethod(NamedTuple):
@@ -260,7 +261,7 @@ MERGE_METHODS: dict[str, _MergeMethod] = {
         _merge_ties,
         ("base", "tensors", "weights"),
         {"density": 0.6, "lambda": 1.0},
-        lambda n_models: 5.25 * n_models + 5,
+        lambda n_models: 2.25 * n_models + 3,
     ),
 }
 # Effective values for consumed knobs the caller left unset (None = unset, so explicitness shows).
