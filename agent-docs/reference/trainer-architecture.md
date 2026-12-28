@@ -4,9 +4,9 @@ All distributed trainers inherit from `DistributedTrainerMixin` (`halo/trainers/
 which sits next to a base trainer class (`SFTTrainer`, `Trainer`, `GRPOTrainer`) and overrides the
 parallelism-sensitive methods, delegating the rest. Its own module holds construction
 (`_init_distributed_config`), post-wrap orchestration (`_configure_distributed_modes`), the HF overrides
-(`training_step`, `prediction_step`, `log`, `create_optimizer`, `get_total_train_batch_size`,
-`_move_model_to_device`) and the reference-model hooks. The remaining logic is split into modules by
-concern:
+(`training_step`, `prediction_step`, `log`, `create_optimizer`, `get_decay_parameter_names`,
+`get_total_train_batch_size`, `_move_model_to_device`) and the reference-model hooks. The remaining logic is split
+into modules by concern:
 
 | Module | Owns |
 |---|---|
@@ -381,6 +381,11 @@ foreach AdamW and either `ep_group_size > 1` or the EP layers hold the experts a
 (`experts_fsdp_managed` false). Without the check `aten._fused_adamw_` raises "mixed torch.Tensor and DTensor" over
 that parameter set at the first step. The refusal names AdamWBF16 and `fp32_non_ep_params` as the two supported
 shapes.
+
+The decay parameters come from `get_decay_parameter_names`: transformers' rule, which exempts biases and norms. That
+rule returns module paths, while a builder looks a parameter up by its `named_parameters()` name, and the CP wrapper
+drops levels from those names. The override therefore matches the two by parameter, so `weight_decay` reaches the
+same parameters with and without CP.
 
 An optimizer passed as `optimizers=` is built before the trainer sets up the model, so it can hold a parameter
 that the FSDP2 wrap or the dtype cast of tensor-parallel LoRA factors later replaces. If it does, its steps
