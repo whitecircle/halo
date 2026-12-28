@@ -772,6 +772,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "optimizers/test_flash_adamw.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_lowp_master_feasibility.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "optimizers/test_round_by_position_cuda.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "lora"), timeout=600
+    ),
     "optimizers/test_muon_parallel.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "tp", "etp", "moe", "qwen3"),

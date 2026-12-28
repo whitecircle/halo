@@ -1,11 +1,12 @@
 #!/usr/bin/env python
-"""The streaming adapter merge reproduces the in-memory merge tensor for tensor: PEFT's own fold for linear and DoRA
-adapters (dense and composite bases, and ones whose hub layout respells the module tree), the gather's
+"""The streaming adapter merge reproduces the in-memory merge and the weight push tensor for tensor: one fold, rounded
+by position, for linear and DoRA adapters (dense and composite bases, and ones whose hub layout respells the module tree), the gather's
 merge-on-save fold for native expert LoRA on every expert layout, and the run's trained router balancing biases in
 their native slots. A refusal leaves no output."""
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -14,7 +15,9 @@ from pathlib import Path
 
 import pytest
 import torch
-from peft import LoraConfig, get_peft_model
+from accelerate import cpu_offload
+from accelerate.utils import align_module_device
+from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -36,7 +39,7 @@ from halo.checkpoint.format import (
 from halo.checkpoint.parallel.adapters import save_expert_lora_adapters, save_peft_adapters
 from halo.checkpoint.parallel.ep import save_ep_gathered_checkpoint
 from halo.checkpoint.sidecars import PROVENANCE_GPT_OSS_SINKS
-from halo.checkpoint.tools import adapter_stream_merge
+from halo.checkpoint.tools import adapter_merge, adapter_stream_merge
 from halo.checkpoint.tools.adapter_merge import merge_peft_adapter
 from halo.checkpoint.tools.adapter_stream_merge import _FUSED_GATE_UP_KINDS, _required_attrs
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
@@ -52,6 +55,7 @@ from halo.models.introspection.unwrapping import PEFT_BASE_MODEL_PREFIX
 from halo.models.moe.balancing import is_balancing_state_key
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
+from tests.common.adapters import randomize_adapters
 from tests.common.checkpoint_io import safetensors_state_dict, save_context
 from tests.common.cp_model import one_rank_cp
 from tests.common.inkling2 import TINY_INKLING2_TEXT, write_tiny_inkling2_release
@@ -64,6 +68,7 @@ from tests.common.tiny_models import (
     tiny_family_model,
     word_level_tokenizer,
 )
+from tests.common.weight_sync import pushed_values
 
 # One family per expert layout: interleaved fused with biases, per-expert separate, fused, per-expert renamed.
 _EXPERT_FAMILIES = ("gpt_oss", "qwen3_moe", "qwen3_5_moe_text", "laguna", "cohere2_moe")
@@ -149,6 +154,137 @@ def test_a_dense_linear_merge_equals_the_in_memory_merge(tmp_path, dtype, lora):
 
     _assert_same_checkpoint(streamed, reference, changed={f"{key}" for key in targets})
     assert (streamed / MERGED_ADAPTER_CONFIG_DIR / "adapter_config.json").is_file()
+
+
+@pytest.mark.parametrize("lora", [{}, {"use_dora": True}, {"lora_bias": True}], ids=["lora", "dora", "lora_bias"])
+def test_a_push_serves_the_weights_both_merges_write(tmp_path, lora):
+    """The push names each weight off the live module tree and the streaming merge off the adapter file, and the run
+    holds its adapters in bf16 where the merges load them in fp32."""
+    base, adapter = tmp_path / "base", tmp_path / "adapter"
+    _dense_base(base, torch.bfloat16)
+    config = LoraConfig(r=4, lora_alpha=8, task_type="CAUSAL_LM", target_modules=["q_proj", "v_proj"], **lora)
+    model = Qwen3ForCausalLM.from_pretrained(base, dtype=torch.bfloat16)
+    peft_model = get_peft_model(model, config, autocast_adapter_dtype=False)
+    _randomize_lora_b(peft_model, std=1e-3)
+    peft_model.save_pretrained(adapter)
+    word_level_tokenizer(("hello", "world")).save_pretrained(adapter)
+
+    pushed = pushed_values(peft_model)
+
+    stored = safetensors_state_dict(base)
+    assert any(not torch.equal(pushed[key], stored[key]) for key in stored), "premise: the push moves weights"
+    for merged in _merge_both(adapter, tmp_path, torch.bfloat16):
+        exported = safetensors_state_dict(merged)
+        assert not [key for key in stored if not torch.equal(pushed[key], exported[key])], merged.name
+
+
+def test_no_merge_writes_a_checkpoint_without_a_trained_bias(tmp_path):
+    """A LoRA bias on a base layer that holds none has no tensor to fold into."""
+    base, adapter = tmp_path / "base", tmp_path / "adapter"
+    torch.manual_seed(0)
+    config = Qwen3Config(**{**TINY_QWEN3_CONFIG, "vocab_size": 96, "attention_bias": False})
+    Qwen3ForCausalLM(config).to(torch.bfloat16).save_pretrained(base)
+    _save_peft_adapter(Qwen3ForCausalLM, base, adapter, torch.bfloat16, lora_bias=True)
+    for streaming, refusal in ((True, ValueError), (False, RuntimeError)):
+        out = tmp_path / f"streaming-{streaming}"
+        with pytest.raises(refusal, match="bias"):
+            merge_peft_adapter(str(adapter), str(out), dtype=torch.bfloat16, streaming=streaming, verbose=False)
+        assert not out.exists()
+
+
+class _Bank(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.up_proj = torch.nn.Parameter(torch.randn(4, 16, 32))
+        self.down_proj = torch.nn.Parameter(torch.randn(4, 32, 16))
+
+
+@pytest.mark.parametrize(
+    ("build", "config"),
+    [
+        (lambda: torch.nn.MultiheadAttention(16, 2), {"target_modules": ["0"]}),
+        (_Bank, {"target_modules": [], "target_parameters": ["0.up_proj", "0.down_proj"]}),
+    ],
+    ids=["multihead_attention", "two_wrapped_parameters"],
+)
+def test_the_in_memory_merge_folds_nested_tuner_layers_once(build, config):
+    """PEFT's MultiheadAttention holds a LoRA layer whose delta its own merge adds; nested parameter wrappers each hold
+    one of their own."""
+    torch.manual_seed(0)
+    model = get_peft_model(torch.nn.Sequential(build()), LoraConfig(r=4, lora_alpha=8, **config))
+    randomize_adapters(model, std=0.1)
+    expected = copy.deepcopy(model).merge_and_unload().state_dict()
+
+    adapter_merge._merge_lora_layers(model)
+    merged = model.merge_and_unload().state_dict()
+
+    assert merged.keys() == expected.keys()
+    wrong = [name for name, value in merged.items() if not torch.allclose(value, expected[name], rtol=0, atol=1e-6)]
+    assert not wrong, f"{wrong} differ from PEFT's merge"
+
+
+@pytest.mark.parametrize(
+    ("build", "config"),
+    [
+        (lambda: torch.nn.Linear(16, 32), {"target_modules": ["0"]}),
+        (_Bank, {"target_modules": [], "target_parameters": ["0.up_proj", "0.down_proj"]}),
+    ],
+    ids=["linear", "two_wrapped_parameters"],
+)
+def test_the_in_memory_merge_reaches_an_offloaded_base(build, config):
+    """Under ``--device_map auto`` the weights live in accelerate's offload map, beside a ``meta`` placeholder."""
+    torch.manual_seed(0)
+    model = get_peft_model(torch.nn.Sequential(build()), LoraConfig(r=4, lora_alpha=8, **config))
+    randomize_adapters(model, std=0.1)
+    offloaded = cpu_offload(copy.deepcopy(model), execution_device=torch.device("cpu"))
+    assert all(param.is_meta for param in offloaded.parameters()), "premise: the base is offloaded"
+
+    for peft_model in (model, offloaded):
+        adapter_merge._merge_lora_layers(peft_model)
+    expected = model.merge_and_unload()[0].state_dict()
+    held = offloaded.merge_and_unload()[0]._hf_hook.weights_map
+
+    wrong = [name for name, value in expected.items() if not torch.equal(held[name], value)]
+    assert expected and not wrong, f"{wrong} were not merged where the offload hook holds them"
+
+
+def test_a_dora_merge_onto_an_offloaded_base_equals_the_one_in_memory(tmp_path, monkeypatch):
+    """PEFT's load upcasts the magnitude, offloaded or not, and with it the norm the merge scales each row by."""
+    base, adapter = tmp_path / "base", tmp_path / "adapter"
+    _dense_base(base, torch.bfloat16)
+    config = LoraConfig(r=4, lora_alpha=8, task_type="CAUSAL_LM", target_modules=["q_proj", "v_proj"], use_dora=True)
+    model = Qwen3ForCausalLM.from_pretrained(base, dtype=torch.bfloat16)
+    peft_model = get_peft_model(model, config, autocast_adapter_dtype=False)
+    _randomize_lora_b(peft_model, std=1e-3)
+    peft_model.save_pretrained(adapter)
+    load = PeftModel.from_pretrained
+
+    def merged(offload: bool) -> torch.nn.Module:
+        def load_adapter(model, model_id, **kwargs):
+            loaded = load(model, model_id, **kwargs)
+            return cpu_offload(loaded, execution_device=torch.device("cpu")) if offload else loaded
+
+        monkeypatch.setattr(PeftModel, "from_pretrained", load_adapter)
+        peft_model = adapter_merge.apply_adapter(
+            str(adapter),
+            Qwen3ForCausalLM.from_pretrained(base, dtype=torch.bfloat16),
+            adapter_processor=None,
+            base_processor=None,
+            log=lambda message: None,
+        )
+        adapter_merge._merge_lora_layers(peft_model)
+        return peft_model.merge_and_unload()
+
+    expected, offloaded = merged(offload=False), merged(offload=True)
+
+    stored = safetensors_state_dict(base)
+    folded = [name for name, _ in expected.named_parameters() if name.endswith(("q_proj.weight", "v_proj.weight"))]
+    assert folded and not any(torch.equal(expected.get_parameter(name), stored[name]) for name in folded)
+    for name in folded:
+        module = offloaded.get_submodule(name.removesuffix(".weight"))
+        assert module.weight.is_meta, f"premise: {name} is offloaded"
+        with align_module_device(module):
+            assert torch.equal(module.weight, expected.get_parameter(name)), name
 
 
 def test_a_merge_leaves_the_untargeted_tensors_as_the_base_stored_them(tmp_path):
@@ -345,17 +481,14 @@ def test_a_mixed_run_adapter_folds_both_halves(tmp_path, cp_size):
     merge_peft_adapter(str(adapter), str(streamed), verbose=False)
 
     got, stored = safetensors_state_dict(streamed), safetensors_state_dict(base)
-    expert_reference = safetensors_state_dict(reference)
-    merged_attention = peft_model.merge_and_unload().state_dict()
+    merged_on_save = safetensors_state_dict(reference)
     assert set(got) == set(stored)
     moved = {key for key in got if not torch.equal(got[key], stored[key])}
     attention = {key for key in got if key.endswith(("q_proj.weight", "v_proj.weight"))}
     experts = {key for key in got if ".experts." in key}
     assert attention and experts and moved == attention | experts, sorted(moved ^ (attention | experts))[:6]
-    for key in attention:
-        assert torch.equal(got[key], merged_attention[key]), f"{key} differs from PEFT's merge"
-    for key in experts:
-        assert torch.equal(got[key], expert_reference[key]), f"{key} differs from the merge-on-save"
+    for key in moved:
+        assert torch.equal(got[key], merged_on_save[key]), f"{key} differs from the merge-on-save"
 
 
 @pytest.mark.parametrize("family", _HUB_RESPELLED_EXPERT_FAMILIES)

@@ -35,6 +35,9 @@ _REAL_GATES = (
 class _Merged:
     config = None
 
+    def named_modules(self):
+        return iter(())
+
     def merge_and_unload(self):
         return self
 

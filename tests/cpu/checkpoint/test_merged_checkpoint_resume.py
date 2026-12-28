@@ -2,7 +2,6 @@
 """A ``merge_expert_lora_on_save`` checkpoint serves from merged weights and resumes from its adapters in
 ``resume_adapter/``. The bf16 fold loses part of the delta, so merged weights cannot resume a run."""
 
-import copy
 import json
 import os
 import tempfile
@@ -42,6 +41,7 @@ from tests.common.base_save import BaseTrainerSave
 from tests.common.checkpoint_io import load_context, mark_resume_adapter, save_context
 from tests.common.ep_stubs import StubEPLayerBase
 from tests.common.parallelism import make_parallelism_config
+from tests.common.weight_sync import merged_by_peft
 
 BASE = "org/base-model"
 _EP = make_parallelism_config(world_size=8, gpus_per_node=8, ep_size=8, use_grouped_gemm=True)
@@ -440,12 +440,16 @@ def _trained_bf16_peft_model(**kwargs) -> PeftModel:
 
 
 def _merged_save(model: PeftModel, out_dir) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    expected = copy.deepcopy(model).merge_and_unload().state_dict()
+    expected = {
+        name.removeprefix("base_model.model.").replace(".base_layer", ""): value
+        for name, value in merged_by_peft(model).items()
+        if ".lora_" not in name
+    }
     saving_mod.save_ep_gathered_checkpoint(_save_context(model), str(out_dir))
     return load_full_state_dict(str(out_dir)), expected
 
 
-def test_the_merged_save_writes_the_peft_merge_and_no_weight_of_the_run(tmp_path):
+def test_the_merged_save_writes_the_rounded_peft_merge_and_no_weight_of_the_run(tmp_path):
     """Folded out of place, so no parameter of the run moves and a resume reproduces it."""
     model = _trained_bf16_peft_model()
     before = {name: param.detach().clone() for name, param in model.named_parameters()}

@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""The weight sync folds each LoRA layer out of place into exactly what PEFT's merge would write.
+"""The weight sync folds each LoRA layer out of place at fp32, with DoRA scaled as training scales it, rounded so a small
+update survives, and into the same weights on every rank layout.
 The frozen base is never written; a layer the fold cannot reproduce, a target the dense push skips, or a LoRA on a tied
 embedding pair is refused."""
 
@@ -9,11 +10,13 @@ import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from peft.tuners.lora.layer import LoraLayer
+from peft.utils import get_peft_model_state_dict
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.tensor import Shard, distribute_tensor
 from transformers import CLIPConfig, CLIPModel, Wav2Vec2Config, Wav2Vec2Model
 
+from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
 from halo.distributed.lora_fold import lora_folded_data
 from halo.models.peft_adapters import (
     adapted_tied_embeddings,
@@ -23,9 +26,19 @@ from halo.models.peft_adapters import (
 )
 from halo.trainers.grpo.rollout.weight_push import gather_and_send_weights, reject_unsyncable_model
 from tests.common.adapters import adapter_param_items, randomize_adapters
+from tests.common.cp_model import one_rank_cp
 from tests.common.ep_stubs import ReadyGatherMixin, StubEPLayerBase
 from tests.common.gloo import run_gloo_ranks
-from tests.common.weight_sync import RecordingSender, as_pushed, local_parameters, merged_by_peft, moved_parameters
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.weight_sync import (
+    RecordingSender,
+    as_pushed,
+    local_parameters,
+    merged_by_peft,
+    merged_by_peft_at_fp32,
+    moved_parameters,
+    pushed_values,
+)
 
 _DIM = 16
 _VOCAB = 32
@@ -77,18 +90,18 @@ class _SharedWeightNet(nn.Module):
 class _Experts(nn.Module):
     """A 3-D expert bank, the parameter shape ``target_parameters`` wraps."""
 
-    def __init__(self):
+    def __init__(self, experts: int):
         super().__init__()
-        self.gate_up_proj = nn.Parameter(torch.randn(4, _DIM, 2 * _DIM))
+        self.gate_up_proj = nn.Parameter(torch.randn(experts, _DIM, 2 * _DIM))
 
     def forward(self, x):  # pragma: no cover - never called
         return x
 
 
 class _MoeNet(nn.Module):
-    def __init__(self):
+    def __init__(self, experts: int = 4):
         super().__init__()
-        self.experts = _Experts()
+        self.experts = _Experts(experts)
 
     def forward(self, x):  # pragma: no cover - never called
         return x
@@ -136,12 +149,16 @@ _CASES = {
     "shared_weight_second_owner": (_SharedWeightNet, {"target_modules": ["twin"]}),
     "two_adapters": (_Net, {"target_modules": ["proj", "embed_tokens"]}),
     "param_wrapper": (_MoeNet, {"target_modules": [], "target_parameters": ["experts.gate_up_proj"]}),
+    # PEFT's delta for this one has no leading dimension.
+    "param_wrapper_of_one": (
+        lambda: _MoeNet(experts=1),
+        {"target_modules": [], "target_parameters": ["experts.gate_up_proj"]},
+    ),
 }
 _SECOND_ADAPTER = {"two_adapters"}
 
 
-# (base, adapter) dtypes: the trainers' bf16 and fp32 alignments, and PEFT's default fp32 adapters on
-# a bf16 base, where Embedding's merge rounds the delta first and the other layers add it unrounded.
+# (base, adapter) dtypes: the trainers' bf16 and fp32 alignments, and PEFT's default fp32 adapters on a bf16 base.
 _DTYPES = {
     "bf16": (torch.bfloat16, torch.bfloat16),
     "fp32": (torch.float32, torch.float32),
@@ -175,26 +192,26 @@ def _lora_model(case: str, dtypes: tuple[torch.dtype, torch.dtype]) -> nn.Module
 )
 def test_lora_folded_is_peft_merge_bit_for_bit(case, dtypes):
     model = _lora_model(case, _DTYPES[dtypes])
-    expected = merged_by_peft(model)
+    expected = merged_by_peft_at_fp32(model)
     before = local_parameters(model)
     identities = {name: id(param) for name, param in model.named_parameters()}
 
     targets = lora_fold_targets(model)
     folded = {
-        name: lora_folded(param, targets[id(param)])
+        name: lora_folded(param, targets[id(param)].layers)
         for name, param in model.named_parameters()
         if id(param) in targets
     }
 
     assert folded, "premise: the case has a tensor to fold"
-    moved_by_merge = {name for name in expected if not torch.equal(expected[name], before[name])}
+    moved_by_merge = {name for name in expected if not torch.equal(expected[name], before[name].float())}
     assert moved_by_merge == set(folded), "the fold targets are not the tensors PEFT's merge rewrites"
     wrong = sorted(name for name, value in folded.items() if not torch.equal(value, expected[name]))
     assert not wrong, f"folded out of place differently from PEFT's merge: {wrong}"
     assert not moved_parameters(before, local_parameters(model)), "the fold wrote the model's own weights"
     swapped = sorted(name for name, param in model.named_parameters() if id(param) != identities[name])
     assert not swapped, f"the fold left another parameter in place of {swapped}"
-    leaked = sorted(key for layers in targets.values() for layer in layers for key in layer._caches)
+    leaked = sorted(key for fold in targets.values() for layer in fold.layers for key in layer._caches)
     assert not leaked, f"the fold left variant caches behind: {leaked}"
 
 
@@ -216,7 +233,7 @@ def test_a_variant_beside_another_active_adapter_is_refused(target, first, secon
     model.base_model.set_adapter(["default", "second"])
     randomize_adapters(model, std=0.1)
     layer = model.get_submodule(f"base_model.model.{target}")
-    expected = merged_by_peft(model)[f"base_model.model.{target}.base_layer.weight"]
+    expected = merged_by_peft_at_fp32(model)[f"base_model.model.{target}.base_layer.weight"]
     assert not torch.equal(lora_folded(layer.get_base_layer().weight, [layer]), expected), (
         "premise: the fold differs from PEFT's merge here"
     )
@@ -247,7 +264,7 @@ def test_a_dora_fold_beside_a_merged_dora_adapter_leaves_the_unmerge_its_cached_
     unmerged.unmerge_adapter()
     weight = layer.get_base_layer().weight
 
-    lora_folded(weight, lora_fold_targets(model)[id(weight)])
+    lora_folded(weight, lora_fold_targets(model)[id(weight)].layers)
 
     assert layer._caches.keys() == cached.keys()
     changed = [key for key in cached if not torch.equal(layer._caches[key], cached[key])]
@@ -334,7 +351,7 @@ def test_a_weight_two_modules_share_folds_both_owners_deltas():
     assert shared is base.twin.base_layer.weight, "premise: the projections share one weight"
 
     targets = lora_fold_targets(model)
-    folded = lora_folded(shared, targets[id(shared)])
+    folded = lora_folded(shared, targets[id(shared)].layers)
 
     deltas = [base.proj.get_delta_weight("default"), base.twin.get_delta_weight("default")]
     assert all(delta.abs().max() > 0 for delta in deltas), "premise: both adapters move the weight"
@@ -421,8 +438,9 @@ class _Attention(nn.Module):
         (_Net, {"target_modules": ["proj"], "trainable_token_indices": {"embed_tokens": [0, 1]}}),
         (_Net, {"target_modules": ["proj"], "alora_invocation_tokens": [1]}),
         (lambda: _Net(conv_groups=2), {"target_modules": ["conv"]}),
+        (_Net, {"target_modules": ["lm_head"], "lora_bias": True}),
     ],
-    ids=["multihead_attention", "trainable_tokens", "alora_variant", "grouped_conv"],
+    ids=["multihead_attention", "trainable_tokens", "alora_variant", "grouped_conv", "lora_bias_without_a_bias"],
 )
 def test_a_layer_the_fold_cannot_reproduce_is_refused_at_construction(build, config):
     """The fold has no formula for these, so construction refuses them before their base is pushed unfolded."""
@@ -440,21 +458,102 @@ def test_a_peft_target_the_dense_push_skips_is_refused():
         gather_and_send_weights(model, RecordingSender())
 
 
-class _PatchEmbed(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.proj = _patch_embed()
+def test_a_fold_is_named_as_the_saved_adapter_spells_it():
+    """The export reads the name off the adapter file, so a wrapper level kept here would round the two apart."""
+    model = _lora_model("two_adapters", _DTYPES["bf16"])
+    saved = {
+        key.removeprefix("base_model.model.").partition(".lora_")[0]
+        for key in get_peft_model_state_dict(model)
+        if ".lora_" in key
+    }
+    assert {fold.name for fold in lora_fold_targets(model).values()} == {f"{module}.weight" for module in saved}
 
-    def forward(self, x):  # pragma: no cover - never called
-        return x
+
+def test_a_wrapped_parameters_fold_is_named_after_it():
+    """Two wrapped parameters of one module would otherwise draw the same noise."""
+    model = _lora_model("param_wrapper", _DTYPES["bf16"])
+    assert [fold.name for fold in lora_fold_targets(model).values()] == ["experts.gate_up_proj"]
 
 
-def _fold_sharded_conv(rank: int, use_dora: bool) -> None:
+def test_a_context_parallel_run_names_its_folds_as_any_other():
+    """The wrapper adds a level over the head too, which a name kept with it would round apart from the export."""
+
+    def names(wrap) -> set[str]:
+        model = tiny_family_model(TINY_MOE_FAMILIES["qwen3_moe"])
+        model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
+        model = get_peft_model(wrap(model), LoraConfig(r=4, target_modules=["q_proj", "embed_tokens", "lm_head"]))
+        return {fold.name for fold in lora_fold_targets(model).values()}
+
+    assert "lm_head.weight" in names(lambda model: model), "premise: the head folds"
+    assert names(one_rank_cp) == names(lambda model: model)
+
+
+@pytest.mark.parametrize("target", ["proj", "embed_tokens", "conv3d"])
+def test_an_untrained_dora_adapter_pushes_the_frozen_base(target):
+    """Its magnitude is the base's bf16 norm: divided by an fp32 norm, every row would be served rescaled."""
+    torch.manual_seed(0)
+    config = LoraConfig(r=4, lora_alpha=8, target_modules=[target], use_dora=True)
+    model = get_peft_model(_Net().to(torch.bfloat16), config, autocast_adapter_dtype=False)
+    base = model.get_submodule(f"base_model.model.{target}").get_base_layer().weight
+
+    assert torch.equal(pushed_values(model)[f"{target}.weight"], base)
+
+
+def test_a_gather_that_fails_leaves_the_adapter_in_place():
+    model = _lora_model("linear_dora", _DTYPES["bf16"])
+    layer = model.get_submodule("base_model.model.proj")
+    held = {name: id(param) for name, param in model.named_parameters()}
+    for reads in range(1, 5):  # the base, A, B and the magnitude
+        left = iter(range(reads - 1))
+
+        def whole(tensor, left=left):
+            if next(left, None) is None:
+                raise RuntimeError("lost peer")
+            return tensor
+
+        with pytest.raises(RuntimeError, match="lost peer"):
+            lora_folded(layer.get_base_layer().weight, [layer], whole=whole)
+        assert {name: id(param) for name, param in model.named_parameters()} == held, f"after {reads} reads"
+
+
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_a_fold_is_computed_at_fp32(case):
+    """A bf16 sum has already lost what the rounding would keep."""
+    model = _lora_model(case, _DTYPES["bf16"])
+    folds = lora_fold_targets(model)
+    folded = [lora_folded(param, folds[id(param)].layers) for param in model.parameters() if id(param) in folds]
+    assert folded and {tensor.dtype for tensor in folded} == {torch.float32}
+
+
+def test_an_update_far_below_half_a_step_reaches_the_pushed_weights():
+    """At a tenth of a bf16 step, rounding to the nearest would push the frozen base."""
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(512, 512, bias=False)).to(torch.bfloat16)
+    nn.init.uniform_(net[0].weight, 1.0, 1.9)  # one binade, whose step is 2**-7
+    model = get_peft_model(net, LoraConfig(r=1, lora_alpha=1, target_modules=["0"]))
+    layer = model.get_submodule("base_model.model.0")
+    for half in (layer.lora_A, layer.lora_B):
+        nn.init.constant_(half["default"].weight, (0.1 * 2**-7) ** 0.5)
+    base, delta = net[0].weight.detach().float(), layer.get_delta_weight("default").float()
+    assert torch.equal((base + delta).to(torch.bfloat16).float(), base), "premise: the nearest value is the base"
+
+    moved = pushed_values(model)["0.weight"].float() - base
+
+    arrived = float((moved * delta).sum() / delta.square().sum())
+    assert abs(arrived - 1) < 0.03, f"{arrived:.1%} of the update arrived"
+    assert set(moved.unique().tolist()) == {0.0, 2**-7}, "a weight moved by other than one step"
+
+
+_SHARDED_TARGETS = ("proj", "embed_tokens", "conv", "conv3d")
+
+
+def _fold_sharded(rank: int, targeted: tuple[str, ...], lora: dict) -> None:
     """Base and adapters sharded on dim 0 across two ranks, as FSDP2 holds them."""
     torch.manual_seed(0)
-    model = get_peft_model(_PatchEmbed(), LoraConfig(r=4, lora_alpha=8, target_modules=["proj"], use_dora=use_dora))
+    config = LoraConfig(r=4, lora_alpha=8, target_modules=list(targeted), **lora)
+    model = get_peft_model(_Net().to(torch.bfloat16), config)
     randomize_adapters(model, std=0.1)
-    expected = merged_by_peft(copy.deepcopy(model))
+    expected = merged_by_peft(model)
     mesh = init_device_mesh("cpu", (2,))
     for module in model.modules():
         for key, param in list(module._parameters.items()):
@@ -464,17 +563,22 @@ def _fold_sharded_conv(rank: int, use_dora: bool) -> None:
                 distribute_tensor(param.data, mesh, [Shard(0)]), requires_grad=param.requires_grad
             )
     targets = lora_fold_targets(model)
-    for name, param in model.named_parameters():
-        if id(param) in targets:
-            folded = lora_folded_data(param, targets)
-            assert isinstance(folded, DTensor), "the fold must stay sharded like its base"
-            assert torch.equal(folded.full_tensor(), expected[name]), f"rank {rank}: {name} differs from PEFT's merge"
+    folded = {
+        name: lora_folded_data(param, targets) for name, param in model.named_parameters() if id(param) in targets
+    }
+    assert len(folded) == len(targeted) + bool(lora.get("lora_bias")), "premise: every target folds"
+    for name, value in folded.items():
+        assert torch.equal(value, expected[name]), f"rank {rank}: {name} differs from the unsharded merge"
 
 
-@pytest.mark.parametrize("use_dora", [False, True], ids=["lora", "dora"])
-def test_a_sharded_conv_adapter_folds_to_peft_merge(use_dora):
-    """A DTensor convolution convolves each rank's shard of the rank dimension, so the fold gathers the adapter first."""
-    run_gloo_ranks(_fold_sharded_conv, 2, use_dora)
+@pytest.mark.parametrize(
+    ("targeted", "lora"),
+    [(_SHARDED_TARGETS, {}), (_SHARDED_TARGETS, {"use_dora": True}), (("proj",), {"lora_bias": True})],
+    ids=["lora", "dora", "lora_bias"],
+)
+def test_a_sharded_adapter_folds_to_the_unsharded_merge(targeted, lora):
+    """A delta contracted or convolved shard by shard sums in another order, and lands some weights one step apart."""
+    run_gloo_ranks(_fold_sharded, 2, targeted, lora)
 
 
 if __name__ == "__main__":

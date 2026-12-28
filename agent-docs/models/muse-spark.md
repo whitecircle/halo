@@ -125,7 +125,7 @@ The bf16 recipe's 1,020 to 1,030 tokens/s per GPU is not a baseline for this rat
 - You need `use_peft: true` and `expert_parallel_size` ≥ 2, as with every frozen release. By the table above, this release needs 4 or more on B300-class memory. Anything the bf16 release refuses is still refused ([What is refused](#what-is-refused)).
 - An attention adapter resumes a Halo run and merges into the NVFP4 release with `merge_peft_adapters.py --streaming`. The attention deltas are folded in, while the packed experts, their scales, `config.json` with its `quantization_config` and `hf_quant_config.json` pass through unchanged. The merged directory loads again under `frozen_quantized_experts`. The merge reads the base the adapter names, so it folds into the NVFP4 release, not the bf16 one.
 
-On the EP4 run's adapter, the streaming merge's plan over the release folds 310 attention tensors, all stored bf16, and touches no packed tensor. Recomputing three of the folded tensors from the adapter file as W + (alpha/r)·B·A reproduces them bit for bit.
+On the EP4 run's adapter, the streaming merge's plan over the release folds 310 attention tensors, all stored bf16, and touches no packed tensor.
 
 `tests/common/muse_spark_release.py` writes a tiny checkpoint in this layout with ModelOpt's max-calibration arithmetic. It has bf16 first and last layers and globals that are not powers of two, in shards or in one unindexed file. The CPU tier runs the frozen path on it, covering the EP layer against stock `MuseSparkMoE` on the decoded weights (grouped and loop paths, output and input gradient), each rank's slice, the refusals and the merge. These GPU tests ran on two B300s, one run each:
 

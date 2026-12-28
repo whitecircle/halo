@@ -9,16 +9,20 @@ from unittest.mock import patch
 
 import torch
 from accelerate.utils import is_peft_model
+from peft import inject_adapter_in_model
 from peft.tuners.lora import LoraLayer
 from torch import nn
 from torch.distributed.tensor import DTensor
 from transformers import CONFIG_MAPPING, PretrainedConfig
 
+from halo.checkpoint.writing import cast_to_save_dtype
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.env import env_int, env_str
+from halo.models.peft_adapters import lora_fold_targets
+from halo.optimizers.stochastic_rounding import round_by_position
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import DeferredRankFailure
 from halo.runtime.dtensor import materialize_dtensor, to_local
@@ -229,27 +233,89 @@ def moved_parameters(before: dict[str, torch.Tensor], after: dict[str, torch.Ten
     return [name for name, value in before.items() if not torch.equal(value, after[name])]
 
 
+def _trained_dora_scale(layer: LoraLayer, adapter: str) -> torch.Tensor:
+    """Magnitude over norm in the live dtypes, by the calls PEFT's DoRA forward makes, shaped to scale the weight."""
+    dora, weight = layer.lora_magnitude_vector[adapter], layer.get_base_layer().weight
+    embedding = adapter in layer.lora_embedding_A
+    if embedding:
+        delta = dora.get_lora_weight(layer.lora_embedding_A[adapter].T, layer.lora_embedding_B[adapter].T)
+    else:
+        delta = dora.get_lora_weight(layer.lora_A[adapter], layer.lora_B[adapter])
+    delta = delta if embedding else delta.reshape(weight.shape)
+    scale = dora.weight / dora.get_weight_norm(weight.to(delta.dtype), delta, layer.scaling[adapter])
+    return scale.view(1, -1) if embedding else scale.view(-1, *[1] * (weight.dim() - 1))
+
+
+@torch.no_grad()
+def merged_by_peft_at_fp32(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Every parameter of an unsharded fp32 copy after each LoRA layer's own in-place merge: the oracle a fold is held to
+    bit for bit. A DoRA layer whose adapter trains below fp32 is scaled as its forward scales it instead, which a merge
+    at fp32 does not reproduce."""
+    merged = copy.deepcopy(model).float()
+    scaled = {}
+    for name, module in model.named_modules():
+        for adapter in getattr(module, "lora_variant", {}):
+            if module.lora_magnitude_vector[adapter].weight.dtype != torch.float32:
+                peer = merged.get_submodule(name)
+                whole = peer.get_base_layer().weight + peer.get_delta_weight(adapter)
+                scaled[f"{name}.base_layer.weight"] = _trained_dora_scale(module, adapter) * whole
+    for module in merged.modules():
+        if isinstance(module, LoraLayer):
+            module.merge()
+    return {name: param.detach().clone() for name, param in merged.named_parameters()} | scaled
+
+
 def merged_by_peft(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Every parameter of an unsharded copy after PEFT's own in-place ``merge_adapter``: the oracle a fold is held to
-    bit for bit."""
-    merged = copy.deepcopy(model)
-    merged.merge_adapter()
-    return {name: param.detach().clone() for name, param in merged.named_parameters()}
+    """:func:`merged_by_peft_at_fp32` as a push or a merged save holds it: each LoRA target rounded by position into its
+    live dtype, every other parameter as it is."""
+    merged, folds = merged_by_peft_at_fp32(model), lora_fold_targets(model)
+    return {
+        name: round_by_position(merged[name], param.dtype, folds[id(param)].name)
+        if id(param) in folds
+        else param.detach().clone()
+        for name, param in model.named_parameters()
+    }
+
+
+def injected_lora_fold(
+    model: nn.Module, lora_config, adapters: dict[str, torch.Tensor], prefix: str
+) -> dict[str, torch.Tensor]:
+    """What a save folding ``adapters`` into ``model`` writes per LoRA target of the backbone: :func:`merged_by_peft` at
+    the save dtype, on the host. ``adapters`` are keyed by the SentenceTransformer's names under ``prefix``; the result
+    by the backbone's own."""
+    device = next(model.parameters()).device
+    inject_adapter_in_model(copy.deepcopy(lora_config), model)
+    # Assigned, so each keeps the dtype the run held it in.
+    loaded = model.load_state_dict(
+        {key[len(prefix) :]: value.to(device) for key, value in adapters.items()}, strict=False, assign=True
+    )
+    if loaded.unexpected_keys:
+        raise AssertionError(f"the oracle does not take every adapter tensor: {loaded.unexpected_keys[:3]}")
+    return {
+        name.replace(".base_layer", ""): cast_to_save_dtype(value.cpu())
+        for name, value in merged_by_peft(model).items()
+        if name.endswith(".base_layer.weight")
+    }
 
 
 def lora_bases_and_merges(model: nn.Module) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    """Per PEFT-LoRA'd weight: the frozen base, and base + delta as PEFT adds it (``w += delta`` in its dtype).
-    Collective on DTensor shards."""
+    """Per PEFT-LoRA'd weight: the frozen base, and base + ``B @ A * scaling`` at fp32 on whole tensors, rounded by
+    position. Collective on DTensor shards."""
     reshard_fsdp2_modules(model)
-    bases, merges = {}, {}
+    bases, merges, folds = {}, {}, lora_fold_targets(model)
     for name, module in model.named_modules():
         if not isinstance(module, LoraLayer):
             continue
         key = f"{name}.base_layer.weight"
-        bases[key] = materialize_dtensor(module.get_base_layer().weight.data).clone()
-        merges[key] = bases[key].clone()
+        weight = module.get_base_layer().weight
+        bases[key] = materialize_dtensor(weight.data).clone()
+        merged = bases[key].to(torch.float32, copy=True)
         for adapter in module.active_adapters:
-            merges[key] += materialize_dtensor(module.get_delta_weight(adapter))
+            lora_a, lora_b = (
+                materialize_dtensor(half[adapter].weight.data) for half in (module.lora_A, module.lora_B)
+            )
+            merged += lora_b.float() @ lora_a.float() * module.scaling[adapter]
+        merges[key] = round_by_position(merged, weight.dtype, folds[id(weight)].name)
     return bases, merges
 
 
