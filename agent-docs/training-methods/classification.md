@@ -80,6 +80,7 @@ The tests are `pytest tests/cpu/trainers tests/cpu/config -m cpu` on CPU and `te
 Failure signatures:
 
 - `metric_for_best_model: auc_roc` raises if `compute_auc_roc` is off, or if an eval slice has no samples of one class and the metric is undefined there. Use `accuracy`, `f1` or `mcc` to rank instead.
+- Under `compute_per_class_metrics`, a class with no eval rows logs 0 for its precision, recall and F1, so its metrics can't be used to pick the best checkpoint.
 - `max_length` truncates documents and does not drop them, so they are silently shortened. Raise it if the label depends
   on the tail.
 
