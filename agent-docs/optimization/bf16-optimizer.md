@@ -27,7 +27,7 @@ The kernel computes both EMAs and the weight update in fp32, rounding only on st
 
 SR seeds do not come from a generator. `sr_seed_pair` (`halo/optimizers/stochastic_rounding.py`) hashes the parameter's optimizer step (`state["step"]`) and its name under a per-optimizer key. The name comes from the `param_names` each group carries, so the optimizer refuses groups built without them. Replicas that hold the same parameter and receive the same averaged gradient therefore round it identically and stay bit-for-bit in sync, including HSDP `dp_replicate` groups, DDP, EP replica groups and expert-TP partners. This holds even when the ranks' optimizers hold different parameter lists, as GPT-OSS keeps an expert's `down_proj_bias` on expert-TP rank 0 only.
 
-A resumed run restores `step` along with the optimizer state, so it rounds exactly as the uninterrupted run would have. No generator state needs to be checkpointed, and the zero-LR step torch runs to materialize state before a restore consumes nothing. Each element's noise is keyed by its offset in the rank's local shard, so it reproduces within one sharding layout, which an optimizer-shard resume must keep, but not across layouts.
+A resumed run restores `step` along with the optimizer state, so it rounds exactly as the uninterrupted run would have. No generator state needs to be checkpointed, and the zero-LR step torch runs to materialize state before a restore consumes nothing. Each element's noise is keyed by its offset in the rank's local shard, so it reproduces within one sharding layout, which an optimizer-shard resume must keep, but not across layouts. A LoRA merge keys its noise by the position in the whole tensor instead ([PEFT → Rounding a merge](peft.md#rounding-a-merge)).
 
 ## Fused launch
 

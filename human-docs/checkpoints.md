@@ -115,10 +115,7 @@ pinned engine reads that family's layout:
   that the export doesn't have.
 - **Qwen4-35B-A3B** is only served from this repo's images. Each image serves the composite release,
   so you need to run `reattach-vision-tower` on a text export first
-  ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). `merge-peft-adapters`
-  merges a LoRA adapter at a higher precision than the push to the rollout server, so on Qwen4 the
-  merged export's served log-probs are about 0.06 nats per token off from that server's
-  ([details](../agent-docs/optimization/peft.md#weight-sync-to-the-rollout-server-in-online-rl) ↗).
+  ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗).
 - **Adapters only.** An Inkling 2 run over the packed release saves adapters and has no gathered
   export, so use `export-engine-adapter` to write the saved adapter (attention, or attention and
   experts) as the directory vLLM's Inkling 2 image loads by path over the release

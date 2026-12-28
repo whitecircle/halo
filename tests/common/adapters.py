@@ -4,7 +4,6 @@ production path. Modes: ``lora`` (attention PEFT), ``qlora`` (LoRA on a 4-bit ba
 
 from __future__ import annotations
 
-import copy
 import glob
 import json
 import os
@@ -16,7 +15,7 @@ import torch
 from accelerate.utils import extract_model_from_parallel
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
-from peft import PeftModel, inject_adapter_in_model
+from peft import PeftModel
 from peft.tuners.lora import LoraLayer
 from safetensors.torch import load_file
 from torch.distributed.tensor import DTensor
@@ -26,7 +25,6 @@ from trl import get_quantization_config
 from halo.checkpoint.adapters import has_adapter_weight_file
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE, ADAPTER_SAFETENSORS_FILE, SAFETENSORS_INDEX_FILE
 from halo.checkpoint.reading import read_checkpoint_index
-from halo.checkpoint.writing import cast_to_save_dtype
 from halo.configs.script_arguments import ModelArguments
 from halo.distributed.expert_parallel.moe_layer.expert_lora import gather_expert_lora_adapters
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -471,28 +469,3 @@ def merged_lora_targets(model: torch.nn.Module) -> dict[str, torch.Tensor]:
             for key, value in module.get_base_layer().named_parameters():
                 merged[f"{name}.{key}"] = value.detach()
     return merged
-
-
-def injected_lora_merge(
-    model: torch.nn.Module, lora_config, adapters: dict[str, torch.Tensor]
-) -> dict[str, torch.Tensor]:
-    """:func:`merged_lora_targets` with ``lora_config`` injected and ``adapters`` loaded: the oracle for a save that
-    folds them."""
-    inject_adapter_in_model(copy.deepcopy(lora_config), model)
-    loaded = model.load_state_dict(adapters, strict=False)
-    if loaded.unexpected_keys:
-        raise AssertionError(f"the oracle does not take every adapter tensor: {loaded.unexpected_keys[:3]}")
-    return merged_lora_targets(model)
-
-
-def injected_lora_fold(
-    model: torch.nn.Module, lora_config, adapters: dict[str, torch.Tensor], prefix: str
-) -> dict[str, torch.Tensor]:
-    """What a save folding ``adapters`` writes per LoRA target of the backbone: its merge at the save dtype, on the
-    host. ``adapters`` are keyed by the SentenceTransformer's names under ``prefix``; the result by the backbone's
-    own."""
-    device = next(model.parameters()).device
-    merged = injected_lora_merge(
-        model, lora_config, {key[len(prefix) :]: value.to(device) for key, value in adapters.items()}
-    )
-    return {key: cast_to_save_dtype(value.cpu()) for key, value in merged.items() if key.endswith(".weight")}

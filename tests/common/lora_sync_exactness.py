@@ -60,13 +60,12 @@ PUSHES = 4
 CONTROL_STEPS = 3
 # Large enough that each step moves lora_B by far more than a bf16 rounding step of the base.
 LEARNING_RATE = 5e-3
-# The out-of-place fold's allowance, in sizes of the largest folded tensor: its shard copy and a full delta. Measured:
-# each fold at 1.5 sizes, and held bytes never move; keeping every folded tensor adds the whole LoRA'd shard (1.1-1.5
-# MiB).
-FOLD_PEAK_BOUND = 2
+# The out-of-place fold's allowance, in sizes of the largest folded tensor. A plain fold takes 3 on a GPU (the gathered
+# base and the fp32 delta), and the rounding of a tensor under one tile 7 (CPU profiler).
+FOLD_PEAK_BOUND = 8
 # Rows whose release dims leave one layer holding nearly every LoRA'd byte (GLM-5 Next's single DSA layer carries a 48 MiB
-# q_b_proj), so the LoRA'd shard stays under the bound and the memory check discriminates nothing. Three DSA layers
-# put the shard over it.
+# q_b_proj), so a walk that kept every merged tensor would grow by less than the one the retention check allows. Three
+# DSA layers put it over.
 PREMISE_OVERRIDES = {"glm5_next": {"layer_types": ["linear_attention", *["indexed_attention"] * 3]}}
 # The same sequence on every rank, so an EP forward's dispatch collectives stay aligned.
 PROBE_TEXT = "The capital of France is Paris. " * 8
@@ -422,7 +421,7 @@ def run_lora_sync_exactness(ctx, *, family: str, mode: str, adapters: str) -> di
     params = dict(unwrapped.named_parameters())
     largest_fold = max(params[name].numel() * params[name].element_size() for name in lora_bases)
     out_of_place = max(state["peaks"]["out_of_place"][1:])
-    lora_local = sum(state["start"][name].numel() * state["start"][name].element_size() for name in lora_bases)
+    lora_whole = sum(params[name].numel() * params[name].element_size() for name in lora_bases)
     starts = [start for start, _ in state["folds"]]
     checks["folds_recorded"] = world_all(len(state["folds"]) == len(lora_fold_targets(unwrapped)), ctx.device)
     checks["each_fold_within_bound"] = world_all(
@@ -431,8 +430,8 @@ def run_lora_sync_exactness(ctx, *, family: str, mode: str, adapters: str) -> di
     checks["folds_keep_nothing_across_tensors"] = world_all(
         bool(starts) and max(starts) - min(starts) <= largest_fold, ctx.device
     )
-    # Premise: a copy of the whole LoRA'd shard would exceed the bound on this row.
-    checks["memory_bound_discriminates"] = world_all(lora_local > FOLD_PEAK_BOUND * largest_fold, ctx.device)
+    # Premise: every merged tensor kept would grow the starts by all but the last, past the one allowed.
+    checks["retention_check_discriminates"] = lora_whole > 2 * largest_fold
     log_all(f"  step-sync peaks: out of place {state['peaks']['out_of_place']}, in place {state['peaks']['in_place']}")
     extra = torch.tensor(float(out_of_place - max(state["peaks"]["in_place"])), device=ctx.device)
     dist.all_reduce(extra, op=dist.ReduceOp.MAX)
@@ -449,7 +448,7 @@ def run_lora_sync_exactness(ctx, *, family: str, mode: str, adapters: str) -> di
         "sync_peak_in_place_mib_rank0": max(state["peaks"]["in_place"]) / mib,
         "sync_peak_extra_mib_worst_rank": extra.item() / mib,
         "largest_folded_tensor_mib": largest_fold / mib,
-        "lora_base_local_mib_rank0": lora_local / mib,
+        "lora_base_whole_mib": lora_whole / mib,
         "fold_start_spread_kib_rank0": (max(starts) - min(starts)) / 1024 if starts else -1.0,
         "fold_peak_over_largest_max_rank0": max((peak for _, peak in state["folds"]), default=-1) / largest_fold,
     }
@@ -457,8 +456,8 @@ def run_lora_sync_exactness(ctx, *, family: str, mode: str, adapters: str) -> di
     log(
         f"  step-sync peak over allocated: out of place {metrics['sync_peak_out_of_place_mib_rank0']:.3f} MiB, "
         f"in place {metrics['sync_peak_in_place_mib_rank0']:.3f} MiB (bound {FOLD_PEAK_BOUND} x "
-        f"{metrics['largest_folded_tensor_mib']:.3f} MiB; the LoRA'd base shard is "
-        f"{metrics['lora_base_local_mib_rank0']:.3f} MiB)"
+        f"{metrics['largest_folded_tensor_mib']:.3f} MiB; the LoRA'd base is "
+        f"{metrics['lora_base_whole_mib']:.3f} MiB)"
     )
 
     # Rank-local reads only from here: the pushes are on rank 0.

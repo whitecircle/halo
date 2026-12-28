@@ -7,6 +7,7 @@ import contextlib
 import itertools
 import logging
 import os
+import warnings
 from collections import ChainMap
 from collections.abc import Callable
 from functools import partial
@@ -15,6 +16,7 @@ from typing import NamedTuple
 import torch
 from accelerate.utils import has_offloaded_params, named_module_tensors
 from peft import LoraConfig, PeftConfig, PeftModel
+from peft.tuners.tuners_utils import onload_layer
 from peft.utils import get_peft_model_state_dict
 from transformers import PreTrainedModel
 
@@ -58,8 +60,15 @@ from halo.models.introspection.module_tree import embedding_module
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.introspection.unwrapping import PEFT_BASE_MODEL_PREFIX
 from halo.models.moe.family_specs import inkling2_pre_524_adapter_reason
-from halo.models.peft_adapters import adapted_tied_embeddings, adapter_base_module
+from halo.models.peft_adapters import (
+    adapted_tied_embeddings,
+    adapter_base_module,
+    lora_folded,
+    named_foldable_lora,
+    named_folded_params,
+)
 from halo.models.peft_targets import lora_target_paths
+from halo.optimizers.stochastic_rounding import round_by_position
 
 logger = logging.getLogger(__name__)
 
@@ -251,10 +260,14 @@ def _load_adapter(model: PreTrainedModel, adapter_dir: str, log) -> PeftModel:
                 if holder is None:
                     targets[key].copy_(saved[key])
                     continue
-                # PEFT's merge onloads the tensor from its hook's map, which may read it from a safetensors file.
+                # The merge onloads the tensor from its hook's map, which may read it from a safetensors file.
                 module, name = holder
                 hook = module._hf_hook
                 hook.weights_map = ChainMap({name: saved[key].to(held[key])}, hook.weights_map)
+    for key, tensor in saved.items():
+        if "lora_magnitude_vector" in key:
+            # PEFT's load upcasts it, and the fold takes DoRA's norm in the magnitude's dtype.
+            targets[key].data = targets[key].data.to(tensor.dtype)
     return peft_model
 
 
@@ -315,6 +328,17 @@ def _untie_adapted_embeddings(model: PeftModel, log) -> None:
         f"({', '.join(adapted)}), so training computed the two with different weights: writing the merged "
         f"model untied (tie_word_embeddings: false), with the input embedding and output head as separate tensors."
     )
+
+
+def _merge_lora_layers(model: PeftModel) -> None:
+    """Fold each LoRA layer into its base in place, rounded by position, and mark it merged. PEFT's merge rounds to the
+    nearest, which at bf16 drops an update below half a step. A tuner layer the fold does not reproduce is left to it."""
+    for path, layer in list(named_foldable_lora(model)):
+        with onload_layer(layer):
+            for name, param in named_folded_params(path, layer):
+                # In place, as PEFT merges: an offload map may hold this tensor too.
+                param.data.copy_(round_by_position(lora_folded(param, [layer]), param.dtype, name))
+        layer.merged_adapters.extend(layer.active_adapters)
 
 
 def adapter_input_gates(adapter_dir: str, output_dir: str) -> PeftConfig:
@@ -386,7 +410,10 @@ def merge_adapter_into_base(
         adapter_dir, base.model, adapter_processor=adapter_processor, base_processor=base_processor, log=log
     )
     _untie_adapted_embeddings(peft_model, log)
-    merged_model = peft_model.merge_and_unload()
+    _merge_lora_layers(peft_model)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All adapters are already merged")
+        merged_model = peft_model.merge_and_unload()
 
     for action in apply_training_sidecars(merged_model, adapter_dir):
         log(action)

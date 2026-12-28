@@ -84,6 +84,7 @@ from halo.models.moe.family_specs import (
     moe_model_types,
 )
 from halo.models.peft_adapters import lora_folded
+from halo.optimizers.stochastic_rounding import round_by_position
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ class _StoredTensor(NamedTuple):
 
 @dataclass
 class _LinearAdapter:
-    """One module's saved tensors, at fp32 as PEFT's autocast loads them."""
+    """One module's saved tensors: at fp32 as PEFT's autocast loads them, the magnitude at its saved dtype."""
 
     a: torch.Tensor | None = None
     b: torch.Tensor | None = None
@@ -208,8 +209,8 @@ def _linear_scalars(config: dict, module: str) -> tuple[float, bool, bool]:
 
 
 def _lora_layer(config: dict, module: str, adapter: _LinearAdapter, weight: torch.Tensor, bias) -> LoraLinear:
-    """PEFT's own tuner layer over a shell holding ``weight``, loaded with the saved tensors, so the fold is the one
-    ``merge_and_unload`` runs."""
+    """PEFT's own tuner layer over a shell holding ``weight``, loaded with the saved tensors, so the fold computes the
+    delta PEFT does."""
     out_features, in_features = weight.shape
     base = torch.nn.Linear(in_features, out_features, bias=bias is not None, device="meta")
     base.weight = torch.nn.Parameter(weight, requires_grad=False)
@@ -235,7 +236,7 @@ def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[st
 
     def fold_weight(weight: torch.Tensor) -> torch.Tensor:
         layer = _lora_layer(config, module, adapter, weight, None)
-        return lora_folded(layer.get_base_layer().weight, [layer])
+        return round_by_position(lora_folded(layer.get_base_layer().weight, [layer]), weight.dtype, f"{module}.weight")
 
     folds = {f"{module}.weight": fold_weight}
     if adapter.b_bias is not None:
@@ -244,7 +245,7 @@ def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[st
             # Never read: only the bias folds, and an unwritten allocation costs no memory.
             shell = torch.empty(bias.shape[0], adapter.a.shape[1])
             layer = _lora_layer(config, module, adapter, shell, bias)
-            return lora_folded(layer.get_base_layer().bias, [layer])
+            return round_by_position(lora_folded(layer.get_base_layer().bias, [layer]), bias.dtype, f"{module}.bias")
 
         folds[f"{module}.bias"] = fold_bias
     return folds
@@ -317,7 +318,8 @@ def _classify_adapter_tensors(
             else:
                 unsupported.append(key)
         elif match := _MAGNITUDE_KEY.match(name):
-            linear.setdefault(match["module"], _LinearAdapter()).magnitude = tensor.float()
+            # At its saved dtype, the one the fold takes DoRA's norm in.
+            linear.setdefault(match["module"], _LinearAdapter()).magnitude = tensor
         elif "lora_" in name:
             unsupported.append(key)
         else:

@@ -198,9 +198,9 @@ def test_the_injected_lora_save_folds_one_target_at_a_time(monkeypatch, tmp_path
         nonlocal alive
         alive -= 1
 
-    def counting_fold(param, layers):
+    def counting_fold(param, layers, **kwargs):
         nonlocal alive, made, peak
-        folded = real_fold(param, layers)
+        folded = real_fold(param, layers, **kwargs)
         weakref.finalize(folded, released)
         alive, made = alive + 1, made + 1
         peak = max(peak, alive)

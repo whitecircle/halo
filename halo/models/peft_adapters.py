@@ -3,7 +3,8 @@ pair or give it one copy, and the LoRA merge reproduced out of place. Rank-local
 ``halo.distributed.lora_fold``."""
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
+from typing import NamedTuple
 
 import torch
 from peft.tuners.lora.layer import Conv1d, Conv2d, Conv3d, Embedding, Linear, LoraLayer, ParamWrapper
@@ -18,14 +19,24 @@ from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import ModulesToSaveWrapper
 
 from halo.models.introspection.module_tree import embedding_module, find_module_path
+from halo.models.introspection.unwrapping import plain_adapter_key, plain_module_name, strip_base_layer_segment
 
 # Exact types, as a subclass (torchao, Intel Neural Compressor) overrides the merge.
 _FOLDABLE_LORA_LAYERS = (Linear, Embedding, Conv1d, Conv2d, Conv3d, ParamWrapper)
 
 _CONV_LORA_LAYERS = (Conv1d, Conv2d, Conv3d)
 
-# ``id`` of each base tensor a LoRA merge rewrites → the layers folding into it (:func:`lora_fold_targets`).
-LoraFolds = dict[int, list[LoraLayer]]
+
+class LoraFold(NamedTuple):
+    """A base tensor a LoRA merge rewrites: its name in the plain model tree, the one a saved adapter spells whatever
+    wrapped the run, and the layers folding into it."""
+
+    name: str
+    layers: list[LoraLayer]
+
+
+# Keyed by the ``id`` of each base tensor (:func:`lora_fold_targets`).
+LoraFolds = dict[int, LoraFold]
 
 
 def has_adapter_layers(model: torch.nn.Module) -> bool:
@@ -57,15 +68,40 @@ def _adapters_to_fold(layer: LoraLayer) -> list[str]:
     ]
 
 
+def named_folded_params(path: str, layer: LoraLayer) -> Iterator[tuple[str, torch.nn.Parameter]]:
+    """The base tensors ``layer``, at ``path`` in the live model, folds into, by their plain-tree names."""
+    module = strip_base_layer_segment(plain_module_name(plain_adapter_key(f"{path}.")))
+    yield f"{module}{layer.parameter_name if isinstance(layer, ParamWrapper) else 'weight'}", _lora_weight(layer)
+    bias = getattr(layer.get_base_layer(), "bias", None)
+    if bias is not None and any(layer.lora_bias.get(adapter) for adapter in _adapters_to_fold(layer)):
+        yield f"{module}bias", bias
+
+
 def _unfoldable(layer: BaseTunerLayer) -> str | None:
     if type(layer) not in _FOLDABLE_LORA_LAYERS:
         return f"tuner layer {type(layer).__name__}"
     if isinstance(layer, _CONV_LORA_LAYERS) and layer.get_base_layer().groups > 1:
         return f"grouped {type(layer).__name__}"
-    variants = [layer.lora_variant[adapter] for adapter in _adapters_to_fold(layer) if adapter in layer.lora_variant]
+    adapters = _adapters_to_fold(layer)
+    if any(layer.lora_bias.get(adapter) for adapter in adapters) and layer.get_base_layer().bias is None:
+        return "lora_bias on a layer with no bias"
+    variants = [layer.lora_variant[adapter] for adapter in adapters if adapter in layer.lora_variant]
     foldable = (DoraLinearVariant, DoraEmbeddingVariant, DoraConv1dVariant, DoraConv2dVariant, DoraConv3dVariant)
     unknown = [variant for variant in variants if not isinstance(variant, foldable)]
     return f"{type(unknown[0]).__name__} adapter" if unknown else None
+
+
+def named_foldable_lora(model: torch.nn.Module) -> Iterator[tuple[str, LoraLayer]]:
+    """Each LoRA layer with an active adapter left to merge that :func:`lora_folded` reproduces. One inside a tuner layer
+    it does not reproduce belongs to that layer's merge: PEFT's MultiheadAttention folds its own ``out_proj``."""
+    others: tuple[str, ...] = ()
+    for path, module in model.named_modules():
+        if not isinstance(module, BaseTunerLayer) or path.startswith(others):
+            continue
+        if _unfoldable(module):
+            others += (f"{path}.",)
+        elif _adapters_to_fold(module):
+            yield path, module
 
 
 def adapter_base_module(module: torch.nn.Module) -> torch.nn.Module:
@@ -170,7 +206,8 @@ def lora_fold_targets(model: torch.nn.Module) -> LoraFolds:
                 f"{name}: {unfoldable} cannot be folded out of place, which is implemented for plain and DoRA "
                 f"adapters on {[cls.__name__ for cls in _FOLDABLE_LORA_LAYERS]} only, so its delta would not reach "
                 f"the merged weights. Use a plain LoraConfig (use_dora allowed) on unquantized linear, "
-                f"embedding or ungrouped conv modules in lora_target_modules."
+                f"embedding or ungrouped conv modules in lora_target_modules, with lora_bias only where they hold "
+                f"a bias."
             )
         adapters = _adapters_to_fold(module)
         if not adapters:
@@ -183,27 +220,29 @@ def lora_fold_targets(model: torch.nn.Module) -> LoraFolds:
                 f"the merge. Keep one adapter active on the layer (set_adapter), or merge the others into the base "
                 f"first."
             )
-        targets.setdefault(id(_lora_weight(module)), []).append(module)
-        bias = getattr(module.get_base_layer(), "bias", None)
-        if bias is not None and any(module.lora_bias.get(adapter) for adapter in adapters):
-            targets.setdefault(id(bias), []).append(module)
+        for param_name, param in named_folded_params(name, module):
+            targets.setdefault(id(param), LoraFold(param_name, [])).layers.append(module)
     return targets
 
 
 @contextmanager
-def adapter_tensors_replaced(
+def _adapter_replaced(
     layer: LoraLayer, adapter: str, replace: Callable[[torch.Tensor], torch.Tensor]
 ) -> Iterator[None]:
-    """``adapter``'s B bias, A and B weights and DoRA magnitude seen through ``replace`` inside the block, as PEFT's
-    delta and merge read them."""
-    holders = [(layer.lora_A[adapter], "weight"), (layer.lora_B[adapter], "weight"), (layer.lora_B[adapter], "bias")]
-    if adapter in layer.lora_variant:
-        holders.append((layer.lora_magnitude_vector[adapter], "weight"))
+    """``adapter``'s A and B weights and B bias seen through ``replace`` inside the block, as PEFT's delta reads them."""
+    if adapter in layer.lora_A:
+        holders = [
+            (layer.lora_A[adapter], "weight"),
+            (layer.lora_B[adapter], "weight"),
+            (layer.lora_B[adapter], "bias"),
+        ]
+    else:
+        holders = [(layer.lora_embedding_A, adapter), (layer.lora_embedding_B, adapter)]
     originals = [(module, name, getattr(module, name)) for module, name in holders]
-    for module, name, original in originals:
-        if original is not None:
-            setattr(module, name, torch.nn.Parameter(replace(original.detach()), requires_grad=False))
     try:
+        for module, name, original in originals:
+            if original is not None:
+                setattr(module, name, torch.nn.Parameter(replace(original.detach()), requires_grad=False))
         yield
     finally:
         for module, name, original in originals:
@@ -213,12 +252,32 @@ def adapter_tensors_replaced(
 @contextmanager
 def _base_weight_replaced(layer: LoraLayer, weight: torch.Tensor) -> Iterator[None]:
     base = layer.get_base_layer()
-    original = base.weight
-    base.weight = torch.nn.Parameter(weight, requires_grad=False)
+    name = layer.parameter_name if isinstance(layer, ParamWrapper) else "weight"
+    original = getattr(base, name)
+    setattr(base, name, torch.nn.Parameter(weight, requires_grad=False))
     try:
         yield
     finally:
-        base.weight = original
+        setattr(base, name, original)
+
+
+@contextmanager
+def _dora_scale_as_trained(
+    layer: LoraLayer, adapter: str, whole: Callable[[torch.Tensor], torch.Tensor]
+) -> Iterator[None]:
+    """The merge scales each row by magnitude over norm, both in the magnitude's dtype inside the block, as PEFT's
+    forward takes them. At bf16 the ratio of an untrained adapter is exactly 1, where an fp32 norm rescales the base."""
+    dora = layer.lora_magnitude_vector[adapter]
+    magnitude, norm = dora.weight, dora.get_weight_norm
+    try:
+        dora.weight = torch.nn.Parameter(whole(magnitude.detach()), requires_grad=False)
+        dora.get_weight_norm = lambda weight, delta, scaling: norm(
+            weight.to(magnitude.dtype), delta.to(magnitude.dtype), scaling
+        )
+        yield
+    finally:
+        dora.weight = magnitude
+        dora.__dict__.pop("get_weight_norm", None)
 
 
 @torch.no_grad()
@@ -226,34 +285,34 @@ def lora_folded(
     param: torch.nn.Parameter,
     layers: list[LoraLayer],
     *,
-    base: torch.Tensor | None = None,
-    adapter_scope: Callable[[LoraLayer, str], AbstractContextManager[None]] | None = None,
+    whole: Callable[[torch.Tensor], torch.Tensor] = lambda tensor: tensor,
 ) -> torch.Tensor:
-    """A new tensor holding what PEFT's merge would write into ``param``, starting from ``base`` when given. Every
-    adapter's delta is computed inside ``adapter_scope(layer, adapter)``."""
-    folded = (param if base is None else base).detach().clone()
+    """A new fp32 tensor: ``param`` with each adapter's delta added at fp32 and DoRA's scale taken as the run takes it,
+    for the caller to round. ``whole`` gathers each tensor of a sharded base or adapter before it is read."""
+    folded = whole(param.detach())
     for layer in layers:
         folds_weight = param is _lora_weight(layer)
         for adapter in _adapters_to_fold(layer):
-            with adapter_scope(layer, adapter) if adapter_scope else nullcontext():
+            with _adapter_replaced(layer, adapter, lambda tensor: whole(tensor).float()):
                 if not folds_weight:
                     if layer.lora_bias.get(adapter):
-                        folded += layer.lora_B[adapter].bias * layer.scaling[adapter]
+                        folded = folded + layer.lora_B[adapter].bias * layer.scaling[adapter]
                 elif adapter in layer.lora_variant:
                     # A variant merges from the layer's own base weight, so the running fold stands in for it. Its
                     # merge caches what an unmerge needs, re-caching the adapters merged before it as it merges them
                     # again, and there is no unmerge here.
+                    folded = folded.to(torch.float32, copy=True)  # the merge may write into the weight it is given
                     cached = dict(layer._caches)
-                    with _base_weight_replaced(layer, folded):
+                    with _base_weight_replaced(layer, folded), _dora_scale_as_trained(layer, adapter, whole):
                         folded = layer.lora_variant[adapter].merge_safe(layer, adapter, folded)
                     layer._caches.clear()
                     layer._caches.update(cached)
                 else:
-                    delta = layer.get_delta_weight(adapter)
-                    # Embedding casts the delta first, as its merge does; the other layers add it in its own dtype.
-                    folded += delta.to(folded.dtype) if isinstance(layer, Embedding) else delta
+                    # A wrapped parameter's delta is cast to that parameter's dtype, so an empty fp32 one stands in.
+                    stand_in = _base_weight_replaced(layer, torch.empty(0, device=folded.device))
+                    with stand_in if isinstance(layer, ParamWrapper) else nullcontext():
+                        delta = layer.get_delta_weight(adapter)
+                    # Into the delta, a fresh tensor, so one fp32 copy is alive rather than two. PEFT drops a leading
+                    # dimension of 1 from a wrapped parameter's delta.
+                    folded = delta.expand_as(folded).add_(folded)
     return folded
-
-
-def is_conv_lora_layer(layer: LoraLayer) -> bool:
-    return isinstance(layer, _CONV_LORA_LAYERS)

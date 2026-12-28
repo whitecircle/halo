@@ -118,6 +118,12 @@ def _logits(model: torch.nn.Module, ids: torch.Tensor | None = None) -> torch.Te
         return model(input_ids=_ids() if ids is None else ids).logits
 
 
+def _assert_logits_within_bf16(merged: torch.Tensor, trained: torch.Tensor) -> None:
+    """The merge rounds to the base's bf16 where training computed at fp32, which moves these logits by up to 0.4% of
+    the largest."""
+    torch.testing.assert_close(merged, trained, rtol=0, atol=0.01 * trained.abs().max().item())
+
+
 def _saved_adapter(base_dir: str, adapter: dict, adapter_dir: str, **save_kwargs) -> PeftModel:
     trained = _trained(base_dir, adapter)
     trained.save_pretrained(adapter_dir, **save_kwargs)
@@ -263,8 +269,7 @@ def test_the_streaming_merge_folds_a_half_the_load_keeps_untied(flag_only_tied_b
     assert _embedding_keys(merged_dir) == {HEAD_KEY, EMBEDDING_KEY}
     reloaded = AutoModelForCausalLM.from_pretrained(merged_dir, dtype=torch.float32)
     assert reloaded.get_input_embeddings().weight is not reloaded.get_output_embeddings().weight
-    # The merge keeps the base's bf16, where training computed at fp32.
-    torch.testing.assert_close(_logits(reloaded), _logits(trained), rtol=0, atol=0.1)
+    _assert_logits_within_bf16(_logits(reloaded), _logits(trained))
 
 
 def test_the_streaming_merge_refuses_a_tied_pair_stored_twice_with_equal_values(twice_stored_tied_base_dir, tmp_path):
@@ -336,7 +341,7 @@ def test_the_streaming_merge_folds_a_head_a_vision_towers_flag_alone_declares_ti
 
     reloaded = AutoModelForImageTextToText.from_pretrained(merged_dir, dtype=torch.float32)
     assert reloaded.get_input_embeddings().weight is not reloaded.get_output_embeddings().weight
-    torch.testing.assert_close(_logits(reloaded), _logits(trained), rtol=0, atol=0.1)
+    _assert_logits_within_bf16(_logits(reloaded), _logits(trained))
 
 
 @pytest.mark.parametrize("base", ["twice_stored_tied_base_dir", "flag_only_tied_base_dir"])

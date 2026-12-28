@@ -170,6 +170,9 @@ def test_a_peft_merge_copies_the_base_directory_not_the_adapter(tmp_path, monkey
 
         config = None
 
+        def named_modules(self):
+            return iter(())
+
         def merge_and_unload(self):
             return self
 

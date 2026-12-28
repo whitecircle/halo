@@ -398,36 +398,69 @@ names (PEFT prefixes stripped, `lora_*` parameters skipped). Without the fold, t
 un-adapted base.
 
 The fold is out of place, one tensor at a time, as the sync sends it (`lora_folded` in `halo/models/peft_adapters.py`,
-`lora_folded_data` in `halo/distributed/lora_fold.py`). It produces the value PEFT's `merge_adapter` would write on
-the same placement, bit for bit, for Linear, Embedding, Conv and `target_parameters` layers, with `lora_bias` and
-DoRA. A Conv adapter on an FSDP2 shard is folded on whole tensors, since a DTensor convolution would run on each
-rank's slice of the adapter rank, and the result is then resharded. This holds the whole base and adapter tensors on
-every rank, so it suits small convolutions like those of a patch embedding. A fold on FSDP2 shards can differ from a
-single-device merge by rounding, as the delta's contraction is summed across shards. The frozen base is never written.
-PEFT's in-place merge followed by its unmerge would not give it back, since in bf16 `(w + d) - d` misses `w` by a
-rounding step wherever the two roundings do not cancel. The fold holds one tensor's temporaries at a time, so it adds
-at most one local shard of the largest adapted tensor (a full copy on one device) to the sync's peak. A PEFT layer the
-fold does not cover (LoRA on `nn.MultiheadAttention`, trainable tokens, quantized LoRA, a variant other than DoRA, a
-grouped conv) is refused when the trainer is built. So is a LoRA on either half of a tied embedding pair
-([Tied embedding pairs](#tied-embedding-pairs)). A PEFT adapter on a tensor the sync's dense push does not send is
-also refused, as only that push folds PEFT adapters. Such a tensor is an EP layer's expert weight, which takes native
-expert LoRA. Each sync checks the layers again before it streams, and the targets as its dense push ends.
+`lora_folded_data` in `halo/distributed/lora_fold.py`). It adds the delta PEFT computes to the base at fp32, for Linear,
+Embedding, Conv and `target_parameters` layers, with `lora_bias` and DoRA, then rounds the sum to the base's dtype
+([Rounding a merge](#rounding-a-merge)). DoRA's row scale, magnitude over norm, is taken in the dtype the training
+forward takes it in, the adapter's: at bf16 an untrained adapter scales by exactly 1, where an fp32 norm would rescale
+the base. An `fp32_non_ep_params` run's exported adapter stores its magnitude at bf16, so a merge of the export takes
+the norm at bf16 too. A row's scale then differs from the run's by about 0.25% on average and up to 0.9% (simulated on
+CPU).
+
+The frozen base is never written. PEFT's in-place merge followed by its unmerge would not give it back, since in bf16
+`(w + d) - d` misses `w` by a rounding step wherever the two roundings do not cancel.
+
+Under FSDP2 every rank gathers the base and the adapter and folds whole tensors, since a delta summed across shards
+would round with the rank layout. The fold holds one tensor's temporaries at a time. On a GPU they peak at about 3 times
+its bf16 size, or 10 with DoRA: 3.5 and 11.6 GiB for a LoRA on a 1.16 GiB head. On the CPU a plain fold peaks at about 5
+times. A push of a policy of Qwen3-8B's shape with LoRA on every linear layer takes 1.2 s, or 1.4 s with DoRA (two
+B300s, no server).
+
+A PEFT layer the fold does not cover (LoRA on `nn.MultiheadAttention`, trainable tokens, quantized LoRA, a variant other
+than DoRA, a grouped conv, `lora_bias` on a layer with no bias) is refused when the trainer is built. So is a LoRA on
+either half of a tied embedding pair ([Tied embedding pairs](#tied-embedding-pairs)). A PEFT adapter on a tensor the
+sync's dense push does not send is also refused, as only that push folds PEFT adapters. Such a tensor is an EP layer's
+expert weight, which takes native expert LoRA. Each sync checks the layers again before it streams, and the targets as
+its dense push ends.
 
 Both trainers share this path (`gather_and_send_weights` in `halo/trainers/grpo/rollout/weight_push.py`),
 which also folds in the EP / FSDP2 / TP gathers; the fold is a collective on all ranks under FSDP2.
 
-An export merged by `merge_peft_adapters.py` does not hold the pushed values bit for bit. A bf16 run keeps its PEFT
-adapters in bf16 (fp32 only under `fp32_non_ep_params`), and the push computes each delta in bf16 and rounds it before
-adding it to the bf16 base, as `merge_expert_lora_on_save` does for its PEFT adapters. `merge_peft_adapters.py` loads
-the saved adapter through PEFT, which upcasts it to fp32, and adds the fp32 delta once, as `--streaming` does. That
-single rounding is the more exact fold. On Qwen4-35B-A3B's 130 attention and GatedDeltaNet tensors under a synthetic
-trained adapter, the two folds land one bf16 step apart on about 2e-4 of the adapted weights (measured on CPU). The
-policy is the same, but Qwen4's bf16 router logits tie at the top-8 cutoff
-([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)), so those steps reach the routing of every row. Served, the
-merged export of a LoRA trained four steps on the release scores prompt log-probs a mean 0.058 to 0.059 nats per token
-from the server the run pushed to. That held on 29 rows of 16 to 8,000 tokens, on vLLM and SGLang alike, two runs on
-each. At learning rate 0 the export and the push both equal the release (vLLM). Native expert LoRA folds at fp32 on
-every path.
+### Rounding a merge
+
+Early in a run a LoRA update is smaller than half a bf16 step for most weights, so rounding `base + delta` to the
+nearest value gives back the base there, and a GRPO server samples from a policy that lags the trained one. A merge of
+the layers the fold covers therefore rounds to bf16 stochastically (`round_by_position` in
+`halo/optimizers/stochastic_rounding.py`): up or down with odds that keep the value on average. The noise depends only
+on the weight's name and its position in the whole tensor. Repeated pushes, every rank layout, the merge-on-save and
+both modes of `merge_peft_adapters.py` therefore round alike, and a plain LoRA whose delta is zero keeps the base bit
+for bit, as an untrained bf16 DoRA does. An fp32 or fp16 target takes the nearest value.
+
+Both roundings against the exact merge, for a rank-64 LoRA on Qwen3-0.6B (supervised, GSM8K answers, learning rate 3e-6,
+one B300). The first column is how much of the update the nearest rounding keeps: the merged change projected on the
+exact one. Stochastic rounding keeps all of it. The KL is from the exact merge's next-token distribution on held-out
+answers:
+
+| Updates | Update kept, nearest | KL, nearest | KL, stochastic |
+|---|---|---|---|
+| 1 | 2% | 0.00029 | 0.000003 |
+| 5 | 7% | 0.0039 | 0.000007 |
+| 30 | 29% | 0.020 | 0.000016 |
+| 100 | 57% | 0.012 | 0.000020 |
+| 300 | 73% | 0.0044 | 0.000017 |
+
+- **Noise.** A single weight lands further from its exact value than with nearest rounding: about 1.4 times as far (root
+  mean square) once the update is half a bf16 step or wider, and more on smaller updates, where the noise exceeds the
+  update itself (11 times after the first update above). It averages out in the matrix products.
+- **Push against export.** A plain merge on a B300 and one on the CPU gave the same weights (4096 x 4096, rank 64, four
+  update sizes). Another order of the fp32 sum moves fewer than 1 in 1,000,000 weights by one step where the typical
+  update is about one bf16 step, and about 5 where it is 14 steps. With DoRA a row's bf16 norm can land one step apart
+  between the two devices, which rescales that row: 1 row in 32,768 in the same comparison. The served gap that leaves
+  on Qwen4, whose bf16 router logits tie at the top-8 cutoff ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)),
+  is not measured.
+- **What still rounds to the nearest.** Native expert LoRA, which folds at fp32 on every path. A base held at fp32
+  (`fp32_non_ep_params`), whose merge a save or the engine casts to bf16 afterwards. An adapter merged at construction,
+  when a `PeftModel` is passed with a new `peft_config`. In the in-memory merge, a layer the fold does not cover and any
+  adapter other than LoRA, which PEFT merges itself.
 
 ## Tied embedding pairs
 
@@ -602,7 +635,7 @@ every tensor of the adapter file whose live value differs is copied onto the ten
 with a log line. This repairs PEFT's load, which respells adapter keys through the base's checkpoint renames and drops
 the ones it turns into paths no module has (Laguna's `shared_experts`, Inkling 2's `*_sconv.weight_proj`). A tensor of
 a module the map placed on `cpu` beside a GPU is a `meta` placeholder whose value is held by accelerate's offload hook,
-so it is read and repaired there, and PEFT's merge onloads the repaired value. A tensor the wrap builds nothing for, or
+so it is read and repaired there, and the merge onloads the repaired value. A tensor the wrap builds nothing for, or
 builds at another shape, raises before anything is written, because the merged model would go without it
 (`apply_adapter`, `halo/checkpoint/tools/adapter_merge.py`). This happens when `adapter_config.json` resolves to other
 modules on this base than the file holds, such as a saved `shared_expert_gate` copy the config does not name.
@@ -667,12 +700,13 @@ refused) does not load any weights into a model. It reads each tensor of the bas
 adapter into the ones it targets and writes the result through the streaming shard writer. Host memory therefore holds
 the adapter, one tensor, the fp32 expert deltas of the layer being folded and the writer's parts, which is about one
 expert layer's fp32 delta times a small factor (the preflight budgets 3x). At 397B scale this is tens of GB per layer.
-Linear LoRA (rslora, rank and alpha patterns, a LoRA bias) and DoRA fold through PEFT's own layer, so each tensor
-equals the in-memory merge's. Native expert LoRA folds `scaling * bmm(A.float(), B.float())` through the family's
-`ExpertLayout`, on any projection subset, with the same arithmetic as the weight sync and the merge-on-save.
-`modules_to_save` tensors replace the base's, and the balancing sidecar's biases land in their native slots at fp32,
-as the [in-memory merge](#merging-adapters) writes them. A `training_provenance.json` recording neutralized GptOss
-sinks is re-applied: the merge writes every sink tensor at its dtype minimum, as `reset_sinks.py` does.
+Linear LoRA (rslora, rank and alpha patterns, a LoRA bias) and DoRA fold through PEFT's own layer and [round by
+position](#rounding-a-merge), so each tensor equals the in-memory merge's. Native expert LoRA folds
+`scaling * bmm(A.float(), B.float())` through the family's `ExpertLayout`, on any projection subset, with the same
+arithmetic as the weight sync and the merge-on-save. `modules_to_save` tensors replace the base's, and the balancing
+sidecar's biases land in their native slots at fp32, as the [in-memory merge](#merging-adapters) writes them. A
+`training_provenance.json` recording neutralized GptOss sinks is re-applied: the merge writes every sink tensor at its
+dtype minimum, as `reset_sinks.py` does.
 
 A linear adapter's module path, a `modules_to_save` name and a balancing slot are each translated to the key the base
 stores them under, by the renames `from_pretrained` applies. The renames are planned on a weightless shell of the

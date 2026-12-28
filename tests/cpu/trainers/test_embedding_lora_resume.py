@@ -59,13 +59,13 @@ from halo.trainers.embedding.embedding_rules import reject_modules_outside_backb
 from halo.trainers.embedding.injected_lora import folded_backbone_chunks
 from halo.trainers.embedding.trainer import EmbeddingTrainer
 from scripts.training.embedding import inject_lora
-from tests.common.adapters import injected_lora_fold
 from tests.common.checkpoint_io import loading_problems
 from tests.common.distributed import fake_process_group_mesh, reset_shared_filesystem_consensus
 from tests.common.embedding_lora_resume import backbone_prefix
 from tests.common.gloo import run_gloo_ranks
 from tests.common.repo import load_script_module
 from tests.common.training_checks import snapshot_trainable, step_losses
+from tests.common.weight_sync import injected_lora_fold
 
 WORDS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", *(f"w{i}" for i in range(60))]
 TARGET_MODULES = ("query", "value")
@@ -110,10 +110,11 @@ def _lora_model(
     r: int = LORA_R,
     lora_alpha: int = LORA_ALPHA,
     model: SentenceTransformer | None = None,
+    dtype: torch.dtype = torch.float32,
     **lora,
 ) -> SentenceTransformer:
     torch.manual_seed(seed)  # the adapter init draws from the global generator
-    model = model if model is not None else SentenceTransformer(source, device="cpu")
+    model = model if model is not None else SentenceTransformer(source, device="cpu", model_kwargs={"dtype": dtype})
     model_config = ModelArguments(
         model_name_or_path=source,
         use_peft=True,
@@ -230,13 +231,15 @@ def _assert_serves_the_fold(
     prefix: str,
     folds: int = NUM_LAYERS * len(TARGET_MODULES),
     lora: LoraConfig | None = None,
+    dtype: torch.dtype = torch.float32,
 ) -> None:
     backbone, info = AutoModel.from_pretrained(directory, output_loading_info=True)
     problems = loading_problems(info)
     assert not problems, f"stock from_pretrained does not load the folded weights cleanly: {problems}"
     served = backbone.state_dict()
     assert not [key for key in served if ".lora_" in key or ".base_layer." in key]
-    expected = injected_lora_fold(BertModel.from_pretrained(base), lora or _lora_config(), adapters, prefix)
+    trained = BertModel.from_pretrained(base, dtype=dtype)
+    expected = injected_lora_fold(trained, lora or _lora_config(), adapters, prefix)
     assert len(expected) == folds, f"premise: one fold per LoRA target, got {sorted(expected)}"
     for key, value in expected.items():
         assert torch.equal(served[key].to(value.dtype), value), f"{key} is not PEFT's merge of the adapters"
@@ -532,29 +535,37 @@ def test_each_node_writes_and_restores_its_own_resume_adapter(tmp_path):
 
 @pytest.fixture(
     scope="module",
-    # (lora_target_modules, other LoRA settings, adapted modules).
+    # (lora_target_modules, other LoRA settings, adapted modules, the run's dtype).
     params=[
-        ((EMBEDDING_TARGET, *TARGET_MODULES), {}, 1 + NUM_LAYERS * len(TARGET_MODULES)),
-        ((EMBEDDING_TARGET,), {}, 1),
-        ((EMBEDDING_TARGET, *TARGET_MODULES), {"use_dora": True}, 1 + NUM_LAYERS * len(TARGET_MODULES)),
+        ((EMBEDDING_TARGET, *TARGET_MODULES), {}, 1 + NUM_LAYERS * len(TARGET_MODULES), torch.float32),
+        ((EMBEDDING_TARGET,), {}, 1, torch.float32),
+        ((EMBEDDING_TARGET, *TARGET_MODULES), {"use_dora": True}, 1 + NUM_LAYERS * len(TARGET_MODULES), torch.float32),
+        (
+            (EMBEDDING_TARGET, *TARGET_MODULES),
+            {"use_dora": True},
+            1 + NUM_LAYERS * len(TARGET_MODULES),
+            torch.bfloat16,
+        ),
     ],
-    ids=["embedding-and-attention", "embedding-only", "dora"],
+    ids=["embedding-and-attention", "embedding-only", "dora", "dora-bf16"],
 )
 def variant_run(request, tmp_path_factory):
     """PEFT's ``lora.Embedding`` holds ``lora_embedding_A``/``_B``, neither ``lora_A`` nor ``lora_B``.
     DoRA adds a ``lora_magnitude_vector`` its merge rescales by."""
     PartialState()
-    targets, lora, folds = request.param
+    targets, lora, folds, dtype = request.param
     root = tmp_path_factory.mktemp("embedding_lora_variant")
     base = _tiny_base(root / "base")
     at_save = _Snapshot("save")
-    trainer = _trainer(_lora_model(base, seed=1, target_modules=targets, **lora), root / "out", callbacks=[at_save])
+    model = _lora_model(base, seed=1, target_modules=targets, dtype=dtype, **lora)
+    trainer = _trainer(model, root / "out", callbacks=[at_save])
     trainer.train()
     return SimpleNamespace(
         base=base,
         targets=targets,
         lora=lora,
         folds=folds,
+        dtype=dtype,
         checkpoint=str(root / "out" / f"checkpoint-{SAVE_AT_STEP}"),
         at_save=at_save.tensors,
         losses=step_losses(trainer),
@@ -582,6 +593,7 @@ def test_every_target_serves_peft_merge_of_its_adapters(variant_run):
         variant_run.prefix,
         variant_run.folds,
         _lora_config(variant_run.targets, **variant_run.lora),
+        variant_run.dtype,
     )
 
 
@@ -591,7 +603,9 @@ def test_every_target_resumes_bit_equal_and_reproduces_the_run(variant_run, tmp_
     )
     assert source == variant_run.base
     restored = _Snapshot("train_begin")
-    model = _lora_model(source, seed=2, target_modules=variant_run.targets, **variant_run.lora)
+    model = _lora_model(
+        source, seed=2, target_modules=variant_run.targets, dtype=variant_run.dtype, **variant_run.lora
+    )
     trainer = _trainer(model, tmp_path / "resumed", callbacks=[restored])
 
     trainer.train(resume_from_checkpoint=variant_run.checkpoint)

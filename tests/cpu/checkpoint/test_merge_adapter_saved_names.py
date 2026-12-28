@@ -218,7 +218,7 @@ def test_a_base_the_device_map_places_on_disk_is_refused_before_pefts_load(tmp_p
 def test_a_tensor_peft_dropped_on_an_offloaded_module_is_written_where_the_merge_onloads_it(tmp_path, monkeypatch):
     """A base placed on a GPU and on ``cpu`` leaves PEFT's load with ``meta`` adapter placeholders whose values the
     offload hooks keep; ``cpu_offload`` builds the same hooks over the whole wrap. A tensor PEFT's renames dropped is
-    written to the hook, which PEFT's merge onloads from."""
+    written to the hook, which the merge onloads from."""
     base_dir, adapter_dir = str(tmp_path / "base"), str(tmp_path / "adapter")
     build_tiny_family_checkpoint(TINY_MOE_FAMILIES["laguna"], base_dir, word_level_tokenizer(), seed=0)
     _save_adapter(base_dir, adapter_dir, LoraConfig(r=4, lora_alpha=8, target_modules=["gate_proj", "q_proj"]))

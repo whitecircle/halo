@@ -7,9 +7,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
-from accelerate.utils import extract_model_from_parallel
 from datasets import Dataset
-from peft.tuners.lora import LoraLayer
 from safetensors.torch import load_file
 from sentence_transformers import SentenceTransformer
 from sentence_transformers.models import Dense
@@ -29,7 +27,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints.script import ScriptContext
 from halo.trainers.embedding.trainer import EmbeddingTrainer
 from scripts.training.embedding import build_sentence_transformer, inject_lora
-from tests.common.adapters import LORA_ALPHA, LORA_R, injected_lora_fold
+from tests.common.adapters import LORA_ALPHA, LORA_R
 from tests.common.checkpoint_io import RestorePointSnapshot, loading_problems
 from tests.common.distributed import pin_deterministic_ep_dispatch, shared_output_dir
 from tests.common.dp_layout import dp_layout_checks, hsdp_layout, probe_pipeline_forward
@@ -47,6 +45,7 @@ from tests.common.tiny_models import (
 )
 from tests.common.tolerances import TOL
 from tests.common.training_checks import resumed_loss_deltas, snapshot_trainable, step_losses
+from tests.common.weight_sync import injected_lora_fold
 
 
 @dataclass(frozen=True)
@@ -114,10 +113,6 @@ TOTAL_STEPS = 6
 SAVE_AT_STEP = 3
 BATCH_SIZE = 8
 LEARNING_RATE = 1e-3
-# A fold whose delta DTensor contracts the sharded rank dim shard-locally measured off PEFT's merge on 9.6-9.9% of
-# moved elements in BERT's 30522-row embedding, by up to 1.9e-3 of its largest value. Every other fold is bit for bit.
-PARTIAL_FOLD_MAX_OFF_FRACTION = 0.25
-PARTIAL_FOLD_MAX_STEP = 2**-7
 # MNRL near zero would let the loss comparisons pass for any adapters.
 MIN_INFORMATIVE_LOSS = 0.5
 EP_LAYERS_LORA_REFUSAL = (
@@ -269,34 +264,14 @@ def backbone_prefix(model: SentenceTransformer) -> str:
     return next(name for name, module in model.named_modules() if module is backbone) + "."
 
 
-def _partial_fold_targets(model) -> set[str]:
-    """Backbone names of LoRA targets whose delta is a ``Partial`` DTensor, so the fold sums bf16 partials.
-    Collective."""
-    model = extract_model_from_parallel(model, recursive=True)
-    prefix = backbone_prefix(model)
-    partial = set()
-    with torch.no_grad():
-        for name, module in model.named_modules():
-            if not isinstance(module, LoraLayer):
-                continue
-            for adapter in module.active_adapters:
-                delta = module.get_delta_weight(adapter)
-                if isinstance(delta, DTensor) and any(placement.is_partial() for placement in delta.placements):
-                    partial.add(f"{name[len(prefix) :]}.weight")
-    return partial
-
-
 class _RestorePoint(RestorePointSnapshot):
-    """The restore-point snapshot with whole trainable ``tensors`` and, at the save, the ``partial_folds``."""
+    """The restore-point snapshot with whole trainable ``tensors``."""
 
     def __init__(self, event: str, trainer: EmbeddingTrainer):
         super().__init__(event, trainer, capture_optimizer=False)
 
     def extra(self) -> dict:
-        extra = {"tensors": snapshot_trainable(self.trainer.model)}
-        if self.event == "save":
-            extra["partial_folds"] = _partial_fold_targets(self.trainer.model)
-        return extra
+        return {"tensors": snapshot_trainable(self.trainer.model)}
 
 
 def _mode_checks(ctx, family: Family, mode: str, lora: str, trainer: EmbeddingTrainer) -> dict[str, bool]:
@@ -356,29 +331,12 @@ def _loads_and_encodes(directory: str, device, pooling: str) -> dict[str, bool]:
     return checks
 
 
-def _serves(served: torch.Tensor, expected: torch.Tensor, base: torch.Tensor, partial: bool) -> bool:
-    """Whether ``served`` is PEFT's single-device merge: bit for bit, or for a ``partial`` delta off by rounding on a
-    minority of moved elements. Shard-local bf16 partials round differently wherever they cancel, so a per-element ulp
-    bound does not hold. A misscaled delta changes nearly every moved element."""
-    if torch.equal(served, expected):
-        return True
-    if not partial or served.shape != expected.shape:
-        return False
-    served, expected, base = served.float(), expected.float(), base.float()
-    moved = (expected != base) | (served != base)
-    return bool(
-        (served != expected)[moved].float().mean() <= PARTIAL_FOLD_MAX_OFF_FRACTION
-        and (served - expected).abs().max() <= PARTIAL_FOLD_MAX_STEP * expected.abs().max()
-    )
-
-
 def _serving_checks(
     checkpoint: str,
     model_config: ModelArguments,
     at_save: dict[str, torch.Tensor],
     prefix: str,
     embedding: str | None,
-    partial_folds: set[str],
     pooling: str,
     device,
 ) -> dict[str, bool]:
@@ -402,9 +360,7 @@ def _serving_checks(
     expected = injected_lora_fold(backbone, get_peft_config(model_config), at_save, prefix)
     served = AutoModel.from_pretrained(checkpoint, dtype=torch.bfloat16).state_dict()
     unfolded = sorted(
-        key
-        for key, value in expected.items()
-        if key not in served or not _serves(served[key], value, base[key], key in partial_folds)
+        key for key, value in expected.items() if key not in served or not torch.equal(served[key], value)
     )
     unmoved = sorted(key for key, value in expected.items() if torch.equal(value, base[key]))
     embedding_folds = [key for key in expected if key.endswith(f".{embedding}.weight") or key == f"{embedding}.weight"]
@@ -412,10 +368,9 @@ def _serving_checks(
     checks["premise_every_fold_moves_its_base"] = bool(expected) and not unmoved
     if embedding is not None:
         checks["the_input_embedding_is_folded"] = len(embedding_folds) == 1
-    checks["partial_folds_are_lora_targets"] = partial_folds <= set(expected)
     log(
         f"  {len(expected) - len(unfolded)}/{len(expected)} LoRA targets serve PEFT's merge "
-        f"(embedding folds {embedding_folds}; partial deltas {sorted(partial_folds)}) {unfolded[:2]}; "
+        f"(embedding folds {embedding_folds}) {unfolded[:2]}; "
         f"unmoved {unmoved[:2]}"
     )
     return checks
@@ -541,7 +496,6 @@ def _uninterrupted(
     return SimpleNamespace(
         losses=losses,
         at_save=saved.get("tensors", {}),
-        partial_folds=saved.get("partial_folds", set()),
         final=final,
         prefix=prefix,
         expert_weights=expert_weights,
@@ -674,7 +628,6 @@ def run_embedding_lora_resume(
             run.at_save,
             run.prefix,
             family.embedding if family.embedding in _lora_targets(family, lora) else None,
-            run.partial_folds,
             family.pooling,
             ctx.device,
         )
