@@ -268,8 +268,7 @@ class EnvironmentActor:
         # No session timeout: aiohttp's would charge a weight-sync pause; _generate's deadline credits it.
         return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=connector)
 
-    # Ray's cloudpickle looks up the factory by its qualified name on the driver-side actor proxy.
-    # Giving the descriptor that name would open a session on the driver, outside the worker's shutdown.
+    # Keep the names distinct so Ray can look up the factory without opening a session on the driver.
     _http_client = cached_property(_open_http_client)
 
     async def run_episode(
