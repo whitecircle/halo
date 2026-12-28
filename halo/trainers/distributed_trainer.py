@@ -689,6 +689,13 @@ class DistributedTrainerMixin(
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
 
+    def get_decay_parameter_names(self, model) -> list[str]:
+        """The base's decay rule under the names ``model.named_parameters()`` gives, which optimizers look up. The base
+        names module paths, and the CP wrapper drops levels from its parameter names, so the two match by parameter."""
+        module_paths = set(super().get_decay_parameter_names(model))
+        decay_ids = {id(param) for path, param in nn.Module.named_parameters(model) if path in module_paths}
+        return [name for name, param in model.named_parameters() if id(param) in decay_ids]
+
     def create_optimizer(self, model=None):  # base Trainer passes it; the mixin builds from self
         if self._native_tp_lora and getattr(self, "optimizer_cls_and_kwargs", None) is not None:
             raise ValueError("Native TP LoRA requires an optimizer selected through args.optim.")
