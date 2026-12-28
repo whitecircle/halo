@@ -278,6 +278,27 @@ def test_per_class_metrics_fall_back_to_indices_beyond_the_names_list(tmp_path):
     assert metrics["precision"] == pytest.approx(0.65625)
 
 
+@pytest.mark.parametrize(
+    ("rows", "precision", "recall", "f1"),
+    [
+        pytest.param([0, 1, 3, 4, 7], (1, 0, 1 / 2), (3 / 4, 0, 1), (6 / 7, 0, 2 / 3), id="missing-middle"),
+        pytest.param([0, 1, 2, 5], (1, 1 / 2, 0), (2 / 3, 1, 0), (4 / 5, 2 / 3, 0), id="missing-last"),
+    ],
+)
+def test_per_class_metrics_keep_their_names_when_a_class_is_absent(tmp_path, rows, precision, recall, f1):
+    names = ["low", "mid", "high"]
+    metrics = _metrics(
+        _config(tmp_path, compute_per_class_metrics=True),
+        MULTICLASS_LOGITS[rows],
+        MULTICLASS_LABELS[rows],
+        is_binary=False,
+        label_names_list=names,
+    )
+
+    for metric, expected in (("precision", precision), ("recall", recall), ("f1", f1)):
+        assert [metrics[f"{metric}_class_{name}"] for name in names] == pytest.approx(expected)
+
+
 def test_per_class_metrics_off_emit_no_per_class_keys(tmp_path):
     metrics = _metrics(
         _config(tmp_path, compute_per_class_metrics=False),

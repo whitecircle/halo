@@ -323,9 +323,10 @@ class ClassificationTrainer(DistributedTrainerMixin, Trainer):
                     metrics[_OMITTABLE_METRIC] = auc_roc
 
         if args.compute_per_class_metrics and not self.is_multi_label:
-            per_class_f1 = f1_score(labels, preds, average=None, zero_division=0)
-            per_class_prec = precision_score(labels, preds, average=None, zero_division=0)
-            per_class_rec = recall_score(labels, preds, average=None, zero_division=0)
+            class_ids = np.arange(logits.shape[-1])
+            per_class_f1 = f1_score(labels, preds, labels=class_ids, average=None, zero_division=0)
+            per_class_prec = precision_score(labels, preds, labels=class_ids, average=None, zero_division=0)
+            per_class_rec = recall_score(labels, preds, labels=class_ids, average=None, zero_division=0)
             for i in range(len(per_class_f1)):
                 name = self.label_names_list[i] if self.label_names_list and i < len(self.label_names_list) else str(i)
                 metrics[f"f1_class_{name}"] = per_class_f1[i]
