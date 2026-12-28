@@ -20,7 +20,7 @@ GPU or an image build.
    ```
 
 2. Log in with a token that has `job.write`, and `repo.write` if you push
-   checkpoints to the Hub:
+   checkpoints to the Hub or upload them with `hf buckets sync`:
 
    ```bash
    hf auth login
@@ -108,8 +108,9 @@ that copy even if you call them from another directory.
 
 To use [whitehalo](whitehalo.md) in the job, for its `--request-json` input or its JSON output, run
 it with `uvx whitehalo==1.3.2`. It depends only on `msgspec` and PyYAML, so it does not touch the
-image's `torch`. Inside a Halo image it runs Halo directly, not through Docker. If it tries to talk
-to a Docker daemon, add `HALO_IN_CONTAINER=1` to the job's environment.
+image's `torch`. Inside a Halo image it runs Halo directly, not through Docker. On Hugging Face
+Jobs, `whitehalo` 1.3.2 needs `HALO_IN_CONTAINER=1` in the job's environment because the container
+has no `/.dockerenv` or `/run/.containerenv` marker.
 
 ```python
 import os
@@ -137,6 +138,7 @@ job = run_job(
     timeout="2h",
     name="whitehalo-sft-h200",
     env={
+        "HALO_IN_CONTAINER": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
         "HF_DATASETS_CACHE": "/tmp/hf-datasets",
@@ -161,6 +163,7 @@ hf jobs run --dry-run \
   --timeout 2h \
   --secrets HF_TOKEN \
   --secrets WANDB_API_KEY \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -185,6 +188,7 @@ hf jobs run --detach \
   --timeout 2h \
   --secrets HF_TOKEN \
   --secrets WANDB_API_KEY \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -248,6 +252,7 @@ hf jobs run --detach \
   --flavor h200 \
   --timeout 1h \
   --secrets HF_TOKEN \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -262,7 +267,8 @@ container's disk: `-v hf://datasets/<org>/<dataset>:/data:ro`.
 
 ## Eight H200 GPUs
 
-Pass `--nproc 8`, and Halo starts `torchrun` over all eight GPUs:
+Pass `--nproc 8`, and Halo starts `torchrun` over all eight GPUs. Write full checkpoints to the
+job's local disk and upload them with `hf buckets sync` once training finishes:
 
 ```bash
 hf jobs run --detach \
@@ -271,14 +277,36 @@ hf jobs run --detach \
   --timeout 4h \
   --secrets HF_TOKEN \
   --secrets WANDB_API_KEY \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.2 -- \
-  uvx whitehalo==1.3.2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
-    --output_dir=/outputs/qwen3-4b-full
+  bash -lc 'uvx whitehalo==1.3.2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
+    --output_dir=/tmp/qwen3-4b-full && \
+  hf buckets sync /tmp/qwen3-4b-full hf://buckets/<YOUR_USER>/halo-runs/qwen3-4b-full-run1'
 ```
+
+### Saving full checkpoints and resuming
+
+Full checkpoints and streaming post-training tools (`merge-peft-adapters --streaming`,
+`merge-ep-shards`, `merge-models`) write numbered `model-streaming-0000N.safetensors` parts and
+rename them once all shards finish. If `hf-mount` is still uploading a part when that rename runs on
+`/outputs`, it commits the shard under the old name and later jobs miss the shard named in
+`model.safetensors.index.json`.
+
+- Write `--output_dir` to local disk (`/tmp/...`) and finish the job with `hf buckets sync`. Don't
+  copy checkpoints into `/outputs` with `cp -a`, because `cp` returns while background mount uploads
+  are still running and the job can exit before every shard finishes uploading.
+- Give each run its own prefix in the bucket (`qwen3-4b-full-run1`, `qwen3-4b-full-run2`), and don't
+  pass `--delete` to `hf buckets sync`. Halo refuses a non-empty local `output_dir`, and it cannot
+  check the bucket prefix once `output_dir` is local.
+- `hf buckets sync` needs a token with `repo.write` on the target bucket. A job that crashes, times
+  out or is canceled before `hf buckets sync` runs loses every checkpoint on local disk.
+- To resume from a synced checkpoint, keep `--output_dir` on local disk, pass the saved checkpoint's
+  mounted path such as `--resume_from_checkpoint=/outputs/qwen3-4b-full-run1/checkpoint-500` and
+  sync the resumed run to a new bucket prefix.
 
 ## RTX PRO 6000
 
@@ -293,6 +321,7 @@ hf jobs run --detach \
   --flavor rtx-pro-6000 \
   --timeout 2h \
   --secrets HF_TOKEN \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -e HF_DATASETS_CACHE=/tmp/hf-datasets \
@@ -338,6 +367,7 @@ hf jobs run --detach \
   --timeout 4h \
   --network-group halo-grpo \
   --secrets HF_TOKEN \
+  -e HALO_IN_CONTAINER=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.2 -- \
@@ -345,10 +375,14 @@ hf jobs run --detach \
     examples/grpo/online/qwen3/online-grpo-qwen3-4b-smoke.yaml --nproc 4 -- \
     --vllm_server_host="${HF_NETWORK_GROUP_PREFIX}vllm" \
     --vllm_server_port=8000 \
-    --output_dir=/outputs/grpo-online \
+    --output_dir=/tmp/grpo-online \
     --save_strategy=steps \
-    --save_steps=3'
+    --save_steps=3 && \
+  hf buckets sync /tmp/grpo-online hf://buckets/<YOUR_USER>/halo-runs/grpo-online-run1'
 ```
+
+The trainer writes full checkpoints to local disk and uploads them with `hf buckets sync` for the
+same reason as the eight-GPU SFT job ([Saving full checkpoints and resuming](#saving-full-checkpoints-and-resuming)).
 
 ## Monitoring and troubleshooting
 
@@ -375,6 +409,18 @@ hf jobs cancel <job_id>     # stop a running job
   filter: without it, an older `hf` will also delete paths that only start with that name.
 - If the map workers run out of memory instead, lower their number with
   `-e HALO_DATASET_NUM_PROC=<n>` ([Environment variables](environment-variables.md#when-to-set-the-others)).
+- If loading a full checkpoint or streaming merge written straight to `/outputs` fails with
+  `FileNotFoundError` for a shard such as `model-00003-of-00004.safetensors`, check the directory
+  with `hf buckets list <YOUR_USER>/halo-runs/<dir>`. When the `hf-mount` rename race drops a shard,
+  the data is still in the bucket under `model-streaming-0000N.safetensors`. Copy it server-side to
+  the missing shard name from `model.safetensors.index.json` and remove the old name:
+
+  ```bash
+  hf buckets cp \
+    hf://buckets/<YOUR_USER>/halo-runs/<dir>/model-streaming-00003.safetensors \
+    hf://buckets/<YOUR_USER>/halo-runs/<dir>/model-00003-of-00004.safetensors && \
+  hf buckets rm <YOUR_USER>/halo-runs/<dir>/model-streaming-00003.safetensors
+  ```
 - `save_strategy: "no"` writes no weights. If you want them saved, use `save_strategy: steps` with
   `save_only_model: true`, `--push_to_hub=true`, or both.
 
