@@ -363,6 +363,13 @@ def test_multiple_choice_reads_a_marked_up_or_bracketed_letter():
     assert multiple_choice_match("c", "C") is True
 
 
+def test_multiple_choice_reads_a_bold_choice():
+    """A correct choice written in bold scores like the same choice written plain."""
+    for response in ("**B**", "**B. Jupiter**", "**B) Jupiter**", "Answer: **B. Jupiter**", "Option **B**"):
+        assert multiple_choice_match(response, "B") is True, response
+        assert multiple_choice_match(response, "C") is False, response
+
+
 @pytest.mark.parametrize(
     "response",
     [

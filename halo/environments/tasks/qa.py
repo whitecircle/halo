@@ -70,7 +70,8 @@ def render_choices(choices: list[Any]) -> str:
 
 def multiple_choice_match(predicted: str, expected: str) -> bool:
     """``expected`` must already be a letter (:meth:`ExamQAEnvironment._expected_choice_letter` converts an index)."""
-    pred = str(predicted).strip()
+    # Bold markup wraps the letter ("**B. Jupiter**") and would otherwise sit between the letter and its boundary.
+    pred = str(predicted).replace("**", "").strip()
     exp = str(expected).strip().upper()
 
     if len(exp) != 1 or exp not in MULTIPLE_CHOICE_LETTERS:
