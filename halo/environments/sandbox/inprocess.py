@@ -185,8 +185,8 @@ class _CancellationPointTransformer(ast.NodeTransformer):
         return node
 
 
-def _compile_sandboxed(code: str, mode: str):
-    tree = ast.parse(code, mode=mode)
+def _compile_sandboxed(tree: ast.Module | ast.Expression):
+    mode = "eval" if isinstance(tree, ast.Expression) else "exec"
     for transformer in (_GuardedOpTransformer(), _CancellationPointTransformer()):
         tree = transformer.visit(tree)
     return compile(ast.fix_missing_locations(tree), "<sandbox>", mode)
@@ -326,6 +326,23 @@ def _printed_output(printed: list[str]) -> str:
     return "".join(printed).rstrip("\n") or REPL_NO_OUTPUT_MESSAGE
 
 
+def _split_last_value(program: ast.Module) -> ast.expr:
+    """The expression whose value the program ends with: a last expression, which leaves the program so it runs once,
+    or the name a last assignment binds. A constant ``None`` for any other ending."""
+    match program.body:
+        case [*_, ast.Expr(value=value)]:
+            program.body.pop()
+            return value
+        case [
+            *_,
+            ast.Assign(targets=[ast.Name(id=name), *_])
+            | ast.AnnAssign(target=ast.Name(id=name), value=ast.expr())
+            | ast.AugAssign(target=ast.Name(id=name)),
+        ]:
+            return ast.Name(id=name, ctx=ast.Load())
+    return ast.Constant(None)
+
+
 def _run_python_sandboxed_inner(code: str, check_cancelled: Callable[[], bool]) -> str:
     """Every exception renders as ``Error: ...``, an observation the model can act on; ``BaseException`` propagates."""
     printed: list[str] = []
@@ -334,33 +351,25 @@ def _run_python_sandboxed_inner(code: str, check_cancelled: Callable[[], bool]) 
         printed.append((" " if sep is None else sep).join(str(a) for a in args) + ("\n" if end is None else end))
 
     # One namespace, as a module runs: under separate globals and locals (class-body scoping) a function sees neither
-    # the names beside it nor itself. A bare ``print(...)`` takes the eval path, so the capture must be in scope there.
+    # the names beside it nor itself.
     namespace = {
         "__builtins__": SAFE_PYTHON_BUILTINS,
         "print": capture_print,
         **_OPERATOR_GUARDS,
         _CANCELLATION_CHECK_NAME: check_cancelled,
     }
-    injected = set(namespace)
-
-    # Captured print output takes precedence over the expression value, so ``print(x)`` returns x.
-    try:
-        result = eval(_compile_sandboxed(code, "eval"), namespace)
-        return _printed_output(printed) if printed else str(result)
-    except SyntaxError:
-        # Not an expression: fall through to the exec path.
-        pass
-    except Exception as e:
-        return _error_observation(e)
 
     try:
-        exec(_compile_sandboxed(code, "exec"), namespace)
+        program = ast.parse(code)
+        last_value = _split_last_value(program)
+        # Both parts compile before either runs, so a misplaced ``await`` in the last line is refused up front.
+        body, value = _compile_sandboxed(program), _compile_sandboxed(ast.Expression(last_value))
+        exec(body, namespace)
+        result = eval(value, namespace)
+        # Captured print output takes precedence over the value, so ``print(x)`` returns x.
+        return _printed_output(printed) if printed or result is None else str(result)
     except Exception as e:
         return _error_observation(e)
-    if printed:
-        return _printed_output(printed)
-    defined = [value for name, value in namespace.items() if name not in injected]
-    return str(defined[-1]) if defined else REPL_NO_OUTPUT_MESSAGE
 
 
 def calculate_sandboxed(expression: str, timeout: float = SANDBOX_DEFAULT_TIMEOUT) -> str:
@@ -381,7 +390,7 @@ def calculate_sandboxed(expression: str, timeout: float = SANDBOX_DEFAULT_TIMEOU
             _CANCELLATION_CHECK_NAME: check_cancelled,
         }
         try:
-            return str(eval(_compile_sandboxed(expr, "eval"), namespace))
+            return str(eval(_compile_sandboxed(ast.parse(expr, mode="eval")), namespace))
         except Exception as e:
             return _error_observation(e)
 

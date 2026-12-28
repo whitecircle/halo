@@ -8,6 +8,8 @@
 
 `calculate` runs in the in-process restricted REPL (`inprocess.py`), which has restricted builtins but no imports and no OS isolation. So does a standalone `python` or `python_repl` tool with no `sandbox=` executor while `HALO_SANDBOX_REPL` is off. A call that exceeds its timeout returns the timeout error, and its program stops at its next loop iteration or function call, whatever its `try` blocks catch. A C call in flight runs to completion first, holding the GIL, so the reply waits for that too. Size guards bound big-int arithmetic, sequence repetition and `range`, but a builtin that drains a list the same call grows (`x = [1]; any(map(x.append, x))`) is unbounded and runs until memory is exhausted. `HALO_SANDBOX_REPL=1` runs the `python` tool in a subprocess that its timeout kills.
 
+If the code prints nothing, the in-process `python` tool returns the value of the last line when that is an expression (`total`) or sets a variable (`x = 5`). Any other last line, or a value of `None`, gives `Code executed successfully (no output)`. In a subprocess the tool returns only what was printed.
+
 ## Choosing a backend
 
 | Backend | Isolation | Languages | Needs |

@@ -73,10 +73,31 @@ def test_calc_whitespace():
 
 
 def test_sandbox_no_output():
-    """The last bound local is reported; a ``"6" in result or "success" in result.lower()`` check would pass on
-    either branch."""
+    """Nothing is printed, so the value of the last assignment is the reply; a ``"6" in result or "success" in
+    result.lower()`` check would pass on either branch."""
     result = run_python_sandboxed("x = [1, 2, 3]\ny = sum(x)")
-    assert result == "6", f"expected last-variable value '6', got {result!r}"
+    assert result == "6", f"expected the assigned value '6', got {result!r}"
+
+
+@pytest.mark.parametrize(
+    ("code", "reply"),
+    [
+        pytest.param("total = 0\nfor i in range(1, 11):\n    total += i\ntotal", "55", id="expression"),
+        pytest.param("x = 5\ny = 1\nx = 7", "7", id="assignment"),
+        pytest.param("x = [1, 2, 3]\nx.append(4)", REPL_NO_OUTPUT_MESSAGE, id="none"),
+        pytest.param("total = 0\nfor i in range(1, 11):\n    total += i", REPL_NO_OUTPUT_MESSAGE, id="loop"),
+    ],
+)
+def test_sandbox_reply_follows_the_last_statement(code, reply):
+    assert run_python_sandboxed(code) == reply
+
+
+def test_sandbox_misplaced_await_in_the_last_expression_is_refused_before_running():
+    assert "'await' outside function" in run_python_sandboxed("1 / 0\nawait f()")
+
+
+def test_sandbox_last_expression_keeps_the_operator_guards():
+    assert "too large for the sandbox" in run_python_sandboxed("x = 10\nx ** 10**9")
 
 
 def test_sandbox_list_operations():
@@ -198,7 +219,7 @@ def test_timed_out_program_stops(run, code):
 
 
 def test_sandbox_no_output_no_vars_success_message():
-    # A bare for-loop would bind its loop variable, so use a no-op that binds nothing.
+    # ``pass`` is neither an expression nor an assignment, so there is no value to reply with.
     result = run_python_sandboxed("pass")
     assert "executed successfully" in result.lower()
 
@@ -249,8 +270,8 @@ def test_sandbox_print_with_separator():
 
 
 def test_sandbox_bare_print_outputs():
-    """The tool's description says to use print(), and a single ``print(...)`` expression takes the eval path, which
-    must define it too."""
+    """The tool's description says to use print(), and a single ``print(...)`` is a last expression too, so its
+    ``None`` must not replace what it printed."""
     assert run_python_sandboxed("print('hi')") == "hi"
 
 
