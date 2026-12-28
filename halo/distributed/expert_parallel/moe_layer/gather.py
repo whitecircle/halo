@@ -13,7 +13,7 @@ import torch
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.models.introspection.param_roles import persistent_buffers
-from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
+from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind, to_hub_expert_tensors
 from halo.models.moe.expert_lora_spec import expert_lora_delta
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.collectives import all_gather_cat, gather_cat_to_rank, group_holds_rank
@@ -55,6 +55,7 @@ class EPGatherMixin:
     FAMILY: ClassVar[MoEFamilySpec]
     ep_config: EPConfig
     expert_tp_size: int
+    expert_tp_rank: int
     expert_tp_group: object
     expert_lora_scaling: float
     has_expert_lora: bool
@@ -70,6 +71,26 @@ class EPGatherMixin:
         "gate_proj_bias": 1,
         "up_proj_bias": 1,
     }
+    # What expert TP leaves whole on the first partner, the others holding no such parameter.
+    EXPERT_TP_FIRST_RANK_ATTRS: ClassVar[tuple[str, ...]] = ("down_proj_bias",)
+
+    def expert_bank_cuts(self, attr: str) -> tuple[str, dict[int, tuple[int, int]]]:
+        """Where this rank's tensor of runtime attribute ``attr`` sits in the bank of every expert: the bank's name and
+        ``{dim: (index, parts)}``, the dim cut into equal parts. A bank has one name in every EP and expert-TP layout,
+        so the halves of a GLU that expert TP stores apart are parts of the fused bank."""
+        cuts = {0: (self.ep_config.dispatch_ep_rank, self.ep_config.ep_size)}
+        if attr in self.EXPERT_TP_SHARD_DIMS:
+            cuts[self.EXPERT_TP_SHARD_DIMS[attr]] = (self.expert_tp_rank, self.expert_tp_size)
+        kind = self.FAMILY.expert_layout.kind
+        if kind is ExpertLayoutKind.INTERLEAVED_GLU:
+            # The grouped GEMM's de-interleaved halves are expert TP's, unsliced.
+            return attr.replace("_gmm", ""), cuts
+        fused = kind in (ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT)
+        if fused and attr in ("gate_proj", "up_proj"):
+            half = ("gate_proj", "up_proj").index(attr)
+            cuts[2] = (half * self.expert_tp_size + self.expert_tp_rank, 2 * self.expert_tp_size)
+            return "gate_up_proj", cuts
+        return attr, cuts
 
     def gather_expert_tensors(
         self, local: Mapping[str, torch.Tensor], *, retain: bool = True, dst: int | None = None

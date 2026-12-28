@@ -57,6 +57,8 @@ def _ep_model(replica_ranks, *, experts_fsdp_managed=False) -> nn.Module:
     layer.ep_config = _StubEpConfig(replica_ranks, experts_fsdp_managed=experts_fsdp_managed)
     layer.experts = nn.Parameter(torch.zeros(2, 4))
     layer.router = nn.Linear(4, 2, bias=False)
+    # What the remap table reads of a layer: no adapters, no expert TP.
+    layer._expert_lora_attrs, layer.expert_tp_rank = frozenset(), 0
     model.mlp = layer
     return model
 

@@ -447,8 +447,8 @@ def test_save_then_load_round_trip_gate(tmp_path, monkeypatch):
     OptimizerShardStore(_ctx(model, optimizer, parallelism_config=pc_save)).load(str(tmp_path))
     assert len(restore.calls) == 1
 
-    # EP=2 checkpoint resumed at EP=1 warm-restarts, so no second restore.
-    pc_resume = _StubParallelismConfig(ep_size=1)
+    # Another expert storage warm-restarts, so no second restore.
+    pc_resume = _StubParallelismConfig(ep_size=2, use_grouped_gemm=not pc_save.use_grouped_gemm)
     OptimizerShardStore(_ctx(model, optimizer, parallelism_config=pc_resume)).load(str(tmp_path))
     assert len(restore.calls) == 1
 

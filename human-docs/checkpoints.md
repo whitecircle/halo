@@ -43,7 +43,7 @@ through it, not through a hand-built model.
 | Situation | What happens |
 | --- | --- |
 | Same topology fingerprint: world size, every parallel size, the layout knobs, the optimizer class | exact resume: weights, optimizer state, LR schedule and step |
-| Another world size, HSDP, TP or CP layout, without EP, ETP or PP in either run | the optimizer state is remapped: weights, optimizer state, LR schedule and step |
+| Another world size, HSDP, TP, CP, EP or ETP layout, without PP in either run | the optimizer state is remapped: weights, optimizer state, LR schedule and step |
 | The same change from a checkpoint of an earlier release | warm restart, since that save did not record what each shard holds. A save too old to carry a topology fingerprint raises unless the world size changed |
 | A sharded checkpoint on one GPU without FSDP2, or under DDP | raises: that run cannot read per-rank optimizer shards |
 | Any other difference in the fingerprint, or a save with `save_only_model: true` | warm restart: weights and LR schedule, fresh optimizer moments |
