@@ -651,7 +651,7 @@ def _peak_allocated_bytes(fn: Callable[[], object], trace_path: Path) -> int:
 @pytest.mark.parametrize(
     ("method", "n_models"),
     [("linear", 2), ("linear", 4), ("slerp", 2), ("task_arithmetic", 2), ("task_arithmetic", 4)]
-    + [("ties", n_models) for n_models in (1, 2, 4)],
+    + [("ties", n_models) for n_models in (2, 4, 8)],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 def test_each_method_working_set_bound_covers_its_peak(method, n_models, dtype, tmp_path):
