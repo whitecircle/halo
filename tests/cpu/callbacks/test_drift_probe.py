@@ -175,7 +175,7 @@ def test_the_metrics_match_full_unpadded_forwards(tmp_path, family):
     probe = build_drift_probe_callback(
         _script_args(_probe_file(tmp_path)), args, _train_rows(tokenizer), tokenizer, resume_checkpoint=None
     )
-    state = SimpleNamespace(global_step=0)
+    state = SimpleNamespace(global_step=0, log_history=[{}])
     probe.on_train_begin(None, state, None, model=start)
     # The task token the moved model opens the first prompt with, so the rate has something to count.
     first = [int(_full_first_logprobs(moved, prompt).argmax()) for prompt in probe.prompts]
@@ -287,6 +287,15 @@ def test_several_eval_splits_are_probed_once_per_evaluation(tmp_path):
     assert [FIRST_TOKEN_KL in entry for entry in recorder.evaluations] == [True, False] * 3
 
 
+def test_the_saved_history_holds_the_metrics(tmp_path):
+    trainer, _, recorder = _trainer(tmp_path, _probe_file(tmp_path), save_strategy="steps", save_steps=2, max_steps=2)
+    trainer.train()
+    history = json.loads((tmp_path / "checkpoint-2" / "trainer_state.json").read_text())["log_history"]
+    for name in (FIRST_TOKEN_KL, FIRST_TOKEN_FLIP, TASK_OPEN_RATE):
+        assert {entry["step"]: entry[name] for entry in history if name in entry} == recorder.series(name)
+    assert all("eval_loss" in entry for entry in history if FIRST_TOKEN_KL in entry)
+
+
 def _two_rank_readings(rank: int, directory: str, probe_file: str) -> list[dict]:
     """An FSDP2 run on CPU, where the forward is a collective."""
     with patch.object(fsdp, "build_dp_mesh", partial(mesh.build_dp_mesh, device_type="cpu")):
@@ -303,6 +312,40 @@ def test_two_ranks_log_the_same_drift(tmp_path):
     first, second = gloo_rank_results(_two_rank_readings, 2, str(tmp_path), _probe_file(tmp_path))
     assert len(first) == 6 and first[4][FIRST_TOKEN_KL] > 1e-4
     assert first == second
+
+
+def _refused_resume(rank: int, probe_file: str, checkpoint: str) -> str:
+    tokenizer = _tokenizer()
+    with pytest.raises(RuntimeError) as refusal:
+        build_drift_probe_callback(
+            _script_args(probe_file),
+            SimpleNamespace(max_length=64),
+            _train_rows(tokenizer),
+            tokenizer,
+            resume_checkpoint=checkpoint,
+        )
+    return str(refusal.value)
+
+
+def test_an_unreadable_reference_is_refused_on_every_rank(tmp_path):
+    (tmp_path / "trainer_state.json").write_text('{"stateful_callbacks": {"DriftProbeCallback": {}}}')
+    refusals = gloo_rank_results(_refused_resume, 2, _probe_file(tmp_path), str(tmp_path))
+    assert all("Reading the drift reference" in refusal for refusal in refusals)
+
+
+def test_an_empty_json_encoded_conversation_is_passed_over(tmp_path):
+    path = tmp_path / "probe.jsonl"
+    rows = [json.dumps(_chat("w1", "w50")), "[]"]
+    path.write_text("".join(json.dumps({"messages": row}) + "\n" for row in rows))
+    tokenizer = _tokenizer()
+    probe = build_drift_probe_callback(
+        _script_args(str(path)),
+        SimpleNamespace(max_length=20),
+        _train_rows(tokenizer),
+        tokenizer,
+        resume_checkpoint=None,
+    )
+    assert [tokenizer.decode(prompt) for prompt in probe.prompts] == ["user w1 end assistant"]
 
 
 def test_the_probe_reads_only_the_prompts(tmp_path):
@@ -350,15 +393,21 @@ def test_the_task_tokens_are_the_smallest_set_covering_ninety_percent():
     ("template", "opening"),
     [
         (CHAT_TEMPLATE, "assistant"),
-        # Mistral-style: the user turn's own close opens the reply.
-        ("{% for m in messages %}{{ m['content'] }} end {% endfor %}", "end"),
+        # Mistral-style: the user turn closes on a token of its own.
+        (
+            "{% for m in messages %}{{ m['content'] }} {{ 'user' if m['role'] == 'user' else 'end' }} {% endfor %}",
+            "user",
+        ),
+        # Every turn closes alike, so a user turn can follow the token too.
+        ("{% for m in messages %}{{ m['content'] }} end {% endfor %}", None),
     ],
-    ids=["generation_prompt", "no_generation_prompt"],
+    ids=["generation_prompt", "user_turn_close", "shared_turn_close"],
 )
 def test_a_reply_opens_after_what_the_prompt_ends_on(template, opening):
     tokenizer = _tokenizer()
     tokenizer.chat_template = template
-    assert drift_probe._reply_opening_ids(tokenizer, RENDER) == tokenizer(opening)["input_ids"]
+    expected = None if opening is None else tokenizer(opening)["input_ids"]
+    assert drift_probe._reply_opening_ids(tokenizer, RENDER) == expected
 
 
 def test_the_task_open_rate_is_left_out_when_no_reply_follows_the_prompt(tmp_path, caplog):
@@ -373,7 +422,7 @@ def test_the_task_open_rate_is_left_out_when_no_reply_follows_the_prompt(tmp_pat
             resume_checkpoint=None,
         )
     assert f"{TASK_OPEN_RATE} is left out" in caplog.text
-    state, model, logs = SimpleNamespace(global_step=0), _model(tokenizer), {"eval_loss": 1.0}
+    state, model, logs = SimpleNamespace(global_step=0, log_history=[{}]), _model(tokenizer), {"eval_loss": 1.0}
     probe.on_train_begin(None, state, None, model=model)
     probe.on_log(None, state, None, logs=logs, model=model)
     assert FIRST_TOKEN_KL in logs and TASK_OPEN_RATE not in logs
@@ -382,7 +431,7 @@ def test_the_task_open_rate_is_left_out_when_no_reply_follows_the_prompt(tmp_pat
 def test_the_saved_reference_is_exact():
     tokenizer = _tokenizer()
     probe = DriftProbeCallback([[2, 5, 3], [2, 6, 7, 3]], [9], tokenizer)
-    probe.on_train_begin(None, SimpleNamespace(global_step=0), None, model=_model(tokenizer))
+    probe.on_train_begin(None, SimpleNamespace(global_step=0, log_history=[{}]), None, model=_model(tokenizer))
     saved = json.loads(json.dumps(probe.state()))["args"]
     restored = DriftProbeCallback(probe.prompts, saved["task_tokens"], tokenizer, saved)
     assert torch.equal(restored.reference.top_ids, probe.reference.top_ids)

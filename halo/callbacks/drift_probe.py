@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -28,6 +29,7 @@ from halo.data.conversation import resolve_json_value
 from halo.data.sources.loading import load_datasets, share_s3_control_files
 from halo.models.introspection.unwrapping import base_transformers_model, unwrap_framework_wrappers
 from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -161,6 +163,8 @@ class DriftProbeCallback(TrainerCallback, ExportableState):
         started = time.perf_counter()
         metrics, first_tokens = self._measure(unwrap_framework_wrappers(model))
         logs.update(metrics)
+        # `Trainer.log` appended a copy of `logs` to the history right before this call.
+        state.log_history[-1].update(metrics)
         if is_global_main_process():
             readings = ", ".join(f"{name.rpartition('/')[2]} {value:.4f}" for name, value in metrics.items())
             listed = ", ".join(
@@ -236,6 +240,8 @@ def _prompts_digest(prompts: list[list[int]]) -> str:
 def _probe_messages(row: dict[str, Any], conversation_field: str) -> list[dict[str, Any]]:
     """The row's conversation up to the reply it ends on, whole where it ends on another turn."""
     messages = resolve_json_value(row[conversation_field])
+    if not messages:  # the loader keeps a JSON-encoded "[]"
+        return []
     return messages[:-1] if messages[-1]["role"] == "assistant" else messages
 
 
@@ -263,7 +269,8 @@ def _render_probe_prompts(
 
 def _reply_opening_ids(tokenizer: PreTrainedTokenizer, render: dict[str, Any]) -> list[int] | None:
     """The tokens a prompt ends on right before the reply: the template's generation prompt, or the prompt's last token
-    under a template that writes none. ``None`` where the prompt does not end on them as tokens."""
+    under a template that writes none. ``None`` where the prompt does not end on them as tokens, or where the template
+    ends an assistant turn on them too, so that what follows them can be a user turn."""
     question = [{"role": "user", "content": "q"}]
     prompt = render_conversation(tokenizer, question, {}, add_generation_prompt=True, **render)
     unprompted = render_conversation(tokenizer, question, {}, **render)
@@ -271,7 +278,12 @@ def _reply_opening_ids(tokenizer: PreTrainedTokenizer, render: dict[str, Any]) -
         return None
     prompt_ids = list(tokenize_rendered(tokenizer, prompt, for_generation=True)["input_ids"])
     opening = tokenizer(prompt[len(unprompted) :], add_special_tokens=False)["input_ids"] or prompt_ids[-1:]
-    return opening if prompt_ids[-len(opening) :] == opening else None
+    if prompt_ids[-len(opening) :] != opening:
+        return None
+    exchange = [*question, {"role": "assistant", "content": "r"}, *question]
+    rendered = render_conversation(tokenizer, exchange, {}, **render)
+    exchange_ids = tokenize_rendered(tokenizer, rendered, for_generation=True)["input_ids"]
+    return opening if len(_first_reply_tokens(exchange_ids, opening)) <= 1 else None
 
 
 def _first_reply_tokens(input_ids: list[int], opening: list[int]) -> list[int]:
@@ -355,10 +367,9 @@ def build_drift_probe_callback(
             f"drift_probe_rows asks for."
         )
     if resume_checkpoint is not None:
-        saved = broadcast_from_rank0(
-            find_saved_callback_args(resume_checkpoint, DriftProbeCallback.__name__)
-            if is_global_main_process()
-            else None
+        saved = rank0_verdict(
+            partial(find_saved_callback_args, resume_checkpoint, DriftProbeCallback.__name__),
+            f"Reading the drift reference of {resume_checkpoint}",
         )
         if saved is None or saved["reference"] is None:
             raise ValueError(
@@ -377,7 +388,7 @@ def build_drift_probe_callback(
     task_tokens = broadcast_from_rank0(find_task_tokens(train_dataset, _reply_opening_ids(tokenizer, render)))
     if task_tokens is None and is_global_main_process():
         logger.warning(
-            f"{TASK_OPEN_RATE} is left out: no training reply follows the chat template's generation prompt, so the "
-            f"token a reply opens with cannot be read from the training rows."
+            f"{TASK_OPEN_RATE} is left out: the token a reply opens with cannot be read from the training rows, "
+            f"because none holds the chat template's generation prompt or the template ends every turn alike."
         )
     return DriftProbeCallback(prompts, task_tokens, tokenizer)
