@@ -409,6 +409,14 @@ def _lose_a_state(directory: Path) -> None:
     torch.save(shard, path)
 
 
+def _lose_a_moment(directory: Path) -> None:
+    """From one of the two shards a resuming rank reads, so the other still fills its half."""
+    path = directory / optimizer_shard_filename(3)
+    shard = torch.load(path, weights_only=False)
+    del next(state for name, state in shard["state"].items() if "q_proj.weight" in name)["exp_avg"]
+    torch.save(shard, path)
+
+
 def _hide_a_slice(meta: dict) -> None:
     held = meta["placements"]["ranks"][1]
     held[next(index for index, name in enumerate(meta["placements"]["shapes"]) if "q_proj" in name)] = None
@@ -421,6 +429,7 @@ FAILURES = {
     "truncated": (_truncate, "Unreadable optimizer shard"),
     "resized": (_double_a_moment, "not what it recorded"),
     "lost": (_lose_a_state, "though it recorded some"),
+    "lost_moment": (_lose_a_moment, "the saved shards hold 'exp_avg' for"),
     "gap": (lambda d: _edit_meta(d, _hide_a_slice), "the saved shards cover"),
 }
 # A change no remap spans: the warm restart of a run without the remap, whose warning now says why.

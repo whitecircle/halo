@@ -4,7 +4,7 @@
 FSDP2 trains and saves, ``--through`` (native TP2, CP2 under its wrapper, or EP2 or expert TP2 on a tiny MoE) resumes that
 checkpoint and saves its own, and FSDP2 resumes that one. At every ``on_train_begin`` the full moments gathered from the
 live optimizer must equal the ones gathered at the save, bit for bit, step counts included: torch's gather, and for the
-experts EP spreads the one a weight export runs. ``--optim`` picks AdamWBF16 or Muon, whose nested scalar optimizer shares
+experts EP spreads the one a weight export runs, with every rank's step count. ``--optim`` picks AdamWBF16 or Muon, whose nested scalar optimizer shares
 its shard and whose param groups change in number with CP on or off.
 
 Usage:
@@ -61,6 +61,15 @@ def _full_state(trainer) -> dict:
             for attr, moment in layer.gather_expert_tensors(moments).items():
                 if full:
                     full[f"{path}.{attr}"][key] = moment.cpu()
+        for attr, state in held.items():
+            if "step" not in state:
+                continue
+            step = torch.tensor([float(state["step"])], device="cuda")
+            steps = [torch.empty_like(step) for _ in range(dist.get_world_size())]
+            dist.all_gather(steps, step)
+            # Rank 0's own count stands where every rank has it. Otherwise all of them, which equal no single count.
+            if full and any(other != step for other in steps):
+                full[f"{path}.{attr}"]["step"] = torch.cat(steps).tolist()
     return {"state": full}
 
 

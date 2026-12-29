@@ -6,7 +6,7 @@ from __future__ import annotations
 import itertools
 import math
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, NamedTuple
 
@@ -325,6 +325,9 @@ def read_remapped_state(
     for name, held in zip(placements["shapes"], zip(*placements["ranks"], strict=True), strict=True):
         saved[_saved_tensor(placements, name)][name] = held
     state: dict[str, dict[str, Any]] = {}
+    # Elements of each parameter whose source holds state, and how many of them each moment was read for.
+    stateful: Counter[str] = Counter()
+    filled: Counter[tuple[str, str]] = Counter()
     for rank, pairs in _sources(checkpoint, saved, live).items():
         path = os.path.join(checkpoint, optimizer_shard_filename(rank))
         try:
@@ -338,6 +341,8 @@ def read_remapped_state(
                 if "idle" in placements and saved_name in placements["idle"][rank]:
                     continue
                 raise ValueError(f"{path} holds no state for {saved_name!r}, though it recorded some")
+            shared = _shared_elements(mine, theirs)
+            stateful[name] += shared
             for key, value in shard["state"][saved_name].items():
                 restored = state.setdefault(name, {})
                 if not torch.is_tensor(value) or not value.dim():
@@ -355,7 +360,15 @@ def read_remapped_state(
                     # of the experts no token has reached.
                     restored[key] = torch.zeros_like(params[name].data, dtype=source.dtype, device="cpu")
                 _copy_shared(to_local(restored[key]), mine, source, theirs)
+                filled[name, key] += shared
 
+    # Zeros stand for idle experts alone, never for a moment one of the shards lost.
+    for (name, key), count in filled.items():
+        if count != stateful[name]:
+            raise ValueError(
+                f"the saved shards hold {key!r} for {count} of the {stateful[name]} elements of {name!r} they hold "
+                "state for"
+            )
     # The saved groups need not fit: CP on or off can sort the parameters into other weight-decay groups,
     # and a stateless optimizer (SGD without momentum) leads no parameter to a shard.
     name_of = {param: name for name, param in params.items()}
