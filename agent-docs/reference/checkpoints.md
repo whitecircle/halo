@@ -729,7 +729,7 @@ This applies to every torchrun sharded mode: FSDP2 DP, EP, EP+ETP, EP+CP, EP+TP,
 | LR scheduler | Restored from `scheduler.pt` | Restored from `scheduler.pt` |
 | RNG states | New | Restored per-rank |
 | Checkpoint size | Smaller | ~2–3× larger (optimizer shards) |
-| World size + layout | Any | The saved fingerprint, or another world size, HSDP, TP or CP layout without EP, ETP or PP |
+| World size + layout | Any | The saved fingerprint, or without PP another world size, HSDP, TP, CP, EP or ETP layout |
 
 Exact resume uses `torch.distributed.checkpoint.state_dict` to save per-rank optimizer shards, without
 gathering to rank 0, and `set_optimizer_state_dict` to restore them. The restore is gated on the
@@ -799,10 +799,10 @@ only reads `optimizer.pt`/`.bin`.
 
 #### Resuming under another layout
 
-A run without EP, ETP or PP resumes its optimizer state on another world size, `use_hsdp`, `tensor_parallel_size` or
-`context_parallel_size` layout, with no setting to turn on. Turning CP on or off counts, since the names are compared
-without the levels its wrapper adds. The new layout must write per-rank shards itself: one GPU without FSDP2, or DDP,
-still refuses them. The save records in `optimizer_meta.pt` which index ranges of every global tensor each shard holds
+A run without PP resumes its optimizer state on another world size, `use_hsdp`, `tensor_parallel_size`,
+`context_parallel_size`, `expert_parallel_size` or `expert_tensor_parallel_size` layout, with no setting to turn on.
+Turning CP on or off counts, since the names are compared without the levels its wrapper adds. The new layout must
+write per-rank shards itself: one GPU without FSDP2, or DDP, still refuses them. The save records in `optimizer_meta.pt` which index ranges of every global tensor each shard holds
 (`halo/checkpoint/parallel/optimizer_remap.py`). When the fingerprint differs, each rank opens the shards that overlap
 the slices it now holds, memory-mapped and under the node's `max_concurrent_loading` throttle, and copies its part
 out. Every moment and step count is restored bit for bit, and rank 0 logs `Remapping the optimizer state onto this
@@ -810,11 +810,19 @@ run's layout` with the keys that changed. The param groups are the resuming run'
 many there are. Every group then takes the saved LR schedule, as long as the groups share one. If their learning rates
 differ, a changed count raises and names both counts.
 
+**Experts.** Each expert weight is placed in the bank of all experts, by the experts and the expert-TP slice its rank
+holds. Expert TP stores the two input projections of a fused GLU apart, so they are placed as halves of the fused bank
+and expert TP can turn on or off. Where EP groups are replicas, the experts are read from the one shard that keeps them,
+and a run without an EP group reads them into FSDP2's shards. Stock AdamW skips a bank that no token reached in a step,
+so the banks of one layer can count different steps. A bank that joins several takes the highest count, and experts
+without moments yet (Muon counts their steps alone) get zeros.
+
 A rank rebuilds its whole state or the run warm-restarts, never a mix. These keep the warm restart, and rank 0's
 warning says which one applied:
 
-- a run or a checkpoint with EP, ETP or PP. Any change under PP raises.
-- a changed `optimizer_class`, `use_grouped_gemm`, `ep_scope` or `fsdp_shard_ep1_experts`.
+- a checkpoint with PP resumed without it. Any change in a run under PP raises.
+- a changed `optimizer_class` or `use_grouped_gemm`.
+- expert TP turned on or off for GPT-OSS without the grouped GEMM, whose bank interleaves the two projections.
 - a parameter that only one of the two runs trains or that has another global shape.
 - a checkpoint with a fingerprint but no table: one from an earlier release, or one whose optimizer state is not
   shaped like its parameters (FlashAdamW), which the save warns about.

@@ -217,10 +217,8 @@ class OptimizerShardStore:
 
     @property
     def _places_shards(self) -> bool:
-        """Whether every trainable parameter is a DTensor or a copy TP placed: EP and ETP experts are plain slices, and
-        a PP stage names its layers locally."""
-        config = self.ctx.parallelism_config
-        return config.ep_size == config.expert_tp_size == config.pp_size == 1
+        """Whether a shard's names are the whole model's: a PP stage names its layers locally."""
+        return not self.ctx.parallelism_config.is_pp_mode
 
     def _write_shard(self, output_dir: str) -> dict | None:
         """This rank's optimizer view, offloaded to host, written without the replicated expert state it does not
@@ -241,25 +239,26 @@ class OptimizerShardStore:
                 "optimizer whose state_dict refuses the live sharding (FlashAdamW on unevenly-sharded DTensors). Set "
                 "save_only_model: true to write weights-only checkpoints deliberately."
             ) from e
-        self._drop_replicated_state(osd)
+        dropped = self._drop_replicated_state(osd)
         torch.save(osd, os.path.join(output_dir, optimizer_shard_filename(get_global_rank())))
         if not self._places_shards:
             return None
         try:
-            return shard_placement(self.model, osd)
+            return shard_placement(self.model, osd, dropped)
         except ValueError as error:
             # The shard still restores exactly under this layout, so the save stands.
             if is_global_main_process():
                 logger.warning(f"This optimizer state resumes only under the saving layout: {error}.")
             return None
 
-    def _drop_replicated_state(self, osd) -> None:
-        """Strip replicated expert moments (``state`` only) from every shard but their writer's; skipped, with a
-        warning, on a non-shared output filesystem, where a follower could not read the writer's shard."""
+    def _drop_replicated_state(self, osd) -> frozenset[str]:
+        """Strip replicated expert moments (``state`` only) from every shard but their writer's, returning the names
+        stripped; skipped, with a warning, on a non-shared output filesystem, where a follower could not read the
+        writer's shard."""
         writer_rank, keys = expert_replica_writer(self.model)
         state = osd.get("state") if isinstance(osd, dict) else None
         if not keys or not isinstance(state, dict):
-            return
+            return frozenset()
         if not is_output_shared_filesystem():
             if is_global_main_process():
                 logger.warning(
@@ -268,11 +267,12 @@ class OptimizerShardStore:
                     "read the writer's shard off another node — every rank writes its own copy. "
                     "Write checkpoints to a shared output directory to deduplicate them."
                 )
-            return
+            return frozenset()
         if writer_rank == get_global_rank():
-            return
+            return frozenset()
         for key in keys:
             state.pop(key, None)
+        return keys
 
     def load(self, checkpoint: str | None) -> None:
         """COLLECTIVE. Restore the optimizer state and LR scheduler on resume, each verdict consensus'd. A layout change
@@ -327,7 +327,7 @@ class OptimizerShardStore:
                 "different saves"
             )
         elif not self._places_shards:
-            refusal = "this run uses EP, ETP or PP, and only runs without them can take over another layout's state"
+            refusal = "this run uses PP, whose stages name their layers locally"
         else:
             # Deferred, since a malformed table raising on one rank would strand its peers in the gather.
             check = DeferredRankFailure(f"Checking the table of {OPTIMIZER_META_FILE}")

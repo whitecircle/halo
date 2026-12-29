@@ -18,8 +18,8 @@ the whole contract on a tiny random-init model through the real trainer save/res
      DeepEP buffer is built in deterministic mode
      (:func:`~tests.common.distributed.pin_deterministic_ep_dispatch`), without which the atomic
      receive order alone changes how each expert weight gradient is summed.
-  4. Mismatch path: resume the ep_size=2 checkpoint at ep_size=1 → the fingerprint warm-restart
-     warning fires naming ``ep_size``, the optimizer starts empty, training proceeds.
+  4. Mismatch path: resume without the grouped GEMM, whose expert storage no remap spans → the fingerprint
+     warm-restart warning fires naming ``use_grouped_gemm``, the optimizer starts empty, training proceeds.
 
 ``--mode ep1`` (tiny Qwen3 MoE, ep_size=1): phases 1-3 on the DEFAULT MoE shape at ep_size=1 — EP
 layers with no expert distribution, so ``fsdp_shard_ep1_experts`` leaves the experts to FSDP2 and
@@ -457,12 +457,12 @@ def run(ctx):
     ctx.barrier()
 
     if mode == "ep":
-        log("\n--- Phase 4 (ep): resume the ep_size=2 checkpoint at ep_size=1 (mismatch) ---")
+        log("\n--- Phase 4 (ep): resume the grouped-GEMM checkpoint on the per-expert loop (mismatch) ---")
         with logged_messages(optimizer_store_mod.logger) as store_log:
-            pc_ep1 = ParallelismConfig(ep_size=1, use_grouped_gemm=True)
+            pc_loop = ParallelismConfig(ep_size=ctx.world_size, use_grouped_gemm=False)
             trainer = _make_trainer(
                 ckpt_dir,
-                pc_ep1,
+                pc_loop,
                 tokenizer,
                 train_dataset,
                 _sft_config(train_out, SAVE_AT_STEP + 1, None),
@@ -490,7 +490,7 @@ def run(ctx):
             if (carried_moments or carried_steps) and ctx.rank == 0:
                 log(f"mismatch resume carried: moments={carried_moments[:5]} steps={carried_steps[:5]}")
             checks["mismatch_warm_restarted"] = world_all(not carried_moments and not carried_steps, device)
-        mismatch_warned = any("fingerprint mismatch" in w and "ep_size" in w for w in store_log)
+        mismatch_warned = any("fingerprint mismatch" in w and "use_grouped_gemm" in w for w in store_log)
         if ctx.rank == 0 and not mismatch_warned:
             log(f"captured optimizer-store messages: {store_log}")
         # The warning logs on the main process only; every rank must have taken the warm restart.

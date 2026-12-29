@@ -1,13 +1,14 @@
 """Which part of each global tensor a rank's optimizer shard holds, saved in ``optimizer_meta.pt``, and the state a rank
-of another layout reads back through it. DTensor and whole-copy state alone: EP, ETP and PP shards are not placed."""
+of another layout reads back through it. PP shards are not placed, since a stage names its layers locally."""
 
 from __future__ import annotations
 
 import itertools
+import math
 import os
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping
-from typing import Any
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -16,6 +17,7 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from halo.checkpoint.format import OPTIMIZER_META_FILE, optimizer_shard_filename
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.mesh import MeshDim, mesh_dim_names, model_tp_mesh
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_dims
 from halo.log import KEY_PREVIEW_COUNT
@@ -23,9 +25,20 @@ from halo.models.introspection.unwrapping import plain_adapter_key
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import get_global_world_size
 
-# The fingerprint keys that move shard boundaries and nothing else: names, global shapes and expert ownership stay.
+# The fingerprint keys that move shard boundaries and nothing else: every tensor keeps its global name and shape.
 REMAPPABLE_FIELDS = frozenset(
-    {"world_size", "cp_size", "tp_size", "hsdp", "nvlink_domain_size", "expert_replica_size"}
+    {
+        "world_size",
+        "cp_size",
+        "tp_size",
+        "hsdp",
+        "nvlink_domain_size",
+        "ep_size",
+        "expert_tp_size",
+        "ep_scope",
+        "expert_replica_size",
+        "fsdp_shard_ep1_experts",
+    }
 )
 _DP_MESH_DIMS = frozenset({MeshDim.DP, MeshDim.DP_REPLICATE, MeshDim.DP_SHARD})
 
@@ -34,6 +47,15 @@ _DP_MESH_DIMS = frozenset({MeshDim.DP, MeshDim.DP_REPLICATE, MeshDim.DP_SHARD})
 Runs = tuple[tuple[int, int], ...]
 # One :data:`Runs` per dim.
 Slice = tuple[Runs, ...]
+
+
+class PlacedParam(NamedTuple):
+    """What a parameter holds of a global tensor. ``tensor`` is its own name, except for an expert weight that another
+    layout stores under another one (:meth:`EPGatherMixin.expert_bank_cuts`)."""
+
+    tensor: str
+    shape: tuple[int, ...]
+    held: Slice
 
 
 def tracked_fqns(osd) -> set[str]:
@@ -88,46 +110,88 @@ def _dtensor_slice(data: DTensor, held: list[Runs]) -> list[Runs]:
     return held
 
 
-def trainable_slices(model: nn.Module) -> dict[str, tuple[tuple[int, ...], Slice]]:
-    """``{name: (global shape, this rank's slice)}`` of the trainable parameters. Raises ``ValueError`` on one whose
-    local shape its placements do not explain."""
-    tp_mesh, sliced_dims = model_tp_mesh(model), hand_sliced_dims(model)
+def _hand_cuts(model: nn.Module) -> dict[str, tuple[str, dict[int, tuple[int, int]]]]:
+    """``{name: (global tensor, {dim: (index, parts)})}`` of the parameters holding a slice no DTensor records: expert
+    banks and what TP slices by hand."""
+    cuts = {}
+    for path, layer in named_ep_layers(model):
+        for attr, _ in layer.expert_named_params():
+            bank, bank_cuts = layer.expert_bank_cuts(attr)
+            cuts[f"{path}.{attr}"] = (f"{path}.{bank}", bank_cuts)
+    tp_mesh = model_tp_mesh(model)
+    if tp_mesh is not None:
+        for suffix, dim in hand_sliced_dims(model).items():
+            for name, _ in model.named_parameters():
+                if name.endswith(suffix):
+                    cuts[name] = (name, {dim: (tp_mesh.get_local_rank(), tp_mesh.size())})
+    return cuts
+
+
+def trainable_slices(model: nn.Module) -> dict[str, PlacedParam]:
+    """``{name: what this rank holds}`` of the trainable parameters. Raises ``ValueError`` on one whose local shape its
+    placements do not explain."""
+    hand_cuts = _hand_cuts(model)
     slices = {}
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
+        tensor, cuts = hand_cuts.get(name, (name, {}))
         shape = list(param.shape)
         held: list[Runs] = [((0, size),) for size in shape]
-        by_hand = next((dim for suffix, dim in sliced_dims.items() if name.endswith(suffix)), None)
-        if by_hand is not None and tp_mesh is not None:
-            size, tp_rank = shape[by_hand], tp_mesh.get_local_rank()
-            held[by_hand] = ((tp_rank * size, (tp_rank + 1) * size),)
-            shape[by_hand] = size * tp_mesh.size()
+        for dim, (index, parts) in cuts.items():
+            size = shape[dim]
+            held[dim] = ((index * size, (index + 1) * size),)
+            shape[dim] = size * parts
         if isinstance(param.data, DTensor):
             held = _dtensor_slice(param.data, held)
         local_shape = tuple(to_local(param.data).shape)
         if tuple(map(_length, held)) != local_shape:
             raise ValueError(f"{name!r} holds {local_shape} of {tuple(shape)}, which its placements do not explain")
-        slices[name] = (tuple(shape), tuple(held))
+        slices[name] = PlacedParam(tensor, tuple(shape), tuple(held))
     return slices
 
 
-def shard_placement(model: nn.Module, osd: Mapping[str, Any]) -> dict[str, Any]:
-    """What ``osd``, this rank's shard, holds of each global tensor. Raises ``ValueError`` on state that is neither a
-    scalar nor shaped like its parameter, which no slice of the parameter describes."""
+def _held_by_partner(model: nn.Module) -> set[str]:
+    """The expert weights this rank lacks because its first expert-TP partner holds them whole."""
+    return {
+        f"{path}.{attr}"
+        for path, layer in named_ep_layers(model)
+        if layer.expert_tp_rank
+        for attr in layer.EXPERT_TP_FIRST_RANK_ATTRS
+    }
+
+
+def shard_placement(
+    model: nn.Module, osd: Mapping[str, Any], dropped: Collection[str] = frozenset()
+) -> dict[str, Any]:
+    """What ``osd``, this rank's shard, holds of each global tensor. ``dropped`` names the parameters whose state the
+    shard leaves to another rank's. One no gradient has reached holds its slice too, and is listed as ``idle``, also
+    where Muon has counted its steps. Raises ``ValueError`` on state that is neither a scalar nor shaped like its
+    parameter, which no slice of the parameter describes."""
     slices, params = trainable_slices(model), dict(model.named_parameters())
     tracked = tracked_fqns(osd)
     if unknown := sorted((tracked | set(osd["state"])) - set(slices)):
         raise ValueError(f"state under names that are no trainable parameter: {unknown[:KEY_PREVIEW_COUNT]}")
+    with_moments = set()
     for fqn, state in osd["state"].items():
         for key, value in state.items():
-            if torch.is_tensor(value) and value.dim() and to_local(value).shape != to_local(params[fqn].data).shape:
+            if not torch.is_tensor(value):
+                continue
+            if to_local(value).shape == to_local(params[fqn].data).shape:
+                with_moments.add(fqn)
+            elif value.dim():
                 raise ValueError(f"{key!r} of {fqn!r} is not shaped like its parameter")
-    shapes = {fqn: slices[fqn][0] for fqn in sorted(tracked)}
-    # Aligned with the shapes and one object per distinct slice, so the pickled table stays small on a wide world.
+    # One object per distinct slice, so the pickled table stays small on a wide world.
     distinct: dict[Slice, Slice] = {}
-    held = [distinct.setdefault(slices[fqn][1], slices[fqn][1]) if fqn in osd["state"] else None for fqn in shapes]
-    return {"shapes": shapes, "held": held}
+    return {
+        "shapes": {fqn: slices[fqn].shape for fqn in tracked},
+        "held": {
+            fqn: distinct.setdefault(slices[fqn].held, slices[fqn].held) for fqn in tracked if fqn not in dropped
+        },
+        "tensors": {fqn: slices[fqn].tensor for fqn in tracked if slices[fqn].tensor != fqn},
+        "idle": tracked - with_moments - set(dropped),
+        "held_by_partner": _held_by_partner(model),
+    }
 
 
 def gather_placements(local: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -136,12 +200,31 @@ def gather_placements(local: Mapping[str, Any] | None) -> dict[str, Any] | None:
     placements: list[Mapping[str, Any] | None] = [local] * get_global_world_size()
     if dist.is_initialized():
         dist.all_gather_object(placements, local)
-    if any(placement is None or placement["shapes"] != placements[0]["shapes"] for placement in placements):
+    if any(placement is None for placement in placements):
         return None
+    shapes, tensors = {}, {}
+    for placement in placements:
+        shapes |= placement["shapes"]
+        tensors |= placement["tensors"]
+    for placement in placements:
+        absent = shapes.keys() - placement["shapes"].keys()
+        if absent - placement["held_by_partner"] or shapes | placement["shapes"] != shapes:
+            return None
+    names = sorted(shapes)
     return {
-        "shapes": placements[0]["shapes"],
-        "ranks": [placement["held"] for placement in placements],
+        "shapes": {name: shapes[name] for name in names},
+        # Aligned with the shapes; None where a shard leaves the state to another.
+        "ranks": [[placement["held"].get(name) for name in names] for placement in placements],
+        # Sorted, since a set pickles in another order in every process and the ranks compare the tables they read.
+        "idle": [sorted(placement["idle"]) for placement in placements],
+        "tensors": tensors,
     }
+
+
+def _saved_tensor(placements: Mapping[str, Any], name: str) -> str:
+    """The global tensor saved parameter ``name`` holds a slice of. CP spells the names below its wrapper one level
+    deeper, so both sides of a remap are compared without it."""
+    return plain_adapter_key(placements.get("tensors", {}).get(name, name))
 
 
 def remap_refusal(placements: Mapping[str, Any] | None, changed: Collection[str], model: nn.Module) -> str | None:
@@ -151,13 +234,13 @@ def remap_refusal(placements: Mapping[str, Any] | None, changed: Collection[str]
         return f"{', '.join(fixed)} changed, and only {', '.join(sorted(REMAPPABLE_FIELDS))} can"
     if placements is None:
         return (
-            f"{OPTIMIZER_META_FILE} places no shards: an earlier release wrote it, or an EP, ETP or PP run, or an "
-            "optimizer whose state is not shaped like its parameters"
+            f"{OPTIMIZER_META_FILE} places no shards: an earlier release wrote it, or a PP run, or an optimizer whose "
+            "state is not shaped like its parameters"
         )
-    live = {plain_adapter_key(name): shape for name, (shape, _) in trainable_slices(model).items()}
-    # CP spells the names below its wrapper one level deeper, so both sides are compared without it.
-    shapes = {plain_adapter_key(name): shape for name, shape in placements["shapes"].items()}
-    if unmatched := sorted(name for name in live.keys() | shapes.keys() if shapes.get(name) != live.get(name)):
+    live = {plain_adapter_key(placed.tensor): placed.shape for placed in trainable_slices(model).values()}
+    shapes = {_saved_tensor(placements, name): shape for name, shape in placements["shapes"].items()}
+    compared = (live.keys() | shapes.keys()) - (set(map(plain_adapter_key, _held_by_partner(model))) - live.keys())
+    if unmatched := sorted(name for name in compared if shapes.get(name) != live.get(name)):
         return (
             f"{len(unmatched)} parameter(s) are trained by only one of this run and the checkpoint's, or have another "
             f"global shape there, first: {unmatched[:KEY_PREVIEW_COUNT]}"
@@ -179,39 +262,53 @@ def _shared_spans(mine: Runs, theirs: Runs) -> list[tuple[int, int, int]]:
     return spans
 
 
-def _copy_shared(target: torch.Tensor, mine: Slice, source: torch.Tensor, theirs: Slice) -> int:
-    """Copy what both slices hold from ``source`` into ``target``; returns how many elements that was."""
-    copied = 0
+def _copy_shared(target: torch.Tensor, mine: Slice, source: torch.Tensor, theirs: Slice) -> None:
+    """Copy what both slices hold from ``source`` into ``target``."""
     for spans in itertools.product(*map(_shared_spans, mine, theirs)):
         part = target[tuple(slice(to, to + length) for to, _, length in spans)]
         part.copy_(source[tuple(slice(at, at + length) for _, at, length in spans)])
-        copied += part.numel()
-    return copied
 
 
-def _shards_to_read(
-    checkpoint: str, held: dict[str, tuple[Slice | None, ...]], live: dict[str, Slice]
-) -> dict[int, list[str]]:
-    """``{saving rank: parameters to read from its shard}`` covering ``live``, from what every saving rank ``held`` of
-    each. Of the replicas holding one slice it takes the first on this node's disk; raises where none is."""
+def _shared_elements(mine: Slice, theirs: Slice) -> int:
+    return math.prod(sum(length for _, _, length in _shared_spans(*runs)) for runs in zip(mine, theirs, strict=True))
+
+
+def _sources(
+    checkpoint: str, saved: Mapping[str, Mapping[str, Sequence[Slice | None]]], live: Mapping[str, PlacedParam]
+) -> dict[int, list[tuple[str, str]]]:
+    """``{saving rank: (live, saved) parameter pairs to read from its shard}`` covering ``live``. ``saved`` maps each
+    global tensor to the saved parameters slicing it, and those to what every saving rank held. Of the replicas holding
+    one slice it takes the first on this node's disk; raises where none is, or where the slices leave a gap."""
     # One listing for every shard: a wide world has thousands, on shared storage.
     files = set(os.listdir(checkpoint))
-    on_disk = [optimizer_shard_filename(rank) in files for rank in range(len(next(iter(held.values()), ())))]
-    by_presence = sorted(range(len(on_disk)), key=lambda rank: not on_disk[rank])
+    world = len(next(iter(next(iter(saved.values()), {}).values()), ()))
+    on_disk = [optimizer_shard_filename(rank) in files for rank in range(world)]
+    by_presence = sorted(range(world), key=lambda rank: not on_disk[rank])
     # A rank's shard records one object per distinct slice, so parameters of one shape are searched for once.
     alike: dict[tuple, list[str]] = defaultdict(list)
-    for name, mine in live.items():
-        alike[mine, tuple(map(id, held[name]))].append(name)
-    reads: dict[int, list[str]] = defaultdict(list)
-    for (mine, _), names in alike.items():
-        holders: dict[Slice, int] = {}
-        for rank in by_presence:
-            if (theirs := held[names[0]][rank]) is not None:
-                holders.setdefault(theirs, rank)
-        overlapping = [rank for theirs, rank in holders.items() if all(map(_shared_spans, mine, theirs))]
+    for name, placed in live.items():
+        held = saved[plain_adapter_key(placed.tensor)].values()
+        alike[placed.held, tuple(tuple(map(id, ranks)) for ranks in held)].append(name)
+    reads: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    for names in alike.values():
+        mine = live[names[0]].held
+        # By position among the tensor's saved parameters, since each of ``names`` has its own.
+        holders: dict[Slice, tuple[int, int]] = {}
+        for position, ranks in enumerate(saved[plain_adapter_key(live[names[0]].tensor)].values()):
+            for rank in by_presence:
+                if (theirs := ranks[rank]) is not None:
+                    holders.setdefault(theirs, (rank, position))
+        shared = {theirs: _shared_elements(mine, theirs) for theirs in holders}
+        elements = math.prod(map(_length, mine))
+        if holders and sum(shared.values()) != elements:
+            raise ValueError(
+                f"the saved shards cover {sum(shared.values())} of the {elements} elements this rank holds of "
+                f"{names[0]!r}"
+            )
         # A rank whose own slice is empty still takes the step count, from any holder.
-        for rank in overlapping or list(holders.values())[:1]:
-            reads[rank] += names
+        overlapping = [holders[theirs] for theirs, count in shared.items() if count]
+        for rank, position in overlapping or list(holders.values())[:1]:
+            reads[rank] += [(name, list(saved[plain_adapter_key(live[name].tensor)])[position]) for name in names]
     if absent := sorted(rank for rank in reads if not on_disk[rank]):
         raise FileNotFoundError(
             f"this rank's slices also sit in {[optimizer_shard_filename(rank) for rank in absent[:KEY_PREVIEW_COUNT]]} "
@@ -228,46 +325,56 @@ def read_remapped_state(
     """The host state this rank's own shard would hold had ``model``'s layout written ``checkpoint``, under the live
     ``optimizer``'s param groups. Rank-local, over memory-mapped shards, so host memory holds this rank's state and the
     table, which grows with the saving world; raises on a missing or torn shard."""
-    params, slices = dict(model.named_parameters()), trainable_slices(model)
-    # Keyed without the CP levels, which the run and the checkpoint spell differently when one of them has CP on.
-    live_names = {plain_adapter_key(name): name for name in slices}
-    saved_names = {plain_adapter_key(name): name for name in placements["shapes"]}
-    held = dict(zip(saved_names, zip(*placements["ranks"], strict=True), strict=True))
-    live = {name: slices[live_name][1] for name, live_name in live_names.items()}
+    params, live = dict(model.named_parameters()), trainable_slices(model)
+    saved: dict[str, dict[str, Sequence[Slice | None]]] = defaultdict(dict)
+    for name, held in zip(placements["shapes"], zip(*placements["ranks"], strict=True), strict=True):
+        saved[_saved_tensor(placements, name)][name] = held
     state: dict[str, dict[str, Any]] = {}
-    covered: Counter[tuple[str, str]] = Counter()
-    for rank, names in _shards_to_read(checkpoint, held, live).items():
+    # Elements of each parameter whose source had moments to save, and how many of them each moment was read for.
+    stateful: Counter[str] = Counter()
+    filled: Counter[tuple[str, str]] = Counter()
+    for rank, pairs in _sources(checkpoint, saved, live).items():
         path = os.path.join(checkpoint, optimizer_shard_filename(rank))
         try:
             shard = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         except Exception as error:
             raise RuntimeError(f"Unreadable optimizer shard {path}: {type(error).__name__}: {error}") from error
-        for name in names:
-            mine, theirs = live[name], held[name][rank]
-            restored = state.setdefault(live_names[name], {})
-            for key, value in shard["state"][saved_names[name]].items():
+        for name, saved_name in pairs:
+            mine, theirs = live[name].held, saved[plain_adapter_key(live[name].tensor)][saved_name][rank]
+            # On one rank alone: experts no token has reached. They have no state, or under Muon a step count.
+            idle = "idle" in placements and saved_name in placements["idle"][rank]
+            if saved_name not in shard["state"]:
+                if idle:
+                    continue
+                raise ValueError(f"{path} holds no state for {saved_name!r}, though it recorded some")
+            shared = _shared_elements(mine, theirs)
+            stateful[name] += 0 if idle else shared
+            for key, value in shard["state"][saved_name].items():
+                restored = state.setdefault(name, {})
                 if not torch.is_tensor(value) or not value.dim():
-                    restored.setdefault(key, value.clone() if torch.is_tensor(value) else value)
+                    value = value.clone() if torch.is_tensor(value) else value
+                    # Expert banks count their own steps, and a bank holding both would have taken the busier one's.
+                    restored[key] = max(restored[key], value) if key in restored else value
                     continue
                 source = to_local(value)
                 if tuple(source.shape) != tuple(map(_length, theirs)):
                     raise ValueError(
-                        f"{path} holds {tuple(source.shape)} for {key!r} of {name!r}, not what it recorded"
+                        f"{path} holds {tuple(source.shape)} for {key!r} of {saved_name!r}, not what it recorded"
                     )
                 if key not in restored:
-                    # A DTensor for a DTensor parameter, its placements included, over host memory.
-                    restored[key] = torch.empty_like(params[live_names[name]].data, dtype=source.dtype, device="cpu")
-                covered[live_names[name], key] += _copy_shared(to_local(restored[key]), mine, source, theirs)
+                    # A DTensor for a DTensor parameter, its placements included, over host memory. Zeros, the moments
+                    # of the experts no token has reached.
+                    restored[key] = torch.zeros_like(params[name].data, dtype=source.dtype, device="cpu")
+                _copy_shared(to_local(restored[key]), mine, source, theirs)
+                filled[name, key] += shared
 
-    for name, restored in state.items():
-        for key, value in restored.items():
-            if not torch.is_tensor(value) or not value.dim():
-                continue
-            if covered[name, key] != to_local(value).numel():
-                raise ValueError(
-                    f"the saved shards cover {covered[name, key]} of the {to_local(value).numel()} elements this rank "
-                    f"holds of {key!r} of {name!r}"
-                )
+    # Zeros stand for idle experts alone, never for a moment one of the shards lost.
+    for (name, key), count in filled.items():
+        if count != stateful[name]:
+            raise ValueError(
+                f"the saved shards hold {key!r} for {count} of the {stateful[name]} elements of {name!r} "
+                "saved with moments"
+            )
     # The saved groups need not fit: CP on or off can sort the parameters into other weight-decay groups,
     # and a stateless optimizer (SGD without momentum) leads no parameter to a shard.
     name_of = {param: name for name, param in params.items()}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""A resume under another world size, HSDP, TP or CP layout rebuilds every rank's optimizer state from the old shards, on
-gloo ranks. The oracle is the layout's own sharding: each weight encodes its global indices and each saved moment is a
-function of its weight, so a restored one must equal that function of whatever slice of the weight the live rank holds."""
+"""A resume under another world size, HSDP, TP, CP, EP or expert-TP layout rebuilds every rank's optimizer state from the
+old shards, on gloo ranks. The oracle is the layout's own sharding: each weight encodes its global indices, an expert's
+ahead of the split into EP ranks, and each saved moment is a function of its weight, so a restored one must equal that
+function of whatever slice of the weight the live rank holds."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import time
 import zlib
@@ -26,6 +28,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 from transformers import get_linear_schedule_with_warmup
 
 import halo.checkpoint.parallel.optimizer as optimizer_store
+import halo.distributed.expert_parallel.config as ep_config_module
 from halo.checkpoint.format import OPTIMIZER_META_FILE, optimizer_shard_filename
 from halo.checkpoint.parallel.optimizer import OptimizerShardStore
 from halo.checkpoint.parallel.optimizer_remap import (
@@ -45,7 +48,9 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed
 from halo.distributed.tensor_parallel.parallelize_attention import shard_sinks_param
 from halo.model_loading.parallel.peft_setup import apply_cp_adapter_trainability
 from halo.models.introspection.unwrapping import plain_adapter_key, unwrap_toolkit_wrappers
+from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.muon import _advance_steps_and_collect_grads
 from halo.runtime.dtensor import to_local
 from tests.common.checkpoint_io import shard_store_context
 from tests.common.distributed import apply_hf_tensor_parallelism, fake_process_group_mesh
@@ -63,10 +68,16 @@ class Layout:
     tp: int = 1
     cp: int = 1
     domains: int = 1  # Above one: HSDP, a replica per NVLink domain.
+    ep: int = 1
+    etp: int = 1
 
     @property
     def world(self) -> int:
         return self.dp * self.tp
+
+    @property
+    def spreads_experts(self) -> bool:
+        return self.ep * self.etp > 1
 
     @property
     def name(self) -> str:
@@ -90,9 +101,33 @@ CHANGES = [
     (DP3_TP2, DP2_TP2),
     (DP2_TP2, DP3),
 ]
-# What sets "ep1_whole" apart from "ep1": FSDP2 leaves its experts whole on every rank, and one replica alone writes
-# them. The config refuses it under TP and CP.
-CONFIGS = {"ep1_whole": {"fsdp_shard_ep1_experts": False}}
+EP2, EP4, EP2_ETP2 = Layout(dp=2, ep=2), Layout(dp=4, ep=4), Layout(dp=4, ep=2, etp=2)
+ETP2, EP2_TWICE, EP2_CP2 = Layout(dp=2, etp=2), Layout(dp=4, ep=2), Layout(dp=2, ep=2, cp=2)
+CHANGES += [
+    (EP2, EP4),
+    (EP4, EP2),
+    (EP2_ETP2, EP4),  # Expert TP off fuses the halves of every GLU bank, and on splits them.
+    (EP4, EP2_ETP2),
+    (EP2_ETP2, ETP2),
+    (EP2_TWICE, EP4),  # Two EP groups are replicas, and only the first one's shards hold the experts.
+    (EP4, EP2_TWICE),
+    (EP2, DP2),  # Without an EP group FSDP2 shards the experts.
+    (DP4, EP2),
+    (EP2, EP2_CP2),
+]
+# What sets "split_glu_whole" apart from "split_glu": FSDP2 leaves its experts whole on every rank, and one replica alone
+# writes them. The config refuses it under TP and CP.
+CONFIGS = {"split_glu_whole": {"fsdp_shard_ep1_experts": False}}
+# One per way of storing a bank: a fused GLU, a split one, GPT-OSS's interleaved one with biases, and no gate at all.
+MOE_FAMILIES = {
+    "split_glu": "qwen3_moe",
+    "split_glu_whole": "qwen3_moe",
+    "fused_glu": "qwen3_5_moe_text",
+    "expert_lora": "qwen3_5_moe_text",
+    "interleaved_glu": "gpt_oss",
+    "interleaved_loop": "gpt_oss",
+    "gateless": "nemotron_h",
+}
 OPTIMIZERS = ("AdamW", "AdamWBF16")
 LR, WARMUP, SAVED_STEPS, TOTAL_STEPS = 1e-3, 2, 5, 20
 
@@ -105,6 +140,8 @@ def _config(layout: Layout, **overrides):
         tp_size=layout.tp,
         cp_size=layout.cp,
         use_hsdp=layout.domains > 1,
+        ep_size=layout.ep,
+        expert_tp_size=layout.etp,
         **overrides,
     )
 
@@ -114,11 +151,39 @@ def _name_code(name: str) -> int:
     return zlib.crc32(plain_adapter_key(name).encode()) % 997
 
 
-def _encode_indices(model: nn.Module) -> None:
-    """Every weight from its global index, in values bf16 holds exactly: a moment read from another index differs."""
-    for name, param in model.named_parameters():
-        code = (torch.arange(param.numel()) * 7 + _name_code(name)) % 251
+def _step_code(name: str) -> int:
+    """The same for every spelling of a GLU's two input projections, which one layout fuses and another splits."""
+    return _name_code(re.sub(r"(gate_up|gate|up)_proj(_gmm)?", "glu_proj", plain_adapter_key(name)))
+
+
+def _encode_indices(named_params, first: int = 0) -> None:
+    """Every weight from its global index, the tensor starting at element ``first``, in values bf16 holds exactly: a
+    moment read from another index differs."""
+    for name, param in named_params:
+        code = ((first + torch.arange(param.numel())) * 7 + _name_code(name)) % 251
         param.data.copy_(code.view_as(param))
+
+
+def _split_experts(model: nn.Module, kind: str, layout: Layout) -> list[nn.Parameter]:
+    """COLLECTIVE. The EP layers of ``layout``; returns the parameters FSDP2 leaves alone."""
+    managed = not layout.spreads_experts and kind != "split_glu_whole"
+    config = EPConfig(
+        ep_size=layout.ep,
+        expert_tp_size=layout.etp,
+        stage_world_size=layout.world,
+        nvlink_domain_size=layout.world,
+        experts_fsdp_managed=managed,
+        expert_lora=ExpertLoraSpec(r=8, alpha=8) if kind == "expert_lora" else None,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        # GPT-OSS stores its banks de-interleaved for the grouped GEMM alone, which a CPU never runs.
+        patch.setattr(ep_config_module, "supports_grouped_mm", lambda: kind != "interleaved_loop")
+        apply_ep_layers(model, config)
+    layers = named_ep_layers(model)
+    for path, layer in layers:
+        for attr, adapter in layer.expert_lora_named_params():
+            _encode_indices([(f"{path}.{attr}", adapter)], first=layer.expert_start * adapter[0].numel())
+    return [] if managed else [param for _, layer in layers for param in layer.parameters()]
 
 
 def _trainable(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
@@ -138,18 +203,10 @@ def _build(kind: str, layout: Layout, dtype: torch.dtype, **overrides) -> nn.Mod
     torch.manual_seed(0)
     ignored: list[nn.Parameter] = []
     overrides = {"num_hidden_layers": 1, "num_key_value_heads": HEADS, **overrides}  # As many as the largest CP size.
-    if kind.startswith("ep1"):
-        model = tiny_family_model(TINY_MOE_FAMILIES["qwen3_moe"], overrides=overrides)
-        config = EPConfig(
-            ep_size=1,
-            stage_world_size=layout.world,
-            nvlink_domain_size=layout.world,
-            use_grouped_gemm=False,
-            experts_fsdp_managed=kind == "ep1",
-        )
-        apply_ep_layers(model, config)
-        if kind == "ep1_whole":
-            ignored = [param for _, layer in named_ep_layers(model) for param in layer.parameters()]
+    if kind in MOE_FAMILIES:
+        model = tiny_family_model(TINY_MOE_FAMILIES[MOE_FAMILIES[kind]], overrides=overrides).to(dtype)
+        _encode_indices(model.named_parameters())
+        ignored = _split_experts(model, kind, layout)
     else:
         overrides = {"vocab_size": 97, "tie_word_embeddings": False, **overrides}
         model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"], overrides=overrides)
@@ -165,8 +222,9 @@ def _build(kind: str, layout: Layout, dtype: torch.dtype, **overrides) -> nn.Mod
         model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj", "v_proj"]))
         if layout.cp > 1:
             apply_cp_adapter_trainability(model)
-    model.to(dtype)
-    _encode_indices(model)
+    if kind not in MOE_FAMILIES:
+        model.to(dtype)
+        _encode_indices(model.named_parameters())
     if layout.tp > 1:
         names = ("dp", "tp") if layout.dp > 1 else ("tp",)
         shape = (layout.dp, layout.tp) if layout.dp > 1 else (layout.tp,)
@@ -223,7 +281,7 @@ def _fill(model: nn.Module, optimizer: torch.optim.Optimizer) -> None:
     for name, param in _trainable(model):
         if _never_stepped(name, optimizer):
             continue
-        step = _name_code(name)
+        step = _step_code(name)
         step = step if isinstance(optimizer, AdamWBF16) else torch.tensor(float(step))
         optimizer.state[param] = {"step": step, **_moments(param.detach().clone())}
 
@@ -234,7 +292,7 @@ def _wrong_state(model: nn.Module, optimizer: torch.optim.Optimizer) -> list[str
         if _never_stepped(name, optimizer):
             continue
         state = optimizer.state[param]
-        if int(state["step"]) != _name_code(name):
+        if int(state["step"]) != _step_code(name):
             wrong.append(f"{name}: step {state['step']}")
         for key, expected in _moments(param.detach()).items():
             value = state[key]
@@ -253,10 +311,15 @@ def _dtype(optimizer: str) -> torch.dtype:
 
 def _cases(*layouts: Layout) -> list[tuple[str, str]]:
     with_cp = any(layout.cp > 1 for layout in layouts)
+    if any(layout.spreads_experts for layout in layouts):
+        kinds = ("split_glu",) if with_cp else ("split_glu", "fused_glu", "interleaved_glu", "gateless")
+        # The config refuses adapters on expert-TP slices, and CP this family's linear attention.
+        kinds += () if with_cp or any(layout.etp > 1 for layout in layouts) else ("expert_lora",)
+        return [(kind, optimizer) for kind in kinds for optimizer in OPTIMIZERS]
     kinds = ("dense",)
     # The attention-only toy has no TP plan for the MoE family's experts.
     if all(layout.tp == 1 for layout in layouts):
-        kinds += ("ep1",) if with_cp else ("ep1", "ep1_whole")
+        kinds += ("split_glu",) if with_cp else ("split_glu", "split_glu_whole")
     # PEFT wraps outside CP, which adds a level of its own to every name.
     kinds += ("lora",) if with_cp else ()
     return [(kind, optimizer) for kind in kinds for optimizer in OPTIMIZERS]
@@ -285,14 +348,17 @@ def _read_records(root: str, world: int) -> list[dict | list]:
     return [json.loads(Path(root, f"record.{rank}").read_text()) for rank in range(world)]
 
 
-def _load_worker(rank: int, root: str, live: Layout, cases: list[tuple[str, str]]) -> None:
+def _load_worker(
+    rank: int, root: str, live: Layout, cases: list[tuple[str, str]], saved_as: str | None = None
+) -> None:
+    """``saved_as``: the kind of the checkpoint, where it is not the live one."""
     record = {}
     for kind, name in cases:
         model = _build(kind, live, _dtype(name))
         # Two groups for the save's one: they belong to this run, the moments go by name, and both take the schedule.
         optimizer = _optimizer(name, model, groups=2)
         scheduler = _schedule(optimizer)
-        directory = os.path.join(root, f"{kind}-{name}")
+        directory = os.path.join(root, f"{saved_as or kind}-{name}")
         config = _config(live, **CONFIGS.get(kind, {}))
         OptimizerShardStore(shard_store_context(model, optimizer, config, lr_scheduler=scheduler)).load(directory)
         wrong = _wrong_state(model, optimizer) if optimizer.state else ["warm-restarted"]
@@ -337,6 +403,21 @@ def _double_a_moment(directory: Path) -> None:
     torch.save(shard, path)
 
 
+def _lose_a_state(directory: Path) -> None:
+    path = directory / optimizer_shard_filename(3)
+    shard = torch.load(path, weights_only=False)
+    del shard["state"][next(name for name in shard["state"] if "q_proj.weight" in name)]
+    torch.save(shard, path)
+
+
+def _lose_a_moment(directory: Path) -> None:
+    """From one of the two shards a resuming rank reads, so the other still fills its half."""
+    path = directory / optimizer_shard_filename(3)
+    shard = torch.load(path, weights_only=False)
+    del next(state for name, state in shard["state"].items() if "q_proj.weight" in name)["exp_avg"]
+    torch.save(shard, path)
+
+
 def _hide_a_slice(meta: dict) -> None:
     held = meta["placements"]["ranks"][1]
     held[next(index for index, name in enumerate(meta["placements"]["shapes"]) if "q_proj" in name)] = None
@@ -348,12 +429,17 @@ FAILURES = {
     "missing": (lambda d: (d / optimizer_shard_filename(3)).unlink(), "copy every node's optimizer_shard_"),
     "truncated": (_truncate, "Unreadable optimizer shard"),
     "resized": (_double_a_moment, "not what it recorded"),
+    "lost": (_lose_a_state, "though it recorded some"),
+    "lost_moment": (_lose_a_moment, "the saved shards hold 'exp_avg' for"),
     "gap": (lambda d: _edit_meta(d, _hide_a_slice), "the saved shards cover"),
 }
 # A change no remap spans: the warm restart of a run without the remap, whose warning now says why.
 GATES = {
     "older_meta": (lambda d: _edit_meta(d, lambda meta: meta.pop("placements")), "places no shards"),
-    "expert_parallel": (lambda d: _edit_meta(d, lambda m: m["fingerprint"].update(ep_size=4)), "ep_size changed"),
+    "grouped_gemm": (
+        lambda d: _edit_meta(d, lambda m: m["fingerprint"].update(use_grouped_gemm=False)),
+        "use_grouped_gemm changed",
+    ),
     "optimizer": (
         lambda d: _edit_meta(d, lambda m: m["fingerprint"].update(optimizer_class="Muon")),
         "optimizer_class changed",
@@ -371,7 +457,6 @@ GATES = {
         "since_frozen.weight",
     ),
     "malformed_table": (lambda d: _edit_meta(d, lambda m: m.update(placements={})), "KeyError"),
-    "into_expert_parallel": (lambda d: None, "this run uses EP, ETP or PP"),
     # Rank 1 has frozen a parameter, so the table fits rank 0 alone, whose own verdict must not stand.
     "one_rank_refuses": (lambda d: None, "trained by only one"),
 }
@@ -401,8 +486,7 @@ def _spoiled_worker(rank: int, root: str) -> None:
             messages.clear()
             model.lm_head.weight.requires_grad_((name, rank) != ("one_rank_refuses", 1))
             optimizer = _optimizer("AdamW", model)
-            config = _config(DP2, **({"ep_size": 2} if name == "into_expert_parallel" else {}))
-            context = shard_store_context(model, optimizer, config, allow_optimizer_warm_restart=opted_in)
+            context = shard_store_context(model, optimizer, _config(DP2), allow_optimizer_warm_restart=opted_in)
             directory = f"{name}-rank1" if name in PEER_SAVES and rank == 1 else name
             try:
                 OptimizerShardStore(context).load(os.path.join(root, directory))
@@ -476,6 +560,132 @@ def test_an_optimizer_without_state_resumes_on_another_layout(tmp_path):
     assert _read_records(str(tmp_path), DP2.world) == [[len(placements["shapes"]), 0]] * DP2.world
 
 
+def test_experts_fsdp2_shards_resume_left_whole(tmp_path):
+    """``fsdp_shard_ep1_experts`` off moves who holds the experts, as another EP scope does."""
+    run_gloo_ranks(_save_worker, DP2.world, str(tmp_path), DP2, [("split_glu", "AdamW")], pg_timeout=PG_TIMEOUT)
+    _edit_meta(tmp_path / "split_glu-AdamW", lambda meta: meta["fingerprint"].update(ep_scope="global"))
+    cases = [("split_glu_whole", "AdamW")]
+    run_gloo_ranks(_load_worker, DP2.world, str(tmp_path), DP2, cases, "split_glu", pg_timeout=PG_TIMEOUT)
+    assert _read_records(str(tmp_path), DP2.world) == [{"split_glu_whole-AdamW": []}] * DP2.world
+
+
+def test_a_replica_that_left_its_experts_to_another_is_no_holder(tmp_path):
+    """Read as one, its shard would pass for experts no token has reached, and their moments for zeros."""
+    cases = [("split_glu", "AdamW")]
+    run_gloo_ranks(_save_worker, EP2_TWICE.world, str(tmp_path), EP2_TWICE, cases, pg_timeout=PG_TIMEOUT)
+    placements = torch.load(tmp_path / "split_glu-AdamW" / OPTIMIZER_META_FILE, weights_only=False)["placements"]
+    held = dict(zip(placements["shapes"], zip(*placements["ranks"], strict=True), strict=True))
+    moe_layer = {name for name in held if ".mlp." in name}
+    assert {name.rpartition(".mlp.")[2] for name in moe_layer} == {"gate.weight", "gate_proj", "up_proj", "down_proj"}
+    for name, ranks in held.items():
+        holders = [rank for rank, theirs in enumerate(ranks) if theirs is not None]
+        assert holders == ([0, 1] if name in moe_layer else [0, 1, 2, 3]), name
+    assert not moe_layer & {name for idle in placements["idle"] for name in idle}
+
+
+def _uneven_worker(rank: int, root: str) -> None:
+    model = _build("split_glu", EP2, torch.float32)
+    optimizer = _optimizer("AdamW", model)
+    _fill(model, optimizer)
+    ((_, layer),) = named_ep_layers(model)
+    optimizer.state[layer.up_proj]["step"] = torch.tensor(7.0 - 4 * rank)
+    if rank == 1:
+        del optimizer.state[layer.gate_proj]
+    OptimizerShardStore(shard_store_context(model, optimizer, _config(EP2))).save(root)
+
+
+def _uneven_read_worker(rank: int, root: str, live: Layout) -> None:
+    model = _build("split_glu_whole", live, torch.float32)
+    placements = torch.load(os.path.join(root, OPTIMIZER_META_FILE), weights_only=False)["placements"]
+    state = read_remapped_state(root, placements, model, _optimizer("AdamW", model))["state"]
+    ((path, layer),) = named_ep_layers(model)
+    wrong = []
+    reached = torch.arange(layer.expert_start, layer.expert_end) < layer.num_experts // 2
+    if (gate := state.get(f"{path}.gate_proj")) is None:
+        wrong += ["no state for experts that have some"] if reached.any() else []
+    else:
+        for key, expected in _moments(layer.gate_proj.detach()).items():
+            if not torch.equal(gate[key], expected * reached[:, None, None]):
+                wrong.append(f"gate_proj.{key}")
+    if (step := int(state[f"{path}.up_proj"]["step"])) != (7 if reached.any() else 3):
+        wrong.append(f"up_proj counts {step} steps")
+    _write_record(root, rank, wrong)
+
+
+@pytest.mark.parametrize("live", [DP2, EP4], ids=lambda layout: layout.name)
+def test_experts_no_token_reached_have_zero_moments(live, tmp_path):
+    """Stock AdamW skips a parameter without a gradient, so each rank's bank counts its own steps and one may hold no
+    state. A bank that joins two takes the higher count, as it would have stepped whenever either did."""
+    run_gloo_ranks(_uneven_worker, EP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    run_gloo_ranks(_uneven_read_worker, live.world, str(tmp_path), live, pg_timeout=PG_TIMEOUT)
+    assert _read_records(str(tmp_path), live.world) == [[]] * live.world
+
+
+def _muon_worker(rank: int, root: str) -> None:
+    """State as Muon makes it: a step for every parameter, momentum for the ones with a gradient."""
+    model = _build("split_glu", EP2, torch.float32)
+    optimizer = _optimizer("AdamW", model)  # Carries the state alone, as Muon's own step needs a GPU.
+    ((_, layer),) = named_ep_layers(model)
+    names, params = zip(*_trainable(model), strict=True)
+    for param in params:
+        param.grad = torch.ones_like(param)
+    if rank == 1:
+        layer.gate_proj.grad = None
+    _advance_steps_and_collect_grads(optimizer.state, params, names)
+    for param in params:
+        if "momentum" in optimizer.state[param]:
+            optimizer.state[param]["momentum"] = param.detach() * 2
+    OptimizerShardStore(shard_store_context(model, optimizer, _config(EP2))).save(root)
+
+
+def _muon_read_worker(rank: int, root: str, live: Layout) -> None:
+    model = _build("split_glu_whole", live, torch.float32)
+    placements = torch.load(os.path.join(root, OPTIMIZER_META_FILE), weights_only=False)["placements"]
+    state = read_remapped_state(root, placements, model, _optimizer("AdamW", model))["state"]
+    ((path, layer),) = named_ep_layers(model)
+    wrong = []
+    reached = torch.arange(layer.expert_start, layer.expert_end) < layer.num_experts // 2
+    gate = state[f"{path}.gate_proj"]
+    if int(gate["step"]) != 1:
+        wrong.append(f"gate_proj counts {gate['step']} steps")
+    if ("momentum" in gate) != bool(reached.any()):
+        wrong.append(f"gate_proj holds {sorted(gate)}")
+    elif reached.any() and not torch.equal(gate["momentum"], layer.gate_proj.detach() * 2 * reached[:, None, None]):
+        wrong.append("gate_proj.momentum")
+    if not torch.equal(state[f"{path}.up_proj"]["momentum"], layer.up_proj.detach() * 2):
+        wrong.append("up_proj.momentum")
+    _write_record(root, rank, wrong)
+
+
+@pytest.mark.parametrize("live", [DP2, EP4], ids=lambda layout: layout.name)
+def test_experts_muon_counted_without_momentum_have_zero_momentum(live, tmp_path):
+    """Muon counts a step for a parameter without a gradient and gives it no momentum, which is no lost moment."""
+    run_gloo_ranks(_muon_worker, EP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    placements = torch.load(tmp_path / OPTIMIZER_META_FILE, weights_only=False)["placements"]
+    assert [[name.rpartition(".")[2] for name in idle] for idle in placements["idle"]] == [[], ["gate_proj"]]
+    run_gloo_ranks(_muon_read_worker, live.world, str(tmp_path), live, pg_timeout=PG_TIMEOUT)
+    assert _read_records(str(tmp_path), live.world) == [[]] * live.world
+
+
+def _refused_worker(rank: int, root: str) -> None:
+    model = _build("interleaved_loop", EP2_ETP2, torch.float32)
+    optimizer = _optimizer("AdamW", model)
+    messages = _halo_messages()
+    directory = os.path.join(root, "interleaved_loop-AdamW")
+    OptimizerShardStore(shard_store_context(model, optimizer, _config(EP2_ETP2))).load(directory)
+    _write_record(root, rank, [len(optimizer.state), "\n".join(messages)])
+
+
+def test_a_bank_another_layout_interleaves_keeps_the_warm_restart(tmp_path):
+    """GPT-OSS without the grouped GEMM stores ``[g0, u0, g1, u1, ...]``, which expert TP splits."""
+    cases = [("interleaved_loop", "AdamW")]
+    run_gloo_ranks(_save_worker, EP4.world, str(tmp_path), EP4, cases, pg_timeout=PG_TIMEOUT)
+    run_gloo_ranks(_refused_worker, EP2_ETP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    records = _read_records(str(tmp_path), EP2_ETP2.world)
+    assert [states for states, _ in records] == [0] * EP2_ETP2.world
+    assert "trained by only one" in records[0][1] and "gate_up_proj" in records[0][1], records[0][1]
+
+
 def _throttled_worker(rank: int, root: str) -> None:
     model = _build("dense", DP2, torch.float32)
     config = _config(DP2, max_concurrent_loading=1)
@@ -501,7 +711,7 @@ def test_a_node_reads_as_many_remaps_at_once_as_it_loads(tmp_path):
     assert _read_records(str(tmp_path), DP2.world) == [[]] * DP2.world
 
 
-UNPLACED = {"ep": {"ep_size": 2}, "etp": {"expert_tp_size": 2}, "pp": {"pp_size": 2}, "packed": {}}
+UNPLACED = {"pp": {"pp_size": 2}, "packed": {}}
 
 
 def _table_worker(rank: int, root: str) -> None:
@@ -526,8 +736,8 @@ def _table_worker(rank: int, root: str) -> None:
 
 
 def test_shards_no_table_can_place_are_saved_without_one(tmp_path):
-    """EP, ETP and PP experts and stage-local names mean nothing under the global names a table records. Packed state
-    warns, since a run without those modes would expect the remap."""
+    """A PP stage's local names mean nothing under the global names a table records. Packed state warns, since a run
+    without PP would expect the remap."""
     run_gloo_ranks(_table_worker, 1, str(tmp_path), pg_timeout=PG_TIMEOUT)
     metas = {name: torch.load(tmp_path / name / OPTIMIZER_META_FILE) for name in ("placed", *UNPLACED)}
     assert [name for name, meta in metas.items() if "placements" in meta] == ["placed"]
@@ -583,7 +793,7 @@ def test_state_not_shaped_like_its_parameter_is_not_placed():
     with pytest.raises(ValueError, match="not shaped like its parameter"):
         shard_placement(model, osd)
     osd["state"]["weight"]["exp_avg"] = torch.zeros(3, 4)
-    assert shard_placement(model, osd)["held"] == [trainable_slices(model)["weight"][1]]
+    assert shard_placement(model, osd)["held"] == {"weight": trainable_slices(model)["weight"].held}
 
 
 if __name__ == "__main__":
