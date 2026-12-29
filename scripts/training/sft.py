@@ -5,6 +5,7 @@ import logging
 
 from trl import SFTConfig
 
+from halo.callbacks.drift_probe import build_drift_probe_callback, reject_unsupported_drift_probe
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.mtp import MtpAcceptanceGate
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
@@ -298,6 +299,7 @@ def build_trainer(args, sft_config, model_config, dist_args):
     """COLLECTIVE: ``(trainer, context, is_vlm)`` of an SFT run from its parsed arguments: the refusals, the policy
     load, the data preparation and the trainer, which wraps the model for its parallelism mode as it is built."""
     reject_unsupported_sft_data_options(sft_config, dist_args)
+    reject_unsupported_drift_probe(args, sft_config, dist_args)
     token_run = args.token_sources is not None
     if token_run:
         reject_unsupported_token_source_options(args, sft_config, dist_args)
@@ -413,6 +415,7 @@ def build_trainer(args, sft_config, model_config, dist_args):
         )
     if is_vlm:
         reject_unsupported_vlm_sft_options(args, sft_config, preprocessed=is_preprocessed)
+        reject_non_default_args("Halo SFT on image data", args, "drift_probe_dataset")
         # Ahead of the load; the wrapper would refuse only at the first image batch.
         if parallelism_config.is_cp_mode:
             raise ValueError("SFT on image data does not support Context Parallelism: drop context_parallel_size.")
@@ -520,6 +523,11 @@ def build_trainer(args, sft_config, model_config, dist_args):
         # The baseline: a resume scores the head it restored too, and the gate reads the log's first reading.
         sft_config.eval_on_start = True
         callbacks.append(MtpAcceptanceGate(args.mtp_min_acceptance_gain))
+    drift_probe = build_drift_probe_callback(
+        args, sft_config, train_dataset, tokenizer, resume_checkpoint=context.resume_checkpoint
+    )
+    if drift_probe is not None:
+        callbacks.append(drift_probe)
 
     disable_trl_dataset_prep(sft_config)
 

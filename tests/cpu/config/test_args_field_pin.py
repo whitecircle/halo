@@ -182,6 +182,8 @@ _EXPECTED = {
         "tree_share_requires": "None",
         "token_sources": "None",
         "eval_token_sources": "None",
+        "drift_probe_dataset": "None",
+        "drift_probe_rows": "200",
     },
     "SMPOScriptArguments": {
         "freeze_vision_tower": "False",
