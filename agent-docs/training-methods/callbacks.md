@@ -10,6 +10,7 @@ Scripts wire them up in `configure_balancing_and_build_callbacks(...)` (`halo/en
 |---|---|---|
 | `ParameterStatsCallback` | Param counts, modules, dtypes at train begin | Always, on toolkit scripts |
 | `GenerateExamplesCallback` | Eval-time sample generations | `generate_eval_examples: true` |
+| `DriftProbeCallback` | `eval_drift/*`: how far the first reply token has moved from the starting model's on unrelated prompts | `drift_probe_dataset` set, SFT only |
 | `EfficiencyCallback` | tokens/s/GPU, step time, memory | `enable_efficiency_metrics: true` |
 | `MoEMetricsCallback` | `moe/*` per-expert load | `enable_moe_metrics: true` (default) |
 | `BalancingBiasCallback` | DeepSeek-V3 bias update, plus `moe/*` | a `bias_update` mode |
@@ -32,6 +33,28 @@ The callback generates text samples on `on_evaluate` and logs them as a table (`
 Scripts build it via `GenerateExamplesCallback.from_config(...)`, which returns `None` unless `generate_eval_examples` is set and the generate split has tokenized `input_ids` (not the case for the VLM path).
 
 Under DDP, the samples are split across ranks and gathered on rank 0. Under FSDP2 and EP/ETP, every rank generates together, always greedily, because ranks that reach EOS at different times would hang the collective. TP, CP and PP skip generation, since sharded DTensors, Ulysses attention and partial stages cannot decode. Gradient checkpointing is restored module by module.
+
+### DriftProbeCallback
+
+A fine-tune can score well on its task while the model stops working on everything else. This callback shows it during SFT: at every evaluation it reads the model's next-token distribution right after each prompt of `drift_probe_dataset`, a chat dataset unrelated to the task, and compares it with the starting model's. It generates nothing and stops nothing.
+
+| Key | Meaning |
+|---|---|
+| `eval_drift/first_token_kl` | Mean KL from the starting model's distribution to the current one, on the starting model's top 64 tokens plus one bin for the rest |
+| `eval_drift/first_token_flip` | Share of prompts whose most likely first token is no longer the starting model's |
+| `eval_drift/task_open_rate` | Share of prompts whose most likely first token is one that the task's own replies open with |
+
+A log line at each evaluation also lists the five most common first tokens, so you can see what the replies are turning into.
+
+Read the metrics as graded signals, because KL and flip have no safe fixed threshold. In 12 fine-tunes of Qwen3-30B-A3B, healthy checkpoints reached a KL of 1.1 while the broken ones ran from 1.5 to 7. On a task whose replies all open with `[`, the task-open rate over math prompts stayed within 7 points of the share of GSM8K answers lost.
+
+The task-open rate says little on a task whose replies open like ordinary prose. The line logged at train begin gives the starting model's own rate to compare with. A chat template that opens every reply with the same control token, such as GPT-OSS's `<|channel|>` or a reasoning model's `<think>`, keeps KL and flip near zero and the task-open rate near 1 whatever happens after that token.
+
+The probe takes up to `drift_probe_rows` prompts in a fixed seeded order, passing over any longer than `max_length`. It reads each row through `conversation_field`, drops the reply the row ends on and renders the rest with the run's chat template and `system_prompt`. The task's opening tokens are the smallest set that covers 90% of the replies in a sample of 4,000 training rows. If no reply follows the template's generation prompt, or if a template without one ends user and assistant turns on the same token, the callback warns and leaves `task_open_rate` out.
+
+The reference is taken at train begin, before the first update, and saved in each checkpoint's `trainer_state.json`. A resume continues with it, and raises if the checkpoint carries none or if the prompts changed.
+
+Every rank runs every prompt, because the forward is a collective under FSDP2, EP, ETP and TP. An evaluation of 400 prompts takes 2.3 s on Qwen3-30B-A3B under EP on 2 B300s. The config is refused under PP and CP, on image data, with `token_sources` and with `eval_strategy: "no"`.
 
 ### EfficiencyCallback
 

@@ -2867,6 +2867,12 @@ MANIFEST: dict[str, TestSpec] = {
         # host copies of its optimizer state.
         timeout=2400,
     ),
+    "trainers/sft/test_sft_drift_probe.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "tp", "ep", "etp", "moe", "qwen3"),
+        args_matrix=("--mode fsdp", "--mode tp", "--mode ep", "--mode etp"),
+        timeout=600,
+    ),
     "trainers/sft/test_sft_ep_roundtrip.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe"),

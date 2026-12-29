@@ -11,6 +11,7 @@ from halo.config_validation import (
     present,
     reject_non_default_args,
     require_finite,
+    require_int,
     require_text,
 )
 from halo.configs.script_arguments import (
@@ -307,6 +308,7 @@ _TOKEN_RUN_INERT_FIELDS = (
     "test_size",
     "train_on_last_assistant_only",
     "generate_eval_examples",
+    "drift_probe_dataset",
     *TEMPLATE_COLUMN_KNOBS,
     *(f.name for f in fields(ConversationRenderArguments) if f.name != "train_on_completions_only"),
     *(f.name for f in fields(VisionTrainingArguments)),
@@ -336,14 +338,31 @@ class SFTScriptArguments(
             "Requires train_on_completions_only=True."
         },
     )
+    drift_probe_dataset: str | None = field(
+        default=None,
+        metadata={
+            "help": "Chat dataset, unrelated to the task, whose prompts measure at every evaluation how far the first "
+            "token of the model's replies has moved from the starting model's (eval_drift/*). Read through "
+            "conversation_field; only the prompts are used. Unset measures nothing."
+        },
+    )
+    drift_probe_rows: int = field(
+        default=200, metadata={"help": "Prompts of drift_probe_dataset to measure on, a fixed seeded sample."}
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        owner = type(self).__name__
+        require_int(owner, ge=1, drift_probe_rows=self.drift_probe_rows)
+        if self.drift_probe_dataset is None:
+            reject_non_default_args("A run without drift_probe_dataset", self, "drift_probe_rows")
+        else:
+            require_text(owner, drift_probe_dataset=self.drift_probe_dataset)
         if self.token_sources is None:
             return
         if self.train_on_completions_only:
             raise ValueError(
-                f"{type(self).__name__}: token_sources rows carry no completion marks, so every token trains. Set "
+                f"{owner}: token_sources rows carry no completion marks, so every token trains. Set "
                 f"train_on_completions_only: false."
             )
         reject_non_default_args(
