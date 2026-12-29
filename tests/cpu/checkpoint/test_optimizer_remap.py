@@ -50,6 +50,7 @@ from halo.model_loading.parallel.peft_setup import apply_cp_adapter_trainability
 from halo.models.introspection.unwrapping import plain_adapter_key, unwrap_toolkit_wrappers
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.muon import _advance_steps_and_collect_grads
 from halo.runtime.dtensor import to_local
 from tests.common.checkpoint_io import shard_store_context
 from tests.common.distributed import apply_hf_tensor_parallelism, fake_process_group_mesh
@@ -617,6 +618,52 @@ def test_experts_no_token_reached_have_zero_moments(live, tmp_path):
     state. A bank that joins two takes the higher count, as it would have stepped whenever either did."""
     run_gloo_ranks(_uneven_worker, EP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
     run_gloo_ranks(_uneven_read_worker, live.world, str(tmp_path), live, pg_timeout=PG_TIMEOUT)
+    assert _read_records(str(tmp_path), live.world) == [[]] * live.world
+
+
+def _muon_worker(rank: int, root: str) -> None:
+    """State as Muon makes it: a step for every parameter, momentum for the ones with a gradient."""
+    model = _build("split_glu", EP2, torch.float32)
+    optimizer = _optimizer("AdamW", model)  # Carries the state alone, as Muon's own step needs a GPU.
+    ((_, layer),) = named_ep_layers(model)
+    names, params = zip(*_trainable(model), strict=True)
+    for param in params:
+        param.grad = torch.ones_like(param)
+    if rank == 1:
+        layer.gate_proj.grad = None
+    _advance_steps_and_collect_grads(optimizer.state, params, names)
+    for param in params:
+        if "momentum" in optimizer.state[param]:
+            optimizer.state[param]["momentum"] = param.detach() * 2
+    OptimizerShardStore(shard_store_context(model, optimizer, _config(EP2))).save(root)
+
+
+def _muon_read_worker(rank: int, root: str, live: Layout) -> None:
+    model = _build("split_glu_whole", live, torch.float32)
+    placements = torch.load(os.path.join(root, OPTIMIZER_META_FILE), weights_only=False)["placements"]
+    state = read_remapped_state(root, placements, model, _optimizer("AdamW", model))["state"]
+    ((path, layer),) = named_ep_layers(model)
+    wrong = []
+    reached = torch.arange(layer.expert_start, layer.expert_end) < layer.num_experts // 2
+    gate = state[f"{path}.gate_proj"]
+    if int(gate["step"]) != 1:
+        wrong.append(f"gate_proj counts {gate['step']} steps")
+    if ("momentum" in gate) != bool(reached.any()):
+        wrong.append(f"gate_proj holds {sorted(gate)}")
+    elif reached.any() and not torch.equal(gate["momentum"], layer.gate_proj.detach() * 2 * reached[:, None, None]):
+        wrong.append("gate_proj.momentum")
+    if not torch.equal(state[f"{path}.up_proj"]["momentum"], layer.up_proj.detach() * 2):
+        wrong.append("up_proj.momentum")
+    _write_record(root, rank, wrong)
+
+
+@pytest.mark.parametrize("live", [DP2, EP4], ids=lambda layout: layout.name)
+def test_experts_muon_counted_without_momentum_have_zero_momentum(live, tmp_path):
+    """Muon counts a step for a parameter without a gradient and gives it no momentum, which is no lost moment."""
+    run_gloo_ranks(_muon_worker, EP2.world, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    placements = torch.load(tmp_path / OPTIMIZER_META_FILE, weights_only=False)["placements"]
+    assert [[name.rpartition(".")[2] for name in idle] for idle in placements["idle"]] == [[], ["gate_proj"]]
+    run_gloo_ranks(_muon_read_worker, live.world, str(tmp_path), live, pg_timeout=PG_TIMEOUT)
     assert _read_records(str(tmp_path), live.world) == [[]] * live.world
 
 

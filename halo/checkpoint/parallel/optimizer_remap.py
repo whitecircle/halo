@@ -165,16 +165,21 @@ def shard_placement(
     model: nn.Module, osd: Mapping[str, Any], dropped: Collection[str] = frozenset()
 ) -> dict[str, Any]:
     """What ``osd``, this rank's shard, holds of each global tensor. ``dropped`` names the parameters whose state the
-    shard leaves to another rank's. One no gradient has reached holds its slice too, and is listed as ``idle``. Raises
-    ``ValueError`` on state that is neither a scalar nor shaped like its parameter, which no slice of the parameter
-    describes."""
+    shard leaves to another rank's. One no gradient has reached holds its slice too, and is listed as ``idle``, also
+    where Muon has counted its steps. Raises ``ValueError`` on state that is neither a scalar nor shaped like its
+    parameter, which no slice of the parameter describes."""
     slices, params = trainable_slices(model), dict(model.named_parameters())
     tracked = tracked_fqns(osd)
     if unknown := sorted((tracked | set(osd["state"])) - set(slices)):
         raise ValueError(f"state under names that are no trainable parameter: {unknown[:KEY_PREVIEW_COUNT]}")
+    with_moments = set()
     for fqn, state in osd["state"].items():
         for key, value in state.items():
-            if torch.is_tensor(value) and value.dim() and to_local(value).shape != to_local(params[fqn].data).shape:
+            if not torch.is_tensor(value):
+                continue
+            if to_local(value).shape == to_local(params[fqn].data).shape:
+                with_moments.add(fqn)
+            elif value.dim():
                 raise ValueError(f"{key!r} of {fqn!r} is not shaped like its parameter")
     # One object per distinct slice, so the pickled table stays small on a wide world.
     distinct: dict[Slice, Slice] = {}
@@ -184,7 +189,7 @@ def shard_placement(
             fqn: distinct.setdefault(slices[fqn].held, slices[fqn].held) for fqn in tracked if fqn not in dropped
         },
         "tensors": {fqn: slices[fqn].tensor for fqn in tracked if slices[fqn].tensor != fqn},
-        "idle": tracked - osd["state"].keys() - set(dropped),
+        "idle": tracked - with_moments - set(dropped),
         "held_by_partner": _held_by_partner(model),
     }
 
@@ -325,7 +330,7 @@ def read_remapped_state(
     for name, held in zip(placements["shapes"], zip(*placements["ranks"], strict=True), strict=True):
         saved[_saved_tensor(placements, name)][name] = held
     state: dict[str, dict[str, Any]] = {}
-    # Elements of each parameter whose source holds state, and how many of them each moment was read for.
+    # Elements of each parameter whose source had moments to save, and how many of them each moment was read for.
     stateful: Counter[str] = Counter()
     filled: Counter[tuple[str, str]] = Counter()
     for rank, pairs in _sources(checkpoint, saved, live).items():
@@ -336,13 +341,14 @@ def read_remapped_state(
             raise RuntimeError(f"Unreadable optimizer shard {path}: {type(error).__name__}: {error}") from error
         for name, saved_name in pairs:
             mine, theirs = live[name].held, saved[plain_adapter_key(live[name].tensor)][saved_name][rank]
+            # On one rank alone: experts no token has reached. They have no state, or under Muon a step count.
+            idle = "idle" in placements and saved_name in placements["idle"][rank]
             if saved_name not in shard["state"]:
-                # On one rank alone: experts no token has reached.
-                if "idle" in placements and saved_name in placements["idle"][rank]:
+                if idle:
                     continue
                 raise ValueError(f"{path} holds no state for {saved_name!r}, though it recorded some")
             shared = _shared_elements(mine, theirs)
-            stateful[name] += shared
+            stateful[name] += 0 if idle else shared
             for key, value in shard["state"][saved_name].items():
                 restored = state.setdefault(name, {})
                 if not torch.is_tensor(value) or not value.dim():
@@ -366,8 +372,8 @@ def read_remapped_state(
     for (name, key), count in filled.items():
         if count != stateful[name]:
             raise ValueError(
-                f"the saved shards hold {key!r} for {count} of the {stateful[name]} elements of {name!r} they hold "
-                "state for"
+                f"the saved shards hold {key!r} for {count} of the {stateful[name]} elements of {name!r} "
+                "saved with moments"
             )
     # The saved groups need not fit: CP on or off can sort the parameters into other weight-decay groups,
     # and a stateless optimizer (SGD without momentum) leads no parameter to a shard.

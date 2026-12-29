@@ -815,7 +815,7 @@ holds. Expert TP stores the two input projections of a fused GLU apart, so they 
 and expert TP can turn on or off. Where EP groups are replicas, the experts are read from the one shard that keeps them,
 and a run without an EP group reads them into FSDP2's shards. Stock AdamW skips a bank that no token reached in a step,
 so the banks of one layer can count different steps. A bank that joins several takes the highest count, and experts
-without state yet get zero moments.
+without moments yet (Muon counts their steps alone) get zeros.
 
 A rank rebuilds its whole state or the run warm-restarts, never a mix. These keep the warm restart, and rank 0's
 warning says which one applied:
