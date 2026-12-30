@@ -150,6 +150,24 @@ def test_ranks_spread_a_narrow_round_over_the_servers(ranks, servers, rows):
         assert sum(round_load) == len(ranks) * rows
 
 
+async def test_serializing_the_rollout_actor_opens_no_http_client_on_the_driver():
+    """Ray exports the actor class on the trainer's event loop. Only the worker owns a session it can close."""
+    ray.cloudpickle.dumps(EnvironmentActor.__ray_metadata__.modified_class)
+    assert "_http_client" not in vars(EnvironmentActor)
+
+    actor = _make_actor()
+    assert "_http_client" not in vars(actor)
+    # Not in vars(actor) yet, so lookup checks vars(actor), falls back to cached_property, and caches the session.
+    client = actor._http_client
+    # Not redundant: a second read checks that cached_property reuses the session instead of opening a new one.
+    assert actor._http_client is client and not client.closed
+    await actor.shutdown()
+    assert client.closed
+    # Verify shutdown() is idempotent and does not lazily open a new session when called again.
+    await actor.shutdown()
+    assert "_http_client" not in vars(actor)
+
+
 async def test_rollout_manager_start_shutdown():
     try:
         if ray.is_initialized():

@@ -259,8 +259,7 @@ class EnvironmentActor:
         without its key) fails the pool's start instead of every settlement on this actor."""
         self._env.build_scorers()
 
-    @cached_property
-    def _http_client(self) -> aiohttp.ClientSession:
+    def _open_http_client(self) -> aiohttp.ClientSession:
         # force_close: the server drops idle keepalives between batches, so a pooled socket
         # yields ServerDisconnectedError whose retries stall this rank at the next collective.
         # limit=0: the default 100-connection cap would queue a request inside aiohttp, where the wait counts against
@@ -268,6 +267,9 @@ class EnvironmentActor:
         connector = aiohttp.TCPConnector(limit=0, force_close=True, enable_cleanup_closed=True)
         # No session timeout: aiohttp's would charge a weight-sync pause; _generate's deadline credits it.
         return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=connector)
+
+    # Keep the names distinct so Ray can look up the factory without opening a session on the driver.
+    _http_client = cached_property(_open_http_client)
 
     async def run_episode(
         self,
