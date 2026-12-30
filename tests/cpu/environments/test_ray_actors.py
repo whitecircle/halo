@@ -163,6 +163,7 @@ async def test_serializing_the_rollout_actor_opens_no_http_client_on_the_driver(
     assert actor._http_client is client and not client.closed
     await actor.shutdown()
     assert client.closed
+    # Verify shutdown() is idempotent and does not lazily open a new session when called again.
     await actor.shutdown()
     assert "_http_client" not in vars(actor)
 
