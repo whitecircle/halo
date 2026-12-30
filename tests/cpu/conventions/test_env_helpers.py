@@ -86,8 +86,9 @@ def test_env_positive_helpers_reject_non_positive_values():
         os.environ["HALO_TEST_A"] = value
         assert env_positive_int("HALO_TEST_A", 7) == 7
         assert env_positive_float("HALO_TEST_A", 2.5) == 2.5
-    os.environ["HALO_TEST_A"] = "-0.5"
-    assert env_positive_float("HALO_TEST_A", 2.5) == 2.5
+    for value in ("-0.5", "soon"):
+        os.environ["HALO_TEST_A"] = value
+        assert env_positive_float("HALO_TEST_A", 2.5) == 2.5
 
 
 def test_env_positive_helpers_accept_positive_values():

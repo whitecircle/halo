@@ -354,7 +354,7 @@ def test_grouped_projection_named_directly_is_excluded():
 def test_a_forward_override_that_keeps_the_affine_map_stays_adapted():
     """The low-precision drop-in overrides ``forward`` but computes the same map; a fp8/fp4 run names these."""
     model = _Multimodal(_PlainAttention(64), width=64)  # the fake-quant block is 32 wide
-    LowPrecisionLinear.convert_(model.language_model.q_proj, "mxfp8")
+    LowPrecisionLinear.convert_(model.language_model.q_proj, "mxfp8", "mxfp8")
     assert type(model.language_model.q_proj) is LowPrecisionLinear, "the retype is this test's premise"
 
     peft_config = build_peft_config(model, _model_config())

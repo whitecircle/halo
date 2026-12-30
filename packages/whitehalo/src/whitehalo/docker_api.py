@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import quote
@@ -296,6 +298,12 @@ def _parse_host_uri(
             tls_verify=False,
             cert_dir=None,
         )
+    if cleaned.startswith("npipe://") and engine is ResolvedContainerEngine.DOCKER:
+        # Native Windows never gets here, so a named pipe is a Windows setting read on a POSIX host, such as WSL.
+        raise InvalidRequestError(
+            f"Unsupported container host URI {cleaned!r}: a Windows named pipe cannot be reached from this host; only unix://, tcp://, http://, and https:// are supported.",
+            hint="Inside a WSL 2 distro, switch to the `default` Docker context (`docker context use default`, and unset DOCKER_HOST and DOCKER_CONTEXT). With Docker Desktop on the WSL 2 engine and WSL integration on for the distro, that context reaches /var/run/docker.sock.",
+        )
     raise InvalidRequestError(
         f"Unsupported container host URI {cleaned!r}: only unix://, tcp://, http://, and https:// are supported.",
         hint="For SSH Docker hosts, tunnel the remote daemon (`ssh -L ...`) or expose a TLS-authenticated tcp:// endpoint with DOCKER_TLS_VERIFY=1 and DOCKER_CERT_PATH.",
@@ -390,8 +398,14 @@ def resolve_docker_endpoint(
     """Resolve the active Docker or Podman endpoint (socket, remote TCP/HTTPS, or daemonless Podman CLI).
 
     A Docker socket file that refuses the connect, stale or closed to this user, is a last resort: it is returned only
-    when no Docker socket accepts it and, under ``AUTO``, the Podman fallback finds nothing either.
+    when no Docker socket accepts it and, under ``AUTO``, the Podman fallback finds nothing either. On native Windows it
+    raises ``InvalidRequestError`` before reading any engine setting.
     """
+    if sys.platform == "win32":
+        raise InvalidRequestError(
+            "whitehalo cannot drive a container engine from native Windows: a launch needs POSIX mount paths and file descriptor passing, which native Windows lacks under Docker and Podman alike.",
+            hint="Run whitehalo inside a WSL 2 distro, with Docker Desktop on the WSL 2 engine and WSL integration turned on for that distro (Settings > Resources > WSL integration), or with a Docker daemon running in the distro.",
+        )
     source = os.environ if env is None else env
     tls_verify = source.get("DOCKER_TLS_VERIFY", "").strip().lower() in ("1", "true", "yes")
 
@@ -506,6 +520,22 @@ def _local_storage_free_bytes(path_str: str) -> tuple[Path | None, int | None]:
         return path, None
 
 
+def _find_wsl_socket_hint(endpoint: UnixSocketEndpoint) -> str | None:
+    """The remedy for Docker's default socket missing inside WSL, or ``None`` so the default hint stands."""
+    if (
+        endpoint.engine is not ResolvedContainerEngine.DOCKER
+        or endpoint.socket_path != DEFAULT_DOCKER_SOCKET
+        or "microsoft" not in platform.release().lower()
+    ):
+        return None
+    # The socket is in the distro only while Docker Desktop runs, so a missing one usually means it is stopped.
+    return (
+        "Start Docker Desktop on Windows with the WSL 2 engine and WSL integration turned on for this distro "
+        "(Settings > Resources > WSL integration), or start a Docker daemon in the distro. Docker Desktop puts no "
+        "socket in a distro under Docker VMM or in a WSL 1 distro (`wsl --set-version <distro> 2` converts one)."
+    )
+
+
 class DockerEngineClient:
     """Typed client for Docker and Podman (over ``AF_UNIX``, TCP/HTTPS, or the daemonless Podman CLI)."""
 
@@ -524,7 +554,11 @@ class DockerEngineClient:
         self._http = http_transport
 
         if isinstance(self._endpoint, UnixSocketEndpoint):
-            self._unix = UnixHttpTransport(self._endpoint.socket_path, timeout_seconds=timeout_seconds)
+            self._unix = UnixHttpTransport(
+                self._endpoint.socket_path,
+                timeout_seconds=timeout_seconds,
+                missing_socket_hint=_find_wsl_socket_hint(self._endpoint),
+            )
         elif isinstance(self._endpoint, TcpHttpEndpoint) and self._http is None:
             self._http = ModernHttpTransport(timeout_seconds=timeout_seconds)
             self._owns_http = True

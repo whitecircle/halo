@@ -23,6 +23,7 @@ from halo.checkpoint.reading import (
     read_checkpoint_config,
     resolve_checkpoint_weights,
 )
+from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 from halo.kernels.lowp.static_fp8 import is_static_fp8_quantization
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.families.qwen4_exp.releases import FLASH_NEXT_QUANTIZED_REFUSAL, find_flash_next_classes
@@ -171,15 +172,63 @@ def find_quantization_claim(
     return _undeclared_payload(local)
 
 
+def _read_fp8_headers(source: str) -> tuple[dict[str, list[int]], frozenset[str]]:
+    """The shape of each fp8 tensor in ``source``'s shards, and every key the shards store. Headers only."""
+    shapes: dict[str, list[int]] = {}
+    keys: set[str] = set()
+    for _shard, reader, key in iter_checkpoint_shard_entries(source):
+        keys.add(key)
+        header = reader.get_slice(key)
+        if header.get_dtype() == FP8_HEADER_DTYPE:
+            shapes[key] = header.get_shape()
+    return shapes, frozenset(keys)
+
+
+def _fp8_scale_keys(key: str) -> tuple[str, ...]:
+    """The keys transformers' dequantizing load reads the scale of an fp8 ``key`` from: ``<key>_scale_inv`` for a name
+    ending in ``weight``, and for ``<stem>.weight`` also the ``<stem>.scale`` and ``<stem>.qscale_weight`` its
+    ``FineGrainedFP8HfQuantizer`` renames to ``<stem>.weight_scale_inv``. It decodes no fp8 tensor of any other name."""
+    if not key.endswith("weight"):
+        return ()
+    stem = key.removesuffix(".weight")
+    renamed = () if stem == key else (f"{stem}.scale", f"{stem}.qscale_weight")
+    return (key + SCALE_SUFFIX, *renamed)
+
+
+def reject_unpaired_fp8_tensors(source: str) -> None:
+    """Refuse an fp8 tensor transformers' dequantizing load would cast by value into its bf16 parameter with no error:
+    one stored beside none of the scale keys it reads (:func:`_fp8_scale_keys`), or a bank of more than two dimensions,
+    which it decodes only where the family's conversion collects the bank with its scale, a pairing the headers do not
+    show. Headers only, across every shard; it reads key names and replays no family conversion, so a matrix that a
+    conversion renames apart from its scale still passes."""
+    shapes, keys = _read_fp8_headers(source)
+    for key, shape in shapes.items():
+        if len(shape) > 2:
+            raise ValueError(
+                f"{key}: an fp8 expert bank of shape {shape}. transformers' dequantizing load decodes a bank only where "
+                f"a conversion collects it with its scale under a name ending in weight, and casts any other by value "
+                f"into the bf16 parameter with no error: a fused bank stored under its parameter's name, and "
+                f"Step-3.7-Flash-FP8's down_proj banks, which the family's conversion renames to a name that does not "
+                f"end in weight. The headers do not show which banks a conversion collects, so a load that dequantizes "
+                f"FP8 refuses every fp8 bank. Load the release's BF16 sibling."
+            )
+        scales = _fp8_scale_keys(key)
+        if keys.isdisjoint(scales):
+            where = f"none of {', '.join(scales)} is stored" if scales else "it decodes only a name ending in weight"
+            raise ValueError(
+                f"{key}: an fp8 tensor with no scale transformers' dequantizing load pairs with it ({where}). The load "
+                f"would cast its codes by value into the bf16 parameter with no error. Load the release's BF16 sibling, "
+                f"or a checkpoint that stores each fp8 weight's scale beside it."
+            )
+
+
 def reject_uneven_fp8_blocks(source: str, block_shape: tuple[int, int]) -> None:
     """Refuse an fp8 tensor whose scale grid transformers would misapply: ``Fp8Dequantize`` splits into
     ``rows // grid`` equal pieces, so a dimension neither one block nor a block multiple shifts every scale. Headers
     only."""
-    for _shard, reader, key in iter_checkpoint_shard_entries(source):
-        header = reader.get_slice(key)
-        if header.get_dtype() != FP8_HEADER_DTYPE:
-            continue
-        for dim, block in zip(header.get_shape()[-2:], block_shape, strict=True):
+    shapes, _keys = _read_fp8_headers(source)
+    for key, shape in shapes.items():
+        for dim, block in zip(shape[-2:], block_shape, strict=True):
             if math.ceil(dim / block) > 1 and dim % block:
                 raise ValueError(
                     f"{key}: dimension {dim} is neither one block nor a multiple of the {block}-wide fp8 "
@@ -238,9 +287,9 @@ def reject_undecodable_quantization(
     on a load by path; ModelOpt where a transformers conversion for the family dequantizes the experts; static FP8 on a
     family whose spec sets ``lazy_decodes_static_fp8``, under ``lazy_ep_load``, a run whose model the lazy EP loader
     reads, and on no other load, ``dequantize`` included (its family is read from the path when no ``config`` is
-    passed); and fine-grained FP8 under ``dequantize`` (the passed config's, else ``config.json``'s), whose block grid
-    must tile every fp8 tensor of the local files. That FP8 route checks the grid alone, not that transformers'
-    conversion pairs each fp8 tensor with its scale."""
+    passed); and fine-grained FP8 under ``dequantize`` (the passed config's, else ``config.json``'s), where every fp8
+    tensor of the local files must be a matrix stored beside a scale transformers pairs with it, on a block grid that
+    tiles it."""
     claim = find_quantization_claim(model_name_or_path, config=config, revision=revision)
     if claim is None:
         return
@@ -272,21 +321,21 @@ def reject_undecodable_quantization(
                 f'"dequantize": true: on an SM 8.9+ GPU transformers keeps the weights as FP8Linear modules, whose '
                 f"float8 weights a cast or an optimizer reads by value, and elsewhere it dequantizes them with a block "
                 f"split that misplaces the scales of a dimension neither one block nor a block multiple. {_FP8_REMEDY} "
-                f'Or add "dequantize": true to the quantization_config in its config.json, and a whole-model load '
-                f"dequantizes it once this check finds its block grid even. That check reads the grid alone: "
-                f"transformers decodes only an fp8 weight its conversion pairs with a scale and casts any other by "
-                f"value with no error (a fused expert bank, a weight a family conversion renames apart from its scale), "
-                f"so load a MoE release through its converter or its BF16 sibling."
+                f'Or add "dequantize": true to the quantization_config in its config.json: a whole-model load then '
+                f"dequantizes it once this check finds every fp8 tensor a matrix beside its scale, on an even block "
+                f"grid. transformers casts any other by value with no error, so a release that stores fp8 expert banks "
+                f"loads from its BF16 sibling."
             )
         if model_name_or_path is None:
             return
         local = _local_checkpoint_dir(model_name_or_path, revision)
         if local is None:
             raise ValueError(
-                f"{name}: a load that dequantizes fine-grained FP8 checks the block grid of every fp8 tensor first, "
-                f"and this host holds no copy of the checkpoint to read: download it and load the local directory."
+                f"{name}: a load that dequantizes fine-grained FP8 checks the scale and block grid of every fp8 tensor "
+                f"first. This host holds no copy of the checkpoint to read: download it and load the local directory."
             )
         block = claim.settings.get("weight_block_size") or FineGrainedFP8Config().weight_block_size
+        reject_unpaired_fp8_tensors(local)
         reject_uneven_fp8_blocks(local, tuple(block))
         return
     if method not in (_MXFP4_QUANT_METHOD, MODELOPT_QUANT_METHOD):

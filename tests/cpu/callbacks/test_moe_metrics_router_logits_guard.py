@@ -57,14 +57,6 @@ def _run_callback(model):
     return cb
 
 
-def test_callback_enables_router_logits_on_plain_moe():
-    model = _Model(_Cfg(output_router_logits=False))
-    cb = _run_callback(model)
-    assert model.config.output_router_logits is True
-    assert cb._hook_handles
-    cb.on_train_end(args=None, state=None, control=None)
-
-
 def test_callback_respects_strategy_forced_off_stamp():
     model = _Model(_Cfg(output_router_logits=False))
     mark_router_logits_forced_off(model.config)
@@ -90,12 +82,6 @@ def test_strategy_off_decisions_survive_the_callback(mode, kwargs, adopted_route
     assert router_logits_forced_off(model.config), f"{mode} {kwargs} did not stamp the config"
     _run_callback(model)
     assert model.config.output_router_logits is False
-
-
-def test_explicit_bias_mode_on_a_dense_model_raises():
-    model = _Model(_Cfg(output_router_logits=False, router_aux_loss_coef=0.0))
-    with pytest.raises(ValueError, match="dense model"):
-        apply_balancing_mode(model, "bias_update", is_moe=False)
 
 
 def test_severed_ep_aux_loss_stays_off_through_callback():

@@ -11,6 +11,7 @@ from transformers import TrainerState
 
 import halo.checkpoint.parallel.save as save_mod
 import halo.trainers.loop.checkpointing as checkpointing_mod
+from halo.kernels.lowp.spec import LowpSpec
 from halo.runtime.consensus import DeferredRankFailure
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.base_save import BaseTrainerSave
@@ -34,7 +35,7 @@ class _Trainer(DistributedTrainerMixin, BaseTrainerSave):
             include_num_input_tokens_seen="no",
         )
         self.state = TrainerState(global_step=2)
-        self.parallelism_config = SimpleNamespace(is_tp_mode=False, merge_expert_lora_on_save=False)
+        self.parallelism_config = SimpleNamespace(lowp=LowpSpec(), is_tp_mode=False, merge_expert_lora_on_save=False)
         self._fsdp_wrapped = True
         self.lr_scheduler = None
 
@@ -97,7 +98,7 @@ class _SaveModelTrainer(DistributedTrainerMixin):
 
     def __init__(self, ctx):
         self.ctx = ctx
-        self.parallelism_config = SimpleNamespace(is_pp_mode=False)
+        self.parallelism_config = SimpleNamespace(lowp=LowpSpec(), is_pp_mode=False)
 
     def _top_level_model(self):
         return self.ctx.model

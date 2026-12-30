@@ -22,6 +22,7 @@ from halo.env import env_int, env_str
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import DeferredRankFailure
 from halo.runtime.dtensor import materialize_dtensor, to_local
+from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.rollout.weight_push import _HubForwarder, gather_and_send_weights
 from halo.weight_sync.chunking import resolve_sync_device
 from halo.weight_sync.clients.base import WeightSyncClientBase
@@ -39,13 +40,13 @@ VLLM_DENSE_SERVER_URL = (
 )
 
 
-def weight_transfer_port(knob: str, offset: int = 0) -> int:
+def weight_transfer_port(knob: str | None, offset: int = 0) -> int:
     """The trainer-side group port a GPU suite binds. COLLECTIVE when drawn. Unset, rank 0 draws one: a fixed default
     sits in the kernel's ephemeral range, where an outbound connection can hold it."""
-    pinned = env_int(knob, None)
+    pinned = env_int(knob, None) if knob is not None else None
     if pinned is not None:
-        return pinned + offset
-    return broadcast_from_rank0(free_port())
+        return pinned + offset if pinned else 0
+    return broadcast_from_rank0(free_port() if is_global_main_process() else None)
 
 
 def offline_client[Client: WeightSyncClientBase](

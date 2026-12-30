@@ -954,6 +954,14 @@ def test_close_and_atexit_terminate_the_sandbox(modal):
     assert modal.sandboxes[1].terminated
 
 
+def test_forked_child_exit_leaves_its_parents_sandbox(modal, monkeypatch):
+    executor = ModalSandbox()
+    executor.run("print(1)")
+    monkeypatch.setattr(ms.os, "getpid", lambda: executor.pid + 1)
+    ms.close_live_executors()
+    assert not modal.sandboxes[0].terminated and executor in ms.live_executors
+
+
 def test_missing_modal_sdk_names_the_install(monkeypatch):
     monkeypatch.setitem(sys.modules, "modal", None)
     with pytest.raises(ImportError, match=r"pip install 'halo\[modal\]'"):

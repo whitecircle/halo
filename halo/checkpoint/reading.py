@@ -28,6 +28,7 @@ from halo.checkpoint.format import (
     SAFETENSORS_FAMILY_GLOB,
     SAFETENSORS_INDEX_FILE,
     SAFETENSORS_WEIGHTS_FILE,
+    TRAINER_STATE_FILE,
     WHOLE_MODEL_WEIGHT_FILES,
     index_declares_ep_shards,
 )
@@ -269,6 +270,17 @@ def find_checkpoint_config(path: str) -> dict | None:
     snapshot = find_hub_snapshot(path)
     cached = None if snapshot is None else try_to_load_from_cache(snapshot[0], CONFIG_NAME, revision=snapshot[1])
     return read_checkpoint_config(os.path.dirname(cached)) if isinstance(cached, str) else None
+
+
+def find_saved_callback_args(checkpoint: str, callback_name: str) -> dict | None:
+    """The ``args`` a stateful callback named ``callback_name`` exported into ``checkpoint``'s ``trainer_state.json``;
+    ``None`` when the file is absent or holds no such entry."""
+    path = os.path.join(checkpoint, TRAINER_STATE_FILE)
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        exported = json.load(handle).get("stateful_callbacks", {}).get(callback_name)
+    return None if exported is None else exported["args"]
 
 
 def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, torch.Tensor] | None:

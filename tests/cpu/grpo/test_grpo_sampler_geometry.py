@@ -1,12 +1,35 @@
-"""RepeatSampler geometry for the GRPO custom DP-sharded dataloader. Consumed at the DP rate, TRL's world-rate sampler
-re-rolls the leading ``dp/world`` of every prompt block and silently skips the rest."""
+"""RepeatSampler geometry and epoch order for the on-policy GRPO trainers. Consumed at the DP rate, TRL's world-rate
+sampler re-rolls the leading ``dp/world`` of every prompt block and silently skips the rest. It also seeds its generator
+once, so a run resumed into a later epoch would train the first epoch's order again."""
 
 from types import SimpleNamespace
 
 import pytest
+import torch
+from accelerate.data_loader import prepare_data_loader, skip_first_batches
+from torch.utils.data import DataLoader
 from trl.trainer.utils import RepeatSampler
 
 from halo.trainers.grpo.on_policy import GenerationRoundMixin
+from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
+from halo.trainers.loop.dataloaders import set_sampler_epoch
+from tests.common.rosters import generation_round_trainer_classes
+
+_TRAINERS = pytest.mark.parametrize(
+    "trainer_cls",
+    generation_round_trainer_classes(),
+    ids=lambda cls: cls.__name__,
+)
+# (data-parallel ranks, ranks sharing each one's rows, pre-sharded per data-parallel rank)
+_LAYOUTS = {
+    "one-process": (1, 1, False),
+    "dp4": (4, 1, False),
+    "dp2-tp2": (2, 2, False),
+    "dp4-tp2": (4, 2, False),
+    "dp4-presharded": (4, 1, True),
+}
+_PROMPTS = 48
+_SEED = 42
 
 
 class _TrlWorldRateBase:
@@ -187,6 +210,83 @@ def test_tp_group_spanning_dp_ranks_raises():
     )
     with pytest.raises(ValueError, match="spanning DP ranks"):
         trainer._get_train_sampler()
+
+
+def _host(trainer_cls, layout: str, *, dp_rank: int = 0, shuffle: bool = True):
+    """A real trainer class holding only what its train loader reads."""
+    dp_size, ranks_per_replica, presharded = _LAYOUTS[layout]
+    world_size = dp_size * ranks_per_replica
+    host = object.__new__(trainer_cls)
+    host.args = SimpleNamespace(
+        seed=_SEED, data_seed=7, steps_per_generation=2, generation_batch_size=2 * world_size * 2
+    )
+    host._train_batch_size = 2
+    host.accelerator = SimpleNamespace(num_processes=world_size)
+    host.num_generations = 2
+    host.num_iterations = 1
+    host.shuffle_dataset = shuffle
+    host.train_dataset = list(range(_PROMPTS))
+    host._dataset_presharded = presharded
+    host.parallelism_config = SimpleNamespace(
+        data_parallel_size=dp_size,
+        non_dp_replication_factor=ranks_per_replica,
+        get_data_parallel_rank=lambda: dp_rank,
+    )
+    return host
+
+
+def _loader(host) -> DataLoader:
+    num_processes, process_index = host.dp_shard_geometry()
+    return prepare_data_loader(
+        DataLoader(host.train_dataset, batch_size=host._train_loader_batch_size(), sampler=host._get_train_sampler()),
+        num_processes=num_processes,
+        process_index=process_index,
+    )
+
+
+def _epoch_batches(loader, epoch: int, *, trained: int = 0) -> list[list[int]]:
+    """What a rank reads in ``epoch``, in the trainer's order: the mixin's stamp, then the base's skip of the batches
+    already ``trained`` and its ``set_epoch``."""
+    set_sampler_epoch(loader, epoch)
+    if trained:
+        loader = skip_first_batches(loader, trained)
+    loader.set_epoch(epoch)
+    return [batch.tolist() for batch in loader]
+
+
+@_TRAINERS
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_a_resumed_epoch_continues_the_uninterrupted_prompt_order(trainer_cls, layout):
+    for dp_rank in range(_LAYOUTS[layout][0]):
+        uninterrupted = _loader(_host(trainer_cls, layout, dp_rank=dp_rank))
+        epochs = [_epoch_batches(uninterrupted, epoch) for epoch in range(3)]
+        assert epochs[0] != epochs[1] != epochs[2] != epochs[0], "two epochs drew one order"
+        for epoch in range(3):
+            for trained in (0, 3):
+                resumed = _loader(_host(trainer_cls, layout, dp_rank=dp_rank))
+                assert _epoch_batches(resumed, epoch, trained=trained) == epochs[epoch][trained:], (
+                    f"data-parallel rank {dp_rank} resumed after {trained} batches of epoch {epoch} trains another "
+                    f"epoch's order"
+                )
+
+
+@_TRAINERS
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_the_first_epoch_draws_the_order_of_seed(trainer_cls, layout):
+    """TRL seeds the sampler with ``seed``, never ``data_seed``, and the first epoch's stamp keeps that order."""
+    sampler = _host(trainer_cls, layout)._get_train_sampler()
+    set_sampler_epoch(DataLoader(range(_PROMPTS), sampler=sampler), 0)
+    seeded = torch.randperm(_PROMPTS, generator=torch.Generator().manual_seed(_SEED)).tolist()
+    assert list(dict.fromkeys(sampler)) == seeded
+
+
+@pytest.mark.parametrize("layout", ["dp4", "dp4-tp2"])
+def test_an_unshuffled_run_reads_the_dataset_order_every_epoch(layout):
+    """``RepeatSampler`` holds no generator then, so the stamp has nothing to reseed."""
+    sampler = _host(DistributedOnlineGRPOTrainer, layout, shuffle=False)._get_train_sampler()
+    for epoch in range(2):
+        set_sampler_epoch(DataLoader(range(_PROMPTS), sampler=sampler), epoch)
+        assert list(dict.fromkeys(sampler)) == list(range(_PROMPTS))
 
 
 if __name__ == "__main__":

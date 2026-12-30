@@ -145,14 +145,15 @@ class FakeEngineServer:
             time.sleep(self.delay_s[path])
         if path in self.hold:
             self._released.wait()
-        payload = json.dumps(reply).encode()
+        is_text = isinstance(reply, str)
+        payload = (reply if is_text else json.dumps(reply)).encode()
         request.send_response(code)
-        request.send_header("Content-Type", "application/json")
+        request.send_header("Content-Type", "text/plain" if is_text else "application/json")
         request.send_header("Content-Length", str(len(payload)))
         request.end_headers()
         request.wfile.write(payload)
 
-    def answer(self, method: str, path: str, body: dict | None) -> tuple[int, dict] | None:
+    def answer(self, method: str, path: str, body: dict | None) -> tuple[int, dict | str] | None:
         """Act on one request and return ``(status, reply)``, or None for a route the engine lacks. Called under the
         server's lock."""
         if (method, path) == ("GET", "/health"):
@@ -256,6 +257,8 @@ class FakeVLLMServer(FakeEngineServer):
         self.revision: str | None = None
         # The ``model`` each prefill score request named.
         self.score_models: list[str] = []
+        # Set to launch with a speculative config: each engine's running (accepted, drafted) tokens.
+        self.draft_counts: list[tuple[int, int]] | None = None
 
     def restart(self) -> None:
         """A process restart: the adapter registry is gone."""
@@ -263,7 +266,22 @@ class FakeVLLMServer(FakeEngineServer):
         self.paused = False
         self.update_open = False
 
-    def answer(self, method: str, path: str, body: dict | None) -> tuple[int, dict] | None:
+    def _metrics_text(self) -> str:
+        """The sample lines a scrape of the engine carries, a counter's creation time among them."""
+        lines = ['vllm:generation_tokens_total{engine="0",model_name="m"} 900.0']
+        for engine, (accepted, drafted) in enumerate(self.draft_counts or []):
+            labels = f'engine="{engine}",model_name="m"'
+            lines += [
+                f"vllm:spec_decode_num_draft_tokens_total{{{labels}}} {float(drafted)}",
+                f"vllm:spec_decode_num_draft_tokens_created{{{labels}}} 1.7e+09",
+                f"vllm:spec_decode_num_accepted_tokens_total{{{labels}}} {float(accepted)}",
+                f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{{labels},position="0"}} 5.0',
+            ]
+        return "\n".join(lines) + "\n"
+
+    def answer(self, method: str, path: str, body: dict | None) -> tuple[int, dict | str] | None:
+        if (method, path) == ("GET", "/metrics"):
+            return 200, self._metrics_text()
         if (method, path) == ("GET", "/is_paused"):
             return 200, {"is_paused": self.paused}
         if (method, path) == ("GET", "/get_world_size"):
@@ -415,6 +433,8 @@ class FakeSGLangServer(FakeEngineServer):
         self.tp_size = 1
         self.dp_size = 1
         self.pp_size = 1
+        self.attn_dp_size = 1
+        self.moe_a2a_backend = "none"
         # The patch names the image reports beside its identity.
         self.image_patches: object = ["hyperconnection_mix_up"]
         # The message a weight update answers 400 with, as the engine does when its loader rejects a chunk.
@@ -485,7 +505,9 @@ class FakeSGLangServer(FakeEngineServer):
             info = {
                 "tp_size": self.tp_size,
                 "dp_size": self.dp_size,
+                "attn_dp_size": self.attn_dp_size,
                 "pp_size": self.pp_size,
+                "moe_a2a_backend": self.moe_a2a_backend,
                 "moe_runner_backend": self.moe_backend,
                 # SGLang reports a parser it has none of as null.
                 "reasoning_parser": self.reasoning_parser or None,

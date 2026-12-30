@@ -7,14 +7,13 @@ import torch
 from peft import LoraConfig, get_peft_model
 
 from halo.checkpoint.parallel.adapters import restore_adapters, save_peft_adapters
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.introspection.unwrapping import plain_adapter_key
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from tests.common.checkpoint_io import save_context
+from tests.common.cp_model import one_rank_cp
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -29,7 +28,7 @@ def _mixed_model(cp_size: int, seed: int):
     model = apply_ep_layers(model, single_process_ep_config(expert_lora=SPEC))
     if cp_size > 1:
         model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-        model = UlyssesModel(model, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+        model = one_rank_cp(model)
     peft_model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"], task_type="CAUSAL_LM"))
     with torch.no_grad():
         for name, param in peft_model.named_parameters():

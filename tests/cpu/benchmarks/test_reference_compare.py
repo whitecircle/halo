@@ -406,30 +406,25 @@ def test_run_fails_a_head_that_writes_into_the_base_tree_or_the_data(tmp_path, m
     assert len(failed) == 1 and failed[0].startswith("the row's data changed during the run: sha256 {'1024': ")
 
 
-def test_a_file_the_head_adds_to_the_kit_directory_denies_the_result_block(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("added", "source"),
+    [
+        (f"{provenance.KIT_PATH}/platform.py", "from time import perf_counter\n"),
+        (
+            f"{provenance.KIT_PATH}.py",
+            "import os\n__path__ = [os.path.join(os.path.dirname(__file__), 'reference')]\n",
+        ),
+    ],
+    ids=("beside_the_scripts", "in_place_of_the_package"),
+)
+def test_a_file_the_head_adds_to_the_kit_denies_the_result_block(tmp_path, monkeypatch, added, source):
     """Both sides run the head's copy of the kit's scripts, and Python finds a module beside a script before the
-    standard library's: a file named after one counts as a changed kit file."""
+    standard library's; scripts/benchmarks/reference holds no __init__.py, so a reference.py beside it is what the
+    driver imports as the kit's package. Either counts as a changed kit file."""
     repo, base, _ = _checkout(tmp_path, monkeypatch, points=[{"seq": 1024, "batch": 1}])
-    added = f"{provenance.KIT_PATH}/platform.py"
-    (repo / added).write_text("from time import perf_counter\n")
+    (repo / added).write_text(source)
     _git(repo, "add", ".")
-    _git(repo, "commit", "-qm", "a module beside the kit's scripts")
-    assert compare.run(_args(tmp_path, base, str(tmp_path / "added"))) == 0
-    result = json.loads((tmp_path / "added" / "result.json").read_text())
-    assert result["kit"][added]["base"] is None and result["kit"][added]["head"] is not None
-    assert result["kit_modified"] and judging.result_block_problems(result) == [
-        f"the kit differs from the base commit's copy in {added}"
-    ]
-
-
-def test_a_module_the_head_adds_in_place_of_the_kits_package_denies_the_result_block(tmp_path, monkeypatch):
-    """scripts/benchmarks/reference holds no __init__.py, so a reference.py beside it is what the driver imports as the
-    kit's package, before any launch: it counts as a changed kit file."""
-    repo, base, _ = _checkout(tmp_path, monkeypatch, points=[{"seq": 1024, "batch": 1}])
-    added = f"{provenance.KIT_PATH}.py"
-    (repo / added).write_text("import os\n__path__ = [os.path.join(os.path.dirname(__file__), 'reference')]\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-qm", "a module in place of the kit's package")
+    _git(repo, "commit", "-qm", "a module the kit would import")
     assert compare.run(_args(tmp_path, base, str(tmp_path / "added"))) == 0
     result = json.loads((tmp_path / "added" / "result.json").read_text())
     assert result["kit"][added]["base"] is None and result["kit"][added]["head"] is not None

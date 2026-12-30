@@ -15,8 +15,6 @@ and tp2_dense shards a dense model's whole draw through HF's tp_plan.
 """
 
 import argparse
-import json
-import os
 import sys
 
 import torch
@@ -42,7 +40,7 @@ from halo.entrypoints.run_setup import prepare_distributed_resume
 from halo.entrypoints.script import ScriptContext
 from halo.model_loading.parallel.keyed_init import build_keyed_model
 from halo.trainers.sft import DistributedSFTTrainer
-from tests.common.checkpoint_io import save_schedule
+from tests.common.checkpoint_io import restore_tiny_token_ids, save_schedule
 from tests.common.distributed import pin_deterministic_ep_dispatch, shared_output_dir
 from tests.common.harness import gpu_test_main
 from tests.common.memory import finish_phase
@@ -144,21 +142,6 @@ def _train(ctx, config, source: str, output_dir: str, tokenizer, rows, *, learni
     finish_phase(trainer)
 
 
-def _restore_tiny_token_ids(ctx, checkpoint: str) -> None:
-    """COLLECTIVE. TRL copies the full-size tokenizer's special-token ids into the tiny config, which fails a reload's
-    padding_idx assert; put back ids inside the tiny vocab."""
-    if ctx.rank == 0:
-        for name in ("config.json", "generation_config.json"):
-            path = os.path.join(checkpoint, name)
-            if os.path.isfile(path):
-                with open(path) as handle:
-                    saved = json.load(handle)
-                saved["pad_token_id"], saved["eos_token_id"] = 0, 1
-                with open(path, "w") as handle:
-                    json.dump(saved, handle)
-    dist.barrier()
-
-
 def _init_checks(checkpoint: str) -> dict[str, bool]:
     """Rank 0: the checkpoint against the keyed CPU draw, tensor by tensor, in the checkpoint's own layout."""
     saved = load_full_state_dict(checkpoint) or {}
@@ -195,14 +178,14 @@ def run(ctx):
     # The gate: two steps at learning rate 0 leave the init as drawn, and the gathered save writes it.
     _train(ctx, config, source, f"{root}/init", tokenizer, rows, learning_rate=0.0, steps=SAVE_EVERY)
     init_checkpoint = f"{root}/init/checkpoint-{SAVE_EVERY}"
-    _restore_tiny_token_ids(ctx, init_checkpoint)
+    restore_tiny_token_ids(ctx, init_checkpoint)
     if ctx.rank == 0:
         checks |= _init_checks(init_checkpoint)
 
     # It trains, resumes and exports like any run.
     _train(ctx, config, source, f"{root}/unbroken", tokenizer, rows, learning_rate=1e-4, steps=TOTAL_STEPS)
     for step in (SAVE_EVERY, TOTAL_STEPS):
-        _restore_tiny_token_ids(ctx, f"{root}/unbroken/checkpoint-{step}")
+        restore_tiny_token_ids(ctx, f"{root}/unbroken/checkpoint-{step}")
     _train(
         ctx,
         config,

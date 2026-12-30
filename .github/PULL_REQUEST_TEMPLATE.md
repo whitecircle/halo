@@ -13,8 +13,6 @@
 
 <!-- What does this change do, and why? Link any issue. -->
 
-- [ ] This change comes from Halo Competition work.
-
 ## Type of change
 
 - [ ] Bug fix
@@ -41,7 +39,7 @@
 <!-- Helpful for perf numbers and reproduction. Skip for docs-only / pure-refactor PRs. -->
 
 - GPU(s): <!-- e.g. 8x B300 / 8x H200 -->
-- Image tag: <!-- halo:blackwell / hopper, or public.ecr.aws/whitecircle/halo:blackwell-1.3.1 -->
+- Image tag: <!-- halo:blackwell / hopper, or public.ecr.aws/whitecircle/halo:blackwell-1.3.2 -->
 - Parallelism / model: <!-- FSDP / EP=? / CP=? / TP=? / ETP=? / PP=?  +  HF id + config -->
 
 ## AI assistance

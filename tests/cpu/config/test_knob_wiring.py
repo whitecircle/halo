@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import importlib
 import inspect
+import random
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -600,6 +601,23 @@ def test_rlvr_prompts_render_the_level_the_config_names(knobs, rendered):
     args = OnlineGRPOScriptArguments(dataset="org/rlvr", **knobs)
     row = {"prompt": [{"role": "user", "content": "q"}], "answer": "1", "effort": "high"}
     assert row_fn(args, _LevelEchoTokenizer())(row)["prompt"] == rendered
+
+
+def test_a_random_rlvr_level_is_drawn_from_the_prompt(monkeypatch):
+    """Without a shared filesystem every node maps the prompts itself, and one prompt's generations may span nodes, so
+    each node has to render it at the same level. A prompt need not hold a user turn."""
+    build = load_script_module("scripts/training/grpo/online.py", "halo_test_knob_wiring_rlvr_draw").build_rlvr_row_fn
+    args = OnlineGRPOScriptArguments(dataset="org/rlvr", reasoning_effort="random")
+
+    def rendered(seed: int, turns: list[dict]) -> list[str]:
+        monkeypatch.setattr(random, "choice", random.Random(seed).choice)
+        row_fn = build(args, _LevelEchoTokenizer())
+        return [row_fn({"prompt": [turn], "answer": "1"})["prompt"] for turn in turns]
+
+    turns = [{"role": "user" if i % 2 else "system", "content": f"q {i}"} for i in range(24)]
+    first = rendered(0, turns)
+    assert {prompt.split()[0] for prompt in first} == {"effort=low", "effort=medium", "effort=high"}
+    assert rendered(1, turns[::-1]) == first[::-1]
 
 
 def test_rlvr_refuses_a_run_wide_level_beside_a_per_row_one():

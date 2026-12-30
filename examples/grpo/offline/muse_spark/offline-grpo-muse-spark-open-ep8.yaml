@@ -1,6 +1,6 @@
 # Offline GRPO — Muse Spark Open (muse_spark) on GSM8K (pre-computed completions + rewards), LoRA on the text tower's
-# attention, EP=8, one 8x B300 node. Measured on 8x B300 with expandable segments on (runs of 10 and 5 steps): the load takes 60 to 66 s with the
-# shards in the page cache, and the peak is near 255,000 MiB of the card's 275,040.
+# attention, EP=8, one 8x B300 node. Measured on 8x B300 with expandable segments on (runs of 10 and 5 steps): the
+# load takes 60 to 66 s with the shards in the page cache, and the peak is near 255,000 MiB of the card's 275,040.
 # No pinned rollout engine serves Muse Spark, so offline GRPO is its RL route.
 # Dataset rows need prompt/completions/rewards — generate via
 # scripts/inference/reward_model/rejection_sample.py --output_format offline_grpo (the default is preference).

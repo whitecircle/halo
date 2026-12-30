@@ -2,18 +2,17 @@
 
 ## Console and log file
 
-The logging rank (global rank 0, or each node's first rank on per-node disks)
-copies its console output, including tqdm and NCCL messages, to
-`<output_dir>/log/run.log`. Other ranks' output is not in it. For a detached
-run, that file is your console:
+The logging rank (global rank 0, or the first rank on each node for per-node disks) copies its
+console output, including tqdm and NCCL messages, to `<output_dir>/log/run.log`. Output from other
+ranks is not included. For a detached run this file is your console:
 
 ```bash
 tail -f checkpoints/sft-qwen3-4b-ultrachat/log/run.log
 ```
 
-The startup banner prints the parallelism mode and its EP/CP/TP/ETP/PP/DP sizes,
-the attention backend the model was built with, and a parameter breakdown. Check
-it to confirm the run has the shape you intended.
+The startup banner shows the parallelism mode and EP/CP/TP/ETP/PP/DP sizes, the attention backend
+the model was built with, and a breakdown of parameters. Use it to confirm the run is configured as
+expected.
 
 ## Weights & Biases and ClearML
 
@@ -25,9 +24,9 @@ project_name: my-project  # the W&B or ClearML project
 run_name: qwen3-sft-lr1e5 # optional; defaults to <method>-<mode>-<output dir name>
 ```
 
-Credentials come from your `.env`: `WANDB_API_KEY` for W&B, the usual
-`clearml.conf` or `CLEARML_API_*` setup for ClearML. Halo does not load `.env`
-itself; pass it to the container with `--env-file .env`.
+Use your `.env` for credentials: `WANDB_API_KEY` for W&B, and the usual `clearml.conf` or
+`CLEARML_API_*` setup for ClearML. Halo does not load `.env` itself, so pass it to the container
+with `--env-file .env`.
 
 Halo sets `WANDB_PROJECT` and `CLEARML_PROJECT` from `project_name`, and
 `CLEARML_TASK` from the run name, so you do not set them yourself.
@@ -54,25 +53,26 @@ Each field's default is in the
 
 ## RL health
 
-For async GRPO with environments, keep `sampling/logratio_mean` on a dashboard
-panel. A steady negative drift means one of two things:
+For async GRPO with environments, keep an eye on `sampling/logratio_mean` in a dashboard panel. A
+steady negative drift means one of two things:
 
 - the weight sync to the rollout server is broken;
-- a KL-free run is drifting, if `advantage/net_token_mass` stays negative and
-  `entropy` climbs after it. The
-  [early stop](../agent-docs/training-methods/async-grpo/monitoring.md#early-stop) ↗
-  guards against it; `balance_token_mass` cancels the net push, whose measured entropy effect is small.
+- a KL-free run is drifting, if `advantage/net_token_mass` stays negative and `entropy` climbs after
+  it. The [early stop](../agent-docs/training-methods/async-grpo/monitoring.md#early-stop) ↗ guards
+  against this. `balance_token_mass` cancels the net push, which has a small measured effect on
+  entropy.
 
 Online GRPO logs TRL's unsigned gap `sampling/sampling_logp_difference/mean`
-instead, with the importance-sampling correction on. Every callback and metric:
-[Callbacks](../agent-docs/training-methods/callbacks.md) ↗.
+instead, with the importance-sampling correction on.
+[Callbacks](../agent-docs/training-methods/callbacks.md) ↗ lists every callback
+and metric.
 
 ## Profiling
 
-Set `enable_torch_profiler: true` to see where the time goes. It captures a
-Chrome trace on rank 0, with the EP phases (dispatch, expert compute, combine)
-labeled; `profiler_ranks: "all"` captures every rank. `halo run trace-report`
-turns the traces into a compute, communication and idle breakdown.
+Set `enable_torch_profiler: true` to find out where the time goes. This captures a Chrome trace on
+rank 0 with the EP phases (dispatch, expert compute and combine) labeled. Use
+`profiler_ranks: "all"` to capture every rank. You can then run `halo run trace-report` to get a
+breakdown of compute, communication and idle time.
 
-Hangs, memory snapshots and the rest of the toolbox:
-[Debugging](../agent-docs/reference/debugging.md) ↗.
+[Debugging](../agent-docs/reference/debugging.md) ↗ covers hangs, memory snapshots
+and the rest of the toolbox.

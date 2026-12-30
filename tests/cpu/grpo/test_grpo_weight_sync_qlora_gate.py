@@ -54,7 +54,8 @@ def _install_host(model, vllm_generation):
 
 def test_online_install_weight_sync_replaces_trl_sync_on_float_model():
     """TRL's own ``sync_weights`` forwards DTensors verbatim and deadlocks against the trainer-vLLM NCCL group."""
-    me = _install_host(_FloatStub(), types.SimpleNamespace())
+    client = types.SimpleNamespace(base_url="http://engine", read_draft_counts=lambda: None)
+    me = _install_host(_FloatStub(), types.SimpleNamespace(vllm_client=client))
     DistributedOnlineGRPOTrainer._install_weight_sync(me)
     assert me.vllm_generation.sync_weights.__func__ is DistributedOnlineGRPOTrainer._distributed_sync_weights
 

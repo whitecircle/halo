@@ -8,6 +8,8 @@ Lightweight, zero-torch launcher and agent-native Python SDK for [Halo](https://
 
 Requires Python 3.12+ (runs cleanly on your host and natively inside Halo Docker containers).
 
+On Windows, `whitehalo` reaches Docker only from inside a WSL 2 distro, for example through Docker Desktop on the WSL 2 engine with WSL integration turned on for that distro, or through a Docker daemon running in the distro. From native Windows Python, every command except `version`, `schema` and `probe-server` stops with exit code 2, dry runs included.
+
 ```bash
 pip install whitehalo
 # or

@@ -77,7 +77,17 @@ INFERENCE_TOOL_LOADERS = (
     ("halo/entrypoints/reward_scoring.py", "load_reward_model"),
     ("halo/data/deduplication.py", "compute_embeddings"),
     ("halo/checkpoint/tools/bf16_conversion.py", "_load_verified"),
+    # The teacher-target producer runs the training loaders, then the teacher's forward.
+    ("halo/model_loading/parallel/tp.py", "load_tp_model"),
+    ("halo/model_loading/parallel/whole_model.py", "load_whole_model"),
+    ("halo/model_loading/parallel/whole_model.py", "resolve_trainer_model"),
+    ("halo/model_loading/parallel/frozen_models.py", "load_frozen_auxiliary_model"),
 )
+
+# A loader whose one caller finalizes the model it returns, keyed to that caller.
+CALLER_FINALIZED_TOOL_LOADERS = {
+    ("halo/model_loading/parallel/tp.py", "_tp_load_from_keyed_draw"): "load_tp_model",
+}
 
 # No forward exists in these files, and ``state_dict`` omits non-persistent buffers, so an unrepaired one reaches
 # neither a number nor the checkpoint.
@@ -247,12 +257,21 @@ def _tool_loaders() -> dict[tuple[str, str], frozenset[str]]:
 def test_tool_load_surface_is_pinned():
     """The split judges what each tool does with the model, so a new loader must be classified deliberately."""
     discovered = set(_tool_loaders())
-    pinned = set(INFERENCE_TOOL_LOADERS) | set(CONVERSION_TOOL_LOADERS)
+    pinned = set(INFERENCE_TOOL_LOADERS) | set(CONVERSION_TOOL_LOADERS) | set(CALLER_FINALIZED_TOOL_LOADERS)
     assert discovered == pinned, (
         f"the scripts/ load surface changed: {sorted(discovered ^ pinned)}. Classify each new loader "
         f"— INFERENCE_TOOL_LOADERS if anything runs the model, CONVERSION_TOOL_LOADERS if it is only "
-        f"cast/merged/saved."
+        f"cast/merged/saved, CALLER_FINALIZED_TOOL_LOADERS if its only caller finalizes it."
     )
+
+
+def test_a_caller_finalized_loader_has_one_caller_and_it_finalizes(subtests):
+    """Its own body never reaches the seam, so the guarantee rests on that caller being its only one."""
+    for (rel, function), caller in CALLER_FINALIZED_TOOL_LOADERS.items():
+        with subtests.test(function):
+            callers = functions_calling(("halo",), lambda call, function=function: call_name(call) == function)
+            assert set(callers) == {(rel, caller)}, f"{function} is called from {sorted(callers)}, not only {caller}"
+            assert SEAM in callers[(rel, caller)], f"{rel}:{caller} returns {function}'s model without {SEAM}"
 
 
 def test_the_tool_roots_hold_every_halo_module_they_import():

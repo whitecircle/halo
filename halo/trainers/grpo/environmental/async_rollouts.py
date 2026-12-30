@@ -1,5 +1,4 @@
-"""Async rollout plumbing for environmental GRPO. Under prefetch each round trains ``prefetch_depth`` rounds late, so a
-checkpoint carries the submitted rounds a resume submits again."""
+"""Environmental GRPO rollout collection, including the active scored round and pending prompts on resume."""
 
 import asyncio
 import contextlib
@@ -16,6 +15,7 @@ from typing import Any
 
 import ray
 import torch
+from accelerate.utils import send_to_device
 from transformers import TrainerCallback
 from trl.extras.profiling import profiling_context
 
@@ -29,7 +29,7 @@ from halo.environments.rollouts.ray_actors import RolloutManager, ensure_ray_ini
 from halo.environments.rollouts.rollout_pool import RolloutPoolPlan, resolve_rollout_pool
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import broadcast_from_rank0
-from halo.runtime.consensus import DeferredRankFailure, rank_consensus
+from halo.runtime.consensus import DeferredRankFailure, rank_consensus, rank_min
 from halo.runtime.ranks import (
     get_global_rank,
     get_global_world_size,
@@ -46,9 +46,11 @@ from halo.trainers.grpo.rollout.adapter_sync import (
     resolve_adapter_serving,
     resolve_launch_base,
 )
+from halo.trainers.grpo.rollout.draft_acceptance import DraftAcceptance
 from halo.trainers.grpo.rollout.engine_preflight import verify_adapter_servers
 from halo.trainers.grpo.rollout.push_parity import verify_first_push_parity
 from halo.trainers.grpo.rollout.weight_push import base_push_refusal, pushes_base, sync_trainer_weights
+from halo.trainers.grpo.row_span_stash import ROW_SPANS_KEY
 from halo.trainers.metrics.world_metrics import world_sums
 from halo.weight_sync.adapter_routes import AdapterRoutes
 from halo.weight_sync.adapter_servers import AdapterServers
@@ -87,6 +89,7 @@ class _RolloutStartCallback(TrainerCallback):
 
 
 class AsyncRolloutMixin:
+    _resumed_round: dict[str, Any] | None = None
     # Whether the weight-sync group is formed, held alike on every rank (the client itself is the main
     # process's alone): set by the fenced formation, cleared first thing by the cleanup.
     _weight_sync_group_formed: bool = False
@@ -99,6 +102,8 @@ class AsyncRolloutMixin:
     _adapter_versions: AdapterVersions | None = None
     _adapter_routes: AdapterRoutes | None = None
     _adapter_sync: AdapterSync | None = None
+    # The main process's alone.
+    _draft_acceptance: DraftAcceptance | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
 
@@ -130,6 +135,8 @@ class AsyncRolloutMixin:
         self._last_sync_attempt_step = -1
         # The step whose weights the engines hold.
         self._last_pushed_step = -1
+        # Weight pushes, counted on every rank, TP/ETP followers included; the manager tags its episodes with it.
+        self._weight_version = 0
         self._rollout_start_callback = None
         self._rollout_generation_started = False
 
@@ -298,13 +305,14 @@ class AsyncRolloutMixin:
             return
 
         config = self.async_config
+        client_cls = resolve_weight_sync_client(config.rollout_backend)
         # A base no push carries needs no group: the servers only load adapters, over HTTP.
         if self._pushes_base:
             # A pool at any server count, so a server restarted between syncs is recovered on one URL too.
             self._weight_sync_client = WeightSyncPool(
                 server_configs=config.rollout_server_configs or [{"url": config.rollout_server_url}],
                 connection_timeout=config.rollout_connection_timeout,
-                client_cls=resolve_weight_sync_client(config.rollout_backend),
+                client_cls=client_cls,
                 base_group_port=config.rollout_group_port,
                 topology=config.rollout_sync_topology,
             )
@@ -312,9 +320,15 @@ class AsyncRolloutMixin:
         if self._adapter_sync is not None:
             self._adapter_sync.servers = AdapterServers(
                 config.get_server_urls(),
-                client_cls=resolve_weight_sync_client(config.rollout_backend),
+                client_cls=client_cls,
                 connection_timeout=config.rollout_connection_timeout,
             )
+        self._draft_acceptance = DraftAcceptance(
+            [
+                client_cls(base_url=url, connection_timeout=config.rollout_connection_timeout)
+                for url in config.get_server_urls()
+            ]
+        )
 
     def _start_rollout_generation(self):
         """COLLECTIVE. Push the trainer's weights to the engines, then start the prefetch thread; idempotent."""
@@ -341,7 +355,11 @@ class AsyncRolloutMixin:
         started = time.monotonic()
         synced = bool(guard.run(partial(self._sync_weights_to_engine, force=force)))
         paused_seconds = broadcast_from_rank0(time.monotonic() - started if synced else 0.0)
+        # Rank 0's push duration, zero when it pushed nothing, so every rank counts the same pushes.
+        if paused_seconds > 0:
+            self._weight_version += 1
         if manager is not None:
+            manager.weight_version = self._weight_version
             manager.end_engine_pause(paused_seconds)
         guard.reject()
         return synced
@@ -555,22 +573,45 @@ class AsyncRolloutMixin:
         return metrics
 
     def _persist_trainer_sidecars(self, checkpoint_dir: str) -> None:
-        """Write this rank's pending rounds, oldest first, which a resume submits again first: they left the dataloader
-        untrained, and the resumed one starts past them. A TP/ETP follower holds none and writes an empty list, so
-        every rank has its file. The halting counters ride beside them, so a resumed run keeps the patience it had
-        left."""
+        """COLLECTIVE. Save the active batch on every rank, including followers that submit no prompts."""
         super()._persist_trainer_sidecars(checkpoint_dir)
         path = os.path.join(checkpoint_dir, prefetch_pending_filename(get_global_rank(), get_global_world_size()))
-        payload = {
+        guard = DeferredRankFailure(f"pending prefetch rounds write to {checkpoint_dir}")
+        # Ray's pickler supports the same callable validators as the rollout workers.
+        guard.run(partial(atomic_torch_save, path, self._rollout_checkpoint, pickle_module=ray.cloudpickle))
+        guard.reject()
+
+    def _round_position(self, step: int) -> dict[str, Any]:
+        steps = self.args.steps_per_generation
+        return {
+            "steps_per_generation": steps,
+            "num_iterations": self.num_iterations,
+            "gradient_accumulation_steps": self.args.gradient_accumulation_steps,
+            "global_step": self.state.global_step,
+            "position": step % (steps * self.num_iterations),
+            "beta": self.beta,
+            "routing_replay": self.async_config.routing_replay,
+            "skip_update_masked_frac": self.async_config.skip_update_masked_frac,
+        }
+
+    def _rollout_checkpoint(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "layout": self._prefetch_round_layout(),
             "rounds": list(self._prefetch_pending) if self._prefetch_enabled else [],
             "halting": self._halting_counters(),
         }
-        guard = DeferredRankFailure(f"pending prefetch rounds write to {checkpoint_dir}")
-        # Ray's pickler, which ships the same contexts: a row's may carry a callable (an answer
-        # ``validator``) that the stdlib pickler refuses.
-        guard.run(partial(atomic_torch_save, path, lambda: payload, pickle_module=ray.cloudpickle))
-        guard.reject()
+        if self._buffered_inputs is None:
+            return payload
+        cursor = self._round_position(self._step)
+        if cursor["position"]:
+            # Scoring again would use newer weights and shuffle the remaining rows a second time.
+            payload["active_round"] = {
+                "cursor": cursor,
+                "inputs": self._buffered_inputs,
+                "routing": self._rollout_routing,
+                "skip_update": self._breaker_tripped_this_step,
+            }
+        return payload
 
     def _halting_counters(self) -> dict[str, Any]:
         """The streaks the run's halting rules count, which a restart would otherwise reset to a full patience budget."""
@@ -606,12 +647,14 @@ class AsyncRolloutMixin:
         }
 
     def _restore_trainer_sidecars(self, checkpoint: str) -> None:
-        """Rounds of another layout are dropped on every rank together. ``weights_only=False``: they carry context
-        values. A smaller ``prefetch_depth`` keeps the oldest rounds, since the pipeline would never shed the
-        surplus."""
+        """COLLECTIVE. Stage this rank's scored batch and queue only pending prompts drawn under this layout."""
         super()._restore_trainer_sidecars(checkpoint)
+        self._resumed_round = self._buffered_inputs = self._rollout_routing = None
+        self._breaker_tripped_this_step = False
+        self._resumed_prefetch_rounds = []
+        rank, world = get_global_rank(), get_global_world_size()
         payload, path = consensus_read(
-            os.path.join(checkpoint, prefetch_pending_filename(get_global_rank(), get_global_world_size())),
+            os.path.join(checkpoint, prefetch_pending_filename(rank, world)),
             partial(torch.load, map_location="cpu", weights_only=False),
             what="pending prefetch rounds",
             checkpoint=checkpoint,
@@ -634,18 +677,28 @@ class AsyncRolloutMixin:
             return
         if "halting" in payload:
             self._restore_halting_counters(payload["halting"])
+        layout = self._prefetch_round_layout()
+        active = rank_consensus(payload.get("active_round") is not None)
+        # Rank 0's layouts can match even when a follower's differ.
+        (mismatch,) = rank_min([rank if payload["layout"] != layout else world])
+        if mismatch < world:
+            if (active.any_ok or rank_consensus(bool(payload["rounds"])).any_ok) and rank == mismatch:
+                logger.warning(
+                    f"{path} holds layout {payload['layout']}, but rank {rank} now uses {layout}. "
+                    "All ranks discard any saved buffer and pending prompts."
+                )
+            return
+        if active.any_ok and rank_consensus(self.args.ignore_data_skip).any_ok:
+            if is_global_main_process():
+                logger.warning("ignore_data_skip restarts the epoch. Dropping the active round buffer.")
+        elif active.all_ok:
+            self._resumed_round = payload["active_round"]
+        elif active.any_ok and is_global_main_process():
+            logger.warning("Only some ranks saved the active round buffer. All ranks will regenerate it.")
         if not self._prefetch_enabled:
             if payload["rounds"] and is_global_main_process():
                 logger.warning(
                     f"{path} holds pending prefetch rounds this run does not prefetch; they are not trained."
-                )
-            return
-        if not rank_consensus(payload["layout"] == self._prefetch_round_layout()).all_ok:
-            if is_global_main_process():
-                logger.warning(
-                    f"{checkpoint}'s pending prefetch rounds were drawn under {payload['layout']}, this run "
-                    f"draws under {self._prefetch_round_layout()}: they are not resubmitted, and the run opens "
-                    "with cold rounds."
                 )
             return
         rounds, depth = list(payload["rounds"]), self.async_config.prefetch_depth
@@ -655,6 +708,33 @@ class AsyncRolloutMixin:
                 f"oldest {depth} are resubmitted, and the newest {len(rounds) - depth} are not trained."
             )
         self._resumed_prefetch_rounds = [] if self._is_tp_follower() else rounds[:depth]
+
+    def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
+        """COLLECTIVE on resume. Only the epoch loop knows the skip count after short accumulation windows."""
+        if self._resumed_round is not None:
+            self._restore_active_round(self._resumed_round, kwargs["steps_trained_in_current_epoch"])
+            self._resumed_round = None
+        return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
+
+    def _restore_active_round(self, saved: dict, skipped: int) -> None:
+        """COLLECTIVE. All ranks must resume the buffer or all must enter generation together."""
+        cursor = self._round_position(skipped)
+        if not rank_consensus(saved.get("cursor") == cursor).all_ok:
+            if is_global_main_process():
+                logger.warning(
+                    "The saved round buffer is incomplete or incompatible on at least one rank. "
+                    "All ranks will regenerate the round at position %s with steps_per_generation=%s, num_iterations=%s.",
+                    cursor["position"],
+                    self.args.steps_per_generation,
+                    self.num_iterations,
+                )
+            return
+        guard = DeferredRankFailure("restoring the active environmental GRPO round")
+        inputs = guard.run(partial(send_to_device, saved["inputs"], self.accelerator.device, skip_keys=ROW_SPANS_KEY))
+        guard.reject()
+        self._buffered_inputs = inputs
+        self._rollout_routing = saved["routing"]
+        self._breaker_tripped_this_step = saved["skip_update"]
 
     def _cleanup_async_components(self):
         """Run by every rank."""
@@ -674,6 +754,7 @@ class AsyncRolloutMixin:
             except Exception as e:  # teardown must not mask the run's own outcome
                 logger.warning(f"Error closing the {self._rollout_engine_name} weight-sync client: {e}")
             self._weight_sync_client = None
+        self._draft_acceptance = None
 
         if self._engine_rescore_clients is not None:
             for client in self._engine_rescore_clients:

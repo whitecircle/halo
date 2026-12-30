@@ -36,7 +36,7 @@ def run(ctx) -> dict:
             dtype=torch.bfloat16,
             trust_remote_code=True,
             use_liger_kernel=True,
-            attn_implementation="sdpa",  # Padded preference: avoids FA4's varlen-bwd cold compile (see test_smpo_tp).
+            attn_implementation="sdpa",  # Padded preference: avoids FA4's varlen-bwd cold compile.
         )
         return SMPOTrainer(
             model=model,

@@ -201,8 +201,10 @@ _MAX_SHARD_SIZE_TOOLS = tuple(path for path in _tool_paths() if "--max_shard_siz
 _HUB_SOURCE_TOOLS = tuple(
     (path, path not in _NO_REVISION_TOOLS) for path in _tool_paths() if "--model_id" in _tool_options(path)
 )
-# Tools that take a run's SFT config, where ``dtype`` is the run's own field and no load flag.
-_RUN_CONFIG_TOOLS = frozenset({"scripts/after_training/calibrate_lowp.py"})
+# Tools that take a run's config, where ``dtype`` is the run's own field and no load flag.
+_RUN_CONFIG_TOOLS = frozenset(
+    {"scripts/after_training/calibrate_lowp.py", "scripts/before_training/score_teacher_targets.py"}
+)
 # Any spelling, so a re-spelled one (``--torch_dtype``) is swept too.
 _DTYPE_TOOLS = tuple(
     path

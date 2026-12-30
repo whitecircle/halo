@@ -235,6 +235,19 @@ def _server_flag_refusals(
         )
     if needs.captures_routing and flags.torch_compile:
         refusals.append("routing_replay: rollout under --enable-torch-compile returns corrupt rows. Turn it off.")
+    attention_dp = int(flags.extras.get("attn_dp_size") or 1)
+    a2a_backend = flags.extras.get("moe_a2a_backend")
+    # These backends read a rank's routes back from the rows its capture wrote: none routes the batch gathered across
+    # ranks, and the DeepEP capture is read from row 0. A reply that names no backend reads as unread.
+    if needs.captures_routing and attention_dp > 1 and a2a_backend not in (None, "none", "deepep", "deepep_v2"):
+        refusals.append(
+            f"routing_replay: rollout with attention data parallelism (attn_dp_size {attention_dp}) and "
+            f"--moe-a2a-backend {a2a_backend}: under that backend each attention-DP rank routes only its own tokens and "
+            f"captures them from row 0, while {client_cls.ENGINE_RELEASE} reads a rank's routes at its offset in the "
+            f"batch gathered across ranks, so every rank above 0 returns other tokens' routes and the replay trains on "
+            f"expert choices the engine never made, with no error. Serve with --moe-a2a-backend none, the default, "
+            f"or --attn-dp-size 1, or set routing_replay: recompute or none."
+        )
     if flags.queued_request_cap is not None:
         refusals.append(
             f"it caps its waiting queue at {flags.queued_request_cap} (--max-queued-requests), and a weight push "

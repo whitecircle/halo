@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-import torch
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 
@@ -20,6 +19,7 @@ PartialState()
 from halo.data.collators.packing import DataCollatorForCompletionOnlyLMWithPacking, DataCollatorWithPacking
 from halo.data.preprocessed.metadata import load_preprocessed_metadata
 from scripts.training.sft import _prepare_text_data
+from tests.common.padding_tokenizer import padding_tokenizer
 
 PAD = 0
 EOS = 1
@@ -27,30 +27,12 @@ IGNORE = -100
 RESP_1, RESP_2 = 10, 11
 
 
-def make_tokenizer(pad_token_id: int = PAD, eos_token_id: int = EOS) -> MagicMock:
-    tok = MagicMock()
-    tok.pad_token_id = pad_token_id
-    tok.eos_token_id = eos_token_id
+def _plain_tokenizer() -> MagicMock:
+    """A plain tokenizer of the vocabulary _write_metadata records, not a processor wrapping one."""
+    tok = padding_tokenizer()
     tok.bos_token_id = None
-    tok.padding_side = "right"
-    tok.model_max_length = 4096
-    tok.encode.return_value = [RESP_1, RESP_2]
-    # A plain tokenizer of the vocabulary _write_metadata records, not a processor wrapping one.
     tok.__len__.return_value = 100
     del tok.tokenizer
-
-    def _pad(features, **kwargs):
-        max_len = max(len(f["input_ids"]) for f in features)
-        batch = {"input_ids": [], "attention_mask": []}
-        for f in features:
-            ids = list(f["input_ids"])
-            mask = list(f.get("attention_mask", [1] * len(ids)))
-            pad_len = max_len - len(ids)
-            batch["input_ids"].append(ids + [pad_token_id] * pad_len)
-            batch["attention_mask"].append(mask + [0] * pad_len)
-        return {k: torch.tensor(v) for k, v in batch.items()}
-
-    tok.pad.side_effect = _pad
     return tok
 
 
@@ -59,7 +41,7 @@ def test_completion_packing_collator_accepts_ragged_precomputed_labels():
     ragged precomputed labels."""
     collator = DataCollatorForCompletionOnlyLMWithPacking(
         response_prompt_template=[RESP_1, RESP_2],
-        tokenizer=make_tokenizer(),
+        tokenizer=padding_tokenizer(),
     )
     examples = [
         {
@@ -128,7 +110,7 @@ def _prepare_preprocessed(packed: bool, train_on_completions_only: bool = False)
         model_config = SimpleNamespace(model_name_or_path="stub-model")
         parallelism_config = SimpleNamespace(is_cp_mode=False, cp_size=1, pp_size=1)
 
-        tokenizer = make_tokenizer()
+        tokenizer = _plain_tokenizer()
         _train, _eval, _gen, collator = _prepare_text_data(
             ds,
             load_preprocessed_metadata(tmp),

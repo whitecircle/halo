@@ -764,6 +764,8 @@ CONSUMED_ROLLOUT_RESULT_FIELDS = {
     "error",
     "generation_tokens",
     "requests_expired_in_sync",
+    "dispatch_weight_version",
+    "return_weight_version",
     "metrics",
 }
 

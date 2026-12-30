@@ -12,6 +12,7 @@ from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import finalize_exported_config
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIGHTS_REVISION_ATTR
+from halo.kernels.lowp.spec import LowpSpec
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 
@@ -87,7 +88,7 @@ class _Trainer(CheckpointingMixin, _BaseTrainer):
         self.model.config = types.SimpleNamespace(model_type=BAILING)
         self.model._name_or_path = ""
         self._pristine_special_token_ids = []
-        self.parallelism_config = types.SimpleNamespace(is_pp_mode=False)
+        self.parallelism_config = types.SimpleNamespace(lowp=LowpSpec(), is_pp_mode=False)
 
     def _top_level_model(self):
         # The mixin reshards FSDP2 modules before writing; a bare Module makes that a no-op here.

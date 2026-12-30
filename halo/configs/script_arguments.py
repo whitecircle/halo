@@ -63,7 +63,7 @@ class CheckpointArguments:
         default=False,
         metadata={
             "help": "On resume, continue with a freshly initialized optimizer (weights, step and LR schedule still "
-            "resume) when restoring this topology's optimizer shards fails on a rank, or the checkpoint holds an "
+            "resume) when restoring optimizer shards that fit this run fails on a rank, or the checkpoint holds an "
             "interrupted save's optimizer state. Off, both raise on every rank, since a warm restart resets the "
             "optimizer moments mid-run. "
             "See agent-docs/reference/checkpoints.md#warm-restart-vs-exact-resume-torchrun."
@@ -446,7 +446,7 @@ class GenerationEvalArguments(ValidatedConfig):
 
 @dataclass
 class DatasetNumProcArguments(ValidatedConfig):
-    """Worker count of trainer configs that map their own data, read through ``resolve_map_num_proc``."""
+    """Worker count of trainer and script configs that map their own data, read through ``resolve_map_num_proc``."""
 
     dataset_num_proc: int | None = field(
         default=None,

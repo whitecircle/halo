@@ -5,6 +5,7 @@ config sets no key the parser would give the same value."""
 
 import ast
 import dataclasses
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -190,6 +191,19 @@ def test_example_config_parses(subtests):
     for config in _EXAMPLES:
         with subtests.test(example_id(config)):
             parser_for(script_for(config)).parse_yaml_file(str(config))
+
+
+def test_mini_environmental_grpo_recipe_uses_attention_adapter_sync():
+    config = EXAMPLES_ROOT / "grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora.yaml"
+    parsed = parser_for(script_for(config)).parse_yaml_file(str(config))
+    assert parsed_field(parsed, "expert_parallel_size") == 1
+    assert parsed_field(parsed, "rollout_adapter_sync") is True
+    assert parsed_field(parsed, "frozen_quantized_experts") is False
+    targets = parsed_field(parsed, "lora_target_modules")
+    for projection in ("q_proj", "k_proj", "v_proj", "relative_position_bias", "o_proj"):
+        assert re.fullmatch(targets, f"model.language_model.layers.6.self_attn.{projection}.linear")
+    assert not re.fullmatch(targets, "model.language_model.layers.6.q_message_gate.down_proj")
+    assert not re.fullmatch(targets, "model.vision_tower.layers.6.self_attn.q_proj.linear")
 
 
 def test_example_output_dir_is_repo_relative(subtests):

@@ -17,7 +17,7 @@ from tests.common.harness import gpu_test_main
 from tests.common.models import GPT_OSS_20B
 from tests.common.on_policy_e2e import PolicyLayout
 from tests.common.rank_log import log
-from tests.common.weight_sync import SGLANG_SERVER_URL, weight_transfer_port
+from tests.common.weight_sync import SGLANG_SERVER_URL
 
 VLLM_SERVER_URL = env_str("VLLM_SERVER_URL") or "http://localhost:8000"
 # The server's URL and the knob pinning the trainer's group port.
@@ -105,7 +105,7 @@ def run(ctx):
         ctx,
         backend=ARGS.backend,
         server_url=pool[0] if pool else server_url,
-        group_port=weight_transfer_port(group_port_knob),
+        group_port_knob=group_port_knob,
         layout=LAYOUT,
         peft=ARGS.peft,
         resume=ARGS.resume,

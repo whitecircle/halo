@@ -14,17 +14,14 @@ import torch
 import torch.nn as nn
 from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
-from transformers import AutoConfig, AutoModelForCausalLM
 
 from halo.checkpoint.format import ADAPTER_SAFETENSORS_FILE, TRAINING_PROVENANCE_FILE
 from halo.checkpoint.parallel.adapters import restore_adapters, save_peft_adapters
 from halo.checkpoint.sidecars import PROVENANCE_GPT_OSS_SINKS
-from halo.distributed.context_parallel.config import CPConfig
-from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.models.attention.gpt_oss_sinks import SINKS_POLICY_ATTR, SinksPolicy
 from halo.models.introspection.param_roles import persistent_buffers
 from tests.common.checkpoint_io import save_context
+from tests.common.cp_model import one_rank_cp, tiny_cp_qwen3
 from tests.common.parallelism import make_parallelism_config
 
 _LORA_KWARGS = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj", "v_proj"], "bias": "none"}
@@ -46,30 +43,15 @@ class _Router(nn.Module):
 
 
 def _tiny_qwen3():
-    config = AutoConfig.for_model(
-        "qwen3",
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=48,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        max_position_embeddings=32,
-        tie_word_embeddings=False,
-        attn_implementation="eager",
-    )
-    torch.manual_seed(0)
-    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
-    # Built eager (flash-attn cannot instantiate on CPU) but declaring what the CP validator reads.
-    model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
+    model = tiny_cp_qwen3()
     for layer in model.model.layers:
-        layer.mlp.gate = _Router(config.hidden_size)
+        layer.mlp.gate = _Router(model.config.hidden_size)
     return model
 
 
 def _cp_peft_model() -> PeftModel:
     """``PeftModel(LoraModel(UlyssesModel(Qwen3)))``, the runtime order. ``cp_size=1`` still patches attention."""
-    wrapper = UlyssesModel(_tiny_qwen3(), CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(_tiny_qwen3())
     return get_peft_model(wrapper, LoraConfig(modules_to_save=["gate"], **_LORA_KWARGS))
 
 

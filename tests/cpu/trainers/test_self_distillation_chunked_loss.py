@@ -27,6 +27,7 @@ from halo.trainers.distillation.divergences import require_divergence
 from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.composite_rows import composite_model_and_rows
+from tests.common.hinted_rows import supervised_rows
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.tiny_models import TINY_DENSE_FAMILY, tiny_family_model
 
@@ -45,23 +46,9 @@ ROWS = [([5, 6, 7, 30], [8, 9, 40, EOS]), ([4, 3], [10, EOS, 6, 7, 21, EOS]), ([
 WEIGHTS = torch.tensor([0.5, 2.0, 1.25], dtype=torch.float64)
 
 
-def _branch(rows, hinted: bool):
-    """Right-padded ``(input_ids, attention_mask, labels)``, labels on the response tokens only."""
-    sequences = [prompt + (HINT if hinted else []) + response for prompt, response in rows]
-    width = max(map(len, sequences))
-    ids = torch.zeros(len(rows), width, dtype=torch.long)
-    mask = torch.zeros_like(ids)
-    labels = torch.full_like(ids, LABEL_IGNORE_INDEX)
-    for row, (sequence, (_, response)) in enumerate(zip(sequences, rows, strict=True)):
-        ids[row, : len(sequence)] = torch.tensor(sequence)
-        mask[row, : len(sequence)] = 1
-        labels[row, len(sequence) - len(response) : len(sequence)] = torch.tensor(response, dtype=torch.long)
-    return ids, mask, labels
-
-
 def _batch(rows=ROWS, *, weights: bool = True) -> dict[str, torch.Tensor]:
-    ids, mask, labels = _branch(rows, hinted=False)
-    teacher_ids, teacher_mask, teacher_labels = _branch(rows, hinted=True)
+    ids, mask, labels = supervised_rows(rows)
+    teacher_ids, teacher_mask, teacher_labels = supervised_rows(rows, hint=HINT)
     batch = {
         "input_ids": ids,
         "attention_mask": mask,

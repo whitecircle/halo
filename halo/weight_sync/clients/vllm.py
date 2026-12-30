@@ -12,7 +12,7 @@ import torch
 from transformers import Qwen4MoeTextConfig
 
 from halo.env import parse_flag
-from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
+from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, INKLING2_LOOP, MUSE_SPARK
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -21,6 +21,7 @@ from halo.weight_sync.clients.base import (
     HTTP_PROBE_TIMEOUT_S,
     RESCORE_TIMEOUT_S,
     RUNTIME_ADAPTER_ROUTES_FACT,
+    DraftCounts,
     EngineImage,
     ServedBase,
     ServerFlags,
@@ -49,6 +50,15 @@ _STRICT_TOOL_CALLING_KEY = "VLLM_ENFORCE_STRICT_TOOL_CALLING"
 # Without it the server registers no runtime adapter route, and a load answers 404.
 _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
+# On /metrics only when the server launched with a speculative config.
+_ACCEPTED_TOKENS_COUNTER = "vllm:spec_decode_num_accepted_tokens_total"
+_DRAFT_TOKENS_COUNTER = "vllm:spec_decode_num_draft_tokens_total"
+
+
+def _counter_total(metrics: str, name: str) -> float | None:
+    """Counter ``name`` summed over the engines a ``/metrics`` text lists it for, ``None`` where it lists none."""
+    samples = re.findall(rf"^{re.escape(name)}(?:\{{.*\}})? (\S+)$", metrics, re.MULTILINE)
+    return sum(map(float, samples)) if samples else None
 
 
 class VLLMWeightSyncClient(WeightSyncClientBase):
@@ -56,12 +66,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
     BACKEND_NAME = "vLLM"
     ENGINE_RELEASE = "vLLM 0.32.0"
     # The two tags Dockerfile.vllm builds, with the engine build each one's build asserts (docker/vllm/verify_image.py).
-    # Inkling 2 is served from vLLM's Inkling 2 build alone, and no other family is.
+    # Inkling 2 Small and Mini share the Inkling 2 build; other families use the release.
     IMAGE = EngineImage(tag="halo:vllm-0.32.0", build="0.32.0", make_target="make build-vllm")
     INKLING2_IMAGE = EngineImage(
         tag="halo:vllm-0.34.0rc1.dev1133", build="0.34.0rc1.dev1133+g647a76866", make_target="make build-vllm-inkling2"
     )
-    FAMILY_IMAGES = dict.fromkeys(INKLING2.model_types, INKLING2_IMAGE)
+    FAMILY_IMAGES = dict.fromkeys((*INKLING2.model_types, *INKLING2_LOOP.model_types), INKLING2_IMAGE)
     GROUP_HOST_ENV = "VLLM_GROUP_HOST"
     REPORTS_INSTANCE_ID = True
     CHUNK_STAGER = PackedChunkStager
@@ -232,6 +242,13 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
                 ),
             },
         )
+
+    def read_draft_counts(self) -> DraftCounts | None:
+        metrics = self.request("GET", "/metrics", retry=False, timeout=HTTP_PROBE_TIMEOUT_S).text
+        accepted, drafted = (
+            _counter_total(metrics, name) for name in (_ACCEPTED_TOKENS_COUNTER, _DRAFT_TOKENS_COUNTER)
+        )
+        return None if accepted is None or drafted is None else DraftCounts(accepted, drafted)
 
     def reports_sampled_token_ids(self) -> bool | None:
         """``--return-tokens-as-token-ids`` shows on no reply field but the logprobs themselves."""

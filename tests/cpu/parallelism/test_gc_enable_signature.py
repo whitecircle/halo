@@ -9,11 +9,10 @@ from sentence_transformers.models import Normalize
 from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.model_rules import SUPPORTED_ATTN_IMPLEMENTATIONS
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.pipeline_parallel.stage import build_pipeline_stage
 from halo.trainers.embedding.preloaded_transformer import patch_sentence_transformer_gradient_checkpointing
+from tests.common.cp_model import one_rank_cp
 from tests.common.models import TINY_QWEN3_CONFIG
 
 # The call transformers' Trainer.train makes.
@@ -42,7 +41,7 @@ def test_the_cp_model_hands_offload_to_the_transformers_model():
     inner = _qwen3()
     # The Ulysses validator reads a flash label; no attention kernel runs here.
     inner.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
-    wrapper = UlyssesModel(inner, CPConfig(1, stage_world_size=1, stage_base_rank=0, nvlink_domain_size=1))
+    wrapper = one_rank_cp(inner)
     wrapper.gradient_checkpointing_enable(**TRAINER_CALL)
     _assert_offloading(inner)
 

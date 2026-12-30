@@ -668,6 +668,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_fla_simple_gla.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "bailing"), timeout=600),
     "kernels/test_fake_quant_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_deepgemm_cast_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_lowp_activation_precision.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_expert_lora.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "lora", "moe"), timeout=600),
     "kernels/test_packed_broadcast_memory.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_ep_trainer.py": TestSpec(
@@ -677,6 +678,11 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision fp8",
             "--precision fp4",
             "--precision mxfp4",
+            "--precision fp4 --activation bf16",
+            "--precision mxfp4 --activation bf16",
+            "--precision mxfp4 --activation fp8",
+            "--precision mxfp4 --native --activation bf16",
+            "--precision mxfp4 --native --activation fp8",
             "--precision fp8 --native",
             "--precision mxfp4 --native",
             "--precision mxfp4 --native --checkpointing",
@@ -689,6 +695,17 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision mxfp4 --native --backward fp8 --optimizer adamw_torch_fused",
         ),
         timeout=900,
+    ),
+    # GPTQ passes of `calibrate_lowp.py` on a tiny checkpoint, one per layout, and the export reading each back.
+    "kernels/test_lowp_gptq_layouts.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "qwen3"),
+        args_matrix=(
+            "--family qwen3",
+            Row("--family qwen3_moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+        ),
+        timeout=1800,
+        launcher="python",
     ),
     # Passes of `calibrate_lowp.py` on a tiny checkpoint: one per layout, then the loss report's three.
     "kernels/test_lowp_calibration_layouts.py": TestSpec(
@@ -758,7 +775,14 @@ MANIFEST: dict[str, TestSpec] = {
     "optimizers/test_muon_parallel.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "tp", "etp", "moe", "qwen3"),
-        args_matrix=("--mode ep2", "--mode tp2", "--mode etp2"),
+        args_matrix=(
+            "--mode ep2",
+            "--mode tp2",
+            "--mode etp2",
+            "--mode ep1",
+            "--mode ep1_whole",
+            Row("--mode ep2_dp2", nproc=4, markers=("gpu", "full", "4gpu", "ep", "moe", "qwen3")),
+        ),
         timeout=900,
     ),
     "optimizers/test_flash_adamw_parallel.py": TestSpec(
@@ -949,6 +973,12 @@ MANIFEST: dict[str, TestSpec] = {
             "--model qwen3_30b_a3b --mode ep",
             Row(
                 "--model gpt_oss_20b --mode etp_dp2", nproc=4, markers=("gpu", "full", "4gpu", "etp", "moe", "gptoss")
+            ),
+            # A third load: the no-EP model on every rank.
+            Row(
+                "--model gpt_oss_20b --mode ep --logits",
+                markers=("gpu", "full", "2gpu", "ep", "moe", "gptoss"),
+                timeout=1500,
             ),
         ),
         timeout=1200,
@@ -1314,10 +1344,6 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=900,
     ),
-    # Three loads of gpt-oss-20b: the rank-0 reference, the no-EP load on every rank, the EP model.
-    "parallelism/ep/test_ep_vs_no_ep.py": TestSpec(
-        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", "gptoss"), timeout=1500
-    ),
     "parallelism/ep/test_gptoss_bias_balancing.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss"), timeout=1500
     ),
@@ -1565,6 +1591,17 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "4gpu", "pp", "moe", "deepseek_v4", "glm5"),
         timeout=900,
         args_matrix=("--family deepseek_v4", "--family glm5_next"),
+    ),
+    "parallelism/test_optimizer_remap_resume.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "tp", "cp", "qwen3"),
+        args_matrix=(
+            "--through tp --optim adamw",
+            "--through tp --optim muon",
+            "--through cp --optim adamw",
+            "--through cp --optim muon",
+        ),
+        timeout=600,
     ),
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
@@ -1956,7 +1993,6 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "2gpu", "tp", "qwen3"),
         timeout=900,
     ),
-    "trainers/grpo/test_offline_grpo_bs4.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600),
     "trainers/grpo/test_offline_grpo_chunked.py": TestSpec(
         # FA4 dense + varlen kernels JIT once each before the parity check; 900s covers both compiles.
         nproc=2,
@@ -2563,7 +2599,12 @@ MANIFEST: dict[str, TestSpec] = {
             Row("--chunked --world 1", nproc=1, markers=("gpu", "full", "1gpu", "qwen3")),
             Row("--chunked --zero3", markers=("gpu", "full", "2gpu", "qwen3")),
             Row("--chunked --hsdp", nproc=4, markers=("gpu", "full", "4gpu", "hsdp", "qwen3")),
-            *_rows(("--tp-size 2", "--tp-size 2 --chunked"), markers=("gpu", "full", "2gpu", "tp", "qwen3")),
+            "--cached",
+            Row("--cached --world 1", nproc=1, markers=("gpu", "full", "1gpu", "qwen3")),
+            *_rows(
+                ("--tp-size 2", "--tp-size 2 --chunked", "--tp-size 2 --cached"),
+                markers=("gpu", "full", "2gpu", "tp", "qwen3"),
+            ),
         ),
         timeout=600,
     ),
@@ -2598,6 +2639,7 @@ MANIFEST: dict[str, TestSpec] = {
             ),
             Row("--mode tp_dp2", nproc=4, markers=("gpu", "full", "4gpu", "tp", "moe", "gptoss")),
             *(f"--mode {mode} --chunked" for mode in ("ep", "etp", "tp")),
+            "--mode ep --cached",
         ),
         timeout=1500,
     ),
@@ -2728,9 +2770,6 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/preference/test_smpo_cp.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "cp", "qwen3"), timeout=600
     ),
-    "trainers/preference/test_smpo_ep.py": TestSpec(
-        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", "gptoss"), timeout=1000
-    ),
     "trainers/preference/test_smpo_ep_experts.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1200
     ),
@@ -2767,9 +2806,6 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/preference/test_smpo_padding_free_segments.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "lfm2", "qwen3"), timeout=600
     ),
-    "trainers/preference/test_smpo_tp.py": TestSpec(
-        nproc=2, markers=("gpu", "core", "2gpu", "tp", "qwen3"), timeout=600
-    ),
     "trainers/preference/test_smpo_tp_resume.py": TestSpec(
         # 2400s: the FA4 backward JITs per shape over the 6 steps of this two-phase resume.
         nproc=2,
@@ -2782,9 +2818,6 @@ MANIFEST: dict[str, TestSpec] = {
         # fsdp pins the family-agnostic FSDP2 mechanism, ep the composite-VLM + plain-expert + AdamWBF16 shape.
         args_matrix=("--mode fsdp", "--mode ep"),
         timeout=900,
-    ),
-    "trainers/sft/test_sft_accelerate_modes.py": TestSpec(
-        nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
     ),
     # The MoE suites are `full`; an fsdp-only launch would leave the EP lazy-load path untested (on LFM2 the
     # non-persistent expert_bias buffers land on meta).
@@ -2852,12 +2885,6 @@ MANIFEST: dict[str, TestSpec] = {
         )
         + (Row("--family nemotron_h_omni", markers=("gpu", "core", "2gpu", "ep", "moe", "vlm", "nemotron")),),
         timeout=1200,
-    ),
-    # No `etp` marker: EP+TP+ETP is not a supported axis set.
-    "trainers/sft/test_sft_ep_tp_flex.py": TestSpec(
-        nproc=2,
-        markers=("gpu", "full", "2gpu", "ep", "tp", "moe", "gptoss"),
-        timeout=1000,
     ),
     # Every scope on one family per placement, joint soft on the rest, over each shard layout. A row at `--attn auto`
     # takes the backend the family's production load selects.
@@ -3148,9 +3175,6 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/sft/test_fsdp2_pretrain_eval_then_train.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=900
     ),
-    "trainers/sft/test_sft_gemma4_vlm.py": TestSpec(
-        nproc=2, markers=("gpu", "full", "2gpu", "ep", "vlm", "moe", "gemma4"), timeout=1500
-    ),
     # The CP, TP-MoE and EP+TP sequential sites are checked statically on CPU.
     "trainers/sft/test_sft_fp32_pinned_params.py": TestSpec(
         nproc=2,
@@ -3334,6 +3358,8 @@ MANIFEST: dict[str, TestSpec] = {
                             "--data mixed --ep-size 1",
                             "--data mixed --ep-size 1 --zero3",
                             "--data mixed --ep-size 1 --freeze-embedding",
+                            "--data unequal",
+                            "--data unequal --ep-size 1",
                         ),
                     ),
                 )

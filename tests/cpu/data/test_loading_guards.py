@@ -239,6 +239,17 @@ def test_dataset_list_names_the_offending_entry():
         shutil.rmtree(bad_dir)
 
 
+@pytest.mark.parametrize("as_list", [True, False])
+def test_tokenized_rows_are_told_apart_from_a_misnamed_column(tmp_path, as_list):
+    """Another column cannot help rows that are already tokenized, as a prepared dataset inside a list is."""
+    rows = Dataset.from_dict({"input_ids": [[1, 2, 3]] * 4, "labels": [[1, 2, 3]] * 4})
+    _save_raw_dataset(str(tmp_path), rows, rows)
+    path = str(tmp_path)
+    with pytest.raises(ValueError, match="already tokenized. Only SFT.*given as one path.*not in a list") as excinfo:
+        load_datasets([path] if as_list else path, test_size=None, dataset_ratio=1, conversation_field="messages")
+    assert "Point conversation_field at" not in str(excinfo.value)
+
+
 def test_mixed_corpus_keeps_the_tools_column_through_the_concatenation():
     """A schema intersection would drop a column missing from any entry, so the tool-use half would render without
     tools and nothing downstream would say so."""

@@ -19,7 +19,6 @@ UNMARKED = ("glm5_next", "glm5_next_text", "kimi_linear", "bailing_hybrid", "min
 
 
 def _default_config(model_type):
-    transformers.logging.set_verbosity_error()
     return CONFIG_MAPPING[model_type]()
 
 

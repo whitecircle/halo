@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.audio_storage import cast_audio_to_storage
-from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
+from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first, share_from_load_rank
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE
@@ -36,7 +36,6 @@ from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 from halo.log import info_logger
-from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
     agree_probe_across_ranks,
     barrier_on_exit,
@@ -44,8 +43,8 @@ from halo.runtime.consensus import (
     reject_divergent_settings,
     store_join_recorded_failure,
 )
-from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
-from halo.runtime.ranks import get_node_rank, is_global_main_process
+from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank
+from halo.runtime.ranks import is_global_main_process
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -192,16 +191,11 @@ def _share_within_input_scope(loaded: tuple[DatasetDict, bytes] | None, path: st
     """COLLECTIVE: the load rank's DatasetDict on every rank of its input scope. The pickle of memory-mapped tables
     holds paths under ``HF_DATASETS_CACHE``, whose sharing the startup probe verified, so peers open its files."""
     loading_rank = is_fs_load_rank()
-    scope = None if is_input_shared_filesystem() else get_node_rank()
-    by_scope = combine_across_ranks(
-        (scope, loaded[1]) if loading_rank else None,
-        lambda gathered: dict(entry for entry in gathered if entry is not None),
-        what=f"the loads of dataset {path}",
-    )
+    pickled = share_from_load_rank(loaded[1] if loading_rank else None, f"the loads of dataset {path}")
     dataset, failure = (loaded[0], None) if loading_rank else (None, None)
     if not loading_rank:
         try:
-            dataset = pickle.loads(by_scope[scope])
+            dataset = pickle.loads(pickled)
         except BaseException as e:  # joined below, so every rank raises with it
             failure = e
     store_join_recorded_failure("shared_dataset_load", failure, f"Opening the load rank's copy of dataset {path}")

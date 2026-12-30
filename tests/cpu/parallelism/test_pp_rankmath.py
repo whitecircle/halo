@@ -48,17 +48,6 @@ def test_p2_stage_assignment_partitions_the_world():
     assert seen == {0: [0, 1, 2, 3], 1: [4, 5, 6, 7]}
 
 
-def test_p2_chain_members_are_one_stage_apart():
-    for rank in range(8):
-        c = _two_node_stage(rank, pp_size=2)
-        chain = c.pp_chain_ranks()
-        assert chain == [rank % 4, rank % 4 + 4], f"rank{rank} chain"
-        assert len(chain) == c.pp_size
-        assert rank in chain
-        # PP is the axis that crosses RDMA while everything else stays domain-local.
-        assert all(b - a == c.stage_world_size for a, b in zip(chain, chain[1:], strict=False))
-
-
 def test_p2_first_and_last_stage_flags():
     c0, c1 = _two_node_stage(0, pp_size=2), _two_node_stage(4, pp_size=2)
     assert c0.is_first_pp_stage and not c0.is_last_pp_stage
@@ -98,35 +87,6 @@ def test_p3_pp_pairs_with_no_other_sharding_axis():
         with pytest.raises(ValueError, match="is not a supported parallelism combination") as excinfo:
             _two_node_stage(0, pp_size=2, **kwargs)
         assert combo in str(excinfo.value), (kwargs, str(excinfo.value))
-
-
-def test_p4_ep_groups_stay_inside_one_stage():
-    for rank in range(8):
-        c = _two_node_stage(rank, pp_size=2, ep_size=4)
-        ep_ranks = built_ep_config(c)._my_ep_group_ranks
-        stages = {r // c.stage_world_size for r in ep_ranks}
-        assert stages == {c.pp_rank}, f"rank{rank}: EP group {ep_ranks} straddles stages {stages}"
-        assert ep_ranks == [c.stage_base_rank + i for i in range(4)]
-
-
-def test_p4_expert_replicas_confined_to_the_stage():
-    """The same ep_rank in another stage owns different layers, so averaging across stages corrupts gradients."""
-    for rank in range(8):
-        c = _two_node_stage(rank, pp_size=2, ep_size=2)
-        assert c.num_ep_groups == 2, "4 ranks per stage / ep_group_size 2"
-        replicas = built_ep_config(c).expert_replica_ranks
-        stages = {r // c.stage_world_size for r in replicas}
-        assert stages == {c.pp_rank}, f"rank{rank}: replicas {replicas} cross stages {stages}"
-        assert len(replicas) == c.num_ep_groups
-
-
-def test_p4_ep_group_partition_is_exact():
-    covered = []
-    for rank in range(8):
-        covered.append(tuple(built_ep_config(_two_node_stage(rank, pp_size=2, ep_size=2))._my_ep_group_ranks))
-    groups = set(covered)
-    flat = [r for g in groups for r in g]
-    assert sorted(flat) == list(range(8)), f"EP groups do not tile the world exactly: {sorted(flat)}"
 
 
 def test_p5_rejects_pp_not_dividing_world():

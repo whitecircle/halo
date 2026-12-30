@@ -13,8 +13,9 @@ from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, SaveStrategy, rota
 from halo.callbacks.moe_metrics import MoELoadMetricsBase, read_run_counts
 from halo.checkpoint.atomic import apply_umask_mode, staged_file
 from halo.checkpoint.config_export import finalize_exported_config
-from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE, MOE_EXPERT_TOKEN_COUNTS_FILE
+from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE, LOWP_TRAINING_FILE, MOE_EXPERT_TOKEN_COUNTS_FILE
 from halo.checkpoint.hub_layout import save_pretrained_layout
+from halo.checkpoint.lowp_record import read_lowp_record, reject_lowp_resume_mismatch, write_lowp_record
 from halo.checkpoint.model_card import with_halo_tags
 from halo.checkpoint.parallel.adapters import save_resume_adapter
 from halo.checkpoint.parallel.completeness import (
@@ -39,6 +40,7 @@ from halo.model_loading.tokenizer_setup import pristine_model_max_length
 from halo.models.attention.gpt_oss_sinks import gpt_oss_sinks_restored
 from halo.models.introspection.config_access import config_export_ready, restore_config_fields
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.optimizers.registry import STOCK_ADAMW_OPTIMIZERS, optim_name
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_save_rank
 from halo.runtime.ranks import is_global_main_process
@@ -81,6 +83,9 @@ class CheckpointingMixin:
         with pristine_model_max_length(ctx.tokenizer):
             self._write_model_payload(ctx, output_dir, _internal_call)
         self._mark_model_save_collectives_done()
+        # A writer-local tail, past the mark: a resume refuses other numerics, and an export reads the activation mode.
+        if is_fs_save_rank():
+            write_lowp_record(self.parallelism_config, output_dir)
 
     def create_model_card(self, *args, tags: str | list[str] | None = None, **kwargs):
         """Add the Halo Hub tags beside TRL's own on the card it writes from ``_tag_names`` alone."""
@@ -89,10 +94,23 @@ class CheckpointingMixin:
     def _load_from_checkpoint(
         self, resume_from_checkpoint: str, model: nn.Module = None, *, for_best_model: bool = False
     ) -> None:
+        if not for_best_model:
+            self._reject_lowp_resume_mismatch(resume_from_checkpoint)
         ctx = self._weights_load_context()
         if not load_resume_weights(ctx, resume_from_checkpoint, model, for_best_model=for_best_model):
             self._load_weights_through_base(resume_from_checkpoint, model)
         self._restore_state_beside_weights(resume_from_checkpoint, for_best_model=for_best_model)
+
+    def _reject_lowp_resume_mismatch(self, checkpoint: str) -> None:
+        """COLLECTIVE. Refuse, on every rank and before the trainer restores ``checkpoint``'s weights and state, a resume
+        under other low-precision numerics than it trained with."""
+        record, _ = consensus_read(
+            os.path.join(checkpoint, LOWP_TRAINING_FILE),
+            read_lowp_record,
+            what=LOWP_TRAINING_FILE,
+            checkpoint=checkpoint,
+        )
+        reject_lowp_resume_mismatch(record, self.parallelism_config, checkpoint)
 
     def _weights_load_context(self) -> CheckpointLoadContext:
         """A trainer whose saves write a sub-module's names overrides this."""
@@ -179,6 +197,12 @@ class CheckpointingMixin:
         """COLLECTIVE. Refuse a run whose output volume cannot hold its rotation peak of checkpoints."""
         if self.args.save_strategy == SaveStrategy.NO:
             return
+        # What create_optimizer will build: AdamWBF16 replaces a caller's optimizer_cls_and_kwargs but not its
+        # optimizer. The state a caller's own choice keeps is unknown here.
+        optimizer_is_adamw = self.optimizer is None and (
+            self._bf16_optimizer
+            or (self.optimizer_cls_and_kwargs is None and optim_name(self.args.optim) in STOCK_ADAMW_OPTIMIZERS)
+        )
         verify_checkpoint_disk_space(
             self._checkpoint_context(),
             self.args.output_dir,
@@ -186,6 +210,7 @@ class CheckpointingMixin:
             save_total_limit=self.args.save_total_limit,
             save_optimizer=not self.args.save_only_model,
             writes_optimizer_shards=self._optimizer_store().writes_shards,
+            optimizer_is_adamw=optimizer_is_adamw,
         )
 
     def _save_checkpoint(self, model, trial):

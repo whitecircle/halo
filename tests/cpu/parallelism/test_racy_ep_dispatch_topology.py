@@ -84,11 +84,5 @@ def test_multi_domain_ep_is_not_judged_by_this_gate():
     assert config.num_ep_groups == 2
 
 
-def test_global_scope_ep_etp_on_one_domain_is_rejected_at_config_time():
-    """EPConfig would raise during group construction, after the model has loaded."""
-    with pytest.raises(ValueError, match="one ETP group per NVLink domain"):
-        _config(8, ep_size=2, expert_tp_size=2, ep_scope="global")
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -34,12 +34,12 @@ from halo.models.families.inkling2 import (
     _deferred_message_read_forward,
     _looped_layer_call,
     _message_attention_residual_forward,
-    _router_forward,
     apply_inkling2_patches,
 )
 from halo.models.introspection.loops import layer_passes, parameter_calls
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec
 from halo.models.mtp.spec import require_mtp_head_spec
+from halo.models.router_precision import biased_topk_router_forward
 from tests.common.ep_reference import ep_layers
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
@@ -78,13 +78,12 @@ def test_the_family_claims_minis_spellings_and_block():
     assert MOE_LAYER_MAP["Inkling2LoopSparseMoeBlock"] is EPInkling2LoopMoELayer
     assert INKLING2_LOOP in frozen_bank_families()
     assert INKLING2_LOOP.frozen_expert_slots == INKLING2.frozen_expert_slots
-    # No engine run serves Mini's adapters, and a replayed selection would need one per pass.
-    assert INKLING2_LOOP.adapter_sync_backends == ()
+    assert INKLING2_LOOP.adapter_sync_backends == ("vllm",)
     assert not INKLING2_LOOP.supports_routing_replay
 
 
 def test_the_patches_reach_minis_copies():
-    assert loop_modeling.Inkling2LoopTopKRouter.forward is _router_forward
+    assert loop_modeling.Inkling2LoopTopKRouter.forward is biased_topk_router_forward
     assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
     assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _deferred_message_read_forward
     assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
