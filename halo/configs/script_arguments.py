@@ -69,6 +69,14 @@ class CheckpointArguments:
             "See agent-docs/reference/checkpoints.md#warm-restart-vs-exact-resume-torchrun."
         },
     )
+    full_state_save_steps: int | None = field(
+        default=None,
+        metadata={
+            "help": "Under save_only_model: true, also save the optimizer, LR scheduler and RNG state every this many "
+            "steps, a multiple of save_steps; resume_from_checkpoint: true then takes the newest such checkpoint. "
+            "Unset, every save is weights-only. See agent-docs/reference/checkpoints.md#full-state-interval."
+        },
+    )
 
 
 @dataclass
@@ -405,6 +413,7 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
         require_finite(owner, gt=0, **present(num_full_model_params=self.num_full_model_params))
         require_finite(owner, gt=0, router_balancing_rate=self.router_balancing_rate)
         require_int(owner, ge=0, max_consecutive_nonfinite_steps=self.max_consecutive_nonfinite_steps)
+        require_int(owner, ge=1, **present(full_state_save_steps=self.full_state_save_steps))
         if self.force_chat_template and not self.chat_template:
             raise ValueError(f"{owner}: force_chat_template: true has no chat_template to apply. Set one, or drop it.")
         self._reject_unusable_shard_size()

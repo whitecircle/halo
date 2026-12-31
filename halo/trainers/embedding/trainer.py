@@ -189,6 +189,7 @@ class EmbeddingTrainer(DistributedTrainerMixin, SentenceTransformerTrainer):
         moe_balancing: str = "auto",
         save_max_shard_size: str | None = None,
         allow_optimizer_warm_restart: bool = False,
+        full_state_save_steps: int | None = None,
         max_consecutive_nonfinite_steps: int = DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS,
     ):
         patch_sentence_transformer_gradient_checkpointing()
@@ -201,6 +202,7 @@ class EmbeddingTrainer(DistributedTrainerMixin, SentenceTransformerTrainer):
             moe_balancing=moe_balancing,
             save_max_shard_size=save_max_shard_size,
             allow_optimizer_warm_restart=allow_optimizer_warm_restart,
+            full_state_save_steps=full_state_save_steps,
             max_consecutive_nonfinite_steps=max_consecutive_nonfinite_steps,
         )
         toolkit_loader = self._needs_custom_dataloader()

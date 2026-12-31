@@ -358,6 +358,7 @@ _BUNDLED_KNOBS = frozenset(
         "save_sharded_ep",
         "save_max_shard_size",
         "allow_optimizer_warm_restart",
+        "full_state_save_steps",
         "max_consecutive_nonfinite_steps",
         "dataset_presharded",
     }
@@ -451,6 +452,7 @@ def test_the_shared_bundle_carries_every_distributed_knob():
         save_sharded_ep=True,
         save_max_shard_size="1GB",
         allow_optimizer_warm_restart=True,
+        full_state_save_steps=200,
         max_consecutive_nonfinite_steps=7,
     )
     parallelism_config = object()
@@ -463,6 +465,7 @@ def test_the_shared_bundle_carries_every_distributed_knob():
     assert bundle["save_sharded_ep"] is True
     assert bundle["save_max_shard_size"] == "1GB"
     assert bundle["allow_optimizer_warm_restart"] is True
+    assert bundle["full_state_save_steps"] == 200
     assert bundle["max_consecutive_nonfinite_steps"] == 7
     assert bundle["dataset_presharded"] is True
 

@@ -57,12 +57,16 @@ class CheckpointingMixin:
     _model_save_collectives_done: bool = False
     # True while :meth:`_save_checkpoint` runs ``save_model``: tensors keep their live dtype, unlike an export.
     _writing_training_checkpoint: bool = False
+    # Steps between the full states a ``save_only_model`` run saves; None leaves every save weights-only.
+    full_state_save_steps: int | None = None
 
     def train(self, resume_from_checkpoint=None, *args, **kwargs):
         """COLLECTIVE. Resolve ``resume_from_checkpoint=True`` to the newest checkpoint complete on every rank; the
         base would take the highest-numbered one whether or not its save completed."""
         if resume_from_checkpoint is True:
-            resume_from_checkpoint = resolve_resume_checkpoint(self.args.output_dir)
+            resume_from_checkpoint = resolve_resume_checkpoint(
+                self.args.output_dir, full_state_save_steps=self.full_state_save_steps
+            )
             if resume_from_checkpoint is None:
                 raise ValueError(f"No valid checkpoint found in output directory ({self.args.output_dir})")
         return super().train(resume_from_checkpoint, *args, **kwargs)
@@ -211,6 +215,10 @@ class CheckpointingMixin:
             save_optimizer=not self.args.save_only_model,
             writes_optimizer_shards=self._optimizer_store().writes_shards,
             optimizer_is_adamw=optimizer_is_adamw,
+            saves_per_full_state=(
+                None if self.full_state_save_steps is None else self.full_state_save_steps // self.args.save_steps
+            ),
+            keeps_best_model=self.args.metric_for_best_model is not None,
         )
 
     def _save_checkpoint(self, model, trial):
@@ -226,6 +234,10 @@ class CheckpointingMixin:
         save_total_limit, push_to_hub = self.args.save_total_limit, self.args.push_to_hub
         # Deferred to _publish_checkpoint.
         self.args.save_total_limit, self.args.push_to_hub = None, False
+        # A full-state step saves as a run without save_only_model does, so no file ever leaves a finished checkpoint.
+        save_only_model, interval = self.args.save_only_model, self.full_state_save_steps
+        weights_only = save_only_model and (interval is None or self.state.global_step % interval != 0)
+        self.args.save_only_model = weights_only
         self._model_save_collectives_done = False
         self._writing_training_checkpoint = True
         try:
@@ -233,6 +245,7 @@ class CheckpointingMixin:
                 guard.run(partial(super()._save_checkpoint, model, trial))
         finally:
             self.args.save_total_limit, self.args.push_to_hub = save_total_limit, push_to_hub
+            self.args.save_only_model = save_only_model
             self._writing_training_checkpoint = False
         # The fence defers only a failure in the base's writer-local tail. One raised inside save_model's
         # world-collective gathers re-raises here: deferred, this rank would reach reject's all_gather while its peers
@@ -244,7 +257,7 @@ class CheckpointingMixin:
             )
         guard.reject()
         self._save_merged_checkpoint_resume_adapter(output_dir)
-        store = None if self.args.save_only_model else self._optimizer_store()
+        store = None if weights_only else self._optimizer_store()
         # The base save writes no scheduler.pt under save_only_model, nor beside per-rank optimizer shards
         # (_save_optimizer_and_scheduler); without one the LR re-warms from step 0 on resume.
         if store is None or store.writes_shards:

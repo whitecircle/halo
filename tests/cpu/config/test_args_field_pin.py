@@ -48,6 +48,7 @@ _EXPECTED = {
         "eos_token": "None",
         "force_chat_template": "False",
         "freeze_layers_patterns": "None",
+        "full_state_save_steps": "None",
         "log_decoded_samples": "False",
         "max_consecutive_nonfinite_steps": "3",
         "moe_balancing": "'auto'",

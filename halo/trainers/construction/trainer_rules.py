@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch.nn as nn
+from transformers.trainer_utils import SaveStrategy
 
 from halo.config_validation import differs_from_default
 from halo.data.collators.collator_rules import reject_multi_document_rows
@@ -376,6 +377,38 @@ def reject_unreloadable_best_model(training_args, config, model) -> None:
             "reload is refused. Drop load_best_model_at_end and export the best checkpoint "
             "directly, or run pure TP (tensor_parallel_size == world size), where the reload is "
             "supported."
+        )
+
+
+def reject_unusable_full_state_save_steps(training_args, full_state_save_steps: int | None) -> None:
+    """Rotation keeps the newest ``save_total_limit`` checkpoints, one of them the best-model checkpoint when the run
+    tracks one, so a limit below the saves per interval would delete the only full state before the next one."""
+    if full_state_save_steps is None:
+        return
+    if not training_args.save_only_model or training_args.save_strategy != SaveStrategy.STEPS:
+        raise ValueError(
+            f"full_state_save_steps={full_state_save_steps} needs save_only_model: true and save_strategy: steps "
+            f"(got save_only_model: {training_args.save_only_model}, save_strategy: "
+            f"{SaveStrategy(training_args.save_strategy).value}). Without save_only_model every checkpoint is "
+            f"already a full state, and only a steps strategy saves on a fixed interval. Set both, or remove "
+            f"full_state_save_steps."
+        )
+    save_steps = training_args.save_steps
+    if full_state_save_steps < 1 or save_steps < 1 or full_state_save_steps % save_steps:
+        raise ValueError(
+            f"full_state_save_steps={full_state_save_steps} is not a positive multiple of save_steps={save_steps}, "
+            f"so no save would land on a full-state step. Set it to a multiple of a whole-number save_steps."
+        )
+    limit = training_args.save_total_limit
+    tracks_best = training_args.metric_for_best_model is not None
+    needed = full_state_save_steps // save_steps + tracks_best
+    if limit is not None and 0 < limit < needed:
+        raise ValueError(
+            f"save_total_limit={limit} would rotate away the only full state before the next one is saved: "
+            f"full_state_save_steps={full_state_save_steps} is {full_state_save_steps // save_steps} save(s) of "
+            f"save_steps={save_steps} apart"
+            f"{', and rotation keeps the best-model checkpoint in one more slot' if tracks_best else ''}. Set "
+            f"save_total_limit to at least {needed}, or lower full_state_save_steps."
         )
 
 

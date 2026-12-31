@@ -12,6 +12,7 @@ from functools import partial
 from halo.checkpoint.atomic import publish_staged_file
 from halo.checkpoint.format import (
     CHECKPOINT_COMPLETION_MARKERS,
+    OPTIMIZER_STATE_FILES,
     RESUME_ADAPTER_DIR,
     RESUME_ADAPTER_MARKER_FILE,
     TRAINER_STATE_FILE,
@@ -30,14 +31,15 @@ def complete_on_every_rank(checkpoint: str) -> bool:
 
 
 def _earlier_save_files(checkpoint_dir: str) -> list[str]:
-    """What a save rewriting ``checkpoint_dir`` must remove first. Markers go by name, so a stale listing cannot keep
-    one that vouches for this save; only the per-rank names, which follow the earlier world size, come from the
+    """What a save rewriting ``checkpoint_dir`` must remove first. Markers and the whole optimizer files go by name, so
+    a stale listing cannot keep one that vouches for this save, and a weights-only save leaves no ``optimizer.pt``
+    for a full-state resume to take; only the per-rank names, which follow the earlier world size, come from the
     listing."""
     try:
         listed = os.listdir(checkpoint_dir)
     except FileNotFoundError:
         return []
-    return [*CHECKPOINT_COMPLETION_MARKERS, *filter(is_per_rank_resume_file, listed)]
+    return [*CHECKPOINT_COMPLETION_MARKERS, *OPTIMIZER_STATE_FILES, *filter(is_per_rank_resume_file, listed)]
 
 
 def prepare_checkpoint_rewrite(checkpoint_dir: str) -> None:
