@@ -218,6 +218,7 @@ class CheckpointingMixin:
             saves_per_full_state=(
                 None if self.full_state_save_steps is None else self.full_state_save_steps // self.args.save_steps
             ),
+            keeps_best_model=self.args.metric_for_best_model is not None,
         )
 
     def _save_checkpoint(self, model, trial):

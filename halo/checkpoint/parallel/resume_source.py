@@ -96,7 +96,8 @@ def _move_into_holding(output_dir: str, checkpoints: list[str]) -> None:
 def _newest_full_state(checkpoints: list[str], full_state_save_steps: int) -> str | None:
     """COLLECTIVE. The first of ``checkpoints`` on a multiple of ``full_state_save_steps`` that holds optimizer state
     on every rank: the shard meta, which a sharded save writes after every rank's shard, or a whole optimizer file.
-    The step counts, since a weights-only save rewriting a directory leaves an earlier ``optimizer.pt`` in it."""
+    The step counts, since a directory saved weights-only before this release kept the ``optimizer.pt`` of the save it
+    replaced."""
     for path in checkpoints:
         step = int(CHECKPOINT_STEP_DIR_RE.match(os.path.basename(path)).group(1))
         holds_state = any(

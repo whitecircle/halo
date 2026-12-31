@@ -352,6 +352,14 @@ def test_optimizer_state_off_a_full_state_step_does_not_make_a_full_state(tmp_pa
     assert _resolved(tmp_path, 8) == "checkpoint-6"
 
 
+def test_a_weights_only_rewrite_of_a_step_directory_leaves_no_optimizer_state_to_pass_as_a_full_state(tmp_path):
+    """Step 4 is saved as a full state, then again as weights-only by a run that does not set the interval; a later
+    interval of 4 must not take the second save for a full state."""
+    _run(tmp_path, max_steps=4, save_only_model=False)
+    _run(tmp_path, max_steps=6, save_only_model=True, resume=str(tmp_path / "checkpoint-2"))
+    assert _resolved(tmp_path, 4) == "checkpoint-6"
+
+
 @pytest.mark.parametrize(
     ("config", "full_state_save_steps", "refusal"),
     [
@@ -426,6 +434,41 @@ def test_the_disk_check_bills_the_full_states_of_the_rotation_peak(tmp_path, mon
 
     monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: 2 * (4 * weights + 2 * 2 * weights))
     _trainer(tmp_path / "interval", **interval)
+
+
+def _refused_below(tmp_path, monkeypatch, enough: int, **config) -> None:
+    """The check refuses a volume one byte under ``enough`` and accepts one of exactly ``enough``."""
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: enough - 1)
+    with pytest.raises(ValueError, match="full_state_save_steps"):
+        _trainer(tmp_path, full_state_save_steps=4, **config)
+    monkeypatch.setattr(disk_budget, "free_disk_bytes", lambda _path: enough)
+    _trainer(tmp_path, full_state_save_steps=4, **config)
+
+
+def test_the_disk_check_bills_the_full_states_the_weights_only_checkpoints_on_disk_leave_room_for(
+    tmp_path, monkeypatch
+):
+    """Checkpoints 2 and 4 hold no optimizer state, so the peak of four checkpoints holds two full states (8 and 12)
+    beside two new copies of the weights."""
+    weights = estimate_model_bytes(_model(), torch.float32)
+    _run(tmp_path, max_steps=4)
+    _refused_below(tmp_path, monkeypatch, 2 * weights + 2 * 2 * weights, save_total_limit=3)
+
+
+def test_the_disk_check_bills_the_full_state_best_model_checkpoint_beside_the_newest_saves(tmp_path, monkeypatch):
+    """The best-model checkpoint (4) stays beside the newest three saves (8, 10, 12), so the peak holds three full
+    states."""
+    weights = estimate_model_bytes(_model(), torch.float32)
+    best = {"eval_strategy": "steps", "eval_steps": SAVE_STEPS, "metric_for_best_model": "loss"}
+    _refused_below(tmp_path, monkeypatch, 4 * weights + 3 * 2 * weights, save_total_limit=3, **best)
+
+
+def test_the_disk_check_credits_the_optimizer_state_already_on_disk(tmp_path, monkeypatch):
+    """Checkpoints 2, 4 and 6 each hold an optimizer file, so of the four full states at a peak of eight checkpoints
+    one is still to come."""
+    weights = estimate_model_bytes(_model(), torch.float32)
+    _run(tmp_path, max_steps=6, save_only_model=False)
+    _refused_below(tmp_path, monkeypatch, 5 * weights + 1 * 2 * weights, save_total_limit=7)
 
 
 if __name__ == "__main__":
