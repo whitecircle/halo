@@ -306,6 +306,7 @@ _TOKEN_RUN_INERT_FIELDS = (
     "dataset_ratio",
     "test_size",
     "train_on_last_assistant_only",
+    "message_loss_mask_field",
     "generate_eval_examples",
     *TEMPLATE_COLUMN_KNOBS,
     *(f.name for f in fields(ConversationRenderArguments) if f.name != "train_on_completions_only"),
@@ -336,10 +337,24 @@ class SFTScriptArguments(
             "Requires train_on_completions_only=True."
         },
     )
+    message_loss_mask_field: str | None = field(
+        default=None,
+        metadata={
+            "help": "Raw VLM path only: name of the boolean key on every assistant message where true leaves that "
+            "turn out of the loss while keeping it in the context. Requires train_on_completions_only=True."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        require_text(type(self).__name__, **present(message_loss_mask_field=self.message_loss_mask_field))
         if self.token_sources is None:
+            if self.message_loss_mask_field is not None and not self.train_on_completions_only:
+                raise ValueError(
+                    f"{type(self).__name__}: message_loss_mask_field selects assistant turns to leave out of the loss, "
+                    f"and train_on_completions_only is off, so nothing would read it. Remove it, or set "
+                    f"train_on_completions_only: true."
+                )
             return
         if self.train_on_completions_only:
             raise ValueError(

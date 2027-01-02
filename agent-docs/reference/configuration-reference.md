@@ -631,6 +631,7 @@ All training scripts share this base, which mixes in `TorchProfilerArguments` (`
 | `system_prompt` | `str \| None` | `None` | System prompt if none in dialogue. |
 | `train_on_completions_only` | `bool` | `True` | Train only on assistant completions, masking prompt tokens. |
 | `train_on_last_assistant_only` | `bool` | `False` | Train only on the last assistant message. Requires `train_on_completions_only=True`. |
+| `message_loss_mask_field` | `str \| None` | `None` | Raw VLM path only: boolean key on every assistant message where `true` leaves that turn out of the loss while keeping it in the context. Requires `train_on_completions_only: true`; refused on text rows, pre-processed datasets and `token_sources` ([Collators → Per-message loss flags](../data/collators.md#per-message-loss-flags-on-the-vlm-path)). |
 | `tree_packing` | `bool` | `False` | Pack rows that share a prefix as trees: the prefix is stored once and each row's remainder attends it and itself only. Needs `packing` and `tree_share_markers`; GPT-OSS, Qwen3 and Qwen3.5/3.6 on FA4 or FA2, GLM-5 Next on SDPA. See [Tree Packing](../optimization/tree-packing.md). |
 | `tree_share_markers` | `list[str]` | `[]` | Tree packing: rows whose message before the final turn is identical up to and including one of these strings are examined together for a shared prefix. |
 | `tree_share_requires` | `str \| None` | `None` | Tree packing: a row is shared only if this text occurs before its marker. |

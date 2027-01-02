@@ -251,6 +251,7 @@ def _filter_vlm_over_length(
     num_proc: int,
     measured_history: _MeasuredHistory | None,
     eos_token_ids: frozenset[int],
+    omit_message_keys: tuple[str, ...] = (),
 ):
     """COLLECTIVE: drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the
     collator being the exact backstop. Raises on an audio clip at another rate than the processor reads or too long
@@ -267,7 +268,14 @@ def _filter_vlm_over_length(
         # The collator's own render, template variables and the closed last turn included, so the filter measures the
         # sequence it collates.
         history = row["history"] if measured_history is None else measured_history(row["history"], row)
-        text = render_vlm_training_text(processor, tokenizer, history, eos_token_ids, **vlm_row_template_kwargs(row))
+        text = render_vlm_training_text(
+            processor,
+            tokenizer,
+            history,
+            eos_token_ids,
+            omit_message_keys=omit_message_keys,
+            **vlm_row_template_kwargs(row),
+        )
         return len(tokenizer(text, add_special_tokens=False)["input_ids"]) <= max_length
 
     before = dataset_total_size(ds)
@@ -300,6 +308,7 @@ def prepare_vlm_dataset(
     desc: str = "Processing VLM dataset",
     measured_history: _MeasuredHistory | None = None,
     dataset_presharded: bool = False,
+    omit_message_keys: tuple[str, ...] = (),
 ):
     """Map every split, dropping columns outside the collator signature but ``keep``, then over-length rows, measured
     as the collator closes them against ``eos_token_ids``, the model's terminators. ``measured_history`` must be a
@@ -348,5 +357,12 @@ def prepare_vlm_dataset(
             decode_images=False,
         )[name]
     return _filter_vlm_over_length(
-        datasets.DatasetDict(mapped), processor, tokenizer, max_length, num_proc, measured_history, eos_token_ids
+        datasets.DatasetDict(mapped),
+        processor,
+        tokenizer,
+        max_length,
+        num_proc,
+        measured_history,
+        eos_token_ids,
+        omit_message_keys=omit_message_keys,
     )

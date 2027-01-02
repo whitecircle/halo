@@ -166,6 +166,7 @@ _EXPECTED = {
         "generate_eval_examples": "False",
         "images_field": "None",
         "interleaved_thinking": "False",
+        "message_loss_mask_field": "None",
         "model_supports_system_role": "True",
         "mtp_head_source": "None",
         "mtp_loss_type": "'hard'",

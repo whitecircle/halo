@@ -37,10 +37,13 @@ class VLMRowDigests:
     # Rows per Arrow batch. An array's int32 offsets end at 2 GiB, so a batch holds up to 268 MB of images a row.
     BATCH_ROWS = 8
 
-    def __init__(self, processor, tokenizer, eos_token_ids: frozenset[int]):
+    def __init__(
+        self, processor, tokenizer, eos_token_ids: frozenset[int], *, omit_message_keys: tuple[str, ...] = ()
+    ):
         self.processor = processor
         self.tokenizer = tokenizer
         self.eos_token_ids = eos_token_ids
+        self.omit_message_keys = omit_message_keys
 
     def row_digests(self, rows: Dataset) -> Iterator[bytes]:
         """One SHA-256 per row, over its token ids and its images in order. Raises on a row with audio, which the
@@ -49,7 +52,12 @@ class VLMRowDigests:
             if row.get(VLM_AUDIO_COLUMN):
                 raise ValueError("A row carries audio clips, and the digest of an image row does not cover them.")
             text = render_vlm_training_text(
-                self.processor, self.tokenizer, row["history"], self.eos_token_ids, **vlm_row_template_kwargs(row)
+                self.processor,
+                self.tokenizer,
+                row["history"],
+                self.eos_token_ids,
+                omit_message_keys=self.omit_message_keys,
+                **vlm_row_template_kwargs(row),
             )
             input_ids = np.asarray(self.tokenizer(text, add_special_tokens=False)["input_ids"], dtype=np.int64)
             digest = hashlib.sha256(len(input_ids).to_bytes(8, "little") + input_ids.tobytes())
