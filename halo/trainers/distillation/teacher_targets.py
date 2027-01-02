@@ -87,7 +87,12 @@ def resolve_row_digests(collator) -> TokenRowDigests | VLMRowDigests:
     if isinstance(collator, TeacherTargetsCollator):
         collator = collator.inner
     if isinstance(collator, VLMDataCollator):
-        return VLMRowDigests(collator.processor, collator.tokenizer, collator.eos_token_ids)
+        return VLMRowDigests(
+            collator.processor,
+            collator.tokenizer,
+            collator.eos_token_ids,
+            omit_message_keys=collator.omit_message_keys,
+        )
     return TokenRowDigests()
 
 

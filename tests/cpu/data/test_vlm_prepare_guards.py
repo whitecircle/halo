@@ -60,7 +60,7 @@ def test_the_map_reads_the_image_column_the_dispatch_keyed_on_without_images_fie
         return ds
 
     monkeypatch.setattr(vlm_rows, "coordinated_map", _capture)
-    monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args: ds)
+    monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args, **kwargs: ds)
     ds = Dataset.from_list([{"prompt": [{"role": "user", "content": "hi"}], column: "x"}])
     prepare_vlm_dataset(DatasetDict({"train": ds, "test": ds}), _args(), None, None, 32, 1, eos_token_ids=frozenset())
     assert seen["images_field"] == column

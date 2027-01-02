@@ -80,6 +80,7 @@ from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
+    reject_unsupported_message_loss_mask,
     reject_unsupported_mtp_options,
     reject_unsupported_sft_data_options,
     reject_unsupported_tree_packing,
@@ -278,6 +279,7 @@ def _prepare_vlm_data(
             generation_config,
             desc="Processing train/eval dataset",
             dataset_presharded=dataset_presharded,
+            message_loss_mask_field=args.message_loss_mask_field,
         )
         return train_dataset, eval_dataset, None, collator
     _verify_metadata(
@@ -411,6 +413,7 @@ def build_trainer(args, sft_config, model_config, dist_args):
             text_only_model=args.text_only_model,
             checkpoint_probe=(checkpoint_config, is_vlm_checkpoint),
         )
+    reject_unsupported_message_loss_mask(args, is_vlm=is_vlm, preprocessed=is_preprocessed)
     if is_vlm:
         reject_unsupported_vlm_sft_options(args, sft_config, preprocessed=is_preprocessed)
         # Ahead of the load; the wrapper would refuse only at the first image batch.

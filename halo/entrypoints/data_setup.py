@@ -734,6 +734,7 @@ def prepare_raw_vlm_split(
     *,
     desc: str,
     dataset_presharded: bool = False,
+    message_loss_mask_field: str | None = None,
 ):
     """COLLECTIVE: ``(train, eval, collator)``, raw conversations mapped for :class:`VLMDataCollator`."""
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
@@ -747,6 +748,7 @@ def prepare_raw_vlm_split(
         eos_token_ids=resolve_eos_token_ids(tokenizer, model_config, generation_config),
         desc=desc,
         dataset_presharded=dataset_presharded,
+        omit_message_keys=(message_loss_mask_field,) if message_loss_mask_field is not None else (),
     )
     # The mapped columns are not model-forward kwargs, so HF's default remove_unused_columns=True would strip them.
     training_config.remove_unused_columns = False
@@ -758,6 +760,7 @@ def prepare_raw_vlm_split(
         train_on_completions_only=args.train_on_completions_only,
         model_config=model_config,
         generation_config=generation_config,
+        message_loss_mask_field=message_loss_mask_field,
     )
     return ds["train"], ds["test"], collator
 

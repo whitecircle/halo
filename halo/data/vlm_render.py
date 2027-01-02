@@ -92,11 +92,17 @@ def vlm_row_template_kwargs(row: dict[str, Any]) -> dict[str, Any]:
     return template_kwargs
 
 
-def _decode_message_fields(message: dict[str, Any]) -> dict[str, Any]:
-    """The message with the keys :func:`_encode_message_fields` folded restored; a mapped row's null slot drops."""
+def decode_message_fields(message: dict[str, Any], *, omit_keys: tuple[str, ...] = ()) -> dict[str, Any]:
+    """The message with the keys :func:`_encode_message_fields` folded restored; a mapped row's null slot drops.
+    ``omit_keys`` drops keys before the message reaches a chat template, so a dataset field can be read for labels
+    without changing the rendered text."""
     fields = message.get(MESSAGE_FIELDS_KEY)
     restored = {key: value for key, value in message.items() if key != MESSAGE_FIELDS_KEY}
-    return {**restored, **json.loads(fields)} if fields else restored
+    if fields:
+        restored = {**restored, **json.loads(fields)}
+    if omit_keys:
+        return {key: value for key, value in restored.items() if key not in omit_keys}
+    return restored
 
 
 def _as_text_part(message: dict[str, Any]) -> dict[str, Any]:
@@ -110,31 +116,40 @@ def _as_text_part(message: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def render_vlm_text(processor, history: list[dict[str, Any]], **template_kwargs) -> str:
+def render_vlm_text(
+    processor, history: list[dict[str, Any]], *, omit_message_keys: tuple[str, ...] = (), **template_kwargs
+) -> str:
     """Every VLM path renders here, so an artifact, a runtime batch and a preference pair tokenize alike: each message
     whole again, its content as the row holds it, a string as a text part only under a template that writes no string
     (:func:`~halo.data.chat_render.supports_string_content`), and its tool calls' arguments as the processor's
-    template takes them (:func:`render_chat_template`)."""
-    messages = [_decode_message_fields(message) for message in history]
+    template takes them (:func:`render_chat_template`). ``omit_message_keys`` keeps dataset-only message keys out of
+    the template's input."""
+    messages = [decode_message_fields(message, omit_keys=omit_message_keys) for message in history]
     if not supports_string_content(processor):
         messages = [_as_text_part(message) for message in messages]
     return render_chat_template(processor, messages, **template_kwargs)
 
 
 def render_vlm_training_text(
-    processor, tokenizer, history: list[dict[str, Any]], eos_token_ids: frozenset[int], **template_kwargs
+    processor,
+    tokenizer,
+    history: list[dict[str, Any]],
+    eos_token_ids: frozenset[int],
+    *,
+    omit_message_keys: tuple[str, ...] = (),
+    **template_kwargs,
 ) -> str:
     """A training row's render, its closing token (:func:`~halo.data.chat_render.resolve_final_turn_closer`, probed on
     the processor's template) appended where the row ends on an assistant turn the template leaves open
     (:func:`~halo.data.chat_render.has_open_final_assistant_turn`). The text takes it, not the ids: a processor
     tokenizes and pads in one call, so only there does the token reach every per-token column it builds."""
-    text = render_vlm_text(processor, history, **template_kwargs)
+    text = render_vlm_text(processor, history, omit_message_keys=omit_message_keys, **template_kwargs)
     # The verdict the processor's ids would give: expanding a placeholder changes no token after it.
     input_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
     if has_open_final_assistant_turn(input_ids, history, tokenizer, eos_token_ids):
         closer = resolve_final_turn_closer(
             tokenizer,
-            _decode_message_fields(history[-1]),
+            decode_message_fields(history[-1], omit_keys=omit_message_keys),
             eos_token_ids,
             with_tools=template_kwargs.get("tools") is not None,
             template_owner=processor,

@@ -497,3 +497,23 @@ The full-label collators (`DataCollatorWithPacking`, `DataCollatorForCausalLMWit
 real EOS from `input_ids` at every real position after the parent collator's value-based masking
 (`collate_preserving_precomputed_labels`). Offline-precomputed `labels` pass through untouched, since
 their baked `-100` spans are authoritative.
+
+## Per-message loss flags on the VLM path
+
+`message_loss_mask_field` names a boolean carried by every assistant message of a raw VLM row, beside its role and
+content (so it travels in the row's `fields_json`, with no schema change). `true` leaves that assistant turn out of
+the loss while keeping its tokens in the context; `false` trains it as usual. The flag is removed before the chat
+template renders, so the rendered text and token positions are unchanged.
+
+`VLMDataCollator` reads one flag per assistant message and passes the train/not-train flags to `build_training_labels`
+(`halo/data/completion_spans.py`). Each completion span is paired with the last assistant marker at or before its
+start, and spans of flagged turns are dropped; everything outside the remaining spans stays at the ignore index. The
+number of rendered assistant markers must equal the number of assistant messages, or the collator raises: a marker
+inside a message's text would shift every flag onto the wrong turn. Gemma 4 rows with tool calls and Muse Glimmer
+replies with reasoning write one assistant turn under several markers and therefore raise. A missing or non-boolean
+flag on any assistant message raises too.
+
+The field requires `train_on_completions_only: true` and is refused on text rows, pre-processed datasets (whose labels
+are baked), and `token_sources` runs. It belongs to `SFTScriptArguments` only
+([Configuration Reference](../reference/configuration-reference.md#sftscriptarguments)); teacher distillation does
+not read it.

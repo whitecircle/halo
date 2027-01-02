@@ -9,6 +9,7 @@ import pytest
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.sft import SFTScriptArguments
 from halo.trainers.sft_rules import (
+    reject_unsupported_message_loss_mask,
     reject_unsupported_sft_data_options,
     reject_unsupported_tree_packing,
     reject_unsupported_vlm_sft_options,
@@ -107,6 +108,31 @@ def test_a_preprocessed_vlm_dataset_trains_as_baked():
     reject_unsupported_vlm_sft_options(baked, _data_options(packing=True), preprocessed=True)
     with pytest.raises(ValueError, match="Halo SFT on the VLM path .*tree_packing"):
         reject_unsupported_vlm_sft_options(SFTScriptArguments(tree_packing=True), _data_options(), preprocessed=True)
+
+
+def test_message_loss_mask_field_needs_completion_masking_and_raw_vlm_rows():
+    """The flag is refused where no runtime flag reaches the VLM collator, and defaults to inert."""
+    with pytest.raises(ValueError, match="message_loss_mask_field selects assistant turns.*train_on_completions_only"):
+        SFTScriptArguments(message_loss_mask_field="loss_mask", train_on_completions_only=False)
+    with pytest.raises(ValueError, match=r"Halo SFT on token_sources .*message_loss_mask_field"):
+        SFTScriptArguments(
+            message_loss_mask_field="loss_mask",
+            train_on_completions_only=False,
+            token_sources=[{"name": "a", "path": "/tmp/a"}],
+        )
+
+    reject_unsupported_message_loss_mask(SFTScriptArguments(), is_vlm=False, preprocessed=True)
+    reject_unsupported_message_loss_mask(
+        SFTScriptArguments(message_loss_mask_field="loss_mask"), is_vlm=True, preprocessed=False
+    )
+    with pytest.raises(ValueError, match="pre-processed dataset uses labels baked"):
+        reject_unsupported_message_loss_mask(
+            SFTScriptArguments(message_loss_mask_field="loss_mask"), is_vlm=True, preprocessed=True
+        )
+    with pytest.raises(ValueError, match="supported only on the raw VLM path"):
+        reject_unsupported_message_loss_mask(
+            SFTScriptArguments(message_loss_mask_field="loss_mask"), is_vlm=False, preprocessed=False
+        )
 
 
 if __name__ == "__main__":

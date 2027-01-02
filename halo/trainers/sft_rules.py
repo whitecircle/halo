@@ -128,6 +128,25 @@ def settle_mtp_balancing(args) -> None:
         args.moe_balancing = "none"
 
 
+def reject_unsupported_message_loss_mask(args, *, is_vlm: bool, preprocessed: bool) -> None:
+    """Refuse per-message loss flags where no runtime flag reaches the VLM collator (token runs, text rows and
+    pre-processed datasets)."""
+    field = args.message_loss_mask_field
+    if field is None:
+        return
+    if preprocessed:
+        raise ValueError(
+            f"message_loss_mask_field: {field!r} needs per-message flags at collation, while a pre-processed "
+            f"dataset uses labels baked during preparation. Remove it, or train on raw VLM rows."
+        )
+    if not is_vlm:
+        raise ValueError(
+            f"message_loss_mask_field: {field!r} is supported only on the raw VLM path, since the text path "
+            f"tokenizes in its dataset map and no per-message flag reaches its collators. Remove it, or train "
+            f"on raw VLM rows."
+        )
+
+
 def reject_unsupported_vlm_sft_options(args, sft_config, *, preprocessed: bool) -> None:
     """Refuse what the VLM path does not implement; a pre-processed dataset trains as baked, so only ``tree_packing``
     and the MTP head are refused on it."""

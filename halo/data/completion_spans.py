@@ -2,6 +2,7 @@
 into the model's own turn, its run through a turn written in segments, the named span policies, the labels built over
 them, and the refusal of a setup that would train nothing."""
 
+import bisect
 import warnings
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
@@ -85,7 +86,7 @@ def filter_eos_after_responses(response_starts: list[int], eos_positions: list[i
     return filtered
 
 
-def _find_response_starts(sequence: list[int], response_token_ids: list[int]) -> list[int]:
+def find_response_starts(sequence: list[int], response_token_ids: list[int]) -> list[int]:
     """Where ``response_token_ids`` occurs contiguously, slicing only at first-token hits."""
     first = response_token_ids[0]
     template_len = len(response_token_ids)
@@ -232,7 +233,7 @@ def resolve_completion_spans(
             sequence, response_token_ids, eos_token_ids, include_marker, eos_fallback_to_end, span_bounds
         )
     else:
-        marker_starts = _find_response_starts(sequence, response_token_ids)
+        marker_starts = find_response_starts(sequence, response_token_ids)
         next_starts = [*marker_starts[1:], len(sequence)] if marker_starts else []
         uppers = [
             _next_turn(sequence, marker + len(response_token_ids), upper, span_bounds.turn_opener, response_token_ids)
@@ -356,6 +357,38 @@ def build_span_labels(values, input_ids, spans: tuple[list[int], list[int]] | No
     return labels
 
 
+def require_marker_count_mismatch(
+    sequence: list[int], response_token_ids: list[int], flag_count: int, field: str, row_label: str
+) -> list[int]:
+    """The assistant marker positions, refusing a row whose markers do not number its assistant messages. A marker a
+    message's own text spells would shift every flag onto the wrong turn; Gemma 4's tool-call rows and Muse Glimmer's
+    reasoning replies write one assistant turn under several markers."""
+    marker_starts = find_response_starts(sequence, response_token_ids)
+    if len(marker_starts) != flag_count:
+        raise ValueError(
+            f"{row_label}: {field} has {flag_count} assistant flags but the rendered sequence has "
+            f"{len(marker_starts)} assistant markers, so a flag cannot be paired with its turn. A marker inside "
+            f"a message's text shifts the pairing; Gemma 4 rows with tool calls and Muse Glimmer replies with "
+            f"reasoning write one assistant turn under several markers."
+        )
+    return marker_starts
+
+
+def filter_flagged_spans(
+    spans: tuple[list[int], list[int]], marker_starts: list[int], train_flags: Sequence[bool]
+) -> tuple[list[int], list[int]]:
+    """The spans whose assistant marker at or before their start has its flag true, so a shifted or resumed span
+    stays with the turn that opened it."""
+    starts, ends = spans
+    kept_starts, kept_ends = [], []
+    for start, end in zip(starts, ends, strict=True):
+        marker = bisect.bisect_right(marker_starts, start) - 1
+        if marker >= 0 and train_flags[marker]:
+            kept_starts.append(start)
+            kept_ends.append(end)
+    return kept_starts, kept_ends
+
+
 def _real_token_bounds(row: torch.Tensor, attention_mask_row: torch.Tensor | None) -> tuple[int, int]:
     """``[lo, hi)`` of real tokens by the mask (either padding side); the whole row without one, ``(0, 0)`` all pad."""
     if attention_mask_row is None:
@@ -377,20 +410,37 @@ def mask_batch_to_completion_spans(
     attention_mask: torch.Tensor | None = None,
     extra_ignore_token_ids: tuple[int, ...] = (),
     span_bounds: SpanBounds | None = None,
+    completion_flags: Sequence[Sequence[bool]] | None = None,
+    completion_field: str | None = None,
 ) -> dict[str, Any]:
     """Completion-only mask every row, training each span's tokens from ``input_ids`` so the turn-ending EOS trains
     even where pad == eos masked it. ``span_policy`` defaults to :data:`PADDED_SPAN_POLICY` (no end-of-sequence
     fallback, which would train pad on padded rows). ``attention_mask`` confines the search to real tokens, so the
     self-distill fallback cannot run into padding. ``extra_ignore_token_ids`` (image tokens) are masked after the
-    refill, which would restore them."""
+    refill, which would restore them. ``completion_flags`` carries one train/not-train flag per assistant message of
+    each row (paired with its spans through the rendered markers, whose count must match), dropping the spans of turns
+    flagged not to train; ``completion_field`` names it in the count error."""
     for i in range(batch["labels"].shape[0]):
         input_ids = batch["input_ids"][i]
         lo, hi = _real_token_bounds(input_ids, None if attention_mask is None else attention_mask[i])
         new_labels = torch.full_like(batch["labels"][i], LABEL_IGNORE_INDEX)
         if lo < hi:
             real_ids = input_ids[lo:hi]
+            sequence = real_ids.tolist()
+            row_flags = None if completion_flags is None else completion_flags[i]
+            marker_starts = (
+                require_marker_count_mismatch(
+                    sequence,
+                    response_token_ids,
+                    len(row_flags),
+                    completion_field or "the loss-mask field",
+                    f"example {i}",
+                )
+                if row_flags is not None
+                else None
+            )
             spans = resolve_spans_or_warn(
-                real_ids.tolist(),
+                sequence,
                 response_token_ids,
                 eos_token_ids,
                 train_on_last_assistant_only=train_on_last_assistant_only,
@@ -400,6 +450,8 @@ def mask_batch_to_completion_spans(
                 row_label=f"example {i}",
                 span_bounds=span_bounds,
             )
+            if marker_starts is not None and spans is not None:
+                spans = filter_flagged_spans(spans, marker_starts, row_flags)
             new_labels[lo:hi] = build_span_labels(real_ids, real_ids, spans)
         batch["labels"][i] = new_labels
 
@@ -419,10 +471,13 @@ def build_training_labels(
     eos_token_ids: frozenset[int] | None = None,
     span_policy: dict[str, bool] = SELF_DISTILL_SPAN_POLICY,
     span_bounds: SpanBounds | None = None,
+    completion_flags: Sequence[Sequence[bool]] | None = None,
+    completion_field: str | None = None,
 ) -> torch.Tensor:
     """Labels from ``input_ids``: pad and ``extra_ignore_token_ids`` masked, and with ``train_on_completions_only``
     everything outside completions. Shared by text and VLM collators so both branches select the same tokens. Callers
-    with an ``attention_mask`` must pass it: the fallback masks ``== pad_token_id``, erasing real EOS at pad == eos."""
+    with an ``attention_mask`` must pass it: the fallback masks ``== pad_token_id``, erasing real EOS at pad == eos.
+    ``completion_flags`` drops the spans of assistant turns whose flag is false, checked against the rendered markers."""
     reject_missing_response_marker(response_prompt_template, train_on_completions_only, "completion-only labels")
     labels = input_ids.clone()
     if attention_mask is not None:
@@ -448,6 +503,8 @@ def build_training_labels(
         attention_mask=attention_mask,
         extra_ignore_token_ids=extra_ignore_token_ids,
         span_bounds=span_bounds,
+        completion_flags=completion_flags,
+        completion_field=completion_field,
     )
     return batch["labels"]
 
@@ -591,7 +648,7 @@ def find_segment_closer(
     response_token_ids = tokenize_response_template(response_prompt_template, tokenizer)
     turn_opener = find_turn_opener(tokenizer, response_token_ids, eos_token_ids)
     sequence = tokenizer(text, add_special_tokens=False)["input_ids"]
-    markers = _find_response_starts(sequence, response_token_ids)
+    markers = find_response_starts(sequence, response_token_ids)
     special = _special_token_ids(tokenizer)
     for marker, following in zip(markers, markers[1:], strict=False):
         content = marker + len(response_token_ids)
